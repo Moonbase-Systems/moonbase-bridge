@@ -1,0 +1,112 @@
+//! Command payloads Studio sends to Bridge.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::device::DeviceKind;
+use crate::error::{ErrorCode, ErrorPayload};
+use crate::ids::SceneId;
+
+/// Project document as JSON.
+///
+/// The typed model arrives in `bridge-project`. Until then Bridge only checks
+/// that the value is an object with a numeric `formatVersion`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct ProjectBlob(pub Map<String, Value>);
+
+impl ProjectBlob {
+    /// Accepts an object that contains a numeric `formatVersion`.
+    ///
+    /// The number itself is not interpreted here.
+    pub fn require_format_version(&self) -> Result<(), ErrorPayload> {
+        if matches!(self.0.get("formatVersion"), Some(Value::Number(_))) {
+            Ok(())
+        } else {
+            Err(ErrorPayload {
+                code: ErrorCode::InvalidProject,
+                message: "project must be an object with a numeric formatVersion".to_owned(),
+                details: None,
+            })
+        }
+    }
+}
+
+/// Body of `session.load`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLoad {
+    /// Revision Studio assigns to this document.
+    pub revision: u64,
+    /// Whole project file.
+    pub project: ProjectBlob,
+}
+
+/// Body of `project.update`.
+///
+/// Carries the whole document after a committed edit. Undo does not travel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectUpdate {
+    /// Revision of `project`.
+    pub revision: u64,
+    /// Revision Bridge must already have loaded. A mismatch is `revision_conflict`.
+    pub base_revision: u64,
+    /// Whole project file after the edit.
+    pub project: ProjectBlob,
+}
+
+/// Body of `program.setScene`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgramSetScene {
+    /// Scene that becomes Program.
+    pub scene_id: SceneId,
+}
+
+/// Body of `devices.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DevicesList {
+    /// Kinds to include. Omitted means every kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kinds: Option<Vec<DeviceKind>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn project_requires_numeric_format_version() {
+        let ok = ProjectBlob(json!({ "formatVersion": 4 }).as_object().expect("object").clone());
+        assert!(ok.require_format_version().is_ok());
+
+        let missing = ProjectBlob(json!({ "project": {} }).as_object().expect("object").clone());
+        assert_eq!(
+            missing.require_format_version().expect_err("missing").code,
+            ErrorCode::InvalidProject
+        );
+
+        let stringy = ProjectBlob(json!({ "formatVersion": "4" }).as_object().expect("object").clone());
+        assert_eq!(
+            stringy.require_format_version().expect_err("string").code,
+            ErrorCode::InvalidProject
+        );
+    }
+
+    #[test]
+    fn command_fields_are_camel_case() {
+        let update = ProjectUpdate {
+            revision: 4,
+            base_revision: 3,
+            project: ProjectBlob(json!({ "formatVersion": 4 }).as_object().expect("object").clone()),
+        };
+        let value = serde_json::to_value(update).expect("serialize");
+        assert_eq!(value["baseRevision"], 3);
+        assert!(value.get("base_revision").is_none());
+    }
+}

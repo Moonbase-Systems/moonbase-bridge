@@ -1,0 +1,88 @@
+//! Session and RTMP states.
+//!
+//! The two machines are independent. A session error does not change RTMP, and an RTMP
+//! error does not change the session. Allowed transitions are described in `docs/contract.md`
+//! and implemented in stage 5.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::error::ErrorPayload;
+
+/// Lifecycle of the loaded project inside Bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    /// The socket is up and no project is loaded.
+    Connected,
+    /// `session.load` is in progress.
+    Initializing,
+    /// A project is loaded and the program is not running.
+    Ready,
+    /// The program is running. RTMP may still be paused.
+    Running,
+    /// `stream.stop` is in progress.
+    Stopping,
+    /// The session failed. RTMP is left as it was.
+    Error,
+}
+
+/// Lifecycle of the RTMP publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RtmpState {
+    /// Nothing is publishing.
+    Idle,
+    /// FFmpeg is opening the RTMP connection.
+    Connecting,
+    /// Frames are going out.
+    Live,
+    /// The publication was disconnected on purpose. The process and the project stay.
+    Paused,
+    /// The publication failed. The session stays up.
+    Error,
+}
+
+/// Body of a `session.state` event.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStatePayload {
+    /// State Bridge is in now.
+    pub state: SessionState,
+    /// Revision of the project Bridge has loaded. Absent when nothing is loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    /// Present when `state` is `error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorPayload>,
+}
+
+/// Body of an `rtmp.state` event.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RtmpStatePayload {
+    /// State of the publication.
+    pub state: RtmpState,
+    /// RFC 3339 time of the transition into `state`.
+    pub since: String,
+    /// Present when `state` is `error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorPayload>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_and_rtmp_states_are_snake_case() {
+        assert_eq!(
+            serde_json::to_value(SessionState::Initializing).expect("session state"),
+            "initializing"
+        );
+        assert_eq!(
+            serde_json::to_value(RtmpState::Connecting).expect("rtmp state"),
+            "connecting"
+        );
+    }
+}
