@@ -13,7 +13,7 @@ Studio works on its own (**Standalone**): edit, undo, and save. With Bridge runn
 
 MoonBase AI scores camera frames that it gets from Bridge. Its shot recommendation reaches Bridge as a command. AI does not write the project and does not open devices.
 
-> **Status:** early skeleton. The Studio ↔ Bridge contract (STU-23) comes next. Work is tracked in Linear, project **MoonBase Bridge** (target: 18 December 2026).
+> **Status:** contract 1.0 is in `bridge-contract`, `schema/`, and [`docs/contract.md`](./docs/contract.md). Transport comes next. Work is tracked in Linear, project **MoonBase Bridge** (target: 18 December 2026).
 
 ## Supported platforms
 
@@ -105,6 +105,7 @@ For a native debugger (breakpoints in Media Foundation code), clone the reposito
 just lint      # rustfmt, clippy (-D warnings), taplo, typos
 just test      # nextest + doc tests
 just deny      # licenses, advisories, bans, sources
+just schema    # regenerate schema/*.json from bridge-contract
 just lint-fix  # apply automatic fixes
 ```
 
@@ -141,8 +142,10 @@ On `main` it also builds release packages on native runners for `linux-x64`, `li
 crates
 ├── bridge-contract  # Studio ↔ Bridge contract, platform-neutral
 └── moonbase-bridge  # the executable: CLI, logging, process lifecycle
+schema               # JSON Schema generated from bridge-contract (`just schema`)
 docs
 ├── architecture.md  # crates, platform boundaries, data flow
+├── contract.md      # handshake, commands, events, states
 └── decisions.md     # architecture decision records
 ```
 
