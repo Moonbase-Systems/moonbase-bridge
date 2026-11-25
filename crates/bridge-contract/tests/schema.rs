@@ -1,0 +1,102 @@
+//! The committed JSON Schema must match `schema_for!` of the contract types.
+
+use std::fs;
+use std::path::PathBuf;
+
+use bridge_contract::{CLIENT_COMMANDS, CONTRACT_VERSION, ClientFrame, HealthResponse, ServerFrame};
+use schemars::schema_for;
+use serde_json::{Value, json};
+
+fn schema_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../schema")
+}
+
+fn generated(schema: schemars::Schema, name: &str, description: &str) -> Value {
+    let mut value = serde_json::to_value(schema).expect("schema json");
+    let object = value.as_object_mut().expect("schema object");
+    object.insert(
+        "$id".to_owned(),
+        json!(format!("bridge-contract://{name}/{CONTRACT_VERSION}")),
+    );
+    object.insert("description".to_owned(), json!(description));
+    value
+}
+
+fn check(file_name: &str, schema: &Value) {
+    let path = schema_dir().join(file_name);
+    if std::env::var_os("UPDATE_SCHEMA").is_some() {
+        fs::create_dir_all(schema_dir()).expect("schema directory");
+        let pretty = serde_json::to_string_pretty(schema).expect("pretty schema");
+        fs::write(&path, format!("{pretty}\n")).unwrap_or_else(|error| {
+            panic!("write {}: {error}", path.display());
+        });
+        return;
+    }
+
+    let text = fs::read_to_string(&path).unwrap_or_else(|_| {
+        panic!("missing {} — run `just schema`", path.display());
+    });
+    let committed: Value = serde_json::from_str(&text).unwrap_or_else(|error| {
+        panic!("parse {}: {error}", path.display());
+    });
+    pretty_assertions::assert_eq!(committed, *schema, "{file_name} is stale — run `just schema`");
+}
+
+/// `type` constants of every variant in a frame schema, in declaration order.
+fn frame_types(schema: &Value) -> Vec<String> {
+    schema["oneOf"]
+        .as_array()
+        .expect("frame schema has oneOf")
+        .iter()
+        .map(|variant| {
+            variant["properties"]["type"]["const"]
+                .as_str()
+                .expect("variant has a const type")
+                .to_owned()
+        })
+        .collect()
+}
+
+/// `parse_client_frame` answers `unknown_command` for anything outside `CLIENT_COMMANDS`,
+/// so a `ClientFrame` variant missing from the list would reject a valid command.
+#[test]
+fn client_commands_match_client_frame() {
+    let schema = serde_json::to_value(schema_for!(ClientFrame)).expect("schema json");
+    pretty_assertions::assert_eq!(frame_types(&schema), CLIENT_COMMANDS.to_vec());
+}
+
+#[test]
+fn client_frame_schema() {
+    check(
+        "client-frame.json",
+        &generated(
+            schema_for!(ClientFrame),
+            "client-frame",
+            &format!("Commands Studio sends to Bridge. Contract {CONTRACT_VERSION}."),
+        ),
+    );
+}
+
+#[test]
+fn server_frame_schema() {
+    check(
+        "server-frame.json",
+        &generated(
+            schema_for!(ServerFrame),
+            "server-frame",
+            &format!("Frames Bridge sends to Studio. Contract {CONTRACT_VERSION}."),
+        ),
+    );
+}
+
+#[test]
+fn health_schema() {
+    check(
+        "health.json",
+        &generated(
+            schema_for!(HealthResponse),
+            "health",
+            &format!("Body of GET /health. Contract {CONTRACT_VERSION}."),
+        ),
+    );
+}

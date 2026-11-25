@@ -26,6 +26,10 @@ test:
 deny:
     cargo deny --locked check
 
+# Write schema/*.json from the bridge-contract types
+schema:
+    UPDATE_SCHEMA=1 cargo nextest run -p bridge-contract -E 'test(schema)'
+
 # Build the release binary
 build:
     cargo build --release --locked -p moonbase-bridge
