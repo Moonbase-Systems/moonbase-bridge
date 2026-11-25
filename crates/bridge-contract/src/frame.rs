@@ -1,0 +1,252 @@
+//! Frames on the wire: `{ "type", "id"?, "payload" }`.
+//!
+//! Bridge reads a [`RawFrame`] first. [`parse_client_frame`] then turns it into a [`ClientFrame`]
+//! or an error that still carries the request id. An unknown command does not drop the socket.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+
+use crate::command::ProgramSetScene;
+use crate::command::{DevicesList, ProjectUpdate, SessionLoad};
+use crate::error::{ErrorCode, ErrorPayload};
+use crate::event::{DevicesChanged, RuntimeStats, SourceError, SourceRecovered};
+use crate::hello::{BridgeHello, ClientHello};
+use crate::ids::RequestId;
+use crate::state::{RtmpStatePayload, SessionStatePayload};
+
+/// Largest frame the transport accepts, in bytes.
+///
+/// Stage 2 enforces this. The contract records the number so both sides share it.
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// WebSocket close code Bridge uses when `hello` reports a different contract major.
+///
+/// Stage 2 sends it. Studio treats the socket as closed on purpose.
+pub const CLOSE_CONTRACT_MISMATCH: u16 = 4001;
+
+/// Commands Studio may send.
+///
+/// [`parse_client_frame`] uses this list to tell `unknown_command` from `invalid_payload`.
+pub const CLIENT_COMMANDS: &[&str] = &[
+    "hello",
+    "session.load",
+    "project.update",
+    "program.setScene",
+    "stream.start",
+    "stream.stop",
+    "stream.pause",
+    "stream.resume",
+    "devices.list",
+];
+
+/// Payload of a command that takes no parameters.
+///
+/// An empty struct serializes as `{}`. A unit struct would serialize as `null`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Empty {}
+
+/// Envelope Bridge reads before it knows the command.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RawFrame {
+    /// Command or event name, for example `session.load`.
+    #[serde(rename = "type")]
+    pub frame_type: String,
+    /// Present on commands, `ack`, and command errors. Absent on events and on frames that failed before the id was known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<RequestId>,
+    /// Required on the wire, including `{}`.
+    ///
+    /// A missing payload reads as `null` here, so the frame still yields its id and becomes
+    /// `invalid_payload` instead of an unreadable frame.
+    #[serde(default)]
+    pub payload: Value,
+}
+
+/// A command Studio sends.
+///
+/// Every variant has a request id and a payload. The payload is `{}` when the command takes nothing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type")]
+pub enum ClientFrame {
+    /// Studio introduces itself. Required before any other command.
+    #[serde(rename = "hello")]
+    Hello { id: RequestId, payload: ClientHello },
+    /// Replace the loaded project.
+    #[serde(rename = "session.load")]
+    SessionLoad { id: RequestId, payload: SessionLoad },
+    /// Replace the loaded project after an edit. `baseRevision` must match.
+    #[serde(rename = "project.update")]
+    ProjectUpdate { id: RequestId, payload: ProjectUpdate },
+    /// Switch Program to another scene without dropping RTMP.
+    #[serde(rename = "program.setScene")]
+    ProgramSetScene { id: RequestId, payload: ProgramSetScene },
+    /// Start the program and the publication. Settings come from the loaded document.
+    #[serde(rename = "stream.start")]
+    StreamStart { id: RequestId, payload: Empty },
+    /// Stop the program. The loaded project stays.
+    #[serde(rename = "stream.stop")]
+    StreamStop { id: RequestId, payload: Empty },
+    /// Disconnect RTMP. The process and the project stay.
+    #[serde(rename = "stream.pause")]
+    StreamPause { id: RequestId, payload: Empty },
+    /// Publish again after `stream.pause`.
+    #[serde(rename = "stream.resume")]
+    StreamResume { id: RequestId, payload: Empty },
+    /// Ask for a device list. The list arrives as `devices.changed`.
+    #[serde(rename = "devices.list")]
+    DevicesList { id: RequestId, payload: DevicesList },
+}
+
+/// A frame Bridge sends.
+///
+/// `ack` and `error` answer one command. Every other variant is an event and has no request id.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type")]
+pub enum ServerFrame {
+    /// The command was accepted. The effect arrives later as an event.
+    #[serde(rename = "ack")]
+    Ack { id: RequestId, payload: Empty },
+    /// The command or the connection failed.
+    ///
+    /// `id` is omitted when the bytes could not be parsed, so there is no command to answer.
+    #[serde(rename = "error")]
+    Error {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<RequestId>,
+        payload: ErrorPayload,
+    },
+    /// Sent once, immediately after the socket opens, before Studio says `hello`.
+    #[serde(rename = "bridge.hello")]
+    BridgeHello { payload: BridgeHello },
+    /// Current session state. Also part of the snapshot after `hello`.
+    #[serde(rename = "session.state")]
+    SessionState { payload: SessionStatePayload },
+    /// Current RTMP state. Also part of the snapshot after `hello`.
+    #[serde(rename = "rtmp.state")]
+    RtmpState { payload: RtmpStatePayload },
+    /// Full device list. Replaces the previous list.
+    #[serde(rename = "devices.changed")]
+    DevicesChanged { payload: DevicesChanged },
+    /// One sample of encoder and process numbers.
+    #[serde(rename = "runtime.stats")]
+    RuntimeStats { payload: RuntimeStats },
+    /// One source failed. The rest of the program keeps drawing.
+    #[serde(rename = "source.error")]
+    SourceError { payload: SourceError },
+    /// A source that had failed is producing frames again.
+    #[serde(rename = "source.recovered")]
+    SourceRecovered { payload: SourceRecovered },
+}
+
+/// Failure of [`parse_client_frame`].
+#[derive(Debug, Clone, PartialEq, Error)]
+pub enum ClientFrameError {
+    /// The bytes are not a frame. No request id is available.
+    #[error("{message}")]
+    Unreadable {
+        /// Serde's explanation, prefixed so logs name the contract error.
+        message: String,
+    },
+    /// The envelope was read and then rejected.
+    #[error("{}", payload.message)]
+    Rejected {
+        /// Request id from the envelope, when it had one.
+        id: Option<RequestId>,
+        /// Error Bridge would put in an `error` frame.
+        payload: ErrorPayload,
+    },
+}
+
+impl ClientFrameError {
+    /// Contract error code for this failure.
+    #[must_use]
+    pub const fn code(&self) -> ErrorCode {
+        match self {
+            Self::Unreadable { .. } => ErrorCode::InvalidFrame,
+            Self::Rejected { payload, .. } => payload.code,
+        }
+    }
+}
+
+/// Read a client command.
+///
+/// A frame that is not JSON, or that has no `type`, is [`ErrorCode::InvalidFrame`] and has no
+/// id. A known `type` with a bad or missing payload is [`ErrorCode::InvalidPayload`] and keeps
+/// the id. Anything else is [`ErrorCode::UnknownCommand`] and also keeps the id.
+pub fn parse_client_frame(bytes: &[u8]) -> Result<ClientFrame, ClientFrameError> {
+    let raw = serde_json::from_slice::<RawFrame>(bytes).map_err(|error| ClientFrameError::Unreadable {
+        message: format!("invalid frame: {error}"),
+    })?;
+
+    if !CLIENT_COMMANDS.contains(&raw.frame_type.as_str()) {
+        return Err(ClientFrameError::Rejected {
+            id: raw.id,
+            payload: ErrorPayload {
+                code: ErrorCode::UnknownCommand,
+                message: format!("unknown command '{}'", raw.frame_type),
+                details: None,
+            },
+        });
+    }
+
+    serde_json::from_slice(bytes).map_err(|error| ClientFrameError::Rejected {
+        id: raw.id,
+        payload: ErrorPayload {
+            code: ErrorCode::InvalidPayload,
+            message: error.to_string(),
+            details: None,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_payload_is_an_object() {
+        assert_eq!(serde_json::to_value(Empty {}).expect("empty"), serde_json::json!({}));
+    }
+
+    #[test]
+    fn unknown_command_keeps_the_request_id() {
+        let error = parse_client_frame(br#"{"type":"nope","id":"c-42","payload":{}}"#).expect_err("unknown");
+        assert_eq!(error.code(), ErrorCode::UnknownCommand);
+        match error {
+            ClientFrameError::Rejected { id, .. } => assert_eq!(id.expect("id").0, "c-42"),
+            ClientFrameError::Unreadable { message } => panic!("parsed as unreadable: {message}"),
+        }
+    }
+
+    #[test]
+    fn known_command_with_a_bad_payload_keeps_the_request_id() {
+        for command in CLIENT_COMMANDS {
+            let json = format!(r#"{{"type":"{command}","id":"c-7","payload":1}}"#);
+            let error = parse_client_frame(json.as_bytes()).expect_err("bad payload");
+            assert_eq!(error.code(), ErrorCode::InvalidPayload, "{command}");
+            match error {
+                ClientFrameError::Rejected { id, .. } => assert_eq!(id.expect("id").0, "c-7"),
+                ClientFrameError::Unreadable { message } => panic!("{command} unreadable: {message}"),
+            }
+        }
+    }
+
+    #[test]
+    fn command_without_payload_keeps_the_request_id() {
+        let error = parse_client_frame(br#"{"type":"stream.start","id":"c-1"}"#).expect_err("missing payload");
+        assert_eq!(error.code(), ErrorCode::InvalidPayload);
+        match error {
+            ClientFrameError::Rejected { id, .. } => assert_eq!(id.expect("id").0, "c-1"),
+            ClientFrameError::Unreadable { message } => panic!("parsed as unreadable: {message}"),
+        }
+    }
+
+    #[test]
+    fn unreadable_frame_has_no_request_id() {
+        let error = parse_client_frame(b"not-json").expect_err("garbage");
+        assert_eq!(error.code(), ErrorCode::InvalidFrame);
+        assert!(matches!(error, ClientFrameError::Unreadable { .. }));
+    }
+}

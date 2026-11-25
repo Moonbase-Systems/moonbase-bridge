@@ -1,65 +1,35 @@
 //! Contract between MoonBase Studio and MoonBase Bridge.
 //!
-//! This crate holds the commands, state events, and session identifiers that
-//! travel over the localhost transport. It does not depend on the operating
-//! system, the renderer, or the transport, so Studio-facing logic can be tested
-//! on every platform.
+//! Frames on the wire are JSON objects `{ "type", "id"?, "payload" }`. Studio sends
+//! [`ClientFrame`]. Bridge sends [`ServerFrame`]. A command carries a [`RequestId`] and is
+//! answered by exactly one `ack` or `error` with the same id. `ack` means the command was
+//! accepted. The effect arrives later as an event, and Studio shows the state Bridge reports.
 //!
-//! The command set and the session lifecycle are defined in STU-23. Until then
-//! this crate only exposes the contract version.
+//! The project document rides inside `session.load` and `project.update` as opaque JSON.
+//! The typed model lives in `bridge-project` (stage 4).
+//!
+//! This crate does not open a socket, render, or touch the operating system. The rules for
+//! the conversation are in `docs/contract.md`.
 
-/// Version of the Studio ↔ Bridge contract.
-///
-/// Studio and Bridge exchange it when a session starts. A major version change
-/// means the two sides cannot talk to each other.
-pub const CONTRACT_VERSION: Version = Version { major: 0, minor: 1 };
+mod command;
+mod device;
+mod error;
+mod event;
+mod frame;
+mod hello;
+mod ids;
+mod state;
+mod version;
 
-/// Contract version made of a major and a minor number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Version {
-    /// Incremented on breaking changes.
-    pub major: u16,
-    /// Incremented on backwards-compatible additions.
-    pub minor: u16,
-}
-
-impl Version {
-    /// Returns whether a peer speaking `other` can talk to this side.
-    pub const fn is_compatible_with(self, other: Self) -> bool {
-        self.major == other.major
-    }
-}
-
-impl std::fmt::Display for Version {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}.{}", self.major, self.minor)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn same_major_is_compatible() {
-        let peer = Version {
-            major: CONTRACT_VERSION.major,
-            minor: CONTRACT_VERSION.minor + 1,
-        };
-        assert!(CONTRACT_VERSION.is_compatible_with(peer));
-    }
-
-    #[test]
-    fn different_major_is_not_compatible() {
-        let peer = Version {
-            major: CONTRACT_VERSION.major + 1,
-            minor: 0,
-        };
-        assert!(!CONTRACT_VERSION.is_compatible_with(peer));
-    }
-
-    #[test]
-    fn displays_as_major_dot_minor() {
-        assert_eq!(Version { major: 2, minor: 7 }.to_string(), "2.7");
-    }
-}
+pub use command::{DevicesList, ProgramSetScene, ProjectBlob, ProjectUpdate, SessionLoad};
+pub use device::{Device, DeviceKind};
+pub use error::{ErrorCode, ErrorPayload};
+pub use event::{DevicesChanged, Measured, RuntimeStats, SourceError, SourceRecovered};
+pub use frame::{
+    CLIENT_COMMANDS, CLOSE_CONTRACT_MISMATCH, ClientFrame, ClientFrameError, Empty, MAX_FRAME_BYTES, RawFrame,
+    ServerFrame, parse_client_frame,
+};
+pub use hello::{BridgeHello, Capabilities, ClientHello, ClientInfo, DevicePlatform, EncoderInfo, HealthResponse};
+pub use ids::{DeviceId, RequestId, SceneId, SourceId};
+pub use state::{RtmpState, RtmpStatePayload, SessionState, SessionStatePayload};
+pub use version::{CONTRACT_VERSION, Version};

@@ -89,3 +89,26 @@
   - pnpm scripts → just.
 - They follow what large Rust repositories use: axum, uv, ruff, wgpu, rerun, and bevy.
 - prek and committed are single Rust binaries. The repository does not need Node or Python.
+
+---
+
+## ADR-006: Studio ↔ Bridge contract
+
+**Decision:** The wire format lives in `bridge-contract` and is generated to `schema/`. Studio does not hand-write the same types. A frame is a JSON object:
+
+```json
+{ "type": "stream.start", "id": "c-42", "payload": {} }
+```
+
+- `payload` is always present, including `{}`.
+- Type names are dotted and prefixed by area: `session.load`, `stream.start`, `rtmp.state`.
+- Fields are `camelCase`. Enum values are `snake_case` (`connected`, `audio_input`, `contract_mismatch`).
+- Studio assigns `id` (a string such as `c-42`). Each command gets exactly one answer, `ack` or `error`, with the same `id`. An `error` without `id` means the bytes were not a frame.
+- `ack` means accepted. The effect arrives as a later event. Studio shows the state Bridge reports.
+- `session.load` and `project.update` carry the project as opaque JSON. The typed model is `bridge-project` (stage 4). Until then Bridge only checks that the value is an object with a numeric `formatVersion`.
+- An unknown `type` is answered with `error` / `unknown_command`. The socket stays open. Studio ignores unknown events and unknown fields.
+- `minor` grows when a release adds an optional field, an event, or a command. `major` grows on a breaking change. `0.x` may break. The rules apply from `1.0`. Do not ship a Bridge package before `1.0`.
+- After `hello` succeeds, Bridge sends a snapshot on its own: `session.state`, `rtmp.state`, `devices.changed`. A reconnect does not need a query beyond the handshake.
+- A frame is at most 16 MiB. The transport enforces that limit in stage 2.
+
+**Why:** One schema keeps Studio and Bridge from drifting. Reading a raw envelope before the typed command lets Bridge reject an unknown command or a bad payload with the right `id`, instead of dropping the socket. `ack` without the new state keeps the operator UI on what Bridge actually did.
