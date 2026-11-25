@@ -2,7 +2,7 @@
 
 Bridge to proces w Rust bez okna. Studio edytuje dokument, Bridge go wykonuje: jeden Program Output, miks, RTMP przez FFmpeg. Termin to 18 grudnia 2026. Zadania są w Linearze, projekt **MoonBase Bridge**. Zasady są w [architecture.md](./architecture.md), [decisions.md](./decisions.md) i w ADR-010 w `moonbase-studio-web`.
 
-Dziś jest szkielet: CLI, logi, zamknięcie na Ctrl+C i SIGTERM, `CONTRACT_VERSION` 0.1. Nie ma transportu, kontraktu, modelu projektu ani urządzeń. W Studio pasek trzyma `bridgeOnline` na `false` (`StudioTopBar.vue`), a pola `Po Bridge` w opcjach czekają na sesję.
+Dziś jest szkielet: CLI, logi, zamknięcie na Ctrl+C i SIGTERM oraz kontrakt `1.0` w `bridge-contract`. Nie ma transportu, modelu projektu ani urządzeń. W Studio pasek trzyma `bridgeOnline` na `false` (`StudioTopBar.vue`), a pola `Po Bridge` w opcjach czekają na sesję.
 
 Kolejność idzie dwoma szkieletami „od końca do końca”. Najpierw Studio widzi żywy Bridge. Potem Bridge publikuje planszę testową na RTMP. Render, kamery i miks wchodzą dopiero do działającej rury.
 
@@ -30,13 +30,13 @@ W obu drogach Bridge na Windows słucha na `127.0.0.1`. Przeglądarka na Windows
 
 Wszystko dalej zależy od tego kroku.
 
-- [ ] Typy w `bridge-contract`: `serde` + `schemars`. Ramki `{ type, id?, payload }` z korelacją żądania i odpowiedzi.
-- [ ] Powitanie: wersja kontraktu, wersja Bridge, OS, architektura, możliwości (lista koderów, platforma urządzeń). Różny `major` kończy rozmowę czytelnym błędem w Studio.
-- [ ] Stany sesji: `connected`, `initializing`, `ready`, `running`, `stopping`, `error`. Stan RTMP osobno: `idle`, `connecting`, `live`, `paused`, `error`.
-- [ ] Komendy: `session.load` (cały `ProjectFile`), `project.update`, `program.setScene`, `stream.start` / `stop` / `pause` / `resume`, `devices.list`.
-- [ ] Zdarzenia: stan sesji, stan RTMP, lista urządzeń, liczby wykonania, błąd źródła.
-- [ ] `just schema` zapisuje JSON Schema do `schema/`. CI pada, gdy plik jest nieaktualny (ADR-002).
-- [ ] Studio generuje typy TS z `schema/` (np. `json-schema-to-typescript`). Jedno źródło prawdy, ręcznie nie przepisujemy.
+- [x] Typy w `bridge-contract`: `serde` + `schemars`. Ramki `{ type, id?, payload }` z korelacją żądania i odpowiedzi.
+- [x] Powitanie: wersja kontraktu, wersja Bridge, OS, architektura, możliwości (lista koderów, platforma urządzeń). Różny `major` kończy rozmowę czytelnym błędem w Studio.
+- [x] Stany sesji: `connected`, `initializing`, `ready`, `running`, `stopping`, `error`. Stan RTMP osobno: `idle`, `connecting`, `live`, `paused`, `error`.
+- [x] Komendy: `session.load` (cały `ProjectFile`), `project.update`, `program.setScene`, `stream.start` / `stop` / `pause` / `resume`, `devices.list`.
+- [x] Zdarzenia: stan sesji, stan RTMP, lista urządzeń, liczby wykonania, błąd źródła.
+- [x] `just schema` zapisuje JSON Schema do `schema/`. CI pada, gdy plik jest nieaktualny (ADR-002).
+- [x] Studio generuje typy TS z `schema/` (`json-schema-to-typescript`, `pnpm bridge:types`). Jedno źródło prawdy, ręcznie nie przepisujemy.
 
 ## 2. Transport: `bridge-server`
 
@@ -122,7 +122,7 @@ Wszystko dalej zależy od tego kroku.
 
 ## Otwarte pytania
 
-- Czy STU-23 w Linearze ma już spisany zestaw komend i stanów?
+- [x] STU-23: zestaw komend i stanów jest w [contract.md](./contract.md). Kontrakt jest w wersji 1.0.
 - Port Bridge i produkcyjna domena Studio (lista `Origin`).
 - Jeden klient Studio naraz czy wielu.
 - Format klatki programu w Studio.

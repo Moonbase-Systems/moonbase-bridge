@@ -15,7 +15,7 @@ moonbase-ai  ◄─────────────────────�
 - **Bridge** owns devices, the Program Output, the program mix, and the RTMP publication.
 - **AI** reads frames from Bridge, including cameras that are not on Program. It never writes the project and never opens devices.
 
-The transport is local (127.0.0.1). The command set and session states are defined by the contract (STU-23) and live in `bridge-contract`.
+The transport is local (127.0.0.1). The command set, the session states, and the JSON Schema live in `bridge-contract`. The conversation is described in [contract.md](./contract.md).
 
 ## Program Output
 
@@ -33,7 +33,7 @@ Program state and RTMP state are separate:
 
 | Crate | Platform | Purpose |
 | --- | --- | --- |
-| `bridge-contract` | any | Contract version, commands, state events, session ids |
+| `bridge-contract` | any | Frames, commands, events, error codes, and the contract version. `schema/` is generated from these types |
 | `moonbase-bridge` | any | Executable: CLI, logging, signal handling, wiring |
 
 Planned as the work in Linear progresses:
