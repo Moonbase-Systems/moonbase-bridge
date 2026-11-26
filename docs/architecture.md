@@ -34,6 +34,7 @@ Program state and RTMP state are separate:
 | Crate | Platform | Purpose |
 | --- | --- | --- |
 | `bridge-contract` | any | Frames, commands, events, error codes, and the contract version. `schema/` is generated from these types |
+| `bridge-server` | any | Axum HTTP and WebSocket on `127.0.0.1`. No command logic |
 | `moonbase-bridge` | any | Executable: CLI, logging, signal handling, wiring |
 
 Planned as the work in Linear progresses:
@@ -46,7 +47,6 @@ Planned as the work in Linear progresses:
 | `bridge-audio` | any | Program mix and the DSP chain |
 | `bridge-encoder` | any | `ffmpeg` child process, `-progress` parsing, RTMP state |
 | `bridge-platform` | per OS | Device backends behind `CameraBackend`, `ScreenBackend`, `AudioBackend` |
-| `bridge-server` | any | Axum HTTP + WebSocket transport, no command logic |
 
 ## Platform boundary
 

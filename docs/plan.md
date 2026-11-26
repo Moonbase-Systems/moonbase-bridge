@@ -2,7 +2,7 @@
 
 Bridge to proces w Rust bez okna. Studio edytuje dokument, Bridge go wykonuje: jeden Program Output, miks, RTMP przez FFmpeg. Termin to 18 grudnia 2026. Zadania są w Linearze, projekt **MoonBase Bridge**. Zasady są w [architecture.md](./architecture.md), [decisions.md](./decisions.md) i w ADR-010 w `moonbase-studio-web`.
 
-Dziś jest szkielet: CLI, logi, zamknięcie na Ctrl+C i SIGTERM oraz kontrakt `1.0` w `bridge-contract`. Nie ma transportu, modelu projektu ani urządzeń. W Studio pasek trzyma `bridgeOnline` na `false` (`StudioTopBar.vue`), a pola `Po Bridge` w opcjach czekają na sesję.
+Dziś jest szkielet z transportem: CLI, logi, zamknięcie na Ctrl+C i SIGTERM, kontrakt `1.0` oraz serwer na `127.0.0.1:9473`. Nie ma modelu projektu ani urządzeń. W Studio pasek trzyma `bridgeOnline` na `false` (`StudioTopBar.vue`), a pola `Po Bridge` w opcjach czekają na sesję.
 
 Kolejność idzie dwoma szkieletami „od końca do końca”. Najpierw Studio widzi żywy Bridge. Potem Bridge publikuje planszę testową na RTMP. Render, kamery i miks wchodzą dopiero do działającej rury.
 
@@ -40,13 +40,13 @@ Wszystko dalej zależy od tego kroku.
 
 ## 2. Transport: `bridge-server`
 
-- [ ] Axum na `127.0.0.1`, stały port z możliwością zmiany flagą `--port`.
-- [ ] `GET /health`: wersja i kontrakt, bez sesji. Studio odpytuje go, żeby wykryć Bridge.
-- [ ] `GET /ws`: WebSocket na zdarzenia i komendy.
-- [ ] Bezpieczeństwo: lista dozwolonych `Origin` (produkcyjna domena Studio, `http://localhost:3000` w dev). Inna strona w przeglądarce nie może sterować transmisją.
-- [ ] Chrome: strona `https` łącząca się z loopback przechodzi przez Local Network Access (zgoda użytkownika, preflight). Sprawdzić na produkcyjnym adresie Studio, nie tylko na dev.
-- [ ] Zachowanie przy drugiej karcie Studio (do decyzji: jeden klient czy wielu).
-- [ ] Zerwanie WebSocketu nie dotyka programu ani RTMP.
+- [x] Axum na `127.0.0.1:9473`, zmiana flagą `--port` / `MOONBASE_BRIDGE_PORT`.
+- [x] `GET /health`: wersja i kontrakt, bez sesji. Studio odpytuje go, żeby wykryć Bridge.
+- [x] `GET /ws`: WebSocket na zdarzenia i komendy.
+- [x] Bezpieczeństwo: lista dozwolonych `Origin` (produkcyjna domena Studio przez `--origin`, `http://localhost:3000` w dev). Inna strona w przeglądarce nie może sterować transmisją.
+- [ ] Chrome: strona `https` łącząca się z loopback przechodzi przez Local Network Access (zgoda użytkownika, preflight). Preflight z `Access-Control-Allow-Private-Network` jest zaimplementowany. Zostaje sprawdzenie na produkcyjnym adresie Studio, nie tylko na dev.
+- [x] Wiele kart Studio naraz. Każde gniazdo ma własny handshake i snapshot, zdarzenia idą do wszystkich, zerwanie jednej karty nie rusza programu ani RTMP (ADR-007).
+- [x] Zerwanie WebSocketu nie dotyka programu ani RTMP.
 
 ## 3. Pierwsze połączenie w Studio (STU-7)
 
@@ -123,6 +123,7 @@ Wszystko dalej zależy od tego kroku.
 ## Otwarte pytania
 
 - [x] STU-23: zestaw komend i stanów jest w [contract.md](./contract.md). Kontrakt jest w wersji 1.0.
-- Port Bridge i produkcyjna domena Studio (lista `Origin`).
-- Jeden klient Studio naraz czy wielu.
+- [x] Port `9473` na `127.0.0.1`, flaga `--port` / `MOONBASE_BRIDGE_PORT`. Produkcyjna domena Studio wchodzi na listę `Origin` przez `--origin` albo `MOONBASE_BRIDGE_ORIGIN`, gdy adres będzie znany. Domyślnie dev to `http://localhost:3000` i `http://127.0.0.1:3000`.
+- [x] Wielu klientów naraz (ADR-007).
 - Format klatki programu w Studio.
+- Sprawdzenie Local Network Access na produkcyjnym HTTPS Studio.

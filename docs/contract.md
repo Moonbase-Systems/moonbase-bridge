@@ -24,7 +24,7 @@ Bridge reads the envelope (`type`, `id`, `payload`) before it parses the payload
 
 `ack` means the command was accepted. It does not carry the new state. The effect arrives as a later event. Studio shows the state Bridge reports, not the effect of the click.
 
-A frame is at most 16 MiB (`MAX_FRAME_BYTES`). The transport enforces the limit in stage 2.
+A frame is at most 16 MiB (`MAX_FRAME_BYTES`). Anything larger closes the socket with `1009`.
 
 ## Versioning
 
@@ -74,7 +74,7 @@ Bridge does not accept any other command before `hello`. The answer is `error` w
 
 `os` and `arch` are the strings from `std::env::consts` (`windows`, `linux`, `x86_64`, `aarch64`). `capabilities.devicePlatform` is `media_foundation`, `v4l2`, or `none`. `encoders` is empty until the encoder stage. `features` lists flags added in a minor version, for example `program_preview`.
 
-`GET /health` returns `contract`, `bridgeVersion`, `os`, and `arch` (the `HealthResponse` type). It does not open a session. The HTTP server is stage 2.
+`GET /health` returns `contract`, `bridgeVersion`, `os`, and `arch` (the `HealthResponse` type). It does not open a session.
 
 ## Reconnect
 
@@ -82,7 +82,7 @@ A new socket runs the same handshake. Bridge sends the snapshot on its own. Stud
 
 `session.state` may include `revision`, the project revision Bridge has loaded. It is absent when nothing is loaded. Studio compares that number with its document and sends `session.load` when they differ.
 
-Losing the socket does not stop the program or RTMP. That behavior is the transport's (stage 2). The snapshot is how Studio catches up.
+Losing the socket does not stop the program or RTMP. The snapshot is how Studio catches up.
 
 ## Commands
 
