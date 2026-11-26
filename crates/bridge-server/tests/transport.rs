@@ -1,0 +1,745 @@
+//! Transport behavior against a real listener on `127.0.0.1`.
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use bridge_contract::{
+    CLOSE_CONTRACT_MISMATCH, CONTRACT_VERSION, ClientFrame, ClientHello, ClientInfo, DevicePlatform, DevicesChanged,
+    Empty, ErrorCode, MAX_FRAME_BYTES, ServerFrame, SessionState, Version,
+};
+use bridge_server::{Application, BindError, Config, Connections, Publisher, Server, Snapshot};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{Notify, oneshot};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, connect_async_with_config};
+
+const SINCE: &str = "2026-01-01T00:00:00Z";
+const VERSION: &str = "9.9.9";
+
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+#[derive(Clone)]
+struct Probe {
+    inner: Arc<ProbeState>,
+}
+
+struct ProbeState {
+    handles: AtomicUsize,
+    snapshots: AtomicUsize,
+    block: AtomicBool,
+    accept: AtomicBool,
+    entered: Notify,
+    release: Notify,
+}
+
+impl Probe {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(ProbeState {
+                handles: AtomicUsize::new(0),
+                snapshots: AtomicUsize::new(0),
+                block: AtomicBool::new(false),
+                accept: AtomicBool::new(false),
+                entered: Notify::new(),
+                release: Notify::new(),
+            }),
+        }
+    }
+
+    fn handles(&self) -> usize {
+        self.inner.handles.load(Ordering::SeqCst)
+    }
+
+    fn snapshots(&self) -> usize {
+        self.inner.snapshots.load(Ordering::SeqCst)
+    }
+
+    fn set_block(&self, block: bool) {
+        self.inner.block.store(block, Ordering::SeqCst);
+    }
+
+    fn set_accept(&self, accept: bool) {
+        self.inner.accept.store(accept, Ordering::SeqCst);
+    }
+
+    async fn wait_entered(&self) {
+        timeout(Duration::from_secs(2), self.inner.entered.notified())
+            .await
+            .expect("handle started");
+    }
+
+    fn release(&self) {
+        self.inner.release.notify_one();
+    }
+}
+
+impl Application for Probe {
+    fn snapshot(&self) -> impl Future<Output = Snapshot> + Send {
+        self.inner.snapshots.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(fixed_snapshot())
+    }
+
+    async fn handle(&self, _command: ClientFrame) -> Result<(), bridge_contract::ErrorPayload> {
+        self.inner.handles.fetch_add(1, Ordering::SeqCst);
+        if self.inner.block.load(Ordering::SeqCst) {
+            self.inner.entered.notify_one();
+            self.inner.release.notified().await;
+        }
+        if self.inner.accept.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        Err(bridge_contract::ErrorPayload {
+            code: ErrorCode::NotSupported,
+            message: "not implemented yet".to_owned(),
+            details: None,
+        })
+    }
+}
+
+fn fixed_snapshot() -> Snapshot {
+    Snapshot {
+        session: bridge_contract::SessionStatePayload {
+            state: SessionState::Connected,
+            revision: None,
+            error: None,
+        },
+        rtmp: bridge_contract::RtmpStatePayload {
+            state: bridge_contract::RtmpState::Idle,
+            since: SINCE.to_owned(),
+            error: None,
+        },
+        devices: DevicesChanged { devices: Vec::new() },
+    }
+}
+
+struct Running {
+    addr: SocketAddr,
+    connections: Connections,
+    publisher: Publisher,
+    probe: Probe,
+    shutdown: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<std::io::Result<()>>>,
+}
+
+impl Running {
+    async fn stop(mut self) {
+        if let Some(sender) = self.shutdown.take() {
+            let _ = sender.send(());
+        }
+        if let Some(task) = self.task.take() {
+            timeout(Duration::from_secs(2), task)
+                .await
+                .expect("server stopped")
+                .expect("server task")
+                .expect("server");
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(sender) = self.shutdown.take() {
+            let _ = sender.send(());
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+fn test_config(port: u16) -> Config {
+    Config {
+        port,
+        origins: vec!["http://localhost:3000".to_owned(), "http://127.0.0.1:3000".to_owned()],
+        bridge_version: VERSION.to_owned(),
+        capabilities: bridge_contract::Capabilities {
+            device_platform: DevicePlatform::None,
+            encoders: Vec::new(),
+            features: Vec::new(),
+        },
+    }
+}
+
+async fn start() -> Running {
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let probe = Probe::new();
+    let app = probe.clone();
+    let (server, publisher) = Server::bind(test_config(0), move |_publisher| app).await.expect("bind");
+    let addr = server.local_addr();
+    let connections = server.connections();
+    let task = tokio::spawn(async move {
+        server
+            .serve(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+    Running {
+        addr,
+        connections,
+        publisher,
+        probe,
+        shutdown: Some(shutdown_tx),
+        task: Some(task),
+    }
+}
+
+async fn connect(addr: SocketAddr, origin: Option<&str>) -> Result<Ws, WsError> {
+    let mut request = format!("ws://{addr}/ws").into_client_request().expect("request");
+    if let Some(origin) = origin {
+        request.headers_mut().insert("Origin", origin.parse().expect("origin"));
+    }
+    let (socket, _response) = connect_async(request).await?;
+    Ok(socket)
+}
+
+async fn connect_large(addr: SocketAddr) -> Ws {
+    let request = format!("ws://{addr}/ws").into_client_request().expect("request");
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(32 * 1024 * 1024))
+        .max_frame_size(Some(32 * 1024 * 1024));
+    let (socket, _response) = connect_async_with_config(request, Some(config), false)
+        .await
+        .expect("connect");
+    socket
+}
+
+async fn open(addr: SocketAddr, origin: Option<&str>) -> Ws {
+    let mut socket = connect(addr, origin).await.expect("connect");
+    let hello = expect_frame(&mut socket).await;
+    assert_bridge_hello(hello);
+    socket
+}
+
+fn assert_bridge_hello(frame: ServerFrame) {
+    match frame {
+        ServerFrame::BridgeHello { payload } => {
+            assert_eq!(payload.contract, CONTRACT_VERSION);
+            assert_eq!(payload.bridge_version, VERSION);
+            assert_eq!(payload.os, std::env::consts::OS);
+            assert_eq!(payload.arch, std::env::consts::ARCH);
+            assert_eq!(payload.capabilities.device_platform, DevicePlatform::None);
+            assert!(payload.capabilities.encoders.is_empty());
+            assert!(payload.capabilities.features.is_empty());
+        }
+        other => panic!("expected bridge.hello, got {other:?}"),
+    }
+}
+
+enum Incoming {
+    Frame(ServerFrame),
+    Close(Option<u16>),
+}
+
+async fn next_incoming(socket: &mut Ws) -> Incoming {
+    loop {
+        let message = timeout(Duration::from_secs(2), socket.next())
+            .await
+            .expect("timed out waiting for a websocket message")
+            .expect("websocket ended")
+            .expect("websocket error");
+        match message {
+            Message::Text(text) => {
+                let frame = serde_json::from_str(text.as_str()).unwrap_or_else(|error| {
+                    panic!("not a server frame ({error}): {text}");
+                });
+                return Incoming::Frame(frame);
+            }
+            Message::Close(frame) => return Incoming::Close(frame.map(|frame| u16::from(frame.code))),
+            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
+            Message::Binary(_) => panic!("unexpected binary message"),
+        }
+    }
+}
+
+async fn expect_frame(socket: &mut Ws) -> ServerFrame {
+    match next_incoming(socket).await {
+        Incoming::Frame(frame) => frame,
+        Incoming::Close(code) => panic!("expected a frame, socket closed with {code:?}"),
+    }
+}
+
+async fn expect_close(socket: &mut Ws) -> u16 {
+    match next_incoming(socket).await {
+        Incoming::Close(Some(code)) => code,
+        Incoming::Close(None) => panic!("close without a code"),
+        Incoming::Frame(frame) => panic!("expected close, got {frame:?}"),
+    }
+}
+
+async fn read_frames(socket: &mut Ws, count: usize) -> Vec<ServerFrame> {
+    let mut frames = Vec::with_capacity(count);
+    for _ in 0..count {
+        frames.push(expect_frame(socket).await);
+    }
+    frames
+}
+
+async fn send_text(socket: &mut Ws, text: &str) {
+    socket.send(Message::text(text)).await.expect("send");
+}
+
+async fn send_client(socket: &mut Ws, frame: &ClientFrame) {
+    let json = serde_json::to_string(frame).expect("client frame");
+    send_text(socket, &json).await;
+}
+
+async fn send_hello(socket: &mut Ws, id: &str, minor: u16) {
+    send_client(
+        socket,
+        &ClientFrame::Hello {
+            id: id.into(),
+            payload: ClientHello {
+                contract: Version {
+                    major: CONTRACT_VERSION.major,
+                    minor,
+                },
+                client: ClientInfo {
+                    name: "studio".into(),
+                    version: "0.0.0".into(),
+                },
+            },
+        },
+    )
+    .await;
+}
+
+async fn send_start(socket: &mut Ws, id: &str) {
+    send_client(
+        socket,
+        &ClientFrame::StreamStart {
+            id: id.into(),
+            payload: Empty {},
+        },
+    )
+    .await;
+}
+
+fn assert_snapshot(frames: &[ServerFrame], id: &str) {
+    assert_eq!(frames.len(), 4, "{frames:?}");
+    match &frames[0] {
+        ServerFrame::Ack { id: got, .. } => assert_eq!(got.0, id),
+        other => panic!("ack: {other:?}"),
+    }
+    match &frames[1] {
+        ServerFrame::SessionState { payload } => {
+            assert_eq!(payload.state, SessionState::Connected);
+            assert!(payload.revision.is_none());
+            assert!(payload.error.is_none());
+        }
+        other => panic!("session: {other:?}"),
+    }
+    match &frames[2] {
+        ServerFrame::RtmpState { payload } => {
+            assert_eq!(payload.state, bridge_contract::RtmpState::Idle);
+            assert_eq!(payload.since, SINCE);
+            assert!(payload.error.is_none());
+        }
+        other => panic!("rtmp: {other:?}"),
+    }
+    match &frames[3] {
+        ServerFrame::DevicesChanged { payload } => assert!(payload.devices.is_empty()),
+        other => panic!("devices: {other:?}"),
+    }
+}
+
+fn assert_error(frame: ServerFrame, id: Option<&str>, code: ErrorCode) {
+    match frame {
+        ServerFrame::Error { id: got, payload } => {
+            assert_eq!(got.as_ref().map(|value| value.0.as_str()), id);
+            assert_eq!(payload.code, code);
+        }
+        other => panic!("expected error, got {other:?}"),
+    }
+}
+
+struct HttpResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl HttpResponse {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+async fn http(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str)]) -> HttpResponse {
+    let mut extra = String::new();
+    for (name, value) in headers {
+        extra.push_str(name);
+        extra.push_str(": ");
+        extra.push_str(value);
+        extra.push_str("\r\n");
+    }
+    let request = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{extra}\r\n");
+    let mut stream = TcpStream::connect(addr).await.expect("tcp");
+    stream.write_all(request.as_bytes()).await.expect("write");
+    let mut raw = Vec::new();
+    timeout(Duration::from_secs(2), stream.read_to_end(&mut raw))
+        .await
+        .expect("http response")
+        .expect("read");
+    let text = String::from_utf8(raw).expect("utf-8");
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("no header end: {text}"));
+    let mut lines = head.lines();
+    let status_line = lines.next().expect("status");
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_else(|| panic!("status line: {status_line}"))
+        .parse()
+        .expect("status code");
+    let headers = lines
+        .map(|line| {
+            let (name, value) = line.split_once(':').unwrap_or_else(|| panic!("header: {line}"));
+            (name.trim().to_owned(), value.trim().to_owned())
+        })
+        .collect();
+    HttpResponse {
+        status,
+        headers,
+        body: body.to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn health_reports_identity_and_does_not_open_a_socket() {
+    let running = start().await;
+    assert!(running.addr.ip().is_loopback());
+    let response = http(running.addr, "GET", "/health", &[]).await;
+    assert_eq!(response.status, 200);
+    let body: Value = serde_json::from_str(&response.body).expect("json");
+    assert_eq!(body["bridgeVersion"], VERSION);
+    assert!(body.get("bridge_version").is_none());
+    assert!(body.get("state").is_none());
+    assert_eq!(body["contract"]["major"], CONTRACT_VERSION.major);
+    assert_eq!(body["contract"]["minor"], CONTRACT_VERSION.minor);
+    assert_eq!(body["os"], std::env::consts::OS);
+    assert_eq!(body["arch"], std::env::consts::ARCH);
+    assert_eq!(running.connections.open(), 0);
+    assert_eq!(running.probe.snapshots(), 0);
+}
+
+#[tokio::test]
+async fn health_reflects_only_an_allowed_origin() {
+    let running = start().await;
+    let allowed = http(running.addr, "GET", "/health", &[("Origin", "http://localhost:3000")]).await;
+    assert_eq!(allowed.status, 200);
+    assert_eq!(
+        allowed.header("access-control-allow-origin"),
+        Some("http://localhost:3000")
+    );
+
+    let foreign = http(running.addr, "GET", "/health", &[("Origin", "http://evil.example")]).await;
+    assert_eq!(foreign.status, 200);
+    assert!(foreign.header("access-control-allow-origin").is_none());
+    assert!(foreign.header("access-control-allow-private-network").is_none());
+    assert!(serde_json::from_str::<Value>(&foreign.body).is_ok());
+}
+
+#[tokio::test]
+async fn preflight_allows_private_network_only_for_a_listed_origin() {
+    for path in ["/health", "/ws"] {
+        let running = start().await;
+        let allowed = http(
+            running.addr,
+            "OPTIONS",
+            path,
+            &[
+                ("Origin", "http://127.0.0.1:3000"),
+                ("Access-Control-Request-Method", "GET"),
+                ("Access-Control-Request-Private-Network", "true"),
+            ],
+        )
+        .await;
+        assert_eq!(allowed.status, 200, "{path}");
+        assert_eq!(
+            allowed.header("access-control-allow-origin"),
+            Some("http://127.0.0.1:3000"),
+            "{path}"
+        );
+        assert_eq!(
+            allowed.header("access-control-allow-private-network"),
+            Some("true"),
+            "{path}"
+        );
+        let methods = allowed.header("access-control-allow-methods").unwrap_or("");
+        assert!(methods.contains("GET"), "{path}: {methods}");
+
+        let foreign = http(
+            running.addr,
+            "OPTIONS",
+            path,
+            &[
+                ("Origin", "https://evil.example"),
+                ("Access-Control-Request-Method", "GET"),
+                ("Access-Control-Request-Private-Network", "true"),
+            ],
+        )
+        .await;
+        assert!(foreign.header("access-control-allow-origin").is_none(), "{path}");
+        assert!(
+            foreign.header("access-control-allow-private-network").is_none(),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unknown_path_is_not_found() {
+    let running = start().await;
+    let response = http(running.addr, "GET", "/nope", &[]).await;
+    assert_eq!(response.status, 404);
+}
+
+#[tokio::test]
+async fn websocket_rejects_a_foreign_origin() {
+    let running = start().await;
+    let error = connect(running.addr, Some("http://evil.example"))
+        .await
+        .expect_err("forbidden");
+    match error {
+        WsError::Http(response) => assert_eq!(response.status(), 403),
+        other => panic!("expected HTTP 403, got {other}"),
+    }
+    assert_eq!(running.connections.open(), 0);
+}
+
+#[tokio::test]
+async fn websocket_allows_a_missing_origin_and_the_dev_origin() {
+    let running = start().await;
+    let _plain = open(running.addr, None).await;
+    let _dev = open(running.addr, Some("http://localhost:3000")).await;
+    assert_eq!(running.connections.open(), 2);
+    assert_eq!(running.probe.snapshots(), 0);
+}
+
+#[tokio::test]
+async fn command_before_hello_is_rejected_and_hello_still_works() {
+    let running = start().await;
+    let mut socket = open(running.addr, None).await;
+    send_start(&mut socket, "c-3").await;
+    assert_error(
+        expect_frame(&mut socket).await,
+        Some("c-3"),
+        ErrorCode::HandshakeRequired,
+    );
+    send_hello(&mut socket, "c-hello", CONTRACT_VERSION.minor + 1).await;
+    let frames = read_frames(&mut socket, 4).await;
+    assert_snapshot(&frames, "c-hello");
+    assert_eq!(running.probe.handles(), 0);
+    assert_eq!(running.probe.snapshots(), 1);
+}
+
+#[tokio::test]
+async fn different_major_closes_with_4001() {
+    let running = start().await;
+    let mut socket = open(running.addr, None).await;
+    send_client(
+        &mut socket,
+        &ClientFrame::Hello {
+            id: "c-major".into(),
+            payload: ClientHello {
+                contract: Version {
+                    major: CONTRACT_VERSION.major + 1,
+                    minor: 0,
+                },
+                client: ClientInfo {
+                    name: "studio".into(),
+                    version: "0.0.0".into(),
+                },
+            },
+        },
+    )
+    .await;
+    assert_error(
+        expect_frame(&mut socket).await,
+        Some("c-major"),
+        ErrorCode::ContractMismatch,
+    );
+    assert_eq!(expect_close(&mut socket).await, CLOSE_CONTRACT_MISMATCH);
+    assert_eq!(running.probe.snapshots(), 0);
+}
+
+#[tokio::test]
+async fn malformed_frames_do_not_drop_the_socket() {
+    let running = start().await;
+    let mut socket = open(running.addr, None).await;
+
+    send_text(&mut socket, "not-json").await;
+    assert_error(expect_frame(&mut socket).await, None, ErrorCode::InvalidFrame);
+
+    send_text(&mut socket, r#"{"type":"nope","id":"c-9","payload":{}}"#).await;
+    assert_error(expect_frame(&mut socket).await, Some("c-9"), ErrorCode::UnknownCommand);
+
+    send_text(&mut socket, r#"{"type":"stream.start","id":"c-7","payload":1}"#).await;
+    assert_error(expect_frame(&mut socket).await, Some("c-7"), ErrorCode::InvalidPayload);
+
+    socket.send(Message::binary(vec![1, 2, 3])).await.expect("binary");
+    assert_error(expect_frame(&mut socket).await, None, ErrorCode::InvalidFrame);
+
+    send_hello(&mut socket, "c-after", CONTRACT_VERSION.minor).await;
+    assert_snapshot(&read_frames(&mut socket, 4).await, "c-after");
+    assert_eq!(running.probe.handles(), 0);
+}
+
+#[tokio::test]
+async fn stream_start_is_not_supported_and_the_socket_stays_open() {
+    let running = start().await;
+    let mut socket = open(running.addr, None).await;
+    send_hello(&mut socket, "c-1", CONTRACT_VERSION.minor).await;
+    assert_snapshot(&read_frames(&mut socket, 4).await, "c-1");
+
+    send_start(&mut socket, "c-4").await;
+    assert_error(expect_frame(&mut socket).await, Some("c-4"), ErrorCode::NotSupported);
+    send_start(&mut socket, "c-5").await;
+    assert_error(expect_frame(&mut socket).await, Some("c-5"), ErrorCode::NotSupported);
+    assert_eq!(running.probe.handles(), 2);
+}
+
+#[tokio::test]
+async fn accepted_command_is_acked() {
+    let running = start().await;
+    running.probe.set_accept(true);
+    let mut socket = open(running.addr, None).await;
+    send_hello(&mut socket, "c-1", CONTRACT_VERSION.minor).await;
+    let _ = read_frames(&mut socket, 4).await;
+    send_start(&mut socket, "c-ok").await;
+    match expect_frame(&mut socket).await {
+        ServerFrame::Ack { id, .. } => assert_eq!(id.0, "c-ok"),
+        other => panic!("expected ack, got {other:?}"),
+    }
+    assert_eq!(running.probe.handles(), 1);
+}
+
+#[tokio::test]
+async fn one_client_disconnect_does_not_call_handle_or_change_the_snapshot() {
+    let running = start().await;
+    let mut left = open(running.addr, None).await;
+    let mut right = open(running.addr, Some("http://127.0.0.1:3000")).await;
+    send_hello(&mut left, "c-left", CONTRACT_VERSION.minor).await;
+    send_hello(&mut right, "c-right", CONTRACT_VERSION.minor + 1).await;
+    assert_snapshot(&read_frames(&mut left, 4).await, "c-left");
+    assert_snapshot(&read_frames(&mut right, 4).await, "c-right");
+    assert_eq!(running.connections.open(), 2);
+    assert_eq!(running.probe.handles(), 0);
+    assert_eq!(running.probe.snapshots(), 2);
+
+    left.send(Message::Close(None)).await.expect("close");
+    drop(left);
+    timeout(Duration::from_secs(2), async {
+        while running.connections.open() != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("remaining client");
+
+    assert_eq!(running.probe.handles(), 0);
+    assert_eq!(running.probe.snapshots(), 2);
+    send_hello(&mut right, "c-again", CONTRACT_VERSION.minor).await;
+    assert_snapshot(&read_frames(&mut right, 4).await, "c-again");
+    assert_eq!(running.probe.snapshots(), 3);
+    assert_eq!(running.probe.handles(), 0);
+
+    let health = http(running.addr, "GET", "/health", &[]).await;
+    assert_eq!(health.status, 200);
+}
+
+#[tokio::test]
+async fn a_lagging_client_is_closed_with_1008() {
+    let running = start().await;
+    running.probe.set_block(true);
+    let mut socket = open(running.addr, None).await;
+    send_hello(&mut socket, "c-1", CONTRACT_VERSION.minor).await;
+    let _ = read_frames(&mut socket, 4).await;
+    send_start(&mut socket, "c-block").await;
+    running.probe.wait_entered().await;
+
+    let event = ServerFrame::DevicesChanged {
+        payload: DevicesChanged { devices: Vec::new() },
+    };
+    for _ in 0..80 {
+        running.publisher.publish(&event);
+    }
+    running.probe.release();
+    assert_eq!(expect_close(&mut socket).await, 1008);
+    assert_eq!(running.probe.handles(), 1);
+}
+
+#[tokio::test]
+async fn oversized_message_closes_with_1009() {
+    let running = start().await;
+    let mut socket = connect_large(running.addr).await;
+    assert_bridge_hello(expect_frame(&mut socket).await);
+    let payload = "x".repeat(MAX_FRAME_BYTES + 1);
+    let send_result = timeout(Duration::from_secs(5), socket.send(Message::text(payload))).await;
+    if let Ok(Err(error)) = &send_result {
+        let text = error.to_string();
+        if text.contains("1009") {
+            return;
+        }
+    }
+    assert_eq!(expect_close(&mut socket).await, 1009, "send result: {send_result:?}");
+}
+
+#[tokio::test]
+async fn shutdown_closes_the_socket_with_1001() {
+    let running = start().await;
+    let mut socket = open(running.addr, None).await;
+    let reader = tokio::spawn(async move { expect_close(&mut socket).await });
+    running.stop().await;
+    assert_eq!(reader.await.expect("close"), 1001);
+}
+
+#[tokio::test]
+async fn an_occupied_port_is_an_error() {
+    let (server, _publisher) = Server::bind(test_config(0), |_| Probe::new()).await.expect("bind");
+    let port = server.local_addr().port();
+    let error = Server::bind(test_config(port), |_| Probe::new())
+        .await
+        .expect_err("port in use");
+    let message = error.to_string();
+    assert!(
+        matches!(error, BindError::Listen { port: reported, .. } if reported == port),
+        "{message}"
+    );
+    assert!(message.contains("127.0.0.1"), "{message}");
+    assert!(message.contains(&port.to_string()), "{message}");
+}
+#[tokio::test]
+async fn an_empty_origin_is_rejected() {
+    let mut config = test_config(0);
+    config.origins = vec![String::new()];
+    let error = Server::bind(config, |_| Probe::new()).await.expect_err("empty origin");
+    assert!(matches!(error, BindError::InvalidOrigin { .. }));
+}
+
+#[tokio::test]
+async fn second_hello_on_the_same_socket_sends_a_fresh_snapshot() {
+    let running = start().await;
+    let mut socket = open(running.addr, None).await;
+    send_hello(&mut socket, "c-1", CONTRACT_VERSION.minor + 1).await;
+    assert_snapshot(&read_frames(&mut socket, 4).await, "c-1");
+    send_hello(&mut socket, "c-2", CONTRACT_VERSION.minor).await;
+    assert_snapshot(&read_frames(&mut socket, 4).await, "c-2");
+    assert_eq!(running.probe.snapshots(), 2);
+    assert_eq!(running.probe.handles(), 0);
+}

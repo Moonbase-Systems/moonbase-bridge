@@ -1,0 +1,178 @@
+//! Fan-out of events to sockets that have finished `hello`.
+//!
+//! Each socket has a queue of [`EVENT_CAPACITY`] frames. A socket that does not keep up is marked
+//! lagged; the socket task then closes it with `1008`. The next connection gets a fresh snapshot.
+
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use bridge_contract::ServerFrame;
+use tokio::sync::{Notify, mpsc};
+
+/// Frames buffered for one socket before it is closed for falling behind.
+const EVENT_CAPACITY: usize = 64;
+
+/// Sends [`ServerFrame`] values to every socket that has completed `hello`.
+///
+/// Publish from [`crate::Application::handle`]. That method runs under the same lock as the
+/// handshake snapshot, so a client that connects during a command either sees the effect in the
+/// snapshot or receives the event after it.
+#[derive(Clone)]
+pub struct Publisher {
+    hub: Arc<Hub>,
+}
+
+impl fmt::Debug for Publisher {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let subscribers = lock(&self.hub.slots).len();
+        formatter
+            .debug_struct("Publisher")
+            .field("subscribers", &subscribers)
+            .finish()
+    }
+}
+
+impl Publisher {
+    pub(crate) fn new() -> Self {
+        Self {
+            hub: Arc::new(Hub {
+                next_id: AtomicU64::new(1),
+                slots: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    /// Queues `frame` for every handshaken socket.
+    ///
+    /// A socket whose queue is already full is dropped from the set and closed with `1008`.
+    pub fn publish(&self, frame: &ServerFrame) {
+        let mut slots = lock(&self.hub.slots);
+        if slots.is_empty() {
+            return;
+        }
+        slots.retain(|slot| {
+            if slot.lagged.load(Ordering::SeqCst) {
+                return false;
+            }
+            match slot.tx.try_send(frame.clone()) {
+                Ok(()) => true,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    slot.lagged.store(true, Ordering::SeqCst);
+                    slot.wake.notify_one();
+                    false
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
+            }
+        });
+    }
+
+    pub(crate) fn register(&self) -> Subscription {
+        let (tx, rx) = mpsc::channel(EVENT_CAPACITY);
+        let wake = Arc::new(Notify::new());
+        let lagged = Arc::new(AtomicBool::new(false));
+        let id = self.hub.next_id.fetch_add(1, Ordering::Relaxed);
+        lock(&self.hub.slots).push(Slot {
+            id,
+            tx,
+            wake: Arc::clone(&wake),
+            lagged: Arc::clone(&lagged),
+        });
+        Subscription {
+            id,
+            rx,
+            wake,
+            lagged,
+            hub: Arc::clone(&self.hub),
+        }
+    }
+}
+
+struct Hub {
+    next_id: AtomicU64,
+    slots: Mutex<Vec<Slot>>,
+}
+
+struct Slot {
+    id: u64,
+    tx: mpsc::Sender<ServerFrame>,
+    wake: Arc<Notify>,
+    lagged: Arc<AtomicBool>,
+}
+
+pub(crate) struct Subscription {
+    id: u64,
+    pub(crate) rx: mpsc::Receiver<ServerFrame>,
+    wake: Arc<Notify>,
+    lagged: Arc<AtomicBool>,
+    hub: Arc<Hub>,
+}
+
+impl Subscription {
+    pub(crate) fn is_lagged(&self) -> bool {
+        self.lagged.load(Ordering::SeqCst)
+    }
+
+    /// Wakes the socket task when [`Publisher::publish`] decides this socket fell behind.
+    pub(crate) fn wake_handle(&self) -> Arc<Notify> {
+        Arc::clone(&self.wake)
+    }
+
+    /// Drops queued events. The following snapshot replaces them.
+    pub(crate) fn drain(&mut self) {
+        while self.rx.try_recv().is_ok() {}
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        lock(&self.hub.slots).retain(|slot| slot.id != self.id);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use bridge_contract::DevicesChanged;
+
+    use super::*;
+
+    fn event() -> ServerFrame {
+        ServerFrame::DevicesChanged {
+            payload: DevicesChanged { devices: Vec::new() },
+        }
+    }
+
+    #[test]
+    fn publish_without_subscribers_does_nothing() {
+        Publisher::new().publish(&event());
+    }
+
+    #[test]
+    fn a_subscriber_that_reads_is_not_marked_lagged() {
+        let publisher = Publisher::new();
+        let mut subscription = publisher.register();
+        let event = event();
+        for _ in 0..200 {
+            publisher.publish(&event);
+            assert!(subscription.rx.try_recv().is_ok());
+            assert!(!subscription.is_lagged());
+        }
+    }
+
+    #[test]
+    fn the_subscriber_is_marked_lagged_when_the_queue_is_full() {
+        let publisher = Publisher::new();
+        let subscription = publisher.register();
+        let event = event();
+        for _ in 0..EVENT_CAPACITY {
+            publisher.publish(&event);
+            assert!(!subscription.is_lagged());
+        }
+        publisher.publish(&event);
+        assert!(subscription.is_lagged());
+    }
+}
