@@ -66,6 +66,18 @@ Bridge listens on `127.0.0.1:9473`. Use that address, not `localhost`: `localhos
 curl -s http://127.0.0.1:9473/health
 ```
 
+Studio finds Bridge on its own. Start both and open the editor:
+
+```bash
+just run-win
+```
+
+```bash
+pnpm dev   # in moonbase-studio-web
+```
+
+The **Bridge** dot in the Studio top bar turns green after the handshake, and its tooltip names the Bridge version and OS. It goes dark within seconds when Bridge stops, and comes back without a reload when Bridge starts again. Red means another contract major: update Bridge. `PUBLIC_BRIDGE_URL` in Studio changes the address.
+
 ### Local RTMP for streaming tests
 
 MediaMTX in Docker receives what Bridge (or FFmpeg) publishes. Full steps in [`docs/rtmp-dev.md`](./docs/rtmp-dev.md).
