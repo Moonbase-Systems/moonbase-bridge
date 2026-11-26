@@ -13,7 +13,7 @@ Studio works on its own (**Standalone**): edit, undo, and save. With Bridge runn
 
 MoonBase AI scores camera frames that it gets from Bridge. Its shot recommendation reaches Bridge as a command. AI does not write the project and does not open devices.
 
-> **Status:** contract 1.0 is in `bridge-contract`, `schema/`, and [`docs/contract.md`](./docs/contract.md). Transport comes next. Work is tracked in Linear, project **MoonBase Bridge** (target: 18 December 2026).
+> **Status:** contract 1.0 and the local transport are in. Bridge listens on `127.0.0.1:9473`. The project model comes next. Work is tracked in Linear, project **MoonBase Bridge** (target: 18 December 2026).
 
 ## Supported platforms
 
@@ -51,6 +51,19 @@ just run
 # release build
 just build
 ./target/release/moonbase-bridge --help
+```
+
+### Studio connection
+
+Bridge listens on `127.0.0.1:9473`. Use that address, not `localhost`: `localhost` can resolve to IPv6, and Bridge does not bind `::1`.
+
+- `GET http://127.0.0.1:9473/health` returns the contract version and the package version. It does not open a session.
+- `GET ws://127.0.0.1:9473/ws` is the WebSocket for commands and events.
+
+`--port` or `MOONBASE_BRIDGE_PORT` changes the port. A browser may open the socket only when its `Origin` is allowed. The default list is `http://localhost:3000` and `http://127.0.0.1:3000`. An explicit `--origin` (repeat the flag) or a comma-separated `MOONBASE_BRIDGE_ORIGIN` replaces the defaults. Clients that omit `Origin`, such as curl, are accepted. A page in the browser cannot omit it. There is no token: the socket is loopback-only, and the check stops another website, not another process on the machine.
+
+```bash
+curl -s http://127.0.0.1:9473/health
 ```
 
 ### Local RTMP for streaming tests
@@ -141,6 +154,7 @@ On `main` it also builds release packages on native runners for `linux-x64`, `li
 ```bash
 crates
 ├── bridge-contract  # Studio ↔ Bridge contract, platform-neutral
+├── bridge-server    # HTTP and WebSocket on 127.0.0.1
 └── moonbase-bridge  # the executable: CLI, logging, process lifecycle
 schema               # JSON Schema generated from bridge-contract (`just schema`)
 docs

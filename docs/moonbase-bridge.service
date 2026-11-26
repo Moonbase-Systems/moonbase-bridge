@@ -5,6 +5,7 @@
 #   systemctl --user enable --now moonbase-bridge
 #
 # Adjust ExecStart to where the binary lives.
+# Bridge listens on 127.0.0.1:9473 unless --port or MOONBASE_BRIDGE_PORT is set.
 
 [Unit]
 Description=MoonBase Bridge
