@@ -2,6 +2,11 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
+/// TCP port on `127.0.0.1`.
+pub(crate) const DEFAULT_PORT: u16 = 9473;
+
+const DEFAULT_ORIGINS: [&str; 2] = ["http://localhost:3000", "http://127.0.0.1:3000"];
+
 /// Command-line options. Bridge has no window, so configuration comes from here.
 #[derive(Debug, Parser)]
 #[command(name = "moonbase-bridge", version, about)]
@@ -13,6 +18,17 @@ pub(crate) struct Cli {
     /// Log filter in `tracing` env-filter syntax, e.g. `info` or `moonbase_bridge=debug`.
     #[arg(long, env = "MOONBASE_BRIDGE_LOG", default_value = "info")]
     pub(crate) log_filter: String,
+
+    /// TCP port on `127.0.0.1`.
+    #[arg(long, env = "MOONBASE_BRIDGE_PORT", default_value_t = DEFAULT_PORT)]
+    pub(crate) port: u16,
+
+    /// `Origin` of a browser allowed to open a WebSocket.
+    ///
+    /// Repeat the flag, or set `MOONBASE_BRIDGE_ORIGIN` to a comma-separated list.
+    /// Either one replaces the dev defaults.
+    #[arg(long = "origin", env = "MOONBASE_BRIDGE_ORIGIN", value_delimiter = ',', default_values = DEFAULT_ORIGINS)]
+    pub(crate) origins: Vec<String>,
 }
 
 #[cfg(test)]
@@ -31,6 +47,36 @@ mod tests {
         let cli = Cli::try_parse_from(["moonbase-bridge"]).unwrap();
         assert_eq!(cli.log_dir, None);
         assert_eq!(cli.log_filter, "info");
+        assert_eq!(cli.port, DEFAULT_PORT);
+        assert_eq!(
+            cli.origins,
+            vec!["http://localhost:3000".to_owned(), "http://127.0.0.1:3000".to_owned()]
+        );
+    }
+
+    #[test]
+    fn explicit_origin_replaces_the_dev_defaults() {
+        let cli = Cli::try_parse_from(["moonbase-bridge", "--origin", "https://studio.example"]).unwrap();
+        assert_eq!(cli.origins, vec!["https://studio.example".to_owned()]);
+    }
+
+    #[test]
+    fn repeated_origins_and_port() {
+        let cli = Cli::try_parse_from([
+            "moonbase-bridge",
+            "--port",
+            "9",
+            "--origin",
+            "https://studio.example",
+            "--origin",
+            "http://127.0.0.1:3000",
+        ])
+        .unwrap();
+        assert_eq!(cli.port, 9);
+        assert_eq!(
+            cli.origins,
+            vec!["https://studio.example".to_owned(), "http://127.0.0.1:3000".to_owned()]
+        );
     }
 
     #[test]
