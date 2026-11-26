@@ -11,8 +11,10 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 bridge-contract.workspace = true
+bridge-server.workspace = true
 clap.workspace = true
 directories.workspace = true
+time.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
