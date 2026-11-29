@@ -60,6 +60,8 @@ Bridge listens on `127.0.0.1:9473`. Use that address, not `localhost`: `localhos
 - `GET http://127.0.0.1:9473/health` returns the contract version and the package version. It does not open a session.
 - `GET ws://127.0.0.1:9473/ws` is the WebSocket for commands and events.
 
+`--simulate-output` (`MOONBASE_BRIDGE_SIMULATE_OUTPUT`) pretends to publish until the encoder exists: `stream.start` goes live after half a second and nothing leaves the machine. Without it, `stream.start` answers `not_supported`.
+
 `--port` or `MOONBASE_BRIDGE_PORT` changes the port. A browser may open the socket only when its `Origin` is allowed. The default list is `http://localhost:3000` and `http://127.0.0.1:3000`. An explicit `--origin` (repeat the flag) or a comma-separated `MOONBASE_BRIDGE_ORIGIN` replaces the defaults. Clients that omit `Origin`, such as curl, are accepted. A page in the browser cannot omit it. There is no token: the socket is loopback-only, and the check stops another website, not another process on the machine.
 
 ```bash

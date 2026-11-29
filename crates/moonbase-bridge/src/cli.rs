@@ -29,6 +29,12 @@ pub(crate) struct Cli {
     /// Either one replaces the dev defaults.
     #[arg(long = "origin", env = "MOONBASE_BRIDGE_ORIGIN", value_delimiter = ',', default_values = DEFAULT_ORIGINS)]
     pub(crate) origins: Vec<String>,
+
+    /// Pretend to publish: `stream.start` goes live after a moment and nothing leaves the machine.
+    ///
+    /// For Studio work until the encoder exists. Studio sees `simulated_output` in the features.
+    #[arg(long, env = "MOONBASE_BRIDGE_SIMULATE_OUTPUT")]
+    pub(crate) simulate_output: bool,
 }
 
 #[cfg(test)]
@@ -48,6 +54,7 @@ mod tests {
         assert_eq!(cli.log_dir, None);
         assert_eq!(cli.log_filter, "info");
         assert_eq!(cli.port, DEFAULT_PORT);
+        assert!(!cli.simulate_output);
         assert_eq!(
             cli.origins,
             vec!["http://localhost:3000".to_owned(), "http://127.0.0.1:3000".to_owned()]
@@ -77,6 +84,12 @@ mod tests {
             cli.origins,
             vec!["https://studio.example".to_owned(), "http://127.0.0.1:3000".to_owned()]
         );
+    }
+
+    #[test]
+    fn simulate_output_flag() {
+        let cli = Cli::try_parse_from(["moonbase-bridge", "--simulate-output"]).unwrap();
+        assert!(cli.simulate_output);
     }
 
     #[test]

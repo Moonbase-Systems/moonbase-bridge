@@ -3,7 +3,13 @@
 //! [`Session`] is the session and RTMP machine from `docs/contract.md` as plain data: a
 //! command or an output report goes in, the new state and a list of [`Effect`]s come out. It
 //! has no I/O, clock, or runtime, so every transition is tested without a socket or `ffmpeg`.
+//!
+//! [`SessionApp`] runs it for `bridge-server`: it executes the effects, publishes events, and
+//! feeds reports from the [`Output`] back into the session.
 
+mod driver;
 mod session;
+
+pub use driver::{Clock, NoOutput, Output, Reporter, SessionApp, SimulatedOutput};
 
 pub use session::{Command, Effect, LoadedProject, OutputCommand, OutputEvent, ProgramChange, Session, StreamSettings};
