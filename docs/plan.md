@@ -56,17 +56,16 @@ Wszystko dalej zależy od tego kroku.
 - [x] Tryb Standalone i Connected: sekcje `Po Bridge` pokazują pola tylko przy gotowej sesji, a sekcja urządzeń listę z `devices.changed`. Zerwanie chowa pola i zostawia wartości w pliku. W etapie 3 „gotowa sesja” znaczy udany handshake (`isBridgeSessionUsable`), etap 5 zawęża to do `ready` / `running`.
 - [x] **Kamień milowy:** Bridge na Windows (`just run-win`), Studio w przeglądarce na hoście, kropka „Bridge” zielona po handshake.
 
-## 4. Model projektu: `bridge-project`
+## 4–5. Model projektu i sesja: `bridge-project`, `bridge-session`
 
-- [ ] Model `serde` aktualnego `ProjectFile`, tylko odczyt. Studio jest dziś na `formatVersion: 4`, a README i ADR-004 Bridge mówią o v2. Poprawić dokumenty.
-- [ ] Nieznane pola przechodzą bez błędu. Studio dodaje pola szybciej niż Bridge.
-- [ ] Fixtury: Studio eksportuje przykładowe projekty (`serializeProjectFile`) do `crates/bridge-project/tests/fixtures/`. Opcjonalnie `z.toJSONSchema` z Zod 4 w Studio do kontroli zgodności.
-- [ ] `session.load` przy starcie sesji, potem `project.update` po każdej zatwierdzonej zmianie. Undo nie idzie przez transport. Na start wysyłamy cały dokument z numerem rewizji, łatki (JSON Patch) dopiero, gdy rozmiar zacznie przeszkadzać.
+Robione razem. Szczegóły, decyzje i kolejność kroków: [stage-4-5-project-session.md](./stage-4-5-project-session.md).
 
-## 5. Sesja: `bridge-session`
-
-- [ ] Automat stanów z kroku 1, testowany bez urządzeń.
-- [ ] Studio pokazuje stan, który zgłasza Bridge, a nie skutek kliknięcia.
+- [ ] Dokumenty: `ProjectFile` v4 zamiast v2. Kontrakt 1.1: `session.state.programSceneId`, `capabilities.projectFormatVersions`.
+- [ ] Fixtury: Studio generuje przykładowe projekty (`pnpm bridge:fixtures`) do `crates/bridge-project/tests/fixtures/`.
+- [ ] `bridge-project`: model `serde`, tylko odczyt. Nieznane pola i typy przechodzą, błędny znany typ odrzuca cały dokument.
+- [ ] `bridge-session`: automat sesji i RTMP jako czysty rdzeń, testowany bez urządzeń. Wyjście za portem `Output`, w tym etapie symulowane (`--simulate-output`).
+- [ ] Studio: `session.load` przy starcie sesji, potem `project.update` po każdej zatwierdzonej zmianie. Undo nie idzie przez transport. Cały dokument z rewizją, łatki dopiero, gdy rozmiar zacznie przeszkadzać. Edycja z dwóch kart nie jest wspierana.
+- [ ] Studio pokazuje stan, który zgłasza Bridge, a nie skutek kliknięcia: sesja, RTMP, scena programu, przyciski transmisji.
 
 ## 6. RTMP z planszą testową: `bridge-encoder` (STU-19, STU-31)
 
