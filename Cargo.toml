@@ -13,6 +13,7 @@ publish = false
 [workspace.dependencies]
 bridge-contract = { path = "crates/bridge-contract" }
 bridge-project = { path = "crates/bridge-project" }
+bridge-session = { path = "crates/bridge-session" }
 bridge-server = { path = "crates/bridge-server" }
 
 anyhow = "1.0.104"

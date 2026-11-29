@@ -168,6 +168,7 @@ On `main` it also builds release packages on native runners for `linux-x64`, `li
 crates
 ├── bridge-contract  # Studio ↔ Bridge contract, platform-neutral
 ├── bridge-project   # read-only ProjectFile model, fixtures from Studio
+├── bridge-session   # session and RTMP state machines, no I/O
 ├── bridge-server    # HTTP and WebSocket on 127.0.0.1
 └── moonbase-bridge  # the executable: CLI, logging, process lifecycle
 schema               # JSON Schema generated from bridge-contract (`just schema`)
