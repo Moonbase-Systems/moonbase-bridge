@@ -17,7 +17,7 @@ bridge-contract.workspace = true
 http.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "sync"] }
+tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
 tower-http.workspace = true
 tracing.workspace = true
 
