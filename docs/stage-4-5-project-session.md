@@ -194,7 +194,7 @@ Studio:
 Bridge:
 
 - [ ] `just project-fixtures` woła `pnpm --dir ../moonbase-studio-web bridge:fixtures`. Fixtury są w repozytorium, CI Bridge nie potrzebuje Node.
-- [ ] Ręczne fixtury w `tests/fixtures/bridge/`: `future-fields.json`, `future-variants.json`, `bad-variant.json` (znany typ, błędne pole), `bad-duplicate-id.json`, `bad-no-scenes.json`, `bad-format-5.json`, `bad-format-3.json`.
+- [x] Przypadki brzegowe (nowe pola, nieznane typy, błędny znany typ, powtórzone `id`, brak scen, `formatVersion` 3 i 5) test buduje w kodzie z fixtur Studio, zamiast trzymać osobne pliki. Idą wtedy za formatem, gdy Studio przegeneruje fixtury.
 
 `z.toJSONSchema` z Zod 4 pomijamy. Fixtury z prawdziwego kodu Studio sprawdzają więcej, a schemat z `superRefine` i `.transform` nie oddaje wszystkich reguł.
 

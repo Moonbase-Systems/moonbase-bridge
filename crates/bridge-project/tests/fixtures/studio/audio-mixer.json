@@ -1,0 +1,275 @@
+{
+  "formatVersion": 4,
+  "project": {
+    "id": "00000000-0000-4000-8000-000000000001",
+    "name": "Audio mixer",
+    "type": "broadcast",
+    "settings": {
+      "video": {},
+      "outputProfile": {
+        "id": "output-profile-1",
+        "name": "YouTube 1080p",
+        "width": 1920,
+        "height": 1080,
+        "frameRate": 30,
+        "originPresetId": "youtube-1080p"
+      },
+      "audio": {
+        "sampleRate": 48000,
+        "channels": 2
+      },
+      "output": {},
+      "preferences": {}
+    },
+    "scenes": [
+      {
+        "id": "00000000-0000-4000-8000-000000000002",
+        "name": "Audio",
+        "settings": {
+          "defaultTransitionId": null
+        },
+        "background": {
+          "kind": "none"
+        },
+        "elements": [
+          {
+            "id": "00000000-0000-4000-8000-000000000004",
+            "name": "Host mic",
+            "parentGroupId": null,
+            "transform": {
+              "x": 0,
+              "y": 0,
+              "width": 1920,
+              "height": 1080,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 0,
+              "anchorX": 0.5,
+              "anchorY": 0.5,
+              "flipX": false,
+              "flipY": false,
+              "keepAspectRatio": false
+            },
+            "crop": {
+              "left": 0,
+              "right": 0,
+              "top": 0,
+              "bottom": 0
+            },
+            "appearance": {
+              "opacity": 1
+            },
+            "effects": [],
+            "visibility": true,
+            "locked": false,
+            "type": "audioVisual",
+            "channelId": "00000000-0000-4000-8000-000000000005",
+            "settings": {}
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000007",
+            "name": "Guest mic",
+            "parentGroupId": null,
+            "transform": {
+              "x": 0,
+              "y": 0,
+              "width": 1920,
+              "height": 1080,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 0,
+              "anchorX": 0.5,
+              "anchorY": 0.5,
+              "flipX": false,
+              "flipY": false,
+              "keepAspectRatio": false
+            },
+            "crop": {
+              "left": 0,
+              "right": 0,
+              "top": 0,
+              "bottom": 0
+            },
+            "appearance": {
+              "opacity": 1
+            },
+            "effects": [],
+            "visibility": true,
+            "locked": false,
+            "type": "audioVisual",
+            "channelId": "00000000-0000-4000-8000-000000000008",
+            "settings": {}
+          }
+        ],
+        "groups": [],
+        "animations": {
+          "onEnter": null,
+          "onExit": null
+        }
+      }
+    ],
+    "sources": [
+      {
+        "id": "00000000-0000-4000-8000-000000000003",
+        "name": "Host mic",
+        "type": "audio",
+        "deviceId": "mic-1"
+      },
+      {
+        "id": "00000000-0000-4000-8000-000000000006",
+        "name": "Guest mic",
+        "type": "audio",
+        "deviceId": "mic-2"
+      }
+    ],
+    "assets": [],
+    "audioMixer": {
+      "master": {
+        "volume": 0.8,
+        "muted": false,
+        "effects": [
+          {
+            "name": "Limiter",
+            "enabled": true,
+            "type": "limiter",
+            "parameters": {
+              "ceilingDb": -1,
+              "releaseMs": 80,
+              "lookaheadMs": 5
+            },
+            "id": "00000000-0000-4000-8000-000000000014"
+          }
+        ]
+      },
+      "channels": [
+        {
+          "id": "00000000-0000-4000-8000-000000000005",
+          "name": "Host mic",
+          "sourceIds": [
+            "00000000-0000-4000-8000-000000000003"
+          ],
+          "trimDb": 0,
+          "faderDb": 0,
+          "pan": 0,
+          "muted": false,
+          "solo": false,
+          "monitoring": "off",
+          "syncOffsetMs": 0,
+          "global": false,
+          "filters": [],
+          "effects": [
+            {
+              "name": "High-pass",
+              "enabled": true,
+              "type": "high-pass",
+              "parameters": {
+                "frequencyHz": 80,
+                "q": 0.707
+              },
+              "id": "00000000-0000-4000-8000-000000000009"
+            },
+            {
+              "name": "EQ",
+              "enabled": true,
+              "type": "eq-band",
+              "parameters": {
+                "filter": "peaking",
+                "frequencyHz": 1000,
+                "gainDb": 0,
+                "q": 1
+              },
+              "id": "00000000-0000-4000-8000-000000000010"
+            },
+            {
+              "name": "Gate",
+              "enabled": true,
+              "type": "noise-gate",
+              "parameters": {
+                "thresholdDb": -40,
+                "attackMs": 5,
+                "holdMs": 80,
+                "releaseMs": 150,
+                "rangeDb": -60
+              },
+              "id": "00000000-0000-4000-8000-000000000011"
+            },
+            {
+              "name": "Compressor",
+              "enabled": true,
+              "type": "compressor",
+              "parameters": {
+                "thresholdDb": -18,
+                "kneeDb": 12,
+                "ratio": 3,
+                "attackMs": 10,
+                "releaseMs": 120,
+                "makeupDb": 0
+              },
+              "id": "00000000-0000-4000-8000-000000000012"
+            },
+            {
+              "name": "Limiter",
+              "enabled": true,
+              "type": "limiter",
+              "parameters": {
+                "ceilingDb": -1,
+                "releaseMs": 80,
+                "lookaheadMs": 5
+              },
+              "id": "00000000-0000-4000-8000-000000000013"
+            }
+          ]
+        },
+        {
+          "id": "00000000-0000-4000-8000-000000000008",
+          "name": "Guest mic",
+          "sourceIds": [
+            "00000000-0000-4000-8000-000000000006"
+          ],
+          "trimDb": 3,
+          "faderDb": -6,
+          "pan": -0.5,
+          "muted": true,
+          "solo": false,
+          "monitoring": "off",
+          "syncOffsetMs": 40,
+          "global": false,
+          "filters": [],
+          "effects": []
+        }
+      ],
+      "presets": [],
+      "overlay": {
+        "faderDb": 0,
+        "muted": false,
+        "solo": false,
+        "monitoring": "off",
+        "effects": [
+          {
+            "name": "Compressor",
+            "enabled": true,
+            "type": "compressor",
+            "parameters": {
+              "thresholdDb": -18,
+              "kneeDb": 12,
+              "ratio": 3,
+              "attackMs": 10,
+              "releaseMs": 120,
+              "makeupDb": 0
+            },
+            "id": "00000000-0000-4000-8000-000000000015"
+          }
+        ],
+        "maxInstances": 16,
+        "sceneChangePolicy": "continue",
+        "sounds": [],
+        "triggers": []
+      }
+    },
+    "transitions": [],
+    "metadata": {
+      "createdAt": "2026-01-01T00:00:00.000Z",
+      "updatedAt": "2026-01-01T00:00:00.000Z"
+    }
+  }
+}

@@ -30,6 +30,10 @@ deny:
 schema:
     UPDATE_SCHEMA=1 cargo nextest run -p bridge-contract -E 'test(schema)'
 
+# Regenerate the project fixtures from the sibling moonbase-studio-web checkout
+project-fixtures:
+    pnpm --dir ../moonbase-studio-web bridge:fixtures
+
 # Build the release binary
 build:
     cargo build --release --locked -p moonbase-bridge
