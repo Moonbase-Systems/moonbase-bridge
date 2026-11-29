@@ -20,6 +20,7 @@ use tokio::sync::{Mutex, watch};
 use tower_http::cors::{AllowHeaders, AllowOrigin, AllowPrivateNetwork, CorsLayer};
 
 use crate::app::Application;
+use crate::linger::LingeringListener;
 use crate::publisher::Publisher;
 use crate::socket;
 
@@ -164,7 +165,7 @@ impl Server {
             shutdown_tx,
             ..
         } = self;
-        axum::serve(listener, router)
+        axum::serve(LingeringListener(listener), router)
             .with_graceful_shutdown(async move {
                 shutdown.await;
                 let _ = shutdown_tx.send(true);

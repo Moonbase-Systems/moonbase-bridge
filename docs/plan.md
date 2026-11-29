@@ -2,7 +2,7 @@
 
 Bridge to proces w Rust bez okna. Studio edytuje dokument, Bridge go wykonuje: jeden Program Output, miks, RTMP przez FFmpeg. Termin to 18 grudnia 2026. Zadania są w Linearze, projekt **MoonBase Bridge**. Zasady są w [architecture.md](./architecture.md), [decisions.md](./decisions.md) i w ADR-010 w `moonbase-studio-web`.
 
-Dziś jest szkielet z transportem: CLI, logi, zamknięcie na Ctrl+C i SIGTERM, kontrakt `1.0` oraz serwer na `127.0.0.1:9473`. Studio wykrywa Bridge, robi handshake i pokazuje zieloną kropkę w przeglądarce na Windows (Bridge przez `just run-win`, Studio z WSL pod `localhost:3000`). Nie ma modelu projektu ani urządzeń.
+Dziś jest transport, kontrakt `1.1`, model projektu (`bridge-project`) i automat sesji (`bridge-session`). Studio wysyła dokument do Bridge i steruje transmisją, która do etapu 6 jest symulowana (`--simulate-output`). Nie ma renderu, encodera ani urządzeń.
 
 Kolejność idzie dwoma szkieletami „od końca do końca”. Najpierw Studio widzi żywy Bridge. Potem Bridge publikuje planszę testową na RTMP. Render, kamery i miks wchodzą dopiero do działającej rury.
 
@@ -60,12 +60,13 @@ Wszystko dalej zależy od tego kroku.
 
 Robione razem. Szczegóły, decyzje i kolejność kroków: [stage-4-5-project-session.md](./stage-4-5-project-session.md).
 
-- [ ] Dokumenty: `ProjectFile` v4 zamiast v2. Kontrakt 1.1: `session.state.programSceneId`, `capabilities.projectFormatVersions`.
-- [ ] Fixtury: Studio generuje przykładowe projekty (`pnpm bridge:fixtures`) do `crates/bridge-project/tests/fixtures/`.
-- [ ] `bridge-project`: model `serde`, tylko odczyt. Nieznane pola i typy przechodzą, błędny znany typ odrzuca cały dokument.
-- [ ] `bridge-session`: automat sesji i RTMP jako czysty rdzeń, testowany bez urządzeń. Wyjście za portem `Output`, w tym etapie symulowane (`--simulate-output`).
-- [ ] Studio: `session.load` przy starcie sesji, potem `project.update` po każdej zatwierdzonej zmianie. Undo nie idzie przez transport. Cały dokument z rewizją, łatki dopiero, gdy rozmiar zacznie przeszkadzać. Edycja z dwóch kart nie jest wspierana.
-- [ ] Studio pokazuje stan, który zgłasza Bridge, a nie skutek kliknięcia: sesja, RTMP, scena programu, przyciski transmisji.
+- [x] Dokumenty: `ProjectFile` v4 zamiast v2. Kontrakt 1.1: `session.state.programSceneId`, `capabilities.projectFormatVersions`.
+- [x] Fixtury: Studio generuje przykładowe projekty (`pnpm bridge:fixtures`) do `crates/bridge-project/tests/fixtures/`.
+- [x] `bridge-project`: model `serde`, tylko odczyt. Nieznane pola i typy przechodzą, błędny znany typ odrzuca cały dokument.
+- [x] `bridge-session`: automat sesji i RTMP jako czysty rdzeń, testowany bez urządzeń. Wyjście za portem `Output`, w tym etapie symulowane (`--simulate-output`).
+- [x] Studio: `session.load` przy starcie sesji, potem `project.update` po każdej zatwierdzonej zmianie. Undo nie idzie przez transport. Cały dokument z rewizją, łatki dopiero, gdy rozmiar zacznie przeszkadzać. Edycja z dwóch kart nie jest wspierana.
+- [x] Studio pokazuje stan, który zgłasza Bridge, a nie skutek kliknięcia: sesja, RTMP, scena programu, przyciski transmisji.
+- [ ] **Kamień milowy:** Bridge na Windows z `--simulate-output`, Studio w przeglądarce na hoście: wczytany projekt, „Na program”, Stream → live → pauza → stop, przeładowanie karty w `live`. Sprawdzone przez WebSocket i na binarce, w przeglądarce jeszcze nie.
 
 ## 6. RTMP z planszą testową: `bridge-encoder` (STU-19, STU-31)
 

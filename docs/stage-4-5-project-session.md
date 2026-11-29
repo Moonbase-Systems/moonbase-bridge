@@ -2,6 +2,17 @@
 
 Rozpisanie etapów 4 i 5 z [plan.md](./plan.md), robionych razem. Cel: Bridge przyjmuje `ProjectFile` z Studio, parsuje go do typów Rust i prowadzi sesję oraz publikację RTMP według tabel z [contract.md](./contract.md). Studio pokazuje stan, który Bridge zgłasza. Nic jeszcze nie rysuje i nie nadaje. Wyjście zastępuje symulacja, a prawdziwy `ffmpeg` wchodzi w etapie 6.
 
+## Stan
+
+Kroki A–G są zrobione. Zmiany względem planu:
+
+- Przypadki brzegowe parsera (nowe pola, nieznane typy, błędne dokumenty) test buduje w kodzie z fixtur Studio, zamiast trzymać osobne pliki.
+- Karta przeładowana w trakcie transmisji wysyła `project.update` na rewizji, którą zgłasza Bridge. `session.load` w `running` jest odrzucane.
+- Pole `audioMixer.overlay` nie weszło do modelu. Nikt go jeszcze nie czyta.
+- `bridge-server` subskrybuje nowe gniazdo przed odczytem snapshotu. Raport wyjścia w trakcie handshake'u nie ginie.
+
+Do sprawdzenia: kamień milowy w przeglądarce na Windows. Pełny cykl przeszedł przez WebSocket na binarce (Linux) i w testach uruchamianych jako binarki Windows. Test `oversized_message_closes_with_1009` pada na Windows także przed tymi zmianami.
+
 ## Stan wyjściowy
 
 - `session.load` i `project.update` są w kontrakcie 1.0. `project` to `ProjectBlob` (mapa JSON). Bridge sprawdza tylko liczbowe `formatVersion`, a `StubApp` odpowiada na każdą komendę `not_supported`. `main.rs` pomija `Publisher`.

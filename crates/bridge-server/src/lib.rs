@@ -6,6 +6,7 @@
 //! supplied by the executable.
 
 mod app;
+mod linger;
 mod publisher;
 mod server;
 mod socket;
