@@ -10,8 +10,8 @@ use crate::ids::SceneId;
 
 /// Project document as JSON.
 ///
-/// The typed model arrives in `bridge-project`. Until then Bridge only checks
-/// that the value is an object with a numeric `formatVersion`.
+/// The schema does not describe the document. Studio owns that type, and Bridge parses it
+/// with `bridge-project`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
 pub struct ProjectBlob(pub Map<String, Value>);
@@ -19,7 +19,7 @@ pub struct ProjectBlob(pub Map<String, Value>);
 impl ProjectBlob {
     /// Accepts an object that contains a numeric `formatVersion`.
     ///
-    /// The number itself is not interpreted here.
+    /// A cheap envelope check. `bridge-project` decides which numbers it reads.
     pub fn require_format_version(&self) -> Result<(), ErrorPayload> {
         if matches!(self.0.get("formatVersion"), Some(Value::Number(_))) {
             Ok(())

@@ -28,6 +28,7 @@ impl Application for StubApp {
             session: SessionStatePayload {
                 state: SessionState::Connected,
                 revision: None,
+                program_scene_id: None,
                 error: None,
             },
             rtmp: RtmpStatePayload {

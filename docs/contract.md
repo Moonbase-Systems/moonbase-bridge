@@ -2,7 +2,7 @@
 
 The types live in `bridge-contract`. `schema/` is generated from them (`just schema`) and is what Studio turns into TypeScript. This document is the conversation those types describe. The decisions are in [ADR-006](./decisions.md).
 
-`CONTRACT_VERSION` is `1.0`. From this version the rules below are binding.
+`CONTRACT_VERSION` is `1.1`. The rules below are binding from `1.0` on. `1.1` added `capabilities.projectFormatVersions` and `session.state.programSceneId`.
 
 ## Frame
 
@@ -72,7 +72,7 @@ sequenceDiagram
 
 Bridge does not accept any other command before `hello`. The answer is `error` with `handshake_required` and the command's `id`.
 
-`os` and `arch` are the strings from `std::env::consts` (`windows`, `linux`, `x86_64`, `aarch64`). `capabilities.devicePlatform` is `media_foundation`, `v4l2`, or `none`. `encoders` is empty until the encoder stage. `features` lists flags added in a minor version, for example `program_preview`.
+`os` and `arch` are the strings from `std::env::consts` (`windows`, `linux`, `x86_64`, `aarch64`). `capabilities.devicePlatform` is `media_foundation`, `v4l2`, or `none`. `encoders` is empty until the encoder stage. `features` lists flags added in a minor version, for example `program_preview`. `projectFormatVersions` lists the project `formatVersion` values Bridge reads, for example `[4]`. A 1.0 Bridge omits it.
 
 `GET /health` returns `contract`, `bridgeVersion`, `os`, and `arch` (the `HealthResponse` type). It does not open a session.
 
@@ -80,7 +80,7 @@ Bridge does not accept any other command before `hello`. The answer is `error` w
 
 A new socket runs the same handshake. Bridge sends the snapshot on its own. Studio does not send a query to learn the current state.
 
-`session.state` may include `revision`, the project revision Bridge has loaded. It is absent when nothing is loaded. Studio compares that number with its document and sends `session.load` when they differ.
+`session.state` may include `revision`, the project revision Bridge has loaded. It is absent when nothing is loaded. Studio compares that number with its document and sends `session.load` when they differ. See [Project revisions](#project-revisions).
 
 Losing the socket does not stop the program or RTMP. The snapshot is how Studio catches up.
 
@@ -91,10 +91,10 @@ Studio to Bridge. Each row is one `type`. The payload is the object inside `payl
 | `type` | Payload | Notes |
 | --- | --- | --- |
 | `hello` | `{ contract, client: { name, version } }` | First command. Studio sends `name: "studio"`. |
-| `session.load` | `{ revision, project }` | Whole project file. `project` is a JSON object with a numeric `formatVersion`. The number is not interpreted until stage 4. |
+| `session.load` | `{ revision, project }` | Whole project file (`ProjectFile`, today `formatVersion` 4). Answered after Bridge has parsed it. |
 | `project.update` | `{ revision, baseRevision, project }` | Whole document after a committed edit. Undo does not travel. `baseRevision` must be the revision Bridge has loaded, or the answer is `revision_conflict` and Studio sends `session.load`. |
-| `program.setScene` | `{ sceneId }` | Switch Program. Does not drop RTMP. |
-| `stream.start` | `{}` | Start the program and the publication. Stream settings come from the loaded document (stage 6). |
+| `program.setScene` | `{ sceneId }` | Switch Program. Does not drop RTMP. An id that is not in the loaded project is `invalid_payload`. |
+| `stream.start` | `{}` | Start the program and the publication. Stream settings come from the loaded document (stage 6). A Bridge without an output answers `not_supported`. |
 | `stream.stop` | `{}` | Stop the program. The loaded project stays. |
 | `stream.pause` | `{}` | Disconnect RTMP. The process and the project stay. |
 | `stream.resume` | `{}` | Publish again after pause, or retry after an RTMP error. |
@@ -118,7 +118,7 @@ Studio to Bridge. Each row is one `type`. The payload is the object inside `payl
 | `invalid_payload` | `type` is known, but `payload` does not match it. |
 | `invalid_state` | The command is not valid in the current session or RTMP state. |
 | `revision_conflict` | `baseRevision` does not match the loaded project. |
-| `invalid_project` | `project` is not an object with a numeric `formatVersion`. |
+| `invalid_project` | `project` is not a project file this Bridge reads. `details.path` points at the first bad field. An unsupported `formatVersion` sets `details.formatVersion` and `details.supported`. |
 | `not_supported` | The command is known, but this Bridge does not implement it yet. |
 | `internal` | Bridge failed for another reason. |
 
@@ -129,7 +129,7 @@ Bridge to Studio. No `id`.
 | `type` | Payload |
 | --- | --- |
 | `bridge.hello` | `{ contract, bridgeVersion, os, arch, capabilities }` |
-| `session.state` | `{ state, revision?, error? }` |
+| `session.state` | `{ state, revision?, programSceneId?, error? }` |
 | `rtmp.state` | `{ state, since, error? }` |
 | `devices.changed` | `{ devices }` |
 | `runtime.stats` | `{ at, fps, bitrateKbps, speed, droppedFrames, cpuPercent, memoryBytes }` |
@@ -138,13 +138,51 @@ Bridge to Studio. No `id`.
 
 `since` and `at` are RFC 3339 strings.
 
+`programSceneId` is the scene on Program. It is present whenever a project is loaded. Studio marks Program from this field, not from its own `program.setScene`.
+
 `Device` is `{ id, kind, name, isDefault }`. `kind` is `camera`, `audio_input`, `audio_output`, or `display`. `devices.changed` replaces the previous list.
 
 `runtime.stats` is one sample. Every measurement is present. A missing sample is `null`, not `0` and not an omitted field. `source.error` does not stop the rest of the program. Its `code` is a short string, not an `ErrorCode`.
 
+## Project document
+
+Bridge reads `ProjectFile` and never writes it. The model is `bridge-project`.
+
+- Unknown fields are ignored at every level. Studio adds fields faster than Bridge.
+- An unknown `type` of an element, source, effect, or transition, or an unknown background `kind`, is kept as an unknown entry. Bridge skips it when drawing and logs it once. The document is accepted.
+- A known `type` with a bad field rejects the whole document with `invalid_project`, in every session state. Studio validates with Zod before sending, so this is a Studio bug.
+- Bridge also rejects a duplicate scene, source, asset, or element id, and a project without scenes. A reference to a missing source, asset, or channel is a warning in the log. The element is drawn as a missing source.
+
+A rejected document is a rejected command. The session and the loaded project stay as they were. When Bridge accepts a document and later fails to open what it needs (an asset, a device), the answer is `ack` and the failure arrives as `session.state` with `error`.
+
+## Project revisions
+
+| Command | Condition | Answer | Effect |
+| --- | --- | --- | --- |
+| `session.load` | session `running` or `stopping` | `invalid_state` | none |
+| `session.load` | the document is rejected | `invalid_project` | none |
+| `session.load` | the document is accepted | `ack` | `session.state` `ready` with `revision` and `programSceneId` |
+| `project.update` | session not `ready`, `running`, or `stopping` | `invalid_state` | none |
+| `project.update` | `baseRevision` is not the loaded revision | `revision_conflict` | none |
+| `project.update` | `revision` is not greater than `baseRevision` | `invalid_payload` | none |
+| `project.update` | the document is rejected | `invalid_project` | none, the revision stays |
+| `project.update` | the document is accepted | `ack` | `session.state` with the new `revision`, same state |
+
+Studio picks revisions. They grow monotonically and start from the current time in microseconds when Studio opens or creates a project, so a reloaded tab does not reuse the revision of the previous document.
+
+Studio sends `session.load` after the handshake when the snapshot `revision` differs from its own, after it opens or creates a project, and after `revision_conflict` on its own `project.update`. A `session.state` event with a revision Studio did not send does not trigger `session.load`.
+
+Editing one Bridge from two Studio tabs is not supported. Bridge does not enforce it: two tabs that both edit overwrite each other. A second tab may watch.
+
+## Program scene
+
+- After `session.load` the Program scene is the one that was on Program, if the new document still has it. Otherwise it is the first scene.
+- `project.update` that removes the Program scene moves Program to the first scene and sends `session.state` with the new `programSceneId`.
+- `program.setScene` is valid in `ready` and `running`.
+
 ## States
 
-Session and RTMP are separate machines. A session error does not change RTMP. An RTMP error does not change the session. A command rejected with `invalid_state` changes neither. Stage 5 implements the table. This stage only records it.
+Session and RTMP are separate machines. A session error does not change RTMP. An RTMP error does not change the session. A command rejected with `invalid_state` changes neither and sends no event. Every transition sends one event. An RTMP transition sets a new `since`.
 
 Session, after `hello`. `stream.start` is the only way into `running`.
 
@@ -160,7 +198,21 @@ Session, after `hello`. `stream.start` is the only way into `running`.
 | `stopping` | stop finished | `ready` |
 | `stopping` | stop failed | `error` |
 
-`stream.pause`, `stream.resume`, and `program.setScene` do not change the session. `program.setScene` is valid in `ready` and `running`. `project.update` is valid in `ready` and `running` and does not change the session. `session.load` is not valid in `running` or `stopping`. `devices.list` is valid in every session state after `hello`.
+Today Bridge parses the document before it answers, so `initializing` passes without an event: `ack`, then `session.state` `ready`.
+
+Valid commands per session state:
+
+| Command | Valid in |
+| --- | --- |
+| `session.load` | `connected`, `ready`, `error` |
+| `project.update` | `ready`, `running`, `stopping` |
+| `program.setScene` | `ready`, `running` |
+| `stream.start` | `ready`, with RTMP `idle` |
+| `stream.stop` | `running` |
+| `stream.pause`, `stream.resume` | `running` |
+| `devices.list` | every state |
+
+Anything else is `invalid_state`. `stream.pause`, `stream.resume`, and `program.setScene` do not change the session.
 
 RTMP:
 
@@ -169,6 +221,8 @@ RTMP:
 | `idle` | `stream.start` | `connecting` |
 | `connecting` | publication is up | `live` |
 | `connecting` | publication failed | `error` |
+| `connecting` | `stream.stop` | `idle` |
+| `live` | publication lost | `error` |
 | `live` | `stream.pause` | `paused` |
 | `live` | `stream.stop` | `idle` |
 | `paused` | `stream.resume` | `connecting` |
@@ -176,4 +230,6 @@ RTMP:
 | `error` | `stream.resume` | `connecting` |
 | `error` | `stream.stop` | `idle` |
 
-`stream.start` moves the session from `ready` to `running` and RTMP from `idle` to `connecting` together. A later RTMP failure leaves the session in `running`.
+`stream.pause` is valid only in `live`. `stream.resume` is valid only in `paused` and `error`. Any other pair is `invalid_state`.
+
+`stream.start` moves the session from `ready` to `running` and RTMP from `idle` to `connecting` together. `stream.stop` moves the session to `stopping` and RTMP to `idle` together. A later RTMP failure leaves the session in `running`. A report from the output that arrives after `stream.stop` (for example “publication is up”) changes nothing.

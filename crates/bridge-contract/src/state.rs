@@ -2,12 +2,13 @@
 //!
 //! The two machines are independent. A session error does not change RTMP, and an RTMP
 //! error does not change the session. Allowed transitions are described in `docs/contract.md`
-//! and implemented in stage 5.
+//! and implemented in `bridge-session`.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ErrorPayload;
+use crate::ids::SceneId;
 
 /// Lifecycle of the loaded project inside Bridge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -52,6 +53,9 @@ pub struct SessionStatePayload {
     /// Revision of the project Bridge has loaded. Absent when nothing is loaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<u64>,
+    /// Scene on Program. Absent when nothing is loaded. Added in 1.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_scene_id: Option<SceneId>,
     /// Present when `state` is `error`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorPayload>,
