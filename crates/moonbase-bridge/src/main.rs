@@ -39,6 +39,7 @@ async fn main() -> Result<()> {
                 device_platform: DevicePlatform::None,
                 encoders: Vec::new(),
                 features: Vec::new(),
+                project_format_versions: Vec::new(),
             },
         },
         move |_publisher| StubApp::new(since),

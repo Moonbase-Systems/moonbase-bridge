@@ -6,7 +6,7 @@
 //! accepted. The effect arrives later as an event, and Studio shows the state Bridge reports.
 //!
 //! The project document rides inside `session.load` and `project.update` as opaque JSON.
-//! The typed model lives in `bridge-project` (stage 4).
+//! Bridge parses it with `bridge-project`. The schema does not describe the document.
 //!
 //! This crate does not open a socket, render, or touch the operating system. The rules for
 //! the conversation are in `docs/contract.md`.

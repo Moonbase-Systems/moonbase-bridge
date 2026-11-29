@@ -111,6 +111,7 @@ fn fixed_snapshot() -> Snapshot {
         session: bridge_contract::SessionStatePayload {
             state: SessionState::Connected,
             revision: None,
+            program_scene_id: None,
             error: None,
         },
         rtmp: bridge_contract::RtmpStatePayload {
@@ -166,6 +167,7 @@ fn test_config(port: u16) -> Config {
             device_platform: DevicePlatform::None,
             encoders: Vec::new(),
             features: Vec::new(),
+            project_format_versions: Vec::new(),
         },
     }
 }

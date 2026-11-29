@@ -41,6 +41,12 @@ pub struct Capabilities {
     pub encoders: Vec<EncoderInfo>,
     /// Feature flags added in a minor version, for example `program_preview`.
     pub features: Vec<String>,
+    /// `formatVersion` values of the project file this Bridge reads. Added in 1.1.
+    ///
+    /// Studio checks its document against the list before `session.load`. Absent from a
+    /// 1.0 Bridge, which reads as an empty list.
+    #[serde(default)]
+    pub project_format_versions: Vec<u32>,
 }
 
 /// First frame Bridge sends after the socket opens. It has no request id.

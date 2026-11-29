@@ -3,7 +3,7 @@
 ## Place in the system
 
 ```
-moonbase-studio-web  ── edits ProjectFile v2, sends commands ──►  moonbase-bridge
+moonbase-studio-web  ── edits ProjectFile, sends commands ───►  moonbase-bridge
         ▲                                                            │
         └──────────── session state, devices, runtime numbers ───────┘
                                                                      │ camera frames
@@ -41,7 +41,7 @@ Planned as the work in Linear progresses:
 
 | Crate | Platform | Purpose |
 | --- | --- | --- |
-| `bridge-project` | any | Serde model of `ProjectFile` v2, read-only |
+| `bridge-project` | any | Serde model of `ProjectFile`, read-only |
 | `bridge-session` | any | Session lifecycle: connected, initializing, ready, running, stopping, error |
 | `bridge-render` | any (GPU) | wgpu compositor that produces the Program Output |
 | `bridge-audio` | any | Program mix and the DSP chain |
