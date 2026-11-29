@@ -11,7 +11,9 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 bridge-contract.workspace = true
+bridge-project.workspace = true
 bridge-server.workspace = true
+bridge-session.workspace = true
 clap.workspace = true
 directories.workspace = true
 time.workspace = true

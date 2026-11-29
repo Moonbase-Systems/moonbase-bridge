@@ -242,9 +242,14 @@ version = "0.1.0"
 dependencies = [
  "bridge-contract",
  "bridge-project",
+ "bridge-server",
+ "futures-util",
  "pretty_assertions",
  "serde",
  "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
 ]
 
 [[package]]
@@ -816,7 +821,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bridge-contract",
+ "bridge-project",
  "bridge-server",
+ "bridge-session",
  "clap",
  "directories",
  "time",

@@ -1,0 +1,284 @@
+//! Runs [`Session`] for the transport: executes its effects and feeds output reports back.
+//!
+//! [`SessionApp`] is the [`Application`] the server calls. Commands and output reports change
+//! the session under one mutex, and the resulting events are published before the mutex is
+//! released, so events leave in the order the state changed.
+
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use bridge_contract::{ClientFrame, DevicesChanged, ErrorCode, ErrorPayload, ServerFrame};
+use bridge_server::{Application, Publisher, Snapshot};
+use tokio::sync::{mpsc, watch};
+
+use crate::session::{Command, Effect, LoadedProject, OutputCommand, OutputEvent, ProgramChange, Session};
+
+/// Where the program goes: `ffmpeg` from stage 6, a simulation before that.
+///
+/// [`Output::command`] must not block. Progress comes back through the [`Reporter`] the
+/// output was built with.
+pub trait Output: Send + 'static {
+    /// `false` makes `stream.start` answer `not_supported`.
+    fn available(&self) -> bool {
+        true
+    }
+
+    /// Starts, stops, pauses, or resumes. Returns at once.
+    fn command(&mut self, command: OutputCommand);
+}
+
+/// Sends output reports to the session.
+#[derive(Debug, Clone)]
+pub struct Reporter(mpsc::UnboundedSender<OutputEvent>);
+
+impl Reporter {
+    /// Queues a report. A report after shutdown is dropped.
+    pub fn report(&self, event: OutputEvent) {
+        let _ = self.0.send(event);
+    }
+}
+
+/// A Bridge without an output. `stream.start` is `not_supported`.
+#[derive(Debug, Default)]
+pub struct NoOutput;
+
+impl Output for NoOutput {
+    fn available(&self) -> bool {
+        false
+    }
+
+    fn command(&mut self, _command: OutputCommand) {}
+}
+
+/// Pretends to publish: `start` and `resume` report `live` after a delay, `stop` reports
+/// `stopped` at once. For Studio work before the encoder exists (`--simulate-output`).
+#[derive(Debug)]
+pub struct SimulatedOutput {
+    reporter: Reporter,
+    connect_delay: Duration,
+    /// Bumped by every command, so a pending `live` from an older command is dropped.
+    generation: Arc<Mutex<u64>>,
+}
+
+impl SimulatedOutput {
+    /// Simulated output that reports `live` `connect_delay` after `start` or `resume`.
+    pub fn new(reporter: Reporter, connect_delay: Duration) -> Self {
+        Self {
+            reporter,
+            connect_delay,
+            generation: Arc::new(Mutex::new(0)),
+        }
+    }
+
+    fn next_generation(&self) -> u64 {
+        let mut generation = lock(&self.generation);
+        *generation += 1;
+        *generation
+    }
+}
+
+impl Output for SimulatedOutput {
+    fn command(&mut self, command: OutputCommand) {
+        let generation = self.next_generation();
+        match command {
+            OutputCommand::Start(settings) => {
+                tracing::info!(
+                    width = settings.width,
+                    height = settings.height,
+                    fps = settings.frame_rate,
+                    "simulated output: connecting"
+                );
+                self.go_live_later(generation);
+            }
+            OutputCommand::Resume => {
+                tracing::info!("simulated output: reconnecting");
+                self.go_live_later(generation);
+            }
+            OutputCommand::Pause => tracing::info!("simulated output: paused"),
+            OutputCommand::Stop => {
+                tracing::info!("simulated output: stopped");
+                self.reporter.report(OutputEvent::Stopped);
+            }
+        }
+    }
+}
+
+impl SimulatedOutput {
+    fn go_live_later(&self, generation: u64) {
+        let reporter = self.reporter.clone();
+        let current = Arc::clone(&self.generation);
+        let delay = self.connect_delay;
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            if *lock(&current) == generation {
+                reporter.report(OutputEvent::Live);
+            }
+        });
+    }
+}
+
+/// Current time as RFC 3339, for `since` fields.
+pub type Clock = Arc<dyn Fn() -> String + Send + Sync>;
+
+struct Core<O> {
+    session: Session,
+    output: O,
+}
+
+struct Shared<O> {
+    core: Mutex<Core<O>>,
+    publisher: Publisher,
+    project: watch::Sender<Option<Arc<LoadedProject>>>,
+    clock: Clock,
+}
+
+/// The [`Application`] Bridge gives the server.
+pub struct SessionApp<O> {
+    shared: Arc<Shared<O>>,
+}
+
+impl<O> fmt::Debug for SessionApp<O> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("SessionApp").finish_non_exhaustive()
+    }
+}
+
+impl<O: Output> SessionApp<O> {
+    /// Builds the session and starts the task that reads output reports.
+    ///
+    /// `output` receives the [`Reporter`] it reports through. Must run inside a Tokio runtime.
+    pub fn new(publisher: Publisher, clock: Clock, output: impl FnOnce(Reporter) -> O) -> Self {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let output = output(Reporter(tx));
+        let session = Session::new(&clock(), output.available());
+        let (project, _) = watch::channel(None);
+        let shared = Arc::new(Shared {
+            core: Mutex::new(Core { session, output }),
+            publisher,
+            project,
+            clock,
+        });
+
+        let weak = Arc::downgrade(&shared);
+        tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                let Some(shared) = weak.upgrade() else {
+                    break;
+                };
+                shared.on_output(event);
+            }
+        });
+        Self { shared }
+    }
+
+    /// The loaded document. Render and mix subscribe to this from later stages.
+    pub fn project(&self) -> watch::Receiver<Option<Arc<LoadedProject>>> {
+        self.shared.project.subscribe()
+    }
+}
+
+impl<O: Output> Shared<O> {
+    fn handle(&self, frame: ClientFrame) -> Result<(), ErrorPayload> {
+        if let ClientFrame::DevicesList { .. } = frame {
+            // No device backend yet: the list is empty, and Studio still gets its event.
+            self.publisher.publish(&ServerFrame::DevicesChanged {
+                payload: DevicesChanged { devices: Vec::new() },
+            });
+            return Ok(());
+        }
+        let Some(command) = Command::from_frame(frame) else {
+            return Err(ErrorPayload {
+                code: ErrorCode::Internal,
+                message: "hello reached the session".to_owned(),
+                details: None,
+            });
+        };
+        let name = command.name();
+        let mut core = lock(&self.core);
+        let now = (self.clock)();
+        match core.session.handle(command, &now) {
+            Ok(effects) => {
+                self.apply(&mut core, effects);
+                Ok(())
+            }
+            Err(error) => {
+                tracing::info!(command = name, code = ?error.code, message = %error.message, "command rejected");
+                Err(error)
+            }
+        }
+    }
+
+    fn on_output(&self, event: OutputEvent) {
+        let mut core = lock(&self.core);
+        let now = (self.clock)();
+        tracing::debug!(?event, "output report");
+        let effects = core.session.on_output(event, &now);
+        self.apply(&mut core, effects);
+    }
+
+    fn apply(&self, core: &mut Core<O>, effects: Vec<Effect>) {
+        for effect in effects {
+            match effect {
+                Effect::Publish(frame) => {
+                    log_state(&frame);
+                    self.publisher.publish(&frame);
+                }
+                Effect::ProjectLoaded(loaded) => {
+                    tracing::info!(
+                        revision = loaded.revision,
+                        project = %loaded.project.id,
+                        scenes = loaded.project.scenes.len(),
+                        sources = loaded.project.sources.len(),
+                        issues = loaded.issues.len(),
+                        "project loaded"
+                    );
+                    for issue in &loaded.issues {
+                        tracing::warn!(%issue, "project issue");
+                    }
+                    self.project.send_replace(Some(loaded));
+                }
+                Effect::ProgramChanged { scene_id, reason } => match reason {
+                    ProgramChange::SceneRemoved => {
+                        tracing::warn!(scene = %scene_id, "program scene removed from the project, showing the first scene");
+                    }
+                    ProgramChange::Loaded | ProgramChange::Requested => {
+                        tracing::info!(scene = %scene_id, ?reason, "program scene");
+                    }
+                },
+                Effect::Output(command) => core.output.command(command),
+            }
+        }
+    }
+}
+
+fn log_state(frame: &ServerFrame) {
+    match frame {
+        ServerFrame::SessionState { payload } => {
+            tracing::info!(state = ?payload.state, revision = ?payload.revision, "session state");
+        }
+        ServerFrame::RtmpState { payload } => {
+            tracing::info!(state = ?payload.state, error = ?payload.error.as_ref().map(|e| &e.message), "rtmp state");
+        }
+        _ => {}
+    }
+}
+
+impl<O: Output> Application for SessionApp<O> {
+    fn snapshot(&self) -> impl Future<Output = Snapshot> + Send {
+        let core = lock(&self.shared.core);
+        std::future::ready(Snapshot {
+            session: core.session.session_payload(),
+            rtmp: core.session.rtmp_payload(),
+            devices: DevicesChanged { devices: Vec::new() },
+        })
+    }
+
+    fn handle(&self, command: ClientFrame) -> impl Future<Output = Result<(), ErrorPayload>> + Send {
+        std::future::ready(self.shared.handle(command))
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}

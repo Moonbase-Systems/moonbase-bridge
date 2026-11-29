@@ -15,9 +15,10 @@ const EVENT_CAPACITY: usize = 64;
 
 /// Sends [`ServerFrame`] values to every socket that has completed `hello`.
 ///
-/// Publish from [`crate::Application::handle`]. That method runs under the same lock as the
-/// handshake snapshot, so a client that connects during a command either sees the effect in the
-/// snapshot or receives the event after it.
+/// Publish from [`crate::Application::handle`] or from any other task. A command runs under the
+/// same lock as the handshake snapshot. A new socket subscribes before it reads the snapshot, so
+/// an event published outside a command (for example an output report) arrives after the
+/// snapshot. The client may receive a state the snapshot already showed. It never misses one.
 #[derive(Clone)]
 pub struct Publisher {
     hub: Arc<Hub>,

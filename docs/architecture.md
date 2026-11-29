@@ -37,7 +37,7 @@ Program state and RTMP state are separate:
 | `bridge-project` | any | Serde model of `ProjectFile`, read-only. Tested on fixtures Studio generates |
 | `bridge-session` | any | Session and RTMP machines as plain data: commands and output reports in, state and effects out |
 | `bridge-server` | any | Axum HTTP and WebSocket on `127.0.0.1`. No command logic |
-| `moonbase-bridge` | any | Executable: CLI, logging, signal handling, wiring |
+| `moonbase-bridge` | any | Executable: CLI, logging, signal handling, wiring. Picks the output: none, or simulated with `--simulate-output` |
 
 Planned as the work in Linear progresses:
 
@@ -62,6 +62,22 @@ bridge-platform
 - Each backend reports devices with a platform-specific `deviceId`: the Media Foundation symbolic link on Windows, `/dev/v4l/by-id/...` on Linux. Studio stores the id on a camera position.
 - On Wayland the first screen capture shows the portal consent dialog. Bridge keeps the portal restore token, so later sessions skip it.
 - `unsafe` is allowed only in platform code, and every block needs a `// SAFETY:` comment.
+
+## Session
+
+`bridge-session` keeps the session and RTMP machines as plain data. A command or an output report goes in with the current time. The new state and a list of effects come out. `SessionApp` runs those effects for the server:
+
+```
+Studio ──command──► bridge-server ──► SessionApp ──► Session (pure)
+                                          │  ▲            │ effects
+                                          │  └─ reports ──┤
+                                          ▼               ▼
+                                       Output        Publisher (events to every tab)
+                                 (none, simulated,   watch<LoadedProject> (render, mix)
+                                  ffmpeg in stage 6)
+```
+
+Commands and output reports change the session under one mutex and publish their events before it is released. A new tab subscribes to events before it reads the snapshot, so an output report that lands during the handshake is not lost.
 
 ## Failure isolation
 

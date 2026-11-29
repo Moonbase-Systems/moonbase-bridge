@@ -1,0 +1,338 @@
+//! `SessionApp` behind the real transport, over a WebSocket on `127.0.0.1`.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use bridge_contract::{
+    CONTRACT_VERSION, Capabilities, ClientFrame, ClientHello, ClientInfo, DevicePlatform, DevicesList, Empty,
+    ErrorCode, ProgramSetScene, ProjectBlob, ProjectUpdate, RtmpState, SceneId, ServerFrame, SessionLoad, SessionState,
+};
+use bridge_server::{Config, Server};
+use bridge_session::{Clock, NoOutput, SessionApp, SimulatedOutput};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::Value;
+use tokio::net::TcpStream;
+use tokio::sync::oneshot;
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+fn document() -> Value {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../bridge-project/tests/fixtures/studio/transitions.json");
+    serde_json::from_str(&fs::read_to_string(path).expect("fixture")).expect("json")
+}
+
+fn blob(value: Value) -> ProjectBlob {
+    match value {
+        Value::Object(map) => ProjectBlob(map),
+        other => panic!("not an object: {other}"),
+    }
+}
+
+/// A clock that moves one second per call, so every `since` differs.
+fn test_clock() -> Clock {
+    let tick = Arc::new(AtomicU64::new(0));
+    Arc::new(move || format!("2026-01-01T00:00:{:02}Z", tick.fetch_add(1, Ordering::SeqCst) % 60))
+}
+
+struct Running {
+    addr: std::net::SocketAddr,
+    stop: Option<oneshot::Sender<()>>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+fn config() -> Config {
+    Config {
+        port: 0,
+        origins: vec!["http://localhost:3000".to_owned()],
+        bridge_version: "0.0.0".to_owned(),
+        capabilities: Capabilities {
+            device_platform: DevicePlatform::None,
+            encoders: Vec::new(),
+            features: Vec::new(),
+            project_format_versions: vec![4],
+        },
+    }
+}
+
+async fn start(simulate: bool) -> Running {
+    let (server, _) = if simulate {
+        let (server, publisher) = Server::bind(config(), |publisher| {
+            SessionApp::new(publisher, test_clock(), |reporter| {
+                SimulatedOutput::new(reporter, Duration::from_millis(30))
+            })
+        })
+        .await
+        .expect("bind");
+        (server, publisher)
+    } else {
+        Server::bind(config(), |publisher| {
+            SessionApp::new(publisher, test_clock(), |_| NoOutput)
+        })
+        .await
+        .expect("bind")
+    };
+    let addr = server.local_addr();
+    let (stop, stopped) = oneshot::channel();
+    tokio::spawn(async move {
+        let _ = server
+            .serve(async move {
+                let _ = stopped.await;
+            })
+            .await;
+    });
+    Running { addr, stop: Some(stop) }
+}
+
+struct Client {
+    ws: Ws,
+    next: u32,
+}
+
+impl Client {
+    /// Connects, runs the handshake, and returns the snapshot.
+    async fn open(running: &Running) -> (Self, Vec<ServerFrame>) {
+        let (ws, _) = connect_async(format!("ws://{}/ws", running.addr))
+            .await
+            .expect("connect");
+        let mut client = Self { ws, next: 0 };
+        assert!(matches!(client.frame().await, ServerFrame::BridgeHello { .. }));
+        let id = client.send(|id| ClientFrame::Hello {
+            id,
+            payload: ClientHello {
+                contract: CONTRACT_VERSION,
+                client: ClientInfo {
+                    name: "studio".into(),
+                    version: "test".into(),
+                },
+            },
+        });
+        let id = id.await;
+        client.expect_ack(&id).await;
+        let snapshot = vec![client.frame().await, client.frame().await, client.frame().await];
+        (client, snapshot)
+    }
+
+    async fn send(&mut self, frame: impl FnOnce(bridge_contract::RequestId) -> ClientFrame) -> String {
+        self.next += 1;
+        let id = format!("c-{}", self.next);
+        let text = serde_json::to_string(&frame(id.as_str().into())).expect("frame");
+        self.ws.send(Message::text(text)).await.expect("send");
+        id
+    }
+
+    async fn frame(&mut self) -> ServerFrame {
+        loop {
+            let message = timeout(Duration::from_secs(2), self.ws.next())
+                .await
+                .expect("a frame in time")
+                .expect("socket open")
+                .expect("message");
+            if let Message::Text(text) = message {
+                return serde_json::from_str(&text).expect("server frame");
+            }
+        }
+    }
+
+    async fn expect_ack(&mut self, id: &str) {
+        match self.frame().await {
+            ServerFrame::Ack { id: got, .. } => assert_eq!(got.as_ref(), id),
+            other => panic!("expected ack {id}, got {other:?}"),
+        }
+    }
+
+    async fn expect_error(&mut self, id: &str, code: ErrorCode) -> bridge_contract::ErrorPayload {
+        match self.frame().await {
+            ServerFrame::Error { id: got, payload } => {
+                assert_eq!(got.as_ref().map(AsRef::as_ref), Some(id));
+                assert_eq!(payload.code, code, "{payload:?}");
+                payload
+            }
+            other => panic!("expected error {code:?}, got {other:?}"),
+        }
+    }
+
+    async fn session(&mut self) -> bridge_contract::SessionStatePayload {
+        match self.frame().await {
+            ServerFrame::SessionState { payload } => payload,
+            other => panic!("expected session.state, got {other:?}"),
+        }
+    }
+
+    async fn rtmp(&mut self) -> RtmpState {
+        match self.frame().await {
+            ServerFrame::RtmpState { payload } => payload.state,
+            other => panic!("expected rtmp.state, got {other:?}"),
+        }
+    }
+
+    async fn command(&mut self, frame: impl FnOnce(bridge_contract::RequestId) -> ClientFrame) {
+        let id = self.send(frame).await;
+        self.expect_ack(&id).await;
+    }
+}
+
+fn load(revision: u64, project: Value) -> impl FnOnce(bridge_contract::RequestId) -> ClientFrame {
+    move |id| ClientFrame::SessionLoad {
+        id,
+        payload: SessionLoad {
+            revision,
+            project: blob(project),
+        },
+    }
+}
+
+fn update(base_revision: u64, revision: u64, project: Value) -> impl FnOnce(bridge_contract::RequestId) -> ClientFrame {
+    move |id| ClientFrame::ProjectUpdate {
+        id,
+        payload: ProjectUpdate {
+            revision,
+            base_revision,
+            project: blob(project),
+        },
+    }
+}
+
+fn stream(kind: &'static str) -> impl FnOnce(bridge_contract::RequestId) -> ClientFrame {
+    move |id| {
+        let payload = Empty {};
+        match kind {
+            "start" => ClientFrame::StreamStart { id, payload },
+            "stop" => ClientFrame::StreamStop { id, payload },
+            "pause" => ClientFrame::StreamPause { id, payload },
+            "resume" => ClientFrame::StreamResume { id, payload },
+            other => panic!("no stream command {other}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn load_update_and_reject_over_the_socket() {
+    let running = start(true).await;
+    let (mut studio, snapshot) = Client::open(&running).await;
+    match &snapshot[0] {
+        ServerFrame::SessionState { payload } => {
+            assert_eq!(payload.state, SessionState::Connected);
+            assert_eq!(payload.revision, None);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    studio.command(load(100, document())).await;
+    let state = studio.session().await;
+    assert_eq!(state.state, SessionState::Ready);
+    assert_eq!(state.revision, Some(100));
+    let first = state.program_scene_id.clone().expect("program scene");
+
+    studio.command(update(100, 101, document())).await;
+    assert_eq!(studio.session().await.revision, Some(101));
+
+    let id = studio.send(update(100, 102, document())).await;
+    studio.expect_error(&id, ErrorCode::RevisionConflict).await;
+
+    let mut broken = document();
+    broken["project"]["scenes"][0]["elements"] = Value::from("nope");
+    let id = studio.send(update(101, 102, broken)).await;
+    let error = studio.expect_error(&id, ErrorCode::InvalidProject).await;
+    assert_eq!(error.details.expect("details")["path"], "project.scenes[0].elements");
+
+    let second = SceneId::from(document()["project"]["scenes"][1]["id"].as_str().expect("id"));
+    studio
+        .command(|id| ClientFrame::ProgramSetScene {
+            id,
+            payload: ProgramSetScene {
+                scene_id: second.clone(),
+            },
+        })
+        .await;
+    let state = studio.session().await;
+    assert_eq!(state.program_scene_id, Some(second));
+    assert_ne!(state.program_scene_id, Some(first));
+    assert_eq!(state.revision, Some(101));
+
+    let id = studio
+        .send(|id| ClientFrame::DevicesList {
+            id,
+            payload: DevicesList { kinds: None },
+        })
+        .await;
+    studio.expect_ack(&id).await;
+    assert!(matches!(studio.frame().await, ServerFrame::DevicesChanged { .. }));
+}
+
+#[tokio::test]
+async fn a_simulated_stream_cycle_reaches_every_tab() {
+    let running = start(true).await;
+    let (mut studio, _) = Client::open(&running).await;
+    studio.command(load(1, document())).await;
+    studio.session().await;
+    let (mut watcher, snapshot) = Client::open(&running).await;
+    match &snapshot[0] {
+        ServerFrame::SessionState { payload } => assert_eq!(payload.revision, Some(1)),
+        other => panic!("{other:?}"),
+    }
+
+    studio.command(stream("start")).await;
+    for tab in [&mut studio, &mut watcher] {
+        assert_eq!(tab.session().await.state, SessionState::Running);
+        assert_eq!(tab.rtmp().await, RtmpState::Connecting);
+        assert_eq!(tab.rtmp().await, RtmpState::Live);
+    }
+
+    studio.command(stream("pause")).await;
+    assert_eq!(studio.rtmp().await, RtmpState::Paused);
+    studio.command(stream("resume")).await;
+    assert_eq!(studio.rtmp().await, RtmpState::Connecting);
+    assert_eq!(studio.rtmp().await, RtmpState::Live);
+
+    studio.command(stream("stop")).await;
+    assert_eq!(studio.session().await.state, SessionState::Stopping);
+    assert_eq!(studio.rtmp().await, RtmpState::Idle);
+    assert_eq!(studio.session().await.state, SessionState::Ready);
+}
+
+#[tokio::test]
+async fn a_dropped_tab_leaves_the_stream_running() {
+    let running = start(true).await;
+    let (mut studio, _) = Client::open(&running).await;
+    studio.command(load(5, document())).await;
+    studio.session().await;
+    studio.command(stream("start")).await;
+    studio.session().await;
+    studio.rtmp().await;
+    assert_eq!(studio.rtmp().await, RtmpState::Live);
+    drop(studio);
+
+    let (_reloaded, snapshot) = Client::open(&running).await;
+    match (&snapshot[0], &snapshot[1]) {
+        (ServerFrame::SessionState { payload: session }, ServerFrame::RtmpState { payload: rtmp }) => {
+            assert_eq!(session.state, SessionState::Running);
+            assert_eq!(session.revision, Some(5));
+            assert_eq!(rtmp.state, RtmpState::Live);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn without_an_output_start_is_not_supported_and_load_still_works() {
+    let running = start(false).await;
+    let (mut studio, _) = Client::open(&running).await;
+    studio.command(load(1, document())).await;
+    assert_eq!(studio.session().await.state, SessionState::Ready);
+    let id = studio.send(stream("start")).await;
+    studio.expect_error(&id, ErrorCode::NotSupported).await;
+}

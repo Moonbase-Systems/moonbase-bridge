@@ -40,6 +40,8 @@ struct ProbeState {
     accept: AtomicBool,
     entered: Notify,
     release: Notify,
+    /// Set by a test: `snapshot` publishes an event, as an output report racing a new client would.
+    publish_on_snapshot: std::sync::Mutex<Option<Publisher>>,
 }
 
 impl Probe {
@@ -52,6 +54,7 @@ impl Probe {
                 accept: AtomicBool::new(false),
                 entered: Notify::new(),
                 release: Notify::new(),
+                publish_on_snapshot: std::sync::Mutex::new(None),
             }),
         }
     }
@@ -86,7 +89,17 @@ impl Probe {
 impl Application for Probe {
     fn snapshot(&self) -> impl Future<Output = Snapshot> + Send {
         self.inner.snapshots.fetch_add(1, Ordering::SeqCst);
-        std::future::ready(fixed_snapshot())
+        let snapshot = fixed_snapshot();
+        if let Some(publisher) = self.inner.publish_on_snapshot.lock().expect("probe lock").as_ref() {
+            publisher.publish(&ServerFrame::RtmpState {
+                payload: bridge_contract::RtmpStatePayload {
+                    state: bridge_contract::RtmpState::Live,
+                    since: "2026-01-01T00:00:05Z".to_owned(),
+                    error: None,
+                },
+            });
+        }
+        std::future::ready(snapshot)
     }
 
     async fn handle(&self, _command: ClientFrame) -> Result<(), bridge_contract::ErrorPayload> {
@@ -614,6 +627,20 @@ async fn stream_start_is_not_supported_and_the_socket_stays_open() {
     send_start(&mut socket, "c-5").await;
     assert_error(expect_frame(&mut socket).await, Some("c-5"), ErrorCode::NotSupported);
     assert_eq!(running.probe.handles(), 2);
+}
+
+/// An event published while a new client reads its snapshot must still reach that client.
+#[tokio::test]
+async fn an_event_during_the_first_snapshot_is_not_lost() {
+    let running = start().await;
+    *running.probe.inner.publish_on_snapshot.lock().expect("probe lock") = Some(running.publisher.clone());
+    let mut socket = open(running.addr, None).await;
+    send_hello(&mut socket, "c-1", CONTRACT_VERSION.minor).await;
+    assert_snapshot(&read_frames(&mut socket, 4).await, "c-1");
+    match expect_frame(&mut socket).await {
+        ServerFrame::RtmpState { payload } => assert_eq!(payload.state, bridge_contract::RtmpState::Live),
+        other => panic!("expected the racing rtmp.state, got {other:?}"),
+    }
 }
 
 #[tokio::test]

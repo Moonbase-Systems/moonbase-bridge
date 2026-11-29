@@ -289,10 +289,13 @@ async fn greet_first<A: Application>(state: &AppState<A>, origin: &str, id: Requ
         return step;
     }
     tracing::info!(origin, client = %payload.client.name, version = %payload.client.version, "client hello");
+    // Subscribe before reading the snapshot. An event published in between (an output report
+    // does not take this lock) then arrives after the snapshot. The client may see a state twice,
+    // never miss one.
     let (snapshot, subscription) = {
         let _guard = state.lock.lock().await;
-        let snapshot = state.app.snapshot().await;
         let subscription = state.publisher.register();
+        let snapshot = state.app.snapshot().await;
         (snapshot, subscription)
     };
     Step::Ready(subscription, snapshot_frames(id, snapshot))
