@@ -2,7 +2,7 @@
 
 Bridge to proces w Rust bez okna. Studio edytuje dokument, Bridge go wykonuje: jeden Program Output, miks, RTMP przez FFmpeg. Termin to 18 grudnia 2026. Zadania są w Linearze, projekt **MoonBase Bridge**. Zasady są w [architecture.md](./architecture.md), [decisions.md](./decisions.md) i w ADR-010 w `moonbase-studio-web`.
 
-Dziś jest szkielet z transportem: CLI, logi, zamknięcie na Ctrl+C i SIGTERM, kontrakt `1.0` oraz serwer na `127.0.0.1:9473`. Studio wykrywa Bridge, robi handshake i pokazuje stan w pasku. Nie ma modelu projektu ani urządzeń.
+Dziś jest szkielet z transportem: CLI, logi, zamknięcie na Ctrl+C i SIGTERM, kontrakt `1.0` oraz serwer na `127.0.0.1:9473`. Studio wykrywa Bridge, robi handshake i pokazuje zieloną kropkę w przeglądarce na Windows (Bridge przez `just run-win`, Studio z WSL pod `localhost:3000`). Nie ma modelu projektu ani urządzeń.
 
 Kolejność idzie dwoma szkieletami „od końca do końca”. Najpierw Studio widzi żywy Bridge. Potem Bridge publikuje planszę testową na RTMP. Render, kamery i miks wchodzą dopiero do działającej rury.
 
@@ -54,7 +54,7 @@ Wszystko dalej zależy od tego kroku.
 - [x] Stan połączenia w osobnym store (`bridge-connection.store.ts`), nie w `ProjectFile` (ADR-010). Automat jest czystą funkcją w `application/bridge-connection.ts`.
 - [x] Wskaźnik „Bridge” w `StudioTopBar.vue` czyta stan z tego store: `ok`, łączenie, `offline` i niezgodna wersja z tekstem „Zaktualizuj Bridge…”. Stream zostaje wyłączony do etapu 6.
 - [x] Tryb Standalone i Connected: sekcje `Po Bridge` pokazują pola tylko przy gotowej sesji, a sekcja urządzeń listę z `devices.changed`. Zerwanie chowa pola i zostawia wartości w pliku. W etapie 3 „gotowa sesja” znaczy udany handshake (`isBridgeSessionUsable`), etap 5 zawęża to do `ready` / `running`.
-- [ ] **Kamień milowy:** Bridge na Windows, Studio w przeglądarce, kropka „Bridge” zielona. Klient jest sprawdzony na Bridge z Linuksa, zostaje test w przeglądarce na Windows.
+- [x] **Kamień milowy:** Bridge na Windows (`just run-win`), Studio w przeglądarce na hoście, kropka „Bridge” zielona po handshake.
 
 ## 4. Model projektu: `bridge-project`
 
@@ -114,7 +114,7 @@ Wszystko dalej zależy od tego kroku.
 ## Bramki
 
 - Kontrakt i schemat są, zanim Studio pisze klienta.
-- Kropka Bridge w Studio jest zielona, zanim jest RTMP.
+- [x] Kropka Bridge w Studio jest zielona, zanim jest RTMP.
 - Plansza testowa jest na RTMP, zanim jest render.
 - Render jest zgodny z podglądem Pixi na fixturach, zanim są kamery.
 - Kamera i miks są na tym samym Program Output, zanim jest start RTMP z prawdziwym obrazem.
