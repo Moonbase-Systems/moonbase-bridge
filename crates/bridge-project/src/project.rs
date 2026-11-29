@@ -23,7 +23,7 @@ pub struct Project {
     pub name: String,
     /// Output frame, audio format, transmission slot.
     pub settings: ProjectSettings,
-    /// Scenes in list order. [`crate::parse`] guarantees at least one.
+    /// Scenes in list order. A new Studio project has none.
     pub scenes: Vec<Scene>,
     /// Sources shared by the scenes.
     pub sources: Vec<Source>,
@@ -73,8 +73,8 @@ impl Project {
         self.index.transitions.get(id).map(|&at| &self.transitions[at])
     }
 
-    /// First scene in the list. A parsed project always has one.
-    pub fn first_scene(&self) -> &Scene {
-        &self.scenes[0]
+    /// First scene in the list. `None` for a project without scenes.
+    pub fn first_scene(&self) -> Option<&Scene> {
+        self.scenes.first()
     }
 }

@@ -31,9 +31,6 @@ pub enum ParseError {
         /// The repeated id.
         id: String,
     },
-    /// `project.scenes` is empty. Program needs a scene.
-    #[error("the project has no scenes")]
-    NoScenes,
 }
 
 /// List an id belongs to.
@@ -108,9 +105,6 @@ impl From<ParseError> for ErrorPayload {
             ParseError::DuplicateId { kind, id } => {
                 details.insert("kind".to_owned(), json!(kind.as_str()));
                 details.insert("id".to_owned(), json!(id));
-            }
-            ParseError::NoScenes => {
-                details.insert("path".to_owned(), json!("project.scenes"));
             }
         }
         Self {

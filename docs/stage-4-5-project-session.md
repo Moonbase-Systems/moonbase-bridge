@@ -66,7 +66,7 @@ Kolory zostają `String`, parsuje je render w etapie 7. Liczby to `f64`, także 
 
 Bridge nie powtarza wszystkich reguł Zod. Odrzuca tylko to, co robi dokument niejednoznacznym:
 
-- odrzucenie (`invalid_project`): powtórzone `id` sceny, źródła, assetu, elementu w scenie, dokument bez scen;
+- odrzucenie (`invalid_project`): powtórzone `id` sceny, źródła, assetu, elementu w scenie. Projekt bez scen przechodzi, bo Studio tworzy nowy projekt bez scen (wyszło przy pierwszym teście w przeglądarce). Scena programu jest wtedy pusta;
 - ostrzeżenie (log, lista `ProjectIssue`): element wskazuje nieistniejące źródło, asset albo kanał, grupa ma nieistniejącego członka. Render traktuje to jak brakujące źródło.
 
 `Project` dostaje indeksy po `id` (`scene()`, `source()`, `asset()`), budowane raz przy parsowaniu.
@@ -205,7 +205,7 @@ Studio:
 Bridge:
 
 - [ ] `just project-fixtures` woła `pnpm --dir ../moonbase-studio-web bridge:fixtures`. Fixtury są w repozytorium, CI Bridge nie potrzebuje Node.
-- [x] Przypadki brzegowe (nowe pola, nieznane typy, błędny znany typ, powtórzone `id`, brak scen, `formatVersion` 3 i 5) test buduje w kodzie z fixtur Studio, zamiast trzymać osobne pliki. Idą wtedy za formatem, gdy Studio przegeneruje fixtury.
+- [x] Przypadki brzegowe (nowe pola, nieznane typy, błędny znany typ, powtórzone `id`, projekt bez scen, `formatVersion` 3 i 5) test buduje w kodzie z fixtur Studio, zamiast trzymać osobne pliki. Idą wtedy za formatem, gdy Studio przegeneruje fixtury.
 
 `z.toJSONSchema` z Zod 4 pomijamy. Fixtury z prawdziwego kodu Studio sprawdzają więcej, a schemat z `superRefine` i `.transform` nie oddaje wszystkich reguł.
 
@@ -236,7 +236,7 @@ crates/bridge-project/src
 - [ ] `SceneElement`: pola wspólne przez `#[serde(flatten)]` na `ElementCommon`. Jeśli `flatten` z własnym `Deserialize` gubi ścieżki błędów, wariant parsujemy z `Value` w `tagged.rs`, a pola wspólne osobnym `from_value`.
 - [ ] Bez `Serialize` (ADR-004). `Debug`, `Clone`, `PartialEq`.
 - [ ] `parse(&ProjectBlob) -> Result<Parsed, ParseError>`, `Parsed { project, issues }`. Kolejność: `formatVersion` → struktura przez `serde_path_to_error` → duplikaty → wiszące odwołania → indeksy. `&serde_json::Value` implementuje `Deserializer`, więc nie klonujemy dokumentu.
-- [ ] `ParseError` (`UnsupportedFormat`, `Structure { path }`, `DuplicateId { kind, id }`, `NoScenes`) i `From<ParseError> for ErrorPayload` z `invalid_project` i `details`.
+- [ ] `ParseError` (`UnsupportedFormat`, `Structure { path }`, `DuplicateId { kind, id }`) i `From<ParseError> for ErrorPayload` z `invalid_project` i `details`.
 
 Testy:
 

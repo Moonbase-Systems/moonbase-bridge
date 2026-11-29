@@ -238,14 +238,14 @@ impl<O: Output> Shared<O> {
                     }
                     self.project.send_replace(Some(loaded));
                 }
-                Effect::ProgramChanged { scene_id, reason } => match reason {
-                    ProgramChange::SceneRemoved => {
-                        tracing::warn!(scene = %scene_id, "program scene removed from the project, showing the first scene");
+                Effect::ProgramChanged { scene_id, reason } => {
+                    let scene = scene_id.as_ref().map_or("none", AsRef::as_ref);
+                    if reason == ProgramChange::SceneRemoved {
+                        tracing::warn!(scene, "program scene removed from the project, showing the first scene");
+                    } else {
+                        tracing::info!(scene, ?reason, "program scene");
                     }
-                    ProgramChange::Loaded | ProgramChange::Requested => {
-                        tracing::info!(scene = %scene_id, ?reason, "program scene");
-                    }
-                },
+                }
                 Effect::Output(command) => core.output.command(command),
             }
         }
