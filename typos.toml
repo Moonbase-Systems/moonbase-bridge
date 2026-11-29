@@ -1,6 +1,13 @@
 [files]
 # Polish documents
-extend-exclude = ["/.git", "Cargo.lock", "target/", "docs/plan.md", "docs/rtmp-dev.md"]
+extend-exclude = [
+  "/.git",
+  "Cargo.lock",
+  "target/",
+  "docs/plan.md",
+  "docs/rtmp-dev.md",
+  "docs/stage-4-5-project-session.md",
+]
 ignore-hidden = false
 
 [default.extend-words]
