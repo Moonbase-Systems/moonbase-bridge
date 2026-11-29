@@ -209,6 +209,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "bridge-project"
+version = "0.1.0"
+dependencies = [
+ "bridge-contract",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "thiserror",
+]
+
+[[package]]
 name = "bridge-server"
 version = "0.1.0"
 dependencies = [

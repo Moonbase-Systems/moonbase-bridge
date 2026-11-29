@@ -1,0 +1,221 @@
+{
+  "formatVersion": 4,
+  "project": {
+    "id": "00000000-0000-4000-8000-000000000001",
+    "name": "Element effects",
+    "type": "broadcast",
+    "settings": {
+      "video": {},
+      "outputProfile": {
+        "id": "output-profile-1",
+        "name": "YouTube 1080p",
+        "width": 1920,
+        "height": 1080,
+        "frameRate": 30,
+        "originPresetId": "youtube-1080p"
+      },
+      "audio": {
+        "sampleRate": 48000,
+        "channels": 2
+      },
+      "output": {},
+      "preferences": {}
+    },
+    "scenes": [
+      {
+        "id": "00000000-0000-4000-8000-000000000002",
+        "name": "Effects",
+        "settings": {
+          "defaultTransitionId": null
+        },
+        "background": {
+          "kind": "none"
+        },
+        "elements": [
+          {
+            "id": "00000000-0000-4000-8000-000000000004",
+            "name": "Camera",
+            "parentGroupId": null,
+            "transform": {
+              "x": 0,
+              "y": 0,
+              "width": 1920,
+              "height": 1080,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 0,
+              "anchorX": 0.5,
+              "anchorY": 0.5,
+              "flipX": false,
+              "flipY": false,
+              "keepAspectRatio": false
+            },
+            "crop": {
+              "left": 0,
+              "right": 0,
+              "top": 0,
+              "bottom": 0
+            },
+            "appearance": {
+              "opacity": 1
+            },
+            "effects": [
+              {
+                "id": "00000000-0000-4000-8000-000000000007",
+                "name": "Chroma key",
+                "enabled": true,
+                "type": "chroma-key",
+                "parameters": {
+                  "keyColor": "#00ff00",
+                  "similarity": 0.4,
+                  "smoothness": 0.1,
+                  "spill": 0.1
+                }
+              },
+              {
+                "id": "00000000-0000-4000-8000-000000000008",
+                "name": "Color correction",
+                "enabled": true,
+                "type": "color-correction",
+                "parameters": {
+                  "brightness": 0,
+                  "contrast": 0,
+                  "saturation": 0,
+                  "hue": 0,
+                  "gamma": 1,
+                  "temperature": 0
+                }
+              },
+              {
+                "id": "00000000-0000-4000-8000-000000000009",
+                "name": "Blur",
+                "enabled": true,
+                "type": "blur",
+                "parameters": {
+                  "radius": 4
+                }
+              },
+              {
+                "id": "00000000-0000-4000-8000-000000000010",
+                "name": "Sharpen",
+                "enabled": true,
+                "type": "sharpen",
+                "parameters": {
+                  "strength": 0.5
+                }
+              },
+              {
+                "id": "00000000-0000-4000-8000-000000000011",
+                "name": "Mask",
+                "enabled": true,
+                "type": "mask",
+                "parameters": {
+                  "sourceId": "00000000-0000-4000-8000-000000000006",
+                  "mode": "alpha",
+                  "inverted": false
+                }
+              },
+              {
+                "id": "00000000-0000-4000-8000-000000000012",
+                "name": "Shadow",
+                "enabled": true,
+                "type": "shadow",
+                "parameters": {
+                  "color": "#000000",
+                  "offsetX": 4,
+                  "offsetY": 4,
+                  "blur": 8,
+                  "opacity": 0.5
+                }
+              },
+              {
+                "id": "00000000-0000-4000-8000-000000000013",
+                "name": "Outline",
+                "enabled": false,
+                "type": "outline",
+                "parameters": {
+                  "color": "#ffffff",
+                  "width": 2,
+                  "opacity": 1
+                }
+              }
+            ],
+            "visibility": true,
+            "locked": false,
+            "type": "camera",
+            "sourceId": "00000000-0000-4000-8000-000000000003",
+            "settings": {
+              "fitMode": "contain",
+              "cornerRadius": 0,
+              "maskSourceId": null,
+              "mirror": false,
+              "preferredAspectRatio": null
+            }
+          }
+        ],
+        "groups": [],
+        "animations": {
+          "onEnter": null,
+          "onExit": null
+        }
+      }
+    ],
+    "sources": [
+      {
+        "id": "00000000-0000-4000-8000-000000000003",
+        "name": "Camera",
+        "type": "camera",
+        "deviceId": "camera-1"
+      },
+      {
+        "id": "00000000-0000-4000-8000-000000000006",
+        "name": "Mask",
+        "type": "image",
+        "assetId": "00000000-0000-4000-8000-000000000005"
+      }
+    ],
+    "assets": [
+      {
+        "id": "00000000-0000-4000-8000-000000000005",
+        "name": "mask.png",
+        "type": "image",
+        "location": {
+          "kind": "storageKey",
+          "key": "assets/mask.png"
+        },
+        "availability": "available",
+        "metadata": {
+          "mimeType": "image/png",
+          "byteSize": 20480,
+          "width": 1280,
+          "height": 720
+        }
+      }
+    ],
+    "audioMixer": {
+      "master": {
+        "volume": 1,
+        "muted": false,
+        "effects": []
+      },
+      "channels": [],
+      "presets": [],
+      "overlay": {
+        "faderDb": 0,
+        "muted": false,
+        "solo": false,
+        "monitoring": "off",
+        "effects": [],
+        "maxInstances": 16,
+        "sceneChangePolicy": "continue",
+        "sounds": [],
+        "triggers": []
+      }
+    },
+    "transitions": [],
+    "metadata": {
+      "createdAt": "2026-01-01T00:00:00.000Z",
+      "updatedAt": "2026-01-01T00:00:00.000Z"
+    }
+  }
+}

@@ -34,6 +34,7 @@ Program state and RTMP state are separate:
 | Crate | Platform | Purpose |
 | --- | --- | --- |
 | `bridge-contract` | any | Frames, commands, events, error codes, and the contract version. `schema/` is generated from these types |
+| `bridge-project` | any | Serde model of `ProjectFile`, read-only. Tested on fixtures Studio generates |
 | `bridge-server` | any | Axum HTTP and WebSocket on `127.0.0.1`. No command logic |
 | `moonbase-bridge` | any | Executable: CLI, logging, signal handling, wiring |
 
@@ -41,7 +42,6 @@ Planned as the work in Linear progresses:
 
 | Crate | Platform | Purpose |
 | --- | --- | --- |
-| `bridge-project` | any | Serde model of `ProjectFile`, read-only |
 | `bridge-session` | any | Session lifecycle: connected, initializing, ready, running, stopping, error |
 | `bridge-render` | any (GPU) | wgpu compositor that produces the Program Output |
 | `bridge-audio` | any | Program mix and the DSP chain |

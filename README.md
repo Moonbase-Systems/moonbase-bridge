@@ -131,6 +131,7 @@ just lint      # rustfmt, clippy (-D warnings), taplo, typos
 just test      # nextest + doc tests
 just deny      # licenses, advisories, bans, sources
 just schema    # regenerate schema/*.json from bridge-contract
+just project-fixtures  # regenerate project fixtures from moonbase-studio-web
 just lint-fix  # apply automatic fixes
 ```
 
@@ -166,6 +167,7 @@ On `main` it also builds release packages on native runners for `linux-x64`, `li
 ```bash
 crates
 ├── bridge-contract  # Studio ↔ Bridge contract, platform-neutral
+├── bridge-project   # read-only ProjectFile model, fixtures from Studio
 ├── bridge-server    # HTTP and WebSocket on 127.0.0.1
 └── moonbase-bridge  # the executable: CLI, logging, process lifecycle
 schema               # JSON Schema generated from bridge-contract (`just schema`)

@@ -1,0 +1,130 @@
+{
+  "formatVersion": 4,
+  "project": {
+    "id": "00000000-0000-4000-8000-000000000001",
+    "name": "Transitions",
+    "type": "broadcast",
+    "settings": {
+      "video": {},
+      "outputProfile": {
+        "id": "output-profile-1",
+        "name": "YouTube 1080p",
+        "width": 1920,
+        "height": 1080,
+        "frameRate": 30,
+        "originPresetId": "youtube-1080p"
+      },
+      "audio": {
+        "sampleRate": 48000,
+        "channels": 2
+      },
+      "output": {},
+      "preferences": {}
+    },
+    "scenes": [
+      {
+        "id": "00000000-0000-4000-8000-000000000002",
+        "name": "Scene 1",
+        "settings": {
+          "defaultTransitionId": "00000000-0000-4000-8000-000000000005"
+        },
+        "background": {
+          "kind": "none"
+        },
+        "elements": [],
+        "groups": [],
+        "animations": {
+          "onEnter": null,
+          "onExit": null
+        }
+      },
+      {
+        "id": "00000000-0000-4000-8000-000000000003",
+        "name": "Scene 2",
+        "settings": {
+          "defaultTransitionId": null
+        },
+        "background": {
+          "kind": "none"
+        },
+        "elements": [],
+        "groups": [],
+        "animations": {
+          "onEnter": null,
+          "onExit": null
+        }
+      }
+    ],
+    "sources": [],
+    "assets": [],
+    "audioMixer": {
+      "master": {
+        "volume": 1,
+        "muted": false,
+        "effects": []
+      },
+      "channels": [],
+      "presets": [],
+      "overlay": {
+        "faderDb": 0,
+        "muted": false,
+        "solo": false,
+        "monitoring": "off",
+        "effects": [],
+        "maxInstances": 16,
+        "sceneChangePolicy": "continue",
+        "sounds": [],
+        "triggers": []
+      }
+    },
+    "transitions": [
+      {
+        "id": "00000000-0000-4000-8000-000000000004",
+        "durationMs": 0,
+        "easing": "linear",
+        "type": "cut",
+        "settings": {}
+      },
+      {
+        "id": "00000000-0000-4000-8000-000000000005",
+        "durationMs": 300,
+        "easing": "ease-in-out",
+        "type": "fade",
+        "settings": {
+          "curve": "ease-in"
+        }
+      },
+      {
+        "id": "00000000-0000-4000-8000-000000000006",
+        "durationMs": 500,
+        "easing": "linear",
+        "type": "dissolve",
+        "settings": {
+          "softEdge": 0.3
+        }
+      },
+      {
+        "id": "00000000-0000-4000-8000-000000000007",
+        "durationMs": 400,
+        "easing": "ease-out",
+        "type": "slide",
+        "settings": {
+          "direction": "left"
+        }
+      },
+      {
+        "id": "00000000-0000-4000-8000-000000000008",
+        "durationMs": 250,
+        "easing": "linear",
+        "type": "zoom",
+        "settings": {
+          "scale": 1.2
+        }
+      }
+    ],
+    "metadata": {
+      "createdAt": "2026-01-01T00:00:00.000Z",
+      "updatedAt": "2026-01-01T00:00:00.000Z"
+    }
+  }
+}
