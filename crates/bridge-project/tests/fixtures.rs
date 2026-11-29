@@ -286,7 +286,7 @@ fn a_bad_known_element_rejects_the_document_with_its_path() {
 }
 
 #[test]
-fn duplicate_ids_and_empty_projects_are_rejected() {
+fn duplicate_ids_are_rejected_and_a_project_without_scenes_is_not() {
     let mut doc = load("backgrounds.json");
     let first = doc["project"]["scenes"][0]["id"].clone();
     doc["project"]["scenes"][1]["id"] = first.clone();
@@ -311,7 +311,8 @@ fn duplicate_ids_and_empty_projects_are_rejected() {
 
     let mut doc = load("empty.json");
     doc["project"]["scenes"] = json!([]);
-    assert_eq!(rejected(doc), ParseError::NoScenes);
+    let parsed = parse(&blob(doc)).expect("Studio creates projects without scenes");
+    assert!(parsed.project.first_scene().is_none());
 }
 
 #[test]

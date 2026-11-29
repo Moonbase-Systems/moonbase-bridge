@@ -102,11 +102,11 @@ pub enum OutputCommand {
 /// Why Program changed scene.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgramChange {
-    /// A project was loaded and Program took its first scene.
+    /// A project was loaded and Program took its first scene (or none).
     Loaded,
     /// `program.setScene`.
     Requested,
-    /// The document lost the Program scene. Program took the first scene.
+    /// The document lost the Program scene. Program took the first scene, or none is left.
     SceneRemoved,
 }
 
@@ -128,10 +128,10 @@ pub enum Effect {
     Publish(ServerFrame),
     /// A new document replaced the loaded one.
     ProjectLoaded(Arc<LoadedProject>),
-    /// Program shows another scene.
+    /// Program shows another scene, or nothing when the project has no scenes.
     ProgramChanged {
-        /// The new Program scene.
-        scene_id: SceneId,
+        /// The new Program scene. `None` when the project has no scenes.
+        scene_id: Option<SceneId>,
         /// Why.
         reason: ProgramChange,
     },
@@ -184,7 +184,7 @@ impl Session {
         self.loaded.as_ref()
     }
 
-    /// The Program scene, present whenever a project is loaded.
+    /// The Program scene, present whenever the loaded project has a scene.
     pub fn program_scene(&self) -> Option<&SceneId> {
         self.program.as_ref()
     }
@@ -295,17 +295,19 @@ impl Session {
             .as_ref()
             .is_some_and(|scene| loaded.project.scene(scene).is_some());
         if !kept {
-            let first = loaded.project.first_scene().id.clone();
+            let first = loaded.project.first_scene().map(|scene| scene.id.clone());
             let reason = if self.program.is_some() {
                 lost
             } else {
                 ProgramChange::Loaded
             };
-            self.program = Some(first.clone());
-            effects.push(Effect::ProgramChanged {
-                scene_id: first,
-                reason,
-            });
+            if first != self.program {
+                self.program.clone_from(&first);
+                effects.push(Effect::ProgramChanged {
+                    scene_id: first,
+                    reason,
+                });
+            }
         }
         self.loaded = Some(loaded);
         effects
@@ -328,7 +330,7 @@ impl Session {
         self.program = Some(scene_id.clone());
         Ok(vec![
             Effect::ProgramChanged {
-                scene_id,
+                scene_id: Some(scene_id),
                 reason: ProgramChange::Requested,
             },
             self.publish_session(),

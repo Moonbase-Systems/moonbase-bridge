@@ -1,7 +1,7 @@
 //! Checks after the structure has parsed.
 //!
 //! Studio validates the same rules with Zod. Bridge rejects only what makes the document
-//! ambiguous (duplicate ids, no scenes). A missing reference is a [`ProjectIssue`]: the
+//! ambiguous (duplicate ids). A project without scenes is valid: Studio creates one. A missing reference is a [`ProjectIssue`]: the
 //! element is drawn as a missing source and the rest of the program keeps going.
 
 use std::collections::HashMap;
@@ -58,10 +58,6 @@ impl fmt::Display for ProjectIssue {
 
 /// Builds the index and reports dangling references.
 pub(crate) fn check(project: &mut Project) -> Result<Vec<ProjectIssue>, ParseError> {
-    if project.scenes.is_empty() {
-        return Err(ParseError::NoScenes);
-    }
-
     let index = Index {
         scenes: positions(project.scenes.iter().map(|scene| &scene.id), IdKind::Scene)?,
         sources: positions(project.sources.iter().map(|source| &source.id), IdKind::Source)?,

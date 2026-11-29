@@ -104,7 +104,7 @@ fn load_reports_ready_with_revision_and_the_first_scene() {
     assert_eq!(
         effects[1],
         Effect::ProgramChanged {
-            scene_id: first,
+            scene_id: Some(first),
             reason: ProgramChange::Loaded
         }
     );
@@ -113,6 +113,39 @@ fn load_reports_ready_with_revision_and_the_first_scene() {
         [&ServerFrame::SessionState {
             payload: payload.clone()
         }]
+    );
+}
+
+#[test]
+fn a_project_without_scenes_loads_with_nothing_on_program() {
+    let mut empty = document();
+    empty["project"]["scenes"] = json!([]);
+    let mut session = ready();
+    let effects = session
+        .handle(update(10, 11, empty.clone()), T1)
+        .expect("a new Studio project has no scenes");
+    assert_eq!(session.program_scene(), None);
+    assert_eq!(session.session_payload().program_scene_id, None);
+    assert!(effects.contains(&Effect::ProgramChanged {
+        scene_id: None,
+        reason: ProgramChange::SceneRemoved
+    }));
+
+    let mut fresh = Session::new(T0, true);
+    let effects = fresh
+        .handle(
+            Command::Load(SessionLoad {
+                revision: 1,
+                project: blob(empty),
+            }),
+            T0,
+        )
+        .expect("load");
+    assert_eq!(fresh.state(), SessionState::Ready);
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::ProgramChanged { .. }))
     );
 }
 
@@ -184,7 +217,7 @@ fn removing_the_program_scene_moves_program_to_the_first_scene() {
     let effects = session.handle(update(10, 11, without_second), T1).expect("update");
     assert_eq!(session.program_scene(), Some(&first));
     assert!(effects.contains(&Effect::ProgramChanged {
-        scene_id: first,
+        scene_id: Some(first),
         reason: ProgramChange::SceneRemoved
     }));
 }
@@ -414,11 +447,8 @@ fn machines(session: &Session) -> Machines {
 fn check_invariants(session: &Session) {
     let payload = session.session_payload();
     assert_eq!(payload.revision.is_some(), session.loaded().is_some(), "{payload:?}");
-    assert_eq!(
-        payload.program_scene_id.is_some(),
-        session.loaded().is_some(),
-        "{payload:?}"
-    );
+    let has_scene = session.loaded().is_some_and(|loaded| !loaded.project.scenes.is_empty());
+    assert_eq!(payload.program_scene_id.is_some(), has_scene, "{payload:?}");
     if let (Some(scene), Some(loaded)) = (session.program_scene(), session.loaded()) {
         assert!(
             loaded.project.scene(scene).is_some(),

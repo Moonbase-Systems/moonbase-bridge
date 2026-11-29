@@ -8,7 +8,7 @@
 //!   asset location `kind`, and an unknown value of a plain string enum all read as `Unknown`.
 //!   The document is accepted.
 //! - A known `type` with a bad field rejects the whole document with the path of that field.
-//! - Duplicate ids and a project without scenes are rejected. A dangling reference is a
+//! - Duplicate ids are rejected. A project without scenes is valid. A dangling reference is a
 //!   [`ProjectIssue`].
 
 mod asset;

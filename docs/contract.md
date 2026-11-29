@@ -138,7 +138,7 @@ Bridge to Studio. No `id`.
 
 `since` and `at` are RFC 3339 strings.
 
-`programSceneId` is the scene on Program. It is present whenever a project is loaded. Studio marks Program from this field, not from its own `program.setScene`.
+`programSceneId` is the scene on Program. It is present whenever the loaded project has a scene. Studio marks Program from this field, not from its own `program.setScene`.
 
 `Device` is `{ id, kind, name, isDefault }`. `kind` is `camera`, `audio_input`, `audio_output`, or `display`. `devices.changed` replaces the previous list.
 
@@ -151,7 +151,7 @@ Bridge reads `ProjectFile` and never writes it. The model is `bridge-project`.
 - Unknown fields are ignored at every level. Studio adds fields faster than Bridge.
 - An unknown `type` of an element, source, effect, or transition, or an unknown background `kind`, is kept as an unknown entry. Bridge skips it when drawing and logs it once. The document is accepted.
 - A known `type` with a bad field rejects the whole document with `invalid_project`, in every session state. Studio validates with Zod before sending, so this is a Studio bug.
-- Bridge also rejects a duplicate scene, source, asset, or element id, and a project without scenes. A reference to a missing source, asset, or channel is a warning in the log. The element is drawn as a missing source.
+- Bridge also rejects a duplicate scene, source, asset, or element id. A project without scenes is valid: a new Studio project has none. A reference to a missing source, asset, or channel is a warning in the log. The element is drawn as a missing source.
 
 A rejected document is a rejected command. The session and the loaded project stay as they were. When Bridge accepts a document and later fails to open what it needs (an asset, a device), the answer is `ack` and the failure arrives as `session.state` with `error`.
 
@@ -176,8 +176,8 @@ Editing one Bridge from two Studio tabs is not supported. Bridge does not enforc
 
 ## Program scene
 
-- After `session.load` the Program scene is the one that was on Program, if the new document still has it. Otherwise it is the first scene.
-- `project.update` that removes the Program scene moves Program to the first scene and sends `session.state` with the new `programSceneId`.
+- After `session.load` the Program scene is the one that was on Program, if the new document still has it. Otherwise it is the first scene, or none when the document has no scenes.
+- `project.update` that removes the Program scene moves Program to the first scene (or none) and sends `session.state` with the new `programSceneId`.
 - `program.setScene` is valid in `ready` and `running`.
 
 ## States
