@@ -70,14 +70,16 @@ Robione razem. Szczegóły, decyzje i kolejność kroków: [stage-4-5-project-se
 
 ## 6. RTMP z planszą testową: `bridge-encoder` (STU-19, STU-31)
 
-- [ ] `ffmpeg` jako proces potomny (`tokio::process`). Najpierw wejście `lavfi testsrc` + `sine`, bez renderu.
-- [ ] Ustawienia transmisji z dokumentu: adres, klucz, rozdzielczość, klatki, bitrate. Najpierw w Studio jako pola dokumentu (FR-02), dziś `ProjectOutputSettings` ma tylko `profile`.
-- [ ] Start, stop, pauza, wznowienie z paska Studio. Pauza rozłącza RTMP, proces i projekt zostają.
-- [ ] Parsowanie `-progress`: FPS, bitrate, prędkość. `sysinfo`: CPU i pamięć. Zdarzenie co sekundę.
-- [ ] Wyjście `ffmpeg` to stan RTMP `error`. Bridge żyje dalej.
-- [ ] Panel monitoringu w Studio (STU-18). Brak pomiaru zostaje pustym polem.
-- [ ] Windows: `ffmpeg.exe` w paczce. Wybór kodera NVENC / QSV / AMF z powrotem na `libx264`.
-- [ ] **Kamień milowy:** przycisk Stream w Studio, plansza testowa w VLC z lokalnego serwera RTMP.
+Szczegóły, decyzje i kolejność kroków: [stage-6-encoder.md](./stage-6-encoder.md).
+
+- [x] `ffmpeg` jako proces potomny (`tokio::process`). Najpierw wejście `lavfi testsrc` + `sine`, bez renderu.
+- [x] Ustawienia transmisji z dokumentu: adres, klucz, rozdzielczość, klatki, bitrate. W Studio jako pola dokumentu (FR-02), rozdzielczość i klatki z `outputProfile`.
+- [x] Start, stop, pauza, wznowienie z paska Studio. Pauza rozłącza RTMP, proces i projekt zostają.
+- [x] Parsowanie `-progress`: FPS, bitrate, prędkość. `sysinfo`: CPU i pamięć. Zdarzenie co sekundę.
+- [x] Wyjście `ffmpeg` to stan RTMP `error`. Bridge żyje dalej.
+- [x] Panel monitoringu w Studio (STU-18). Brak pomiaru zostaje pustym polem.
+- [x] Windows: `ffmpeg.exe` obok binarki (`just fetch-ffmpeg-win`), paczka w etapie 10. Wybór kodera NVENC / QSV / AMF z powrotem na `libx264`.
+- [ ] **Kamień milowy:** przycisk Stream w Studio, plansza testowa w VLC z lokalnego serwera RTMP. Sprawdzone bez przeglądarki: `just e2e-rtmp` na Linuksie, AMF z `ffmpeg.exe` na Windows do MediaMTX w WSL.
 
 ## 7. Program Output: `bridge-render`
 
@@ -115,10 +117,10 @@ Robione razem. Szczegóły, decyzje i kolejność kroków: [stage-4-5-project-se
 
 - Kontrakt i schemat są, zanim Studio pisze klienta.
 - [x] Kropka Bridge w Studio jest zielona, zanim jest RTMP.
-- Plansza testowa jest na RTMP, zanim jest render.
+- [x] Plansza testowa jest na RTMP, zanim jest render.
 - Render jest zgodny z podglądem Pixi na fixturach, zanim są kamery.
 - Kamera i miks są na tym samym Program Output, zanim jest start RTMP z prawdziwym obrazem.
-- Studio dostaje rzeczywisty stan RTMP, zanim panel pokazuje FPS i bitrate.
+- [x] Studio dostaje rzeczywisty stan RTMP, zanim panel pokazuje FPS i bitrate.
 
 ## Otwarte pytania
 

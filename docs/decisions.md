@@ -47,6 +47,11 @@
 - Hardware encoders are picked per system and fall back to `libx264`:
   - Windows: NVENC, QSV, or AMF;
   - Linux: NVENC or VAAPI.
+- At start Bridge test-encodes three frames with each candidate and lists only the ones that work. A build lists `h264_nvenc` without an NVIDIA card, so the encoder list alone proves nothing. The probe runs before the port opens; it takes about 0.1 s on Linux and 4 s on Windows when `ffmpeg.exe` loads from a WSL path.
+- Bridge finds `ffmpeg` through `--ffmpeg`, then next to its own executable, then `PATH`.
+- `stream.start` reports `live` once `ffmpeg -progress` shows bytes written to the output. No data within 10 s is `connect_timeout`. `stop` writes `q` to stdin and kills the process after 5 s.
+- The child is tied to Bridge: a Job Object with kill-on-close on Windows, `PR_SET_PDEATHSIG` on Linux. A crashed Bridge does not leave `ffmpeg` publishing on the operator's key. On Windows the child starts with `CREATE_NO_WINDOW`, because a release Bridge has no console.
+- The Windows package ships a GPL build of FFmpeg (BtbN, pinned by SHA-256 in the `justfile`) as a separate program, with its `LICENSE.txt` and a link to the sources.
 
 **Why:**
 
@@ -133,3 +138,23 @@ A browser may open the socket only when its `Origin` is on the allow list. The d
 A frame larger than 16 MiB closes the socket with `1009`. A socket that falls more than 64 events behind is closed with `1008`. The next connection receives a fresh snapshot. Shutdown closes open sockets with `1001`.
 
 **Why:** The operator runs Studio and Bridge on the same machine. Loopback plus an origin list keeps a random tab from starting a stream, without a pairing code in this stage. Several tabs are normal: a reload overlaps the old socket, and a second window should see the same session. Rejecting the second client would make that reconnect race the close of the first.
+
+---
+
+## ADR-008: Stream key
+
+**Decision:** The RTMP address and stream key live in the project document (`settings.output.destination`), as ADR-010 in `moonbase-studio-web` allows. Bridge never logs the key: addresses in logs and in `details` are masked (`rtmp://host/app/****`), `ffmpeg` output is masked line by line before it is logged or kept, and `StreamSettings` hides the key in `Debug`.
+
+The key is on the `ffmpeg` command line, so another process of the same user can read it. That is accepted on the operator's machine.
+
+**Why:** `ffmpeg` does not read the output address from stdin. A local RTMP relay that keeps the key out of the arguments is more work than the deadline allows, and the threat is a process that already runs as the operator.
+
+---
+
+## ADR-009: No stream pause in Studio
+
+**Decision:** Studio has no Pause button for a stream. Pause stays for local recording. `stream.pause` stays in the contract and in Bridge, so contract 1.x does not break, but Studio does not send it. Resume stays: it retries after an RTMP error.
+
+FR-03 (temporary hold of the broadcast) is met by switching Program to a scene prepared for a break, which keeps the publication up. That is a scene in the project, not a Bridge feature.
+
+**Why:** `stream.pause` disconnects RTMP. Twitch ends the broadcast at once and YouTube soon after, so viewers see the stream end, not a break. A break slate on Program does what an operator means by pause.
