@@ -25,7 +25,10 @@ type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 fn document() -> Value {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../bridge-project/tests/fixtures/studio/transitions.json");
-    serde_json::from_str(&fs::read_to_string(path).expect("fixture")).expect("json")
+    let mut doc: Value = serde_json::from_str(&fs::read_to_string(path).expect("fixture")).expect("json");
+    doc["project"]["settings"]["output"]["destination"] =
+        serde_json::json!({ "service": "custom", "url": "rtmp://127.0.0.1:1935/live", "streamKey": "moonbase" });
+    doc
 }
 
 fn blob(value: Value) -> ProjectBlob {

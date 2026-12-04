@@ -3,6 +3,7 @@
 //! [`Session`] takes a command or an output report and the current time. It changes its state
 //! and returns [`Effect`]s. It never sends, waits, or starts anything. The driver does that.
 
+use std::fmt;
 use std::sync::Arc;
 
 use bridge_contract::{
@@ -75,15 +76,142 @@ pub enum OutputEvent {
     StopFailed(ErrorPayload),
 }
 
-/// What the output publishes, taken from the loaded document.
-#[derive(Debug, Clone, PartialEq)]
+/// What the output publishes, taken from the loaded document when `stream.start` runs.
+///
+/// `Debug` hides the stream key.
+#[derive(Clone, PartialEq)]
 pub struct StreamSettings {
     /// Frame width in pixels.
-    pub width: f64,
+    pub width: u32,
     /// Frame height in pixels.
-    pub height: f64,
-    /// Frames per second.
+    pub height: u32,
+    /// Frames per second. May be fractional, for example 29.97.
     pub frame_rate: f64,
+    /// Server address without the key, `rtmp://` or `rtmps://`.
+    pub url: String,
+    /// Stream key. May be empty. Never logged.
+    pub stream_key: String,
+    /// `auto` or an encoder id.
+    pub encoder: String,
+    /// Video bitrate in kbit/s.
+    pub video_bitrate_kbps: u32,
+    /// Seconds between keyframes.
+    pub keyframe_interval_sec: f64,
+    /// AAC bitrate in kbit/s.
+    pub audio_bitrate_kbps: u32,
+    /// Program mix sample rate.
+    pub sample_rate: u32,
+    /// Program mix channel count.
+    pub channels: u32,
+}
+
+impl fmt::Debug for StreamSettings {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StreamSettings")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("frame_rate", &self.frame_rate)
+            .field("url", &self.url)
+            .field("stream_key", &if self.stream_key.is_empty() { "" } else { "****" })
+            .field("encoder", &self.encoder)
+            .field("video_bitrate_kbps", &self.video_bitrate_kbps)
+            .field("keyframe_interval_sec", &self.keyframe_interval_sec)
+            .field("audio_bitrate_kbps", &self.audio_bitrate_kbps)
+            .field("sample_rate", &self.sample_rate)
+            .field("channels", &self.channels)
+            .finish()
+    }
+}
+
+impl StreamSettings {
+    /// Reads the stream settings of a project, or says which one is missing.
+    ///
+    /// The error is `stream_not_configured` with `details.field`.
+    pub fn from_project(project: &Project) -> Result<Self, ErrorPayload> {
+        let settings = &project.settings;
+        let output = &settings.output;
+        let Some(destination) = &output.destination else {
+            return Err(not_configured("settings.output.destination", "no RTMP destination"));
+        };
+        let url = destination.url.trim().trim_end_matches('/');
+        if url.is_empty() {
+            return Err(not_configured(
+                "settings.output.destination.url",
+                "the RTMP address is empty",
+            ));
+        }
+        let scheme_ok = ["rtmp://", "rtmps://"]
+            .iter()
+            .any(|scheme| url.len() > scheme.len() && url[..scheme.len()].eq_ignore_ascii_case(scheme));
+        if !scheme_ok {
+            return Err(not_configured(
+                "settings.output.destination.url",
+                "the address must start with rtmp:// or rtmps://",
+            ));
+        }
+        let profile = &settings.output_profile;
+        let width = positive_int(profile.width, "settings.outputProfile.width")?;
+        let height = positive_int(profile.height, "settings.outputProfile.height")?;
+        if !(profile.frame_rate.is_finite() && profile.frame_rate > 0.0) {
+            return Err(not_configured(
+                "settings.outputProfile.frameRate",
+                "the frame rate must be positive",
+            ));
+        }
+        let video_bitrate_kbps = positive_int(output.video.bitrate_kbps, "settings.output.video.bitrateKbps")?;
+        let audio_bitrate_kbps = positive_int(output.audio.bitrate_kbps, "settings.output.audio.bitrateKbps")?;
+        let keyframe_interval_sec = output.video.keyframe_interval_sec;
+        if !(keyframe_interval_sec.is_finite() && keyframe_interval_sec > 0.0) {
+            return Err(not_configured(
+                "settings.output.video.keyframeIntervalSec",
+                "the keyframe interval must be positive",
+            ));
+        }
+        let sample_rate = positive_int(settings.audio.sample_rate, "settings.audio.sampleRate")?;
+        let encoder = output.video.encoder.trim();
+        Ok(Self {
+            width,
+            height,
+            frame_rate: profile.frame_rate,
+            url: url.to_owned(),
+            stream_key: destination.stream_key.trim().to_owned(),
+            encoder: if encoder.is_empty() {
+                bridge_project::AUTO_ENCODER
+            } else {
+                encoder
+            }
+            .to_owned(),
+            video_bitrate_kbps,
+            keyframe_interval_sec,
+            audio_bitrate_kbps,
+            sample_rate,
+            channels: settings.audio.channels.max(1),
+        })
+    }
+}
+
+fn not_configured(field: &str, message: &str) -> ErrorPayload {
+    let mut details = Map::new();
+    details.insert("field".to_owned(), Value::from(field));
+    ErrorPayload {
+        code: ErrorCode::StreamNotConfigured,
+        message: format!("stream.start: {message} ({field})"),
+        details: Some(details),
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "range checked above"
+)]
+fn positive_int(value: f64, field: &str) -> Result<u32, ErrorPayload> {
+    if value.is_finite() && value >= 1.0 && value <= f64::from(u32::MAX) {
+        Ok(value.round() as u32)
+    } else {
+        Err(not_configured(field, "the value must be a positive number"))
+    }
 }
 
 /// An instruction for the output.
@@ -195,6 +323,8 @@ impl Session {
             state: self.state,
             revision: self.loaded.as_ref().map(|loaded| loaded.revision),
             program_scene_id: self.program.clone(),
+            project_id: self.loaded.as_ref().map(|loaded| loaded.project.id.to_string()),
+            project_name: self.loaded.as_ref().map(|loaded| loaded.project.name.clone()),
             error: self.error.clone(),
         }
     }
@@ -348,12 +478,7 @@ impl Session {
         let (Some(loaded), SessionState::Ready, RtmpState::Idle) = (&self.loaded, self.state, self.rtmp.state) else {
             return Err(self.invalid_state("stream.start"));
         };
-        let profile = &loaded.project.settings.output_profile;
-        let settings = StreamSettings {
-            width: profile.width,
-            height: profile.height,
-            frame_rate: profile.frame_rate,
-        };
+        let settings = StreamSettings::from_project(&loaded.project)?;
         Ok(vec![
             self.set_session(SessionState::Running, None),
             self.set_rtmp(RtmpState::Connecting, None, now),

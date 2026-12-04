@@ -1,0 +1,113 @@
+//! Stand-in for `ffmpeg` in tests. Not shipped.
+//!
+//! It answers `-version`, `-encoders`, and probe encodes (only `libx264` works). Otherwise it
+//! pretends to publish to the last argument. A path segment of that address picks the scenario:
+//!
+//! | Segment | Behaviour |
+//! | --- | --- |
+//! | `live` (default) | progress every 100 ms with growing `total_size`, ends on `q` |
+//! | `slow` | progress with `total_size=0` until `q` or kill |
+//! | `refuse` | “Connection refused” on stderr, exit 1 |
+//! | `auth` | “Authentication failed” on stderr, exit 1 |
+//! | `drop` | live for 300 ms, then “Broken pipe” and exit 1 |
+//! | `hang` | live, ignores `q` |
+
+#![allow(clippy::print_stdout, clippy::print_stderr)]
+
+use std::io::{Read, Write};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const SCENARIOS: [&str; 6] = ["live", "slow", "refuse", "auth", "drop", "hang"];
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "-version") {
+        println!("ffmpeg version fake-7.1 Copyright (c) the MoonBase tests");
+        return ExitCode::SUCCESS;
+    }
+    if args.iter().any(|arg| arg == "-encoders") {
+        println!("Encoders:\n V..... = Video\n ------");
+        for name in ["libx264", "h264_nvenc", "h264_qsv", "h264_amf", "h264_vaapi"] {
+            println!(" V....D {name:<20} {name}");
+        }
+        println!(" A....D aac                  AAC");
+        return ExitCode::SUCCESS;
+    }
+    let codec = args
+        .iter()
+        .position(|arg| arg == "-c:v")
+        .and_then(|index| args.get(index + 1))
+        .cloned()
+        .unwrap_or_default();
+    if args.windows(2).any(|pair| pair[0] == "-f" && pair[1] == "null") {
+        if codec == "libx264" {
+            return ExitCode::SUCCESS;
+        }
+        eprintln!("[{codec} @ 0x1] Cannot load nvcuda.dll");
+        return ExitCode::FAILURE;
+    }
+
+    let target = args.last().cloned().unwrap_or_default();
+    let scenario = target
+        .split('/')
+        .find(|segment| SCENARIOS.contains(segment))
+        .unwrap_or("live");
+    publish(scenario, &target)
+}
+
+fn publish(scenario: &str, target: &str) -> ExitCode {
+    match scenario {
+        "refuse" => {
+            thread::sleep(Duration::from_millis(50));
+            eprintln!("[tcp @ 0x1] Connection to tcp://fake:1935 failed: Connection refused");
+            eprintln!("[out#0/flv @ 0x1] Error opening output {target}: Connection refused");
+            return ExitCode::FAILURE;
+        }
+        "auth" => {
+            thread::sleep(Duration::from_millis(50));
+            eprintln!("[rtmp @ 0x1] Server error: Authentication failed");
+            return ExitCode::FAILURE;
+        }
+        _ => {}
+    }
+
+    let quit = Arc::new(AtomicBool::new(false));
+    if scenario != "hang" {
+        let quit = Arc::clone(&quit);
+        thread::spawn(move || {
+            let mut byte = [0_u8; 1];
+            while let Ok(1) = std::io::stdin().read(&mut byte) {
+                if byte[0] == b'q' {
+                    quit.store(true, Ordering::SeqCst);
+                    return;
+                }
+            }
+        });
+    }
+
+    let started = Instant::now();
+    let mut frame: u64 = 0;
+    let mut stdout = std::io::stdout();
+    loop {
+        if quit.load(Ordering::SeqCst) {
+            let _ = writeln!(stdout, "frame={frame}\nprogress=end");
+            return ExitCode::SUCCESS;
+        }
+        if scenario == "drop" && started.elapsed() > Duration::from_millis(300) {
+            eprintln!("[flv @ 0x1] Failed to write packet: Broken pipe");
+            return ExitCode::FAILURE;
+        }
+        frame += 3;
+        let size = if scenario == "slow" { 0 } else { frame * 18_000 };
+        let _ = write!(
+            stdout,
+            "frame={frame}\nfps=30.00\nbitrate=4480.0kbits/s\ntotal_size={size}\ndrop_frames=0\nspeed=1.00x\nprogress=continue\n"
+        );
+        let _ = stdout.flush();
+        thread::sleep(Duration::from_millis(100));
+    }
+}

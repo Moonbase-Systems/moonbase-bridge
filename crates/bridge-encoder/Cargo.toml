@@ -1,0 +1,46 @@
+[package]
+name = "bridge-encoder"
+description = "FFmpeg child process that publishes the MoonBase Bridge program over RTMP"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+# Stand-in for `ffmpeg` in tests: prints progress, fails on demand. Not shipped.
+name = "fake-ffmpeg"
+path = "src/bin/fake-ffmpeg.rs"
+test = false
+doc = false
+
+[dependencies]
+bridge-contract.workspace = true
+bridge-session.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "process", "sync", "time"] }
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+bridge-contract.workspace = true
+bridge-server.workspace = true
+futures-util.workspace = true
+pretty_assertions.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio-tungstenite.workspace = true

@@ -19,7 +19,7 @@ pub enum DevicePlatform {
 
 /// An encoder the process can use.
 ///
-/// The list is empty until the encoder stage fills it.
+/// Bridge lists an encoder only after a test encode with it succeeded on this machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct EncoderInfo {
@@ -37,7 +37,9 @@ pub struct EncoderInfo {
 pub struct Capabilities {
     /// Device backend compiled into this process.
     pub device_platform: DevicePlatform,
-    /// Encoders available on this machine. Empty until the encoder stage.
+    /// H.264 encoders that work on this machine, most preferred first. Filled from 1.2.
+    ///
+    /// Empty when `ffmpeg` is missing. Then `stream.start` answers `not_supported`.
     pub encoders: Vec<EncoderInfo>,
     /// Feature flags added in a minor version, for example `program_preview`.
     pub features: Vec<String>,
