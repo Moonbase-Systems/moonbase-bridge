@@ -35,7 +35,9 @@ W PowerShell: `wsl hostname -I` (pierwszy adres).
 
 **Kolejność:** najpierw `just rtmp-up`, potem w **drugim** terminalu WSL `just rtmp-publish-test` (stream musi lecieć), dopiero wtedy VLC/HLS ma co odtwarzać.
 
-Bridge na Windows publikuje na `127.0.0.1:1935` — trafia w MediaMTX w WSL przez przekierowanie portów WSL2; odtwarzacz na Windowsie i tak najpewniej potrzebuje **IP WSL**, nie localhost.
+Bridge na Windows też potrzebuje **IP WSL**: w Studio wpisz `rtmp://<WSL_IP>:1935/live` i klucz `moonbase`. `127.0.0.1:1935` z procesu Windows nie dochodzi do MediaMTX w WSL bez *mirrored networking* (sprawdzone 4 grudnia 2026: `Error number -138`, Bridge pokazuje „Serwer odrzucił połączenie”).
+
+Test e2e z prawdziwym FFmpeg: `just e2e-rtmp` (Linux). Publikuje planszę przez `FfmpegOutput` i sprawdza strumień `ffprobe`. MediaMTX pokazuje ścieżkę dopiero po pierwszych pakietach obu ścieżek, więc `ffprobe` zaraz po `live` może dostać `Input/output error`. Test ponawia odczyt.
 
 ## Wymagania
 
