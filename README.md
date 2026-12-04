@@ -1,8 +1,8 @@
-# MoonBase Bridge
+# Moonbase Bridge
 
-## Local execution engine for MoonBase Studio
+## Local execution engine for Moonbase Studio
 
-MoonBase Bridge is a separate process that the operator downloads and runs next to [MoonBase Studio](https://github.com/Moonbase-Systems/moonbase-studio-web). It has no operator window. Studio edits the project document. Bridge executes it.
+Moonbase Bridge is a separate process that the operator downloads and runs next to [Moonbase Studio](https://github.com/Moonbase-Systems/moonbase-studio-web). It has no operator window. Studio edits the project document. Bridge executes it.
 
 - It opens cameras, microphones, screens, and media files.
 - It renders **one Program Output** in `scene.elements` order.
@@ -11,7 +11,7 @@ MoonBase Bridge is a separate process that the operator downloads and runs next 
 
 Studio works on its own (**Standalone**): edit, undo, and save. With Bridge running it switches to **Connected**, and streaming, the program frame, monitoring, and the director become available. Losing Studio does not stop a running program. Losing Bridge does not stop editing. Losing one source does not stop the program.
 
-MoonBase AI scores camera frames that it gets from Bridge. Its shot recommendation reaches Bridge as a command. AI does not write the project and does not open devices.
+Moonbase AI scores camera frames that it gets from Bridge. Its shot recommendation reaches Bridge as a command. AI does not write the project and does not open devices.
 
 > **Status:** early skeleton. The Studio ↔ Bridge contract (STU-23) comes next. Work is tracked in Linear, project **MoonBase Bridge** (target: 18 December 2026).
 

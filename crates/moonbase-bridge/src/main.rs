@@ -1,4 +1,4 @@
-//! MoonBase Bridge: local execution engine for MoonBase Studio.
+//! Moonbase Bridge: local execution engine for Moonbase Studio.
 //!
 //! The process has no operator window. Studio shows its state.
 

@@ -1,4 +1,4 @@
-# Architectural Decisions — MoonBase Bridge
+# Architectural Decisions — Moonbase Bridge
 
 ## ADR-001: Rust process without an operator window, on Windows and Linux
 
