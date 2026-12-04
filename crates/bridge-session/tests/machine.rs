@@ -14,11 +14,14 @@ use serde_json::{Value, json};
 const T0: &str = "2026-01-01T00:00:00Z";
 const T1: &str = "2026-01-01T00:00:01Z";
 
-/// Two scenes, 1920×1080 at 30 fps.
+/// Two scenes, 1920×1080 at 30 fps, publishing to a local server.
 fn document() -> Value {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../bridge-project/tests/fixtures/studio/transitions.json");
-    serde_json::from_str(&fs::read_to_string(path).expect("fixture")).expect("json")
+    let mut doc: Value = serde_json::from_str(&fs::read_to_string(path).expect("fixture")).expect("json");
+    doc["project"]["settings"]["output"]["destination"] =
+        json!({ "service": "custom", "url": "rtmp://127.0.0.1:1935/live/", "streamKey": " moonbase " });
+    doc
 }
 
 fn blob(value: Value) -> ProjectBlob {
@@ -100,6 +103,8 @@ fn load_reports_ready_with_revision_and_the_first_scene() {
     let payload = session.session_payload();
     assert_eq!(payload.revision, Some(7));
     assert_eq!(payload.program_scene_id, Some(first.clone()));
+    assert_eq!(payload.project_id.as_deref(), document()["project"]["id"].as_str());
+    assert_eq!(payload.project_name.as_deref(), document()["project"]["name"].as_str());
     assert!(matches!(effects[0], Effect::ProjectLoaded(_)));
     assert_eq!(
         effects[1],
@@ -267,9 +272,17 @@ fn a_full_stream_cycle() {
     assert_eq!(
         output(&effects),
         [&OutputCommand::Start(StreamSettings {
-            width: 1920.0,
-            height: 1080.0,
+            width: 1920,
+            height: 1080,
             frame_rate: 30.0,
+            url: "rtmp://127.0.0.1:1935/live".to_owned(),
+            stream_key: "moonbase".to_owned(),
+            encoder: "auto".to_owned(),
+            video_bitrate_kbps: 4_500,
+            keyframe_interval_sec: 2.0,
+            audio_bitrate_kbps: 160,
+            sample_rate: 48_000,
+            channels: 2,
         })]
     );
 
@@ -341,6 +354,63 @@ fn without_an_output_start_is_not_supported() {
     let error = session.handle(Command::Start, T0).expect_err("no output");
     assert_eq!(error.code, ErrorCode::NotSupported);
     assert_eq!(session.state(), SessionState::Ready);
+}
+
+fn start_error(doc: Value) -> ErrorPayload {
+    let mut session = Session::new(T0, true);
+    session
+        .handle(
+            Command::Load(SessionLoad {
+                revision: 1,
+                project: blob(doc),
+            }),
+            T0,
+        )
+        .expect("load");
+    let error = session.handle(Command::Start, T1).expect_err("not configured");
+    assert_eq!(
+        (session.state(), session.rtmp_state()),
+        (SessionState::Ready, RtmpState::Idle)
+    );
+    error
+}
+
+fn field(error: &ErrorPayload) -> &str {
+    assert_eq!(error.code, ErrorCode::StreamNotConfigured);
+    error.details.as_ref().expect("details")["field"]
+        .as_str()
+        .expect("field")
+}
+
+#[test]
+fn start_without_a_destination_is_not_configured() {
+    let mut doc = document();
+    doc["project"]["settings"]["output"]
+        .as_object_mut()
+        .expect("output")
+        .remove("destination");
+    assert_eq!(field(&start_error(doc)), "settings.output.destination");
+
+    let mut doc = document();
+    doc["project"]["settings"]["output"]["destination"]["url"] = json!("  ");
+    assert_eq!(field(&start_error(doc)), "settings.output.destination.url");
+
+    let mut doc = document();
+    doc["project"]["settings"]["output"]["destination"]["url"] = json!("http://example.com/live");
+    assert_eq!(field(&start_error(doc)), "settings.output.destination.url");
+
+    let mut doc = document();
+    doc["project"]["settings"]["output"]["video"] = json!({ "bitrateKbps": 0 });
+    assert_eq!(field(&start_error(doc)), "settings.output.video.bitrateKbps");
+}
+
+#[test]
+fn stream_settings_hide_the_key_in_debug() {
+    let mut session = ready();
+    let effects = session.handle(Command::Start, T1).expect("start");
+    let text = format!("{:?}", output(&effects));
+    assert!(!text.contains("moonbase\""), "{text}");
+    assert!(text.contains("****"), "{text}");
 }
 
 // Every reachable state against an independent copy of the contract tables.

@@ -35,6 +35,10 @@ pub(crate) struct Cli {
     /// For Studio work until the encoder exists. Studio sees `simulated_output` in the features.
     #[arg(long, env = "MOONBASE_BRIDGE_SIMULATE_OUTPUT")]
     pub(crate) simulate_output: bool,
+
+    /// Path to `ffmpeg`. Defaults to `ffmpeg` next to this executable, then `PATH`.
+    #[arg(long, env = "MOONBASE_BRIDGE_FFMPEG")]
+    pub(crate) ffmpeg: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -55,6 +59,7 @@ mod tests {
         assert_eq!(cli.log_filter, "info");
         assert_eq!(cli.port, DEFAULT_PORT);
         assert!(!cli.simulate_output);
+        assert_eq!(cli.ffmpeg, None);
         assert_eq!(
             cli.origins,
             vec!["http://localhost:3000".to_owned(), "http://127.0.0.1:3000".to_owned()]
@@ -84,6 +89,12 @@ mod tests {
             cli.origins,
             vec!["https://studio.example".to_owned(), "http://127.0.0.1:3000".to_owned()]
         );
+    }
+
+    #[test]
+    fn ffmpeg_path() {
+        let cli = Cli::try_parse_from(["moonbase-bridge", "--ffmpeg", "/opt/ffmpeg/bin/ffmpeg"]).unwrap();
+        assert_eq!(cli.ffmpeg, Some(PathBuf::from("/opt/ffmpeg/bin/ffmpeg")));
     }
 
     #[test]

@@ -1,0 +1,30 @@
+//! Publishes the MoonBase Bridge program over RTMP with `ffmpeg` as a child process (ADR-003).
+//!
+//! The pure parts (command line, `-progress` parser, failure classification, encoder choice)
+//! are tested without a process. [`FfmpegOutput`] runs them behind the session's `Output` port.
+//! Stage 6 publishes a test pattern. Stage 7 replaces it with raw frames on stdin.
+
+mod args;
+mod child_guard;
+mod classify;
+mod encoders;
+mod locate;
+mod output;
+mod probe;
+mod process;
+mod progress;
+mod rate;
+mod target;
+
+pub use args::{EncoderJob, Input, build_args, redacted_args};
+pub use classify::{FailureReason, classify};
+pub use encoders::{EncoderSpec, LIBX264, Pick, candidates, candidates_for, info, pick, spec};
+pub use locate::{EXE_NAME, locate};
+pub use output::{
+    CONNECT_TIMEOUT, FfmpegConfig, FfmpegOutput, STOP_GRACE, ShutdownSignal, ShutdownTrigger, shutdown_pair,
+};
+pub use probe::{probe_encoders, version};
+pub use process::Telemetry;
+pub use progress::{EncoderProgress, ProgressParser};
+pub use rate::Rate;
+pub use target::{MASK, Target};

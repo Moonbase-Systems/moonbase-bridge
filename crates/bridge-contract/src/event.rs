@@ -92,9 +92,10 @@ pub struct RuntimeStats {
     pub speed: Measured<f64>,
     /// Frames FFmpeg dropped. `null` when it was not reported.
     pub dropped_frames: Measured<u64>,
-    /// Process CPU percent. `null` when it was not sampled.
+    /// CPU used by Bridge and `ffmpeg` together, as a percent of the whole machine (0–100).
+    /// `null` when it was not sampled.
     pub cpu_percent: Measured<f64>,
-    /// Process memory in bytes. `null` when it was not sampled.
+    /// Resident memory of Bridge and `ffmpeg` together, in bytes. `null` when it was not sampled.
     pub memory_bytes: Measured<u64>,
 }
 

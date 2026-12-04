@@ -56,6 +56,14 @@ pub struct SessionStatePayload {
     /// Scene on Program. Absent when nothing is loaded. Added in 1.1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program_scene_id: Option<SceneId>,
+    /// `project.id` of the loaded project. Absent when nothing is loaded. Added in 1.3.
+    ///
+    /// A tab with another project open does not overwrite a running program with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// `project.name` of the loaded project, for the operator. Added in 1.3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
     /// Present when `state` is `error`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorPayload>,

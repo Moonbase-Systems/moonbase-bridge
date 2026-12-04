@@ -30,6 +30,15 @@ pub enum ErrorCode {
     NotSupported,
     /// Bridge failed for a reason that is not one of the cases above.
     Internal,
+    /// `stream.start` found no usable RTMP destination in the project. Added in 1.2.
+    ///
+    /// `details.field` names the missing or bad setting.
+    StreamNotConfigured,
+    /// The output process could not start, connect, or keep publishing. Added in 1.2.
+    ///
+    /// Arrives in `rtmp.state.error`. `details.reason` is a stable string, for example
+    /// `connection_refused`.
+    OutputFailed,
 }
 
 /// Body of an `error` frame.
