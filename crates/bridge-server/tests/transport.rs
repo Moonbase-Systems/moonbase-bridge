@@ -125,6 +125,8 @@ fn fixed_snapshot() -> Snapshot {
             state: SessionState::Connected,
             revision: None,
             program_scene_id: None,
+            project_id: None,
+            project_name: None,
             error: None,
         },
         rtmp: bridge_contract::RtmpStatePayload {

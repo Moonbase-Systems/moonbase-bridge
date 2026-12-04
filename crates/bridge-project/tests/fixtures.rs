@@ -10,8 +10,8 @@ use std::time::Instant;
 
 use bridge_contract::{ErrorCode, ErrorPayload, ProjectBlob, SourceId};
 use bridge_project::{
-    AudioEffectKind, EffectKind, ElementKind, FitMode, IdKind, MissingRef, ParseError, SceneBackground, SourceKind,
-    TransitionKind, parse,
+    AUTO_ENCODER, AudioEffectKind, DEFAULT_AUDIO_BITRATE_KBPS, EffectKind, ElementKind, FitMode, IdKind, MissingRef,
+    ParseError, SceneBackground, SourceKind, StreamService, StreamVideoSettings, TransitionKind, parse,
 };
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
@@ -380,4 +380,68 @@ fn a_large_project_parses() {
     assert_eq!(parsed.project.scenes.len(), 50);
     // No threshold: the number is for comparing runs (`cargo nextest run --no-capture`).
     println!("50 scenes x 50 elements parsed in {elapsed:?}");
+}
+
+#[test]
+fn output_settings_default_when_studio_omits_them() {
+    let parsed = parse(&blob(load("empty.json"))).expect("parse");
+    let output = &parsed.project.settings.output;
+    assert_eq!(output.destination, None);
+    assert_eq!(output.video, StreamVideoSettings::default());
+    assert_eq!(output.video.encoder, AUTO_ENCODER);
+    assert!((output.audio.bitrate_kbps - DEFAULT_AUDIO_BITRATE_KBPS).abs() < f64::EPSILON);
+}
+
+#[test]
+fn reads_the_rtmp_destination_and_encoding() {
+    let mut doc = load("empty.json");
+    doc["project"]["settings"]["output"] = json!({
+        "destination": { "service": "youtube", "url": "rtmp://a.rtmp.youtube.com/live2", "streamKey": "abcd-1234" },
+        "video": { "bitrateKbps": 6000, "encoder": "h264_nvenc", "keyframeIntervalSec": 2 },
+        "audio": { "bitrateKbps": 128 }
+    });
+    let output = parse(&blob(doc)).expect("parse").project.settings.output;
+    let destination = output.destination.expect("destination");
+    assert_eq!(destination.service, StreamService::Youtube);
+    assert_eq!(destination.url, "rtmp://a.rtmp.youtube.com/live2");
+    assert_eq!(destination.stream_key, "abcd-1234");
+    assert!((output.video.bitrate_kbps - 6000.0).abs() < f64::EPSILON);
+    assert_eq!(output.video.encoder, "h264_nvenc");
+    assert!((output.audio.bitrate_kbps - 128.0).abs() < f64::EPSILON);
+}
+
+#[test]
+fn an_unknown_stream_service_is_kept() {
+    let mut doc = load("empty.json");
+    doc["project"]["settings"]["output"]["destination"] =
+        json!({ "service": "kick", "url": "rtmps://ingest.example/app", "streamKey": "" });
+    let output = parse(&blob(doc)).expect("parse").project.settings.output;
+    assert_eq!(output.destination.expect("destination").service, StreamService::Unknown);
+}
+
+#[test]
+fn a_bad_bitrate_rejects_the_document() {
+    let mut doc = load("empty.json");
+    doc["project"]["settings"]["output"]["video"] = json!({ "bitrateKbps": "fast" });
+    let payload = ErrorPayload::from(rejected(doc));
+    assert_eq!(
+        payload.details.expect("details")["path"],
+        "project.settings.output.video.bitrateKbps"
+    );
+}
+
+#[test]
+fn reads_the_stream_settings_studio_writes() {
+    let output = parse(&blob(load("output-rtmp.json")))
+        .expect("parse")
+        .project
+        .settings
+        .output;
+    let destination = output.destination.expect("destination");
+    assert_eq!(destination.service, StreamService::Youtube);
+    assert_eq!(destination.url, "rtmp://a.rtmp.youtube.com/live2");
+    assert_eq!(destination.stream_key, "fixture-key-1234");
+    assert_eq!(output.video.encoder, "h264_nvenc");
+    assert!((output.video.bitrate_kbps - 6000.0).abs() < f64::EPSILON);
+    assert!((output.audio.bitrate_kbps - 128.0).abs() < f64::EPSILON);
 }

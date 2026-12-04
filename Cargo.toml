@@ -15,6 +15,7 @@ bridge-contract = { path = "crates/bridge-contract" }
 bridge-project = { path = "crates/bridge-project" }
 bridge-session = { path = "crates/bridge-session" }
 bridge-server = { path = "crates/bridge-server" }
+bridge-encoder = { path = "crates/bridge-encoder" }
 
 anyhow = "1.0.104"
 axum = { version = "0.8.9", features = ["json", "ws"] }
@@ -22,12 +23,14 @@ clap = { version = "4.6.7", features = ["derive", "env"] }
 directories = "6.0.0"
 futures-util = "0.3.31"
 http = "1.5.0"
+libc = "0.2.191"
 jsonschema = { version = "0.63.1", default-features = false }
 pretty_assertions = "1.4.1"
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 serde_path_to_error = "0.1.20"
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 thiserror = "2.0.21"
 time = { version = "0.3.55", features = ["formatting"] }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "signal"] }
@@ -36,6 +39,7 @@ tower-http = { version = "0.7.1", features = ["cors"] }
 tracing = "0.1.44"
 tracing-appender = "0.2.5"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+windows-sys = "0.61.2"
 
 [workspace.lints.rust]
 unsafe_code = "warn"

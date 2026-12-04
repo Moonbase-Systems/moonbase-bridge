@@ -8,7 +8,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use bridge_contract::{ClientFrame, DevicesChanged, ErrorCode, ErrorPayload, ServerFrame};
+use bridge_contract::{ClientFrame, DevicesChanged, ErrorCode, ErrorPayload, ServerFrame, SessionState};
 use bridge_server::{Application, Publisher, Snapshot};
 use tokio::sync::{mpsc, watch};
 
@@ -33,6 +33,12 @@ pub trait Output: Send + 'static {
 pub struct Reporter(mpsc::UnboundedSender<OutputEvent>);
 
 impl Reporter {
+    /// A reporter and the receiving end, for an output tested without a session.
+    pub fn channel() -> (Self, mpsc::UnboundedReceiver<OutputEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Self(tx), rx)
+    }
+
     /// Queues a report. A report after shutdown is dropped.
     pub fn report(&self, event: OutputEvent) {
         let _ = self.0.send(event);
@@ -83,12 +89,7 @@ impl Output for SimulatedOutput {
         let generation = self.next_generation();
         match command {
             OutputCommand::Start(settings) => {
-                tracing::info!(
-                    width = settings.width,
-                    height = settings.height,
-                    fps = settings.frame_rate,
-                    "simulated output: connecting"
-                );
+                tracing::info!(?settings, "simulated output: connecting");
                 self.go_live_later(generation);
             }
             OutputCommand::Resume => {
@@ -130,6 +131,7 @@ struct Shared<O> {
     core: Mutex<Core<O>>,
     publisher: Publisher,
     project: watch::Sender<Option<Arc<LoadedProject>>>,
+    state: watch::Sender<SessionState>,
     clock: Clock,
 }
 
@@ -153,10 +155,12 @@ impl<O: Output> SessionApp<O> {
         let output = output(Reporter(tx));
         let session = Session::new(&clock(), output.available());
         let (project, _) = watch::channel(None);
+        let (state, _) = watch::channel(session.state());
         let shared = Arc::new(Shared {
             core: Mutex::new(Core { session, output }),
             publisher,
             project,
+            state,
             clock,
         });
 
@@ -175,6 +179,11 @@ impl<O: Output> SessionApp<O> {
     /// The loaded document. Render and mix subscribe to this from later stages.
     pub fn project(&self) -> watch::Receiver<Option<Arc<LoadedProject>>> {
         self.shared.project.subscribe()
+    }
+
+    /// Session state as it changes. The runtime-stats sampler reads this.
+    pub fn session_state(&self) -> watch::Receiver<SessionState> {
+        self.shared.state.subscribe()
     }
 }
 
@@ -222,6 +231,13 @@ impl<O: Output> Shared<O> {
             match effect {
                 Effect::Publish(frame) => {
                     log_state(&frame);
+                    if let ServerFrame::SessionState { payload } = &frame {
+                        self.state.send_if_modified(|state| {
+                            let changed = *state != payload.state;
+                            *state = payload.state;
+                            changed
+                        });
+                    }
                     self.publisher.publish(&frame);
                 }
                 Effect::ProjectLoaded(loaded) => {

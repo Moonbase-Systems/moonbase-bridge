@@ -36,7 +36,7 @@ impl std::fmt::Display for Version {
 ///
 /// The versioning rules in `docs/contract.md` are binding from `1.0` on: a new optional
 /// field, event, or command bumps `minor`, a breaking change bumps `major`.
-pub const CONTRACT_VERSION: Version = Version { major: 1, minor: 1 };
+pub const CONTRACT_VERSION: Version = Version { major: 1, minor: 3 };
 
 #[cfg(test)]
 mod tests {

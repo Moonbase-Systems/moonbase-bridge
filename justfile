@@ -30,6 +30,10 @@ deny:
 schema:
     UPDATE_SCHEMA=1 cargo nextest run -p bridge-contract -E 'test(schema)'
 
+# Publish the test pattern with the real ffmpeg to local MediaMTX and check it with ffprobe
+e2e-rtmp: rtmp-up
+    cargo nextest run -p bridge-encoder --test e2e --run-ignored only --no-capture
+
 # Regenerate the project fixtures from the sibling moonbase-studio-web checkout
 project-fixtures:
     pnpm --dir ../moonbase-studio-web bridge:fixtures
@@ -69,7 +73,7 @@ build-win-release:
 
 # Run Bridge on Windows with debug logs (stops a leftover instance first)
 [linux]
-run-win *args: stop-win build-win
+run-win *args: stop-win build-win win-ffmpeg-beside
     ./{{ win_exe }} --log-filter debug {{ args }}
 
 # Rebuild and restart Bridge on Windows on every change in crates/
@@ -81,6 +85,38 @@ watch-win *args:
 [linux]
 test-win:
     cargo xwin test --target {{ win_target }} --workspace
+
+# FFmpeg for Windows: a pinned BtbN GPL build (ADR-003), checked by SHA-256.
+# Autobuild tags are pruned upstream after a while; bump all three values together.
+ffmpeg_win_tag := "autobuild-2026-12-03-12-48"
+ffmpeg_win_name := "ffmpeg-n8.1.4-win64-gpl-8.1"
+ffmpeg_win_sha256 := "c20a76695d3f14e1a2fb5923782522d58ebda1937ec97c077ae39a5b388aa517"
+ffmpeg_win_dir := "target/ffmpeg/win64"
+
+# Download the pinned ffmpeg.exe into target/ffmpeg/win64
+[linux]
+fetch-ffmpeg-win:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dir="{{ ffmpeg_win_dir }}"
+    if [[ -f "${dir}/ffmpeg.exe" ]]; then
+        echo "ffmpeg.exe is already in ${dir}"
+        exit 0
+    fi
+    mkdir -p "${dir}" target/ffmpeg/download
+    zip="target/ffmpeg/download/{{ ffmpeg_win_name }}.zip"
+    curl -fL --retry 3 -o "${zip}" \
+        "https://github.com/BtbN/FFmpeg-Builds/releases/download/{{ ffmpeg_win_tag }}/{{ ffmpeg_win_name }}.zip"
+    echo "{{ ffmpeg_win_sha256 }}  ${zip}" | sha256sum -c -
+    unzip -o -j "${zip}" "{{ ffmpeg_win_name }}/bin/ffmpeg.exe" "{{ ffmpeg_win_name }}/LICENSE.txt" -d "${dir}"
+    rm "${zip}"
+    echo "ffmpeg.exe in ${dir}"
+
+# Put ffmpeg.exe next to the Windows debug binary, where Bridge looks first
+[linux]
+[private]
+win-ffmpeg-beside: fetch-ffmpeg-win
+    cp -u {{ ffmpeg_win_dir }}/ffmpeg.exe target/{{ win_target }}/debug/
 
 # Kill a Bridge process left running on Windows
 [linux]
