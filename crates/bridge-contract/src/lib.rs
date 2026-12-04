@@ -1,4 +1,4 @@
-//! Contract between MoonBase Studio and MoonBase Bridge.
+//! Contract between Moonbase Studio and Moonbase Bridge.
 //!
 //! This crate holds the commands, state events, and session identifiers that
 //! travel over the localhost transport. It does not depend on the operating

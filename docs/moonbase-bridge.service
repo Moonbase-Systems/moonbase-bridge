@@ -7,7 +7,7 @@
 # Adjust ExecStart to where the binary lives.
 
 [Unit]
-Description=MoonBase Bridge
+Description=Moonbase Bridge
 After=pipewire.service
 
 [Service]
