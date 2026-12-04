@@ -301,9 +301,9 @@ crates/bridge-encoder/src
 Bridge na Windows (`just run-win`, bez `--simulate-output`) z `ffmpeg.exe` obok, MediaMTX w WSL, Studio w przeglądarce na hoście, VLC na Windows z adresem z `just rtmp-urls`.
 
 1. Log Bridge: wersja `ffmpeg`, lista koderów z sondy. Studio pokazuje je w polu „Koder”.
-2. Studio: adres `rtmp://127.0.0.1:1935/live`, klucz `moonbase`. Stream → `connecting` → `live`. VLC pokazuje `testsrc2` w rozdzielczości i klatkażu ramki wyjścia, słychać ton 1 kHz.
+2. Studio: adres z `just rtmp-urls` (IP WSL, np. `rtmp://172.30.x.x:1935/live`), klucz `moonbase`. `127.0.0.1` z procesu Windows nie dochodzi do MediaMTX w WSL. Stream → `connecting` → `live`. VLC pokazuje `testsrc2` w rozdzielczości i klatkażu ramki wyjścia, słychać ton 1 kHz.
 3. Panel monitoringu: FPS bliski docelowemu, bitrate bliski ustawionemu, `speed` ≈ 1,0x, CPU i pamięć niepuste.
-4. Pauza: VLC traci obraz, Studio `paused`, CPU i pamięć dalej w panelu, FPS „—”. Wznowienie: ten sam adres, `live`.
+4. Stop: VLC traci obraz, sesja wraca do `ready`, RTMP do `idle`, `ffmpeg.exe` znika. Studio nie ma pauzy strumienia (ADR-009). „Wznów” jest w punkcie 5, po błędzie RTMP.
 5. `just rtmp-down` w trakcie `live`: `error` z „Serwer odrzucił połączenie” albo „Transmisja przerwana”. Bridge żyje. `just rtmp-up`, „Wznów” → `live`.
 6. Zły klucz na serwerze z autoryzacją albo zły adres: `error` z czytelnym tekstem, w logu adres bez klucza.
 7. Koder sprzętowy (jeśli maszyna go ma) i `libx264`: oba nadają.
