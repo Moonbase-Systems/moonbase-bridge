@@ -2,7 +2,7 @@
 
 The types live in `bridge-contract`. `schema/` is generated from them (`just schema`) and is what Studio turns into TypeScript. This document is the conversation those types describe. The decisions are in [ADR-006](./decisions.md).
 
-`CONTRACT_VERSION` is `1.1`. The rules below are binding from `1.0` on. `1.1` added `capabilities.projectFormatVersions` and `session.state.programSceneId`.
+`CONTRACT_VERSION` is `1.3`. The rules below are binding from `1.0` on. `1.1` added `capabilities.projectFormatVersions` and `session.state.programSceneId`. `1.2` added the error codes `stream_not_configured` and `output_failed` and fills `capabilities.encoders`. A new error code is a minor change: Studio treats a code it does not know as a generic failure. `1.3` added `session.state.projectId` and `projectName`.
 
 ## Frame
 
@@ -72,7 +72,7 @@ sequenceDiagram
 
 Bridge does not accept any other command before `hello`. The answer is `error` with `handshake_required` and the command's `id`.
 
-`os` and `arch` are the strings from `std::env::consts` (`windows`, `linux`, `x86_64`, `aarch64`). `capabilities.devicePlatform` is `media_foundation`, `v4l2`, or `none`. `encoders` is empty until the encoder stage. `features` lists flags added in a minor version, for example `program_preview`. `simulated_output` means Bridge runs with `--simulate-output`: `stream.start` goes through every RTMP state, but nothing is published. `projectFormatVersions` lists the project `formatVersion` values Bridge reads, for example `[4]`. A 1.0 Bridge omits it.
+`os` and `arch` are the strings from `std::env::consts` (`windows`, `linux`, `x86_64`, `aarch64`). `capabilities.devicePlatform` is `media_foundation`, `v4l2`, or `none`. `encoders` lists the H.264 encoders that passed a test encode on this machine, most preferred first. It is empty when `ffmpeg` is missing. `features` lists flags added in a minor version, for example `program_preview`. `simulated_output` means Bridge runs with `--simulate-output`: `stream.start` goes through every RTMP state, but nothing is published. `projectFormatVersions` lists the project `formatVersion` values Bridge reads, for example `[4]`. A 1.0 Bridge omits it.
 
 `GET /health` returns `contract`, `bridgeVersion`, `os`, and `arch` (the `HealthResponse` type). It does not open a session.
 
@@ -94,10 +94,10 @@ Studio to Bridge. Each row is one `type`. The payload is the object inside `payl
 | `session.load` | `{ revision, project }` | Whole project file (`ProjectFile`, today `formatVersion` 4). Answered after Bridge has parsed it. |
 | `project.update` | `{ revision, baseRevision, project }` | Whole document after a committed edit. Undo does not travel. `baseRevision` must be the revision Bridge has loaded, or the answer is `revision_conflict` and Studio sends `session.load`. |
 | `program.setScene` | `{ sceneId }` | Switch Program. Does not drop RTMP. An id that is not in the loaded project is `invalid_payload`. |
-| `stream.start` | `{}` | Start the program and the publication. Stream settings come from the loaded document (stage 6). A Bridge without an output answers `not_supported`. |
+| `stream.start` | `{}` | Start the program and the publication. Stream settings come from the loaded document (`settings.output`, `settings.outputProfile`, `settings.audio`) and are frozen until `stream.stop`. A document without a usable RTMP address is `stream_not_configured`. A Bridge without an output answers `not_supported`. |
 | `stream.stop` | `{}` | Stop the program. The loaded project stays. |
-| `stream.pause` | `{}` | Disconnect RTMP. The process and the project stay. |
-| `stream.resume` | `{}` | Publish again after pause, or retry after an RTMP error. |
+| `stream.pause` | `{}` | Disconnect RTMP. The process and the project stay. Studio does not send it: a disconnected RTMP ends the broadcast for viewers. Kept for compatibility. |
+| `stream.resume` | `{}` | Publish again after pause, or retry after an RTMP error, with the settings frozen at `stream.start`. |
 | `devices.list` | `{ kinds? }` | `ack`, then a `devices.changed` event. Omitted `kinds` means every kind. |
 
 ## Answers
@@ -121,6 +121,8 @@ Studio to Bridge. Each row is one `type`. The payload is the object inside `payl
 | `invalid_project` | `project` is not a project file this Bridge reads. `details.path` points at the first bad field. An unsupported `formatVersion` sets `details.formatVersion` and `details.supported`. |
 | `not_supported` | The command is known, but this Bridge does not implement it yet. |
 | `internal` | Bridge failed for another reason. |
+| `stream_not_configured` | `stream.start` found no RTMP destination, an empty address, an address that is not `rtmp://` or `rtmps://`, or a bitrate that is not positive. `details.field` names the setting, for example `settings.output.destination.url`. Added in 1.2. |
+| `output_failed` | Only in `rtmp.state.error` and `OutputEvent`: the output process could not start, connect, or keep publishing. Added in 1.2. |
 
 ## Events
 
@@ -129,7 +131,7 @@ Bridge to Studio. No `id`.
 | `type` | Payload |
 | --- | --- |
 | `bridge.hello` | `{ contract, bridgeVersion, os, arch, capabilities }` |
-| `session.state` | `{ state, revision?, programSceneId?, error? }` |
+| `session.state` | `{ state, revision?, programSceneId?, projectId?, projectName?, error? }` |
 | `rtmp.state` | `{ state, since, error? }` |
 | `devices.changed` | `{ devices }` |
 | `runtime.stats` | `{ at, fps, bitrateKbps, speed, droppedFrames, cpuPercent, memoryBytes }` |
@@ -137,6 +139,20 @@ Bridge to Studio. No `id`.
 | `source.recovered` | `{ sourceId }` |
 
 `since` and `at` are RFC 3339 strings.
+
+`rtmp.state.error` with `output_failed` carries `details`:
+
+| Field | Meaning |
+| --- | --- |
+| `reason` | Stable string: `ffmpeg_missing`, `spawn_failed`, `connect_timeout`, `host_not_found`, `connection_refused`, `auth_failed`, `encoder_failed`, `exited`. A newer Bridge may add more. |
+| `exitCode` | `ffmpeg` exit code, when it exited. |
+| `encoder` | Encoder of the failed run. |
+| `url` | Address with the key masked (`rtmp://host/app/****`). |
+| `stderr` | Last lines of `ffmpeg` output, key masked. For logs. |
+
+`runtime.stats` is sent once a second while the session is `running` or `stopping`. It is not part of the snapshot. `cpuPercent` and `memoryBytes` cover Bridge and `ffmpeg` together; `cpuPercent` is a share of the whole machine (0–100). While paused or after an RTMP error the `ffmpeg` fields are `null`.
+
+`projectId` and `projectName` name the loaded project. A tab with another project open does not send it while the session is `running` or `stopping`: it waits for the stream to stop, so a reload or a second tab never replaces a program on air.
 
 `programSceneId` is the scene on Program. It is present whenever the loaded project has a scene. Studio marks Program from this field, not from its own `program.setScene`.
 

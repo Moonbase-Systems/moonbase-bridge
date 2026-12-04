@@ -37,7 +37,8 @@ Program state and RTMP state are separate:
 | `bridge-project` | any | Serde model of `ProjectFile`, read-only. Tested on fixtures Studio generates |
 | `bridge-session` | any | Session and RTMP machines as plain data: commands and output reports in, state and effects out |
 | `bridge-server` | any | Axum HTTP and WebSocket on `127.0.0.1`. No command logic |
-| `moonbase-bridge` | any | Executable: CLI, logging, signal handling, wiring. Picks the output: none, or simulated with `--simulate-output` |
+| `bridge-encoder` | any | `ffmpeg` child process behind the `Output` port: command line, `-progress` parser, failure reasons, encoder probe |
+| `moonbase-bridge` | any | Executable: CLI, logging, signal handling, wiring, `runtime.stats` sampler. Picks the output: `ffmpeg`, or simulated with `--simulate-output` |
 
 Planned as the work in Linear progresses:
 
@@ -45,7 +46,6 @@ Planned as the work in Linear progresses:
 | --- | --- | --- |
 | `bridge-render` | any (GPU) | wgpu compositor that produces the Program Output |
 | `bridge-audio` | any | Program mix and the DSP chain |
-| `bridge-encoder` | any | `ffmpeg` child process, `-progress` parsing, RTMP state |
 | `bridge-platform` | per OS | Device backends behind `CameraBackend`, `ScreenBackend`, `AudioBackend` |
 
 ## Platform boundary
@@ -73,8 +73,11 @@ Studio ──command──► bridge-server ──► SessionApp ──► Sessi
                                           │  └─ reports ──┤
                                           ▼               ▼
                                        Output        Publisher (events to every tab)
-                                 (none, simulated,   watch<LoadedProject> (render, mix)
-                                  ffmpeg in stage 6)
+                              (FfmpegOutput, or      watch<LoadedProject> (render, mix)
+                               simulated)            watch<SessionState> (stats sampler)
+                                    │
+                                    ▼ telemetry (pid, -progress)
+                              runtime.stats sampler ──► Publisher
 ```
 
 Commands and output reports change the session under one mutex and publish their events before it is released. A new tab subscribes to events before it reads the snapshot, so an output report that lands during the handshake is not lost.
