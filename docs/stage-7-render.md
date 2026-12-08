@@ -292,7 +292,7 @@ Zmiany względem planu:
 - Gdy ostatni konsument odchodzi, renderer czyści szynę (`None`), żeby nowy konsument nie dostał starej klatki. Po przebudzeniu zegar startuje od nowa, więc sen nie liczy się jako spóźnione klatki.
 - `bridge-render` zależy od `bridge-session` (typ `ProgramView`). Sesja nie zależy od renderera.
 
-### F. Encoder: surowe klatki na stdin (1 dzień)
+### F. Encoder: surowe klatki na stdin (1 dzień) ✅
 
 - [x] `Input::RawPipe` w `args.rs` według D6, snapshot argumentów obok istniejących. `anullsrc` zamiast `sine`.
 - [x] Pisarz w `process.rs`: zegar, powtórzenie ostatniej klatki (czarna przed pierwszą), pomijanie przy pełnym potoku, `encoderSkippedFrames` w `Telemetry`. Zatrzymanie przez zamknięcie stdin.
@@ -308,7 +308,7 @@ Zmiany względem planu:
 | Windows | RX 9070 XT (DX12) | h264_amf, 30 s | 0,993 | 29,8 | 0 | 0 |
 
   `speed` to średnia od startu, więc AMF z dłuższym startem dochodzi do 1 wolniej (0,976 po 8 s, 0,993 po 30 s). Pisarz nie pominął żadnej klatki. **Krok K nie jest potrzebny.**
-- [ ] **Mini kamień milowy:** kształty i kolory z projektu w VLC z MediaMTX, zmiana sceny w Studio widoczna w VLC bez przerwy.
+- [x] **Mini kamień milowy:** kształty i kolory z projektu w VLC z MediaMTX, zmiana sceny w Studio widoczna w VLC bez przerwy. Sprawdzone na Windows 8 grudnia 2026 (RX 9070 XT, DX12).
 
 Zmiany względem planu:
 
