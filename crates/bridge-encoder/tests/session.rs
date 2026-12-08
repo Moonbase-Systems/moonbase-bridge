@@ -54,6 +54,7 @@ async fn start() -> Running {
             encoders: encoders.clone(),
             features: Vec::new(),
             project_format_versions: vec![4],
+            renderer: None,
         },
     };
     let mut ffmpeg = FfmpegConfig::new(Some(PathBuf::from(env!("CARGO_BIN_EXE_fake-ffmpeg"))), encoders);

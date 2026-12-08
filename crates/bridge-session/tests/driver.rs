@@ -67,6 +67,7 @@ fn config() -> Config {
             encoders: Vec::new(),
             features: Vec::new(),
             project_format_versions: vec![4],
+            renderer: None,
         },
     }
 }

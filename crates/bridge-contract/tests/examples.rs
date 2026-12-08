@@ -3,7 +3,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use bridge_contract::{ClientFrame, ClientFrameError, ErrorCode, HealthResponse, ServerFrame, parse_client_frame};
+use bridge_contract::{
+    AssetList, ClientFrame, ClientFrameError, ErrorCode, HealthResponse, ServerFrame, parse_client_frame,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -70,6 +72,7 @@ fn examples_match_and_round_trip() {
     let client_schema = validator(&client_json);
     let server_schema = validator(&server_json);
     let health_schema = validator(&load_schema("health.json"));
+    let asset_list_schema = validator(&load_schema("asset-list.json"));
 
     let mut paths: Vec<PathBuf> = fs::read_dir(examples_dir())
         .expect("examples directory")
@@ -90,6 +93,11 @@ fn examples_match_and_round_trip() {
         if name == "health.json" {
             assert_valid(&health_schema, &value, &name);
             round_trip::<HealthResponse>(&value, &name);
+            continue;
+        }
+        if name == "asset-list.json" {
+            assert_valid(&asset_list_schema, &value, &name);
+            round_trip::<AssetList>(&value, &name);
             continue;
         }
 

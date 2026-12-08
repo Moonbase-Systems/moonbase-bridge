@@ -16,9 +16,18 @@ use crate::ids::SourceId;
 ///
 /// The field is always present. `0` would mean a real zero, so a missing sample cannot use it.
 /// Reading rejects an omitted field, as the schema does. A plain `Option` would turn it into `null`.
+///
+/// A field added in a minor version is read with `#[serde(default)]`, so an older Bridge that
+/// omits it reads as `null`. Bridge itself always sends it.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct Measured<T>(pub Option<T>);
+
+impl<T> Default for Measured<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
 
 impl<'de, T: DeserializeOwned> Deserialize<'de> for Measured<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -97,6 +106,28 @@ pub struct RuntimeStats {
     pub cpu_percent: Measured<f64>,
     /// Resident memory of Bridge and `ffmpeg` together, in bytes. `null` when it was not sampled.
     pub memory_bytes: Measured<u64>,
+    /// Frames per second the Program Output drew. `null` while nothing renders. Added in 1.4.
+    #[serde(default)]
+    pub render_fps: Measured<f64>,
+    /// Render ticks skipped because the GPU was late, since the renderer started. Added in 1.4.
+    #[serde(default)]
+    pub render_late_frames: Measured<u64>,
+    /// Frames the encoder writer skipped because `ffmpeg` did not take them in time, since
+    /// `stream.start`. `null` without a publication. Added in 1.4.
+    #[serde(default)]
+    pub encoder_skipped_frames: Measured<u64>,
+}
+
+/// Known `source.error` codes. Added in 1.4. Studio treats any other code as a generic failure.
+pub mod source_error_code {
+    /// The bytes of an asset are not in the Bridge cache. Studio sends them with `PUT /assets`.
+    pub const ASSET_MISSING: &str = "asset_missing";
+    /// The file is there, but Bridge could not decode it.
+    pub const DECODE_FAILED: &str = "decode_failed";
+    /// This Bridge does not draw the source or element type yet.
+    pub const UNSUPPORTED: &str = "unsupported";
+    /// A device the source uses disappeared.
+    pub const DEVICE_LOST: &str = "device_lost";
 }
 
 /// Body of `source.error`.
@@ -110,10 +141,24 @@ pub struct SourceError {
     /// Scene element that uses the source, when the failure is tied to one element.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub element_id: Option<String>,
-    /// Short machine-readable reason. This is not an `ErrorCode`.
+    /// Asset the failure is about, for `asset_missing` and `decode_failed`. Added in 1.4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<String>,
+    /// Short machine-readable reason, see [`source_error_code`]. This is not an `ErrorCode`.
     pub code: String,
     /// Log text.
     pub message: String,
+}
+
+/// Body of `POST /assets/missing`, both ways. Added in 1.4.
+///
+/// Studio sends the SHA-256 of every file the document uses. Bridge answers with the ones
+/// it does not have, which Studio then sends with `PUT /assets/{sha256}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetList {
+    /// Lowercase hex SHA-256 digests, 64 characters each.
+    pub sha256: Vec<String>,
 }
 
 /// Body of `source.recovered`.
@@ -141,6 +186,9 @@ mod tests {
             dropped_frames: Measured(None),
             cpu_percent: Measured(None),
             memory_bytes: Measured(None),
+            render_fps: Measured(None),
+            render_late_frames: Measured(Some(0)),
+            encoder_skipped_frames: Measured(None),
         };
         let value = serde_json::to_value(&stats).expect("serialize stats");
         assert_eq!(
@@ -153,8 +201,27 @@ mod tests {
                 "droppedFrames": null,
                 "cpuPercent": null,
                 "memoryBytes": null,
+                "renderFps": null,
+                "renderLateFrames": 0,
+                "encoderSkippedFrames": null,
             })
         );
+    }
+
+    #[test]
+    fn stats_from_a_1_3_bridge_read_render_numbers_as_null() {
+        let stats: RuntimeStats = serde_json::from_value(json!({
+            "at": "2026-11-25T12:00:00Z",
+            "fps": 30.0,
+            "bitrateKbps": null,
+            "speed": null,
+            "droppedFrames": null,
+            "cpuPercent": null,
+            "memoryBytes": null,
+        }))
+        .expect("1.3 stats");
+        assert_eq!(stats.render_fps, Measured(None));
+        assert_eq!(stats.encoder_skipped_frames, Measured(None));
     }
 
     #[test]
