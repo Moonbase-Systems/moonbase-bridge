@@ -201,7 +201,9 @@ impl Target {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -368,6 +370,11 @@ pub struct Compositor {
     texture_layout: TextureLayout,
     textures: Textures,
     text: TextLayer,
+    scale: ScalePipeline,
+    /// Preview copy in flight, if a monitor asked for one.
+    preview: Option<PreviewCopy>,
+    /// Width of the preview to record on the next submit. `0` records nothing.
+    preview_width: u32,
 }
 
 const BLENDS: [BlendMode; 4] = [
@@ -404,6 +411,7 @@ impl Compositor {
         let max_side = device.limits().max_texture_dimension_2d;
         let textures = Textures::new(max_side);
         let text = TextLayer::new(device, &gpu.queue, max_side);
+        let scale = ScalePipeline::new(device);
 
         Self {
             gpu,
@@ -415,7 +423,41 @@ impl Compositor {
             texture_layout,
             textures,
             text,
+            scale,
+            preview: None,
+            preview_width: 0,
         }
+    }
+
+    /// The preview recorded on the next [`submit`](Self::submit), in output pixels of width.
+    /// `0` records none. Height keeps the frame's aspect.
+    pub fn request_preview(&mut self, width: u32) {
+        self.preview_width = width;
+    }
+
+    /// The preview copy that has come back, if it was ready. Does not wait.
+    pub fn take_preview(&mut self) -> Option<Frame> {
+        let preview = self.preview.as_mut()?;
+        preview.pending.as_ref()?.mapped.get()?;
+        let pending = preview.pending.take()?;
+        if !matches!(pending.mapped.get(), Some(Ok(()))) {
+            return None;
+        }
+        let row = (preview.width * BYTES_PER_PIXEL) as usize;
+        let mut data = Vec::with_capacity(row * preview.height as usize);
+        {
+            let mapped = preview.buffer.slice(..).get_mapped_range().ok()?;
+            for line in mapped.chunks(preview.padded_row as usize) {
+                data.extend_from_slice(&line[..row]);
+            }
+        }
+        preview.buffer.unmap();
+        Some(Frame {
+            seq: pending.seq,
+            width: preview.width,
+            height: preview.height,
+            data,
+        })
     }
 
     /// The adapter in use.
@@ -495,6 +537,7 @@ impl Compositor {
         }
 
         let mut encoder = self.draw(list);
+        let preview_seq = self.record_preview(&mut encoder, seq);
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.target.texture,
@@ -531,11 +574,152 @@ impl Compositor {
             mapped,
         });
 
+        self.map_preview(preview_seq);
         self.gpu
             .device
             .poll(wgpu::PollType::Poll)
             .map_err(|error| RenderError::Readback(error.to_string()))?;
         Ok(self.collect()?.or(newest))
+    }
+
+    /// Scales the frame into the preview target when one was requested and none is in flight.
+    /// Returns the sequence to map after submit.
+    fn record_preview(&mut self, encoder: &mut wgpu::CommandEncoder, seq: u64) -> Option<u64> {
+        let wanted = self.preview_width;
+        if wanted == 0 || self.preview.as_ref().is_some_and(|preview| preview.pending.is_some()) {
+            return None;
+        }
+        let (width, height) = preview_size(self.target.width, self.target.height, wanted);
+        self.ensure_preview(width, height);
+        let preview = self.preview.as_ref()?;
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("preview"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &preview.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.scale.pipeline);
+            pass.set_bind_group(0, &preview.source, &[]);
+            pass.draw(0..6, 0..1);
+        }
+        let preview = self.preview.as_ref()?;
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &preview.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &preview.buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(preview.padded_row),
+                    rows_per_image: Some(preview.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: preview.width,
+                height: preview.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        Some(seq)
+    }
+
+    fn map_preview(&mut self, seq: Option<u64>) {
+        let Some(seq) = seq else {
+            return;
+        };
+        let Some(preview) = self.preview.as_mut() else {
+            return;
+        };
+        let mapped = Arc::new(OnceLock::new());
+        let done = Arc::clone(&mapped);
+        preview.buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+            let _ = done.set(result);
+        });
+        preview.pending = Some(PreviewPending { seq, mapped });
+    }
+
+    fn ensure_preview(&mut self, width: u32, height: u32) {
+        let source_changed = self
+            .preview
+            .as_ref()
+            .is_none_or(|preview| preview.source_size != (self.target.width, self.target.height));
+        let size_changed = self
+            .preview
+            .as_ref()
+            .is_none_or(|preview| preview.width != width || preview.height != height);
+        if !size_changed && !source_changed {
+            return;
+        }
+        if let Some(preview) = self.preview.as_mut()
+            && let Some(pending) = preview.pending.take()
+            && pending.mapped.get().is_some()
+        {
+            preview.buffer.unmap();
+        }
+        let device = &self.gpu.device;
+        let padded_row = (width * BYTES_PER_PIXEL).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("preview"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let source_view = self.target.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let source = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("preview-source"),
+            layout: &self.scale.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.scale.sampler),
+                },
+            ],
+        });
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("preview-readback"),
+            size: u64::from(padded_row) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        self.preview = Some(PreviewCopy {
+            width,
+            height,
+            source_size: (self.target.width, self.target.height),
+            texture,
+            view,
+            source,
+            buffer,
+            padded_row,
+            pending: None,
+        });
     }
 
     /// Waits for every frame in flight and returns the newest.
@@ -991,6 +1175,108 @@ fn shape_uniform(item: &DrawItem<'_>, settings: &ShapeSettings, logical: Size) -
         stop_colors,
         stop_offsets,
     })
+}
+
+#[derive(Debug)]
+struct ScalePipeline {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    sampler: wgpu::Sampler,
+}
+
+impl ScalePipeline {
+    fn new(device: &wgpu::Device) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("preview"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("preview"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..wgpu::SamplerDescriptor::default()
+        });
+        let shader = device.create_shader_module(wgpu::include_wgsl!("scale.wgsl"));
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("preview"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("preview"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self {
+            layout,
+            pipeline,
+            sampler,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PreviewCopy {
+    width: u32,
+    height: u32,
+    source_size: (u32, u32),
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    source: wgpu::BindGroup,
+    buffer: wgpu::Buffer,
+    padded_row: u32,
+    pending: Option<PreviewPending>,
+}
+
+#[derive(Debug)]
+struct PreviewPending {
+    seq: u64,
+    mapped: Arc<OnceLock<Result<(), wgpu::BufferAsyncError>>>,
+}
+
+/// Preview pixel size: `width` across, the frame's aspect down, never larger than the frame.
+fn preview_size(source_width: u32, source_height: u32, width: u32) -> (u32, u32) {
+    let source_width = source_width.max(1);
+    let width = width.clamp(1, source_width);
+    let height = u32::try_from((u64::from(width) * u64::from(source_height)) / u64::from(source_width)).unwrap_or(1);
+    (width, height.max(1))
 }
 
 #[cfg(test)]

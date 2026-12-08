@@ -180,6 +180,7 @@ fn test_config(port: u16) -> Config {
         origins: vec!["http://localhost:3000".to_owned(), "http://127.0.0.1:3000".to_owned()],
         bridge_version: VERSION.to_owned(),
         assets: None,
+        preview: None,
         capabilities: bridge_contract::Capabilities {
             device_platform: DevicePlatform::None,
             encoders: Vec::new(),
@@ -898,4 +899,105 @@ async fn assets_preflight_allows_put_from_studio() {
             .header("access-control-allow-methods")
             .is_some_and(|methods| methods.contains("PUT"))
     );
+}
+
+struct CountingPreview {
+    frame: Arc<bridge_server::PreviewPixels>,
+    open: Arc<AtomicUsize>,
+}
+
+struct CountingWatch {
+    frame: Arc<bridge_server::PreviewPixels>,
+    open: Arc<AtomicUsize>,
+}
+
+impl Drop for CountingWatch {
+    fn drop(&mut self) {
+        self.open.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl bridge_server::PreviewWatch for CountingWatch {
+    fn latest(&self) -> Option<Arc<bridge_server::PreviewPixels>> {
+        Some(Arc::clone(&self.frame))
+    }
+}
+
+impl bridge_server::ProgramPreview for CountingPreview {
+    fn watch(&self, _width: u32) -> Box<dyn bridge_server::PreviewWatch> {
+        self.open.fetch_add(1, Ordering::SeqCst);
+        Box::new(CountingWatch {
+            frame: Arc::clone(&self.frame),
+            open: Arc::clone(&self.open),
+        })
+    }
+}
+
+#[tokio::test]
+async fn program_preview_sends_two_jpegs_and_releases_the_renderer() {
+    let open = Arc::new(AtomicUsize::new(0));
+    let preview = Arc::new(CountingPreview {
+        frame: Arc::new(bridge_server::PreviewPixels {
+            width: 64,
+            height: 32,
+            rgba: [255, 0, 0, 255].repeat(64 * 32),
+        }),
+        open: Arc::clone(&open),
+    });
+    let mut config = test_config(0);
+    config.preview = Some(bridge_server::PreviewSource(preview));
+    let running = start_with(config).await;
+
+    let mut stream = TcpStream::connect(running.addr).await.expect("tcp");
+    let request = format!(
+        "GET /program.mjpeg?fps=15&width=5000 HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        running.addr
+    );
+    stream.write_all(request.as_bytes()).await.expect("write");
+    let mut raw = Vec::new();
+    let mut buf = [0; 8192];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && raw.windows(2).filter(|pair| pair == b"\xff\xd8").count() < 2 {
+        let n = timeout(Duration::from_secs(1), stream.read(&mut buf))
+            .await
+            .expect("read")
+            .expect("read");
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n]);
+    }
+    drop(stream);
+    assert!(raw.windows(7).any(|window| window == b"--frame"), "multipart boundary");
+    assert!(
+        raw.windows(2).filter(|pair| pair == b"\xff\xd8").count() >= 2,
+        "two jpeg frames"
+    );
+    let jpeg = jpeg_after_boundary(&raw);
+    let image = image::load_from_memory(jpeg).expect("jpeg").to_rgb8();
+    assert_eq!((image.width(), image.height()), (1280, 640));
+    let pixel = image.get_pixel(10, 10);
+    assert!(pixel[0] > 200 && pixel[1] < 40 && pixel[2] < 40, "{pixel:?}");
+    timeout(Duration::from_secs(1), async {
+        while open.load(Ordering::SeqCst) > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("preview client released");
+}
+
+fn jpeg_after_boundary(raw: &[u8]) -> &[u8] {
+    let start = raw.windows(2).position(|pair| pair == b"\xff\xd8").expect("soi");
+    let end = raw[start + 2..]
+        .windows(2)
+        .position(|pair| pair == b"\xff\xd9")
+        .map_or(raw.len(), |index| start + 2 + index + 2);
+    &raw[start..end]
+}
+
+#[tokio::test]
+async fn program_preview_is_missing_without_a_renderer() {
+    let running = start().await;
+    assert_eq!(http(running.addr, "GET", "/program.mjpeg", &[]).await.status, 404);
 }

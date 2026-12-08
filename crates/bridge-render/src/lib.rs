@@ -20,5 +20,5 @@ pub use color::Rgba;
 pub use geometry::{Affine, Rect, Size};
 pub use gpu::{Compositor, Frame, Gpu, RenderError, frame_size};
 pub use layout::{Background, Content, DrawItem, DrawList, MediaSizes, MetadataSizes, layout};
-pub use program::{FrameBus, FrameSubscription, ProgramRenderer, ProgramStats, SourceEvent};
+pub use program::{FrameBus, FrameSubscription, PreviewSubscription, ProgramRenderer, ProgramStats, SourceEvent};
 pub use textures::{AssetDir, TextureStatus};
