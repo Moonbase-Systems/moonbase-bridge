@@ -21,7 +21,8 @@ pub use classify::{FailureReason, classify};
 pub use encoders::{EncoderSpec, LIBX264, Pick, candidates, candidates_for, info, pick, spec};
 pub use locate::{EXE_NAME, locate};
 pub use output::{
-    CONNECT_TIMEOUT, FfmpegConfig, FfmpegOutput, STOP_GRACE, ShutdownSignal, ShutdownTrigger, shutdown_pair,
+    CONNECT_TIMEOUT, FfmpegConfig, FfmpegOutput, RENDER_UNAVAILABLE, STOP_GRACE, ShutdownSignal, ShutdownTrigger,
+    shutdown_pair,
 };
 pub use probe::{probe_encoders, version};
 pub use process::Telemetry;

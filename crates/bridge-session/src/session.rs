@@ -276,6 +276,7 @@ pub struct Session {
     loaded: Option<Arc<LoadedProject>>,
     program: Option<SceneId>,
     output_available: bool,
+    unavailable_reason: Option<&'static str>,
 }
 
 impl Session {
@@ -294,7 +295,15 @@ impl Session {
             loaded: None,
             program: None,
             output_available,
+            unavailable_reason: None,
         }
+    }
+
+    /// Names why there is no output, as `details.reason` of `not_supported`.
+    #[must_use]
+    pub fn unavailable_because(mut self, reason: &'static str) -> Self {
+        self.unavailable_reason = Some(reason);
+        self
     }
 
     /// Session state now.
@@ -471,8 +480,10 @@ impl Session {
         if !self.output_available {
             return Err(ErrorPayload {
                 code: ErrorCode::NotSupported,
-                message: "stream.start needs an output; this Bridge has none yet".to_owned(),
-                details: None,
+                message: "stream.start needs an output; this Bridge has none".to_owned(),
+                details: self
+                    .unavailable_reason
+                    .map(|reason| serde_json::Map::from_iter([("reason".to_owned(), serde_json::Value::from(reason))])),
             });
         }
         let (Some(loaded), SessionState::Ready, RtmpState::Idle) = (&self.loaded, self.state, self.rtmp.state) else {

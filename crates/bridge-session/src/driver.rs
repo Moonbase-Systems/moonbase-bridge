@@ -25,6 +25,11 @@ pub trait Output: Send + 'static {
         true
     }
 
+    /// Why the output is not available, for `details.reason` of `not_supported`.
+    fn unavailable_reason(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Starts, stops, pauses, or resumes. Returns at once.
     fn command(&mut self, command: OutputCommand);
 }
@@ -175,7 +180,10 @@ impl<O: Output> SessionApp<O> {
     pub fn new(publisher: Publisher, clock: Clock, output: impl FnOnce(Reporter) -> O) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let output = output(Reporter(tx));
-        let session = Session::new(&clock(), output.available());
+        let mut session = Session::new(&clock(), output.available());
+        if let Some(reason) = output.unavailable_reason() {
+            session = session.unavailable_because(reason);
+        }
         let (project, _) = watch::channel(None);
         let (program, _) = watch::channel(ProgramView::default());
         let (state, _) = watch::channel(session.state());

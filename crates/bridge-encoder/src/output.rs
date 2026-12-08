@@ -18,6 +18,7 @@ use crate::encoders::pick;
 use crate::process::{RunEvent, Telemetry, Timing, failure, run};
 use crate::target::Target;
 use bridge_project::Rate;
+use bridge_render::{FrameBus, Size, frame_size};
 
 /// How long `ffmpeg` may take to put data on the wire.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -33,6 +34,8 @@ pub struct FfmpegConfig {
     pub encoders: Vec<EncoderInfo>,
     /// Picture and sound source.
     pub input: Input,
+    /// Program frames for [`Input::RawPipe`]. Without them that input cannot start.
+    pub frames: Option<FrameBus>,
     /// See [`CONNECT_TIMEOUT`].
     pub connect_timeout: Duration,
     /// See [`STOP_GRACE`].
@@ -46,11 +49,28 @@ impl FfmpegConfig {
             ffmpeg,
             encoders,
             input: Input::TestPattern,
+            frames: None,
             connect_timeout: CONNECT_TIMEOUT,
             stop_grace: STOP_GRACE,
         }
     }
+
+    /// Publishes Program Output from `frames` instead of the test pattern.
+    #[must_use]
+    pub fn with_program(mut self, frames: FrameBus) -> Self {
+        self.input = Input::RawPipe;
+        self.frames = Some(frames);
+        self
+    }
+
+    /// Program Output was asked for but there is no renderer.
+    fn render_missing(&self) -> bool {
+        self.input == Input::RawPipe && self.frames.is_none()
+    }
 }
+
+/// `details.reason` of `not_supported` when Program Output cannot render.
+pub const RENDER_UNAVAILABLE: &str = "render_unavailable";
 
 /// Lets `main` stop a running `ffmpeg` cleanly before Bridge exits.
 #[derive(Debug)]
@@ -81,6 +101,7 @@ impl ShutdownTrigger {
 pub struct FfmpegOutput {
     commands: mpsc::UnboundedSender<OutputCommand>,
     available: bool,
+    render_missing: bool,
 }
 
 impl FfmpegOutput {
@@ -93,7 +114,8 @@ impl FfmpegOutput {
         telemetry: watch::Sender<Telemetry>,
         shutdown: Option<ShutdownSignal>,
     ) -> Self {
-        let available = config.ffmpeg.is_some() && !config.encoders.is_empty();
+        let render_missing = config.render_missing();
+        let available = config.ffmpeg.is_some() && !config.encoders.is_empty() && !render_missing;
         let (commands, rx) = mpsc::unbounded_channel();
         let (events_tx, events) = mpsc::unbounded_channel();
         let actor = Actor {
@@ -106,13 +128,21 @@ impl FfmpegOutput {
             events_tx,
         };
         tokio::spawn(actor.run(rx, events, shutdown));
-        Self { commands, available }
+        Self {
+            commands,
+            available,
+            render_missing,
+        }
     }
 }
 
 impl Output for FfmpegOutput {
     fn available(&self) -> bool {
         self.available
+    }
+
+    fn unavailable_reason(&self) -> Option<&'static str> {
+        self.render_missing.then_some(RENDER_UNAVAILABLE)
     }
 
     fn command(&mut self, command: OutputCommand) {
@@ -251,10 +281,15 @@ impl Actor {
                 "the project's encoder does not work here, using another one"
             );
         }
+        // Program frames have even sides (`yuv420p`); the stream takes the same size.
+        let (width, height) = match self.config.input {
+            Input::RawPipe => frame_size(Size::new(f64::from(settings.width), f64::from(settings.height))),
+            Input::TestPattern => (settings.width, settings.height),
+        };
         let job = EncoderJob {
             input: self.config.input,
-            width: settings.width,
-            height: settings.height,
+            width,
+            height,
             rate: Rate::from_fps(settings.frame_rate),
             encoder: chosen.id,
             video_bitrate_kbps: settings.video_bitrate_kbps,
@@ -281,7 +316,13 @@ impl Actor {
             stop_grace: self.config.stop_grace,
         };
         let telemetry = self.telemetry.clone();
-        let task = tokio::spawn(async move { run(&ffmpeg, job, timing, run_events_tx, stop_rx, telemetry).await });
+        // Subscribing wakes the renderer, so frames are ready while `ffmpeg` starts.
+        let frames = match job.input {
+            Input::RawPipe => self.config.frames.as_ref().map(FrameBus::subscribe),
+            Input::TestPattern => None,
+        };
+        let task =
+            tokio::spawn(async move { run(&ffmpeg, job, timing, run_events_tx, stop_rx, telemetry, frames).await });
         self.current = Some(Run { generation, stop, task });
     }
 
