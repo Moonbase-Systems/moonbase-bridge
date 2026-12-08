@@ -241,11 +241,19 @@ Każdy krok da się zmergować osobno, z zielonym CI. Szacunki zakładają jedn�
 
 ### B. `bridge-render`: część czysta i zgodność liczbowa (1 dzień)
 
-- [ ] `color.rs`: CSS → premultiplied, testy tabelaryczne (hex 3/4/6/8, nazwy, `rgb()`, `hsla()`, błąd).
-- [ ] `order.rs`: port `planSceneSync` i `buildSceneListRoots`. Testy na `groups.json`.
-- [ ] `layout.rs`: port `composition-geometry.ts`, `DrawList`. Testy jednostkowe na przypadkach z `composition-scene-sync.spec.ts`.
-- [ ] Studio: `pnpm bridge:fixtures` zapisuje `*.layout.json` (D4.1). Generator w `serialization/bridge-fixtures.ts`, korzysta z tych samych funkcji co Pixi, nie z kopii.
-- [ ] Test zgodności: każda fixtura, każda scena, tolerancja 0,01 px. **Bramka: render zgodny z podglądem Pixi na fixturach.**
+- [x] `color.rs`: CSS → premultiplied (`csscolorparser`), testy hex 3/4/6/8, nazwy, `rgba()`, `hsl()`, błąd.
+- [x] `order.rs`: port `buildSceneListRoots` i korzeni `planSceneSync`, sprawdzany na `groups.json`.
+- [x] `geometry.rs` i `layout.rs`: port `composition-geometry.ts` (macierz kontenera Pixi, odbicie, `cropFrame`, `fitContentRect`), `DrawList` z tłem, kryciem, mieszaniem i zawartością obrazu.
+- [x] Studio: `pnpm bridge:fixtures` zapisuje wzorce do `crates/bridge-render/tests/fixtures/layout/` (D4.1).
+- [x] Test zgodności: każda fixtura, każda scena, tolerancja 0,01 px. **Bramka: layout zgodny z podglądem Pixi na fixturach.**
+
+Zmiany względem planu:
+
+- Wzorzec liczy prawdziwe Pixi, nie kopia jego matematyki. `applyPlacement` i `createTransformNode` przeszły z silnika do `infrastructure/pixi/pixi-placement.ts`. Silnik i generator (`infrastructure/pixi/bridge-layout.ts`) wołają tę samą funkcję, a narożniki są odczytane z kontenerów przez `toGlobal`. Generator leży w `infrastructure/pixi`, bo tylko tam wolno importować Pixi.
+- Wzorzec trzyma narożniki pudełka i prostokąta zawartości (cztery punkty w pikselach wyjścia), UV cropu, krycie z grupą, tryb mieszania (własny, potem grupy, potem `normal`) i promień. Ukryte elementy są pominięte. Tło obrazkowe ma prostokąt `cover`.
+- Rozmiar obrazu do fitu bierze `MetadataSizes` z `asset.metadata`. Renderer poda rozmiar wczytanej tekstury przez ten sam trait `MediaSizes`.
+- `alignTextBlock` nie wchodzi do wzorca: wymaga pomiaru tekstu. Wyrównanie bloku sprawdzi krok H.
+- Test łapie błędy: odwrócony kierunek obrotu daje przesunięcie o 167 px na `groups.json`.
 
 ### C. `bridge-render`: GPU, kształty i tła (1,5 dnia)
 
