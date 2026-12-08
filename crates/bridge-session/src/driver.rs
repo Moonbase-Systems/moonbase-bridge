@@ -8,7 +8,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use bridge_contract::{ClientFrame, DevicesChanged, ErrorCode, ErrorPayload, ServerFrame, SessionState};
+use bridge_contract::{ClientFrame, DevicesChanged, ErrorCode, ErrorPayload, SceneId, ServerFrame, SessionState};
+use bridge_project::Scene;
 use bridge_server::{Application, Publisher, Snapshot};
 use tokio::sync::{mpsc, watch};
 
@@ -119,6 +120,26 @@ impl SimulatedOutput {
     }
 }
 
+/// What Program Output draws: the loaded document and the scene on Program.
+///
+/// Both change in one send, so a reader never sees a new document with the scene of the old
+/// one. `session.load` would otherwise show a frame of nothing on air.
+#[derive(Debug, Clone, Default)]
+pub struct ProgramView {
+    /// The loaded document, `None` before the first `session.load`.
+    pub project: Option<Arc<LoadedProject>>,
+    /// The scene on Program, `None` when the document has no scenes.
+    pub scene_id: Option<SceneId>,
+}
+
+impl ProgramView {
+    /// The Program scene in the loaded document.
+    pub fn scene(&self) -> Option<&Scene> {
+        let project = self.project.as_ref()?;
+        project.project.scene(self.scene_id.as_ref()?)
+    }
+}
+
 /// Current time as RFC 3339, for `since` fields.
 pub type Clock = Arc<dyn Fn() -> String + Send + Sync>;
 
@@ -131,6 +152,7 @@ struct Shared<O> {
     core: Mutex<Core<O>>,
     publisher: Publisher,
     project: watch::Sender<Option<Arc<LoadedProject>>>,
+    program: watch::Sender<ProgramView>,
     state: watch::Sender<SessionState>,
     clock: Clock,
 }
@@ -155,11 +177,13 @@ impl<O: Output> SessionApp<O> {
         let output = output(Reporter(tx));
         let session = Session::new(&clock(), output.available());
         let (project, _) = watch::channel(None);
+        let (program, _) = watch::channel(ProgramView::default());
         let (state, _) = watch::channel(session.state());
         let shared = Arc::new(Shared {
             core: Mutex::new(Core { session, output }),
             publisher,
             project,
+            program,
             state,
             clock,
         });
@@ -179,6 +203,11 @@ impl<O: Output> SessionApp<O> {
     /// The loaded document. Render and mix subscribe to this from later stages.
     pub fn project(&self) -> watch::Receiver<Option<Arc<LoadedProject>>> {
         self.shared.project.subscribe()
+    }
+
+    /// The document and the Program scene, changed together. Program Output reads this.
+    pub fn program(&self) -> watch::Receiver<ProgramView> {
+        self.shared.program.subscribe()
     }
 
     /// Session state as it changes. The runtime-stats sampler reads this.
@@ -227,6 +256,7 @@ impl<O: Output> Shared<O> {
     }
 
     fn apply(&self, core: &mut Core<O>, effects: Vec<Effect>) {
+        let mut program: Option<ProgramView> = None;
         for effect in effects {
             match effect {
                 Effect::Publish(frame) => {
@@ -252,6 +282,7 @@ impl<O: Output> Shared<O> {
                     for issue in &loaded.issues {
                         tracing::warn!(%issue, "project issue");
                     }
+                    program.get_or_insert_with(|| self.program.borrow().clone()).project = Some(Arc::clone(&loaded));
                     self.project.send_replace(Some(loaded));
                 }
                 Effect::ProgramChanged { scene_id, reason } => {
@@ -261,9 +292,13 @@ impl<O: Output> Shared<O> {
                     } else {
                         tracing::info!(scene, ?reason, "program scene");
                     }
+                    program.get_or_insert_with(|| self.program.borrow().clone()).scene_id = scene_id;
                 }
                 Effect::Output(command) => core.output.command(command),
             }
+        }
+        if let Some(program) = program {
+            self.program.send_replace(program);
         }
     }
 }

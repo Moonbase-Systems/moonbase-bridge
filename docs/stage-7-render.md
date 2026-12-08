@@ -95,7 +95,7 @@ Tekst nie wchodzi do testu liczbowego poza pudełkiem i wyrównaniem bloku: łam
 ### D5. Pętla programu i klatki
 
 - `ProgramRenderer` działa na własnym wątku systemowym (nie w tokio), bo `wgpu` czeka na GPU blokująco.
-- Wejście: `watch<Option<Arc<LoadedProject>>>` (jest) i nowy `watch<Option<SceneId>>` ze sceną programu z `SessionApp` (D11). Każdy tik czyta oba, przelicza `DrawList` tylko po zmianie rewizji, sceny albo rozmiaru źródła.
+- Wejście: `watch<ProgramView>` z `SessionApp` (D11): dokument i scena programu razem. Każdy tik czyta oba, przelicza `DrawList` tylko po zmianie rewizji, sceny albo rozmiaru źródła.
 - Zegar: tik co `1/rate` z `Rate` (ułamek z `bridge-encoder`, przeniesiony do `bridge-contract` albo do `bridge-render`). Numer klatki liczony od startu (`start + n * period`), więc 29.97 nie dryfuje.
 - Wyjście: `FrameBus` = `watch<Option<Arc<Frame>>>`, `Frame { seq, pts, width, height, format, data: Bytes }`. Konsumenci (encoder, podgląd) biorą najnowszą klatkę. Brak kolejek w rendererze.
 - Odczyt: pierścień 3 buforów `MAP_READ`. Klatka `n` jest kopiowana do bufora, a mapowana jest klatka `n-2`. Opóźnienie 2 klatek, bez czekania na GPU w każdym tiku. Wiersze mają wyrównanie 256 B, kopiujemy je do ciągłego `Bytes`.
@@ -178,7 +178,7 @@ Etap 7 przygotowuje tylko miejsce: `DrawItem` ma rodzaj zawartości „klatka ze
 
 ### D11. Scena programu i `program.setScene`
 
-- `SessionApp` wystawia `program_scene() -> watch::Receiver<Option<SceneId>>`, wysyłany przy efekcie `ProgramChanged` pod tym samym mutexem.
+- `SessionApp::program()` daje `watch::Receiver<ProgramView>`, gdzie `ProgramView { project, scene_id }`. Projekt i scena przychodzą w jednym wysłaniu, na końcu tej samej porcji efektów. Dwa osobne kanały pozwoliłyby rendererowi zobaczyć nowy dokument ze sceną starego i narysować pustą klatkę na antenie.
 - Zmiana sceny to nowa `DrawList` w następnym tiku. Proces `ffmpeg`, potok i zegar pisarza się nie zmieniają. To jest FR-06.
 - Przejścia (fade, slide) to etap 10. Teraz zawsze cięcie, także gdy scena ma `defaultTransitionId`.
 - Test: w trakcie `live` na atrapie `ffmpeg` pięć `program.setScene`, ten sam PID, ciągłe numery klatek w atrapie, klatka po zmianie ma kolor nowej sceny.
@@ -258,7 +258,7 @@ Każdy krok da się zmergować osobno, z zielonym CI. Szacunki zakładają jedn�
 
 ### D. Sesja: scena programu na zewnątrz (0,25 dnia)
 
-- [ ] `SessionApp::program_scene()` według D11, test: `session.load`, `program.setScene`, `project.update` usuwający scenę, każda zmiana w `watch`.
+- [x] `SessionApp::program()` według D11, test przez WebSocket: `session.load`, `program.setScene`, `project.update` usuwający scenę programu.
 
 ### E. Pętla programu i `FrameBus` (1 dzień)
 

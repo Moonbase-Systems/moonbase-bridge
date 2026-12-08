@@ -11,11 +11,11 @@ use bridge_contract::{
     ErrorCode, ProgramSetScene, ProjectBlob, ProjectUpdate, RtmpState, SceneId, ServerFrame, SessionLoad, SessionState,
 };
 use bridge_server::{Config, Server};
-use bridge_session::{Clock, NoOutput, SessionApp, SimulatedOutput};
+use bridge_session::{Clock, NoOutput, ProgramView, SessionApp, SimulatedOutput};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::net::TcpStream;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
@@ -47,6 +47,7 @@ fn test_clock() -> Clock {
 struct Running {
     addr: std::net::SocketAddr,
     stop: Option<oneshot::Sender<()>>,
+    program: Option<watch::Receiver<ProgramView>>,
 }
 
 impl Drop for Running {
@@ -73,11 +74,14 @@ fn config() -> Config {
 }
 
 async fn start(simulate: bool) -> Running {
+    let mut program = None;
     let (server, _) = if simulate {
         let (server, publisher) = Server::bind(config(), |publisher| {
-            SessionApp::new(publisher, test_clock(), |reporter| {
+            let app = SessionApp::new(publisher, test_clock(), |reporter| {
                 SimulatedOutput::new(reporter, Duration::from_millis(30))
-            })
+            });
+            program = Some(app.program());
+            app
         })
         .await
         .expect("bind");
@@ -98,7 +102,11 @@ async fn start(simulate: bool) -> Running {
             })
             .await;
     });
-    Running { addr, stop: Some(stop) }
+    Running {
+        addr,
+        stop: Some(stop),
+        program,
+    }
 }
 
 struct Client {
@@ -339,4 +347,55 @@ async fn without_an_output_start_is_not_supported_and_load_still_works() {
     assert_eq!(studio.session().await.state, SessionState::Ready);
     let id = studio.send(stream("start")).await;
     studio.expect_error(&id, ErrorCode::NotSupported).await;
+}
+
+/// Program Output reads the document and the Program scene from one channel, so it never
+/// draws a new document with the scene of the old one.
+#[tokio::test]
+async fn program_view_follows_load_update_and_set_scene() {
+    let running = start(true).await;
+    let mut program = running.program.clone().expect("program receiver");
+    assert!(program.borrow().project.is_none());
+    let (mut studio, _) = Client::open(&running).await;
+
+    studio.command(load(100, document())).await;
+    let state = studio.session().await;
+    program.changed().await.expect("view after load");
+    {
+        let view = program.borrow_and_update();
+        assert_eq!(view.project.as_ref().map(|loaded| loaded.revision), Some(100));
+        assert_eq!(view.scene_id, state.program_scene_id);
+        assert!(view.scene().is_some());
+    }
+
+    let second = SceneId::from(document()["project"]["scenes"][1]["id"].as_str().expect("id"));
+    studio
+        .command(|id| ClientFrame::ProgramSetScene {
+            id,
+            payload: ProgramSetScene {
+                scene_id: second.clone(),
+            },
+        })
+        .await;
+    studio.session().await;
+    program.changed().await.expect("view after setScene");
+    {
+        let view = program.borrow_and_update();
+        assert_eq!(view.scene_id.as_ref(), Some(&second));
+        assert_eq!(view.project.as_ref().map(|loaded| loaded.revision), Some(100));
+    }
+
+    // The update drops the Program scene: the document and the fallback scene arrive together.
+    let mut without_second = document();
+    without_second["project"]["scenes"]
+        .as_array_mut()
+        .expect("scenes")
+        .remove(1);
+    studio.command(update(100, 101, without_second)).await;
+    studio.session().await;
+    program.changed().await.expect("view after update");
+    let view = program.borrow_and_update().clone();
+    assert_eq!(view.project.as_ref().map(|loaded| loaded.revision), Some(101));
+    assert_ne!(view.scene_id.as_ref(), Some(&second));
+    assert!(view.scene().is_some(), "the fallback scene is in the new document");
 }
