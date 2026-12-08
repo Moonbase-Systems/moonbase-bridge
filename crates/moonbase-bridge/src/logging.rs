@@ -7,6 +7,10 @@ use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
 const LOG_FILE_PREFIX: &str = "bridge";
 
+/// GPU crates that log every shader and resource at `debug`. They stay at `warn` unless the
+/// filter names them.
+const NOISY_GPU_TARGETS: [&str; 4] = ["wgpu_core", "wgpu_hal", "naga", "wgpu"];
+
 /// Per-user log directory.
 ///
 /// - Windows: `%LOCALAPPDATA%\MoonBase\Bridge\logs`
@@ -39,7 +43,7 @@ pub(crate) fn init(log_dir: &Path, filter: &str) -> Result<WorkerGuard> {
 
     let file_appender = tracing_appender::rolling::daily(log_dir, LOG_FILE_PREFIX);
     let (file_writer, guard) = tracing_appender::non_blocking(file_appender);
-    let filter = EnvFilter::try_new(filter).with_context(|| format!("invalid log filter `{filter}`"))?;
+    let filter = EnvFilter::try_new(quiet_gpu(filter)).with_context(|| format!("invalid log filter `{filter}`"))?;
 
     tracing_subscriber::registry()
         .with(filter)
@@ -51,9 +55,40 @@ pub(crate) fn init(log_dir: &Path, filter: &str) -> Result<WorkerGuard> {
     Ok(guard)
 }
 
+/// `filter` with the GPU crates at `warn`, unless it sets them itself.
+fn quiet_gpu(filter: &str) -> String {
+    let mut directives = filter.to_owned();
+    for target in NOISY_GPU_TARGETS {
+        let named = filter
+            .split(',')
+            .any(|directive| directive.trim().split(['=', '[']).next() == Some(target));
+        if !named {
+            if !directives.is_empty() {
+                directives.push(',');
+            }
+            directives.push_str(target);
+            directives.push_str("=warn");
+        }
+    }
+    directives
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_crates_stay_quiet_unless_asked_for() {
+        assert_eq!(
+            quiet_gpu("debug"),
+            "debug,wgpu_core=warn,wgpu_hal=warn,naga=warn,wgpu=warn"
+        );
+        assert_eq!(
+            quiet_gpu("info,wgpu_hal=trace"),
+            "info,wgpu_hal=trace,wgpu_core=warn,naga=warn,wgpu=warn"
+        );
+        assert!(EnvFilter::try_new(quiet_gpu("debug")).is_ok());
+    }
 
     #[test]
     fn default_log_dir_ends_with_bridge_logs() {
