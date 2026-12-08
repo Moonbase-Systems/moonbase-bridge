@@ -215,11 +215,10 @@ impl Sampler {
             dropped_frames: Measured(progress.and_then(|p| p.dropped_frames)),
             cpu_percent: Measured(cpu.map(|cpu: f32| f64::from((cpu / self.cores).clamp(0.0, 100.0)))),
             memory_bytes: Measured(memory),
-            render_fps: Measured(self.render.as_mut().and_then(RenderSampler::fps)),
-            render_late_frames: Measured(self.render.as_ref().map(|render| render.stats.late_frames())),
-            encoder_skipped_frames: Measured(telemetry.skipped_frames),
-            sources: self.source_stats(),
-            previews: Measured(self.previews.as_mut().and_then(PreviewSampler::sample)),
+            // Stage 7 fills these once the Program Output renders.
+            render_fps: Measured(None),
+            render_late_frames: Measured(None),
+            encoder_skipped_frames: Measured(None),
         }
     }
 

@@ -36,29 +36,6 @@ pub const FEATURE_PROGRAM_PREVIEW: &str = "program_preview";
 /// `capabilities.features` value: `PUT /assets/{sha256}` and `POST /assets/missing` accept
 /// project files. Added in 1.4.
 pub const FEATURE_ASSET_UPLOAD: &str = "asset_upload";
-/// `capabilities.features` value: a `screen` source with `captureTarget: display` draws. Added in 1.5.
-pub const FEATURE_SCREEN_CAPTURE: &str = "screen_capture";
-/// `capabilities.features` value: `windows.list` answers, and a `screen` source with
-/// `captureTarget: window` draws. Added in 1.5.
-pub const FEATURE_WINDOW_CAPTURE: &str = "window_capture";
-/// `capabilities.features` value: a `camera` source draws. Added in 1.5.
-pub const FEATURE_CAMERA_CAPTURE: &str = "camera_capture";
-/// `capabilities.features` value: `GET /sources/{sourceId}.mjpeg` serves one source. Added in 1.5.
-pub const FEATURE_SOURCE_PREVIEW: &str = "source_preview";
-
-/// A GPU adapter Bridge can render with. Added in 1.5.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct AdapterInfo {
-    /// Adapter name as the driver reports it.
-    pub name: String,
-    /// Graphics API, for example `dx12` or `vulkan`.
-    pub backend: String,
-    /// `true` for a software adapter.
-    pub software: bool,
-    /// `true` for the adapter that draws the Program Output.
-    pub selected: bool,
-}
 
 /// The GPU adapter that draws the Program Output. Added in 1.4.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -70,11 +47,6 @@ pub struct RendererInfo {
     pub backend: String,
     /// `true` for a software adapter (WARP, lavapipe). It may not keep up with the frame rate.
     pub software: bool,
-    /// Adapters Bridge sees, the selected one included. `--gpu` picks another. Added in 1.5.
-    ///
-    /// Absent from a 1.4 Bridge, which reads as an empty list.
-    #[serde(default)]
-    pub adapters: Vec<AdapterInfo>,
 }
 
 /// What this Bridge build can do.
