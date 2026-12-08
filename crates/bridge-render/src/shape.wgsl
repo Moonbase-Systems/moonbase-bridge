@@ -144,8 +144,7 @@ fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
             d = rounded_rect(p, shape.size.xy, shape.size.z);
         }
     }
-    // Pixels per distance unit. The gradient length, not fwidth: fwidth doubles on diagonals.
-    let aa = max(length(vec2(dpdx(d), dpdy(d))), 1e-4);
+    let aa = max(fwidth(d), 1e-4);
     let fill_cover = clamp(0.5 - d / aa, 0.0, 1.0);
     var color = fill_color(p) * fill_cover;
     let stroke_width = shape.size.w;
