@@ -10,7 +10,7 @@ Kroki A–I są zrobione, J częściowo. Sprawdzone:
 - `just e2e-rtmp` na Linuksie: prawdziwy `ffmpeg` 6.1 publikuje na MediaMTX, `ffprobe` widzi H.264 1280×720 i AAC;
 - Windows: sonda na `ffmpeg.exe` n8.1.4 znalazła `h264_amf` i `libx264` (NVENC i QSV odrzucone z czytelnym powodem). Ręczna publikacja AMF 1080p29.97 do MediaMTX w WSL: ~4,9 Mb/s, prędkość 1,06x.
 
-Do sprawdzenia: kamień milowy w przeglądarce na Windows (krok 0 i J) i job e2e w CI (nie zrobiony).
+Kamień milowy w przeglądarce na Windows sprawdzony 8 grudnia 2026 (punkty 1–9). Zostaje opcjonalny job e2e w CI.
 
 Zmiany względem planu:
 
@@ -294,7 +294,7 @@ crates/bridge-encoder/src
 
 - [ ] `just e2e-rtmp` (Linux, lokalnie): `rtmp-up`, Bridge z prawdziwym `ffmpeg`, klient WebSocket z testu integracyjnego, potem `ffprobe rtmp://127.0.0.1:1935/live/moonbase` sprawdza rozdzielczość, klatki i obecność audio. Test oznaczony `#[ignore]`, uruchamiany receptą.
 - [ ] Opcjonalny job CI na Ubuntu: `apt install ffmpeg`, binarka MediaMTX, `just e2e-rtmp`. Jeśli job jest niestabilny, zostaje ręczny.
-- [ ] `plan.md`: punkty etapu 6 odhaczone, odnośnik do tego dokumentu.
+- [x] `plan.md`: punkty etapu 6 odhaczone, odnośnik do tego dokumentu. Kamień milowy w przeglądarce odhaczony 8 grudnia 2026.
 
 ## Kamień milowy
 
