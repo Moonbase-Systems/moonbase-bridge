@@ -47,11 +47,10 @@ fn shape(id: u32, [x, y, width, height]: [f64; 4], settings: &Value) -> Value {
 
 /// The Studio fixture with every element type, reduced to one scene and a small frame.
 fn project(background: Value, elements: Vec<Value>, groups: &[Value]) -> Project {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../bridge-project/tests/fixtures/studio/elements-all.json"
-    );
-    let mut document: Value = serde_json::from_str(&std::fs::read_to_string(path).expect("fixture")).expect("json");
+    let mut document: Value = serde_json::from_str(include_str!(
+        "../../bridge-project/tests/fixtures/studio/elements-all.json"
+    ))
+    .expect("json");
     let project = &mut document["project"];
     project["settings"]["outputProfile"]["width"] = json!(WIDTH);
     project["settings"]["outputProfile"]["height"] = json!(HEIGHT);
@@ -259,8 +258,9 @@ fn group_moves_and_fades_its_members() {
 
 #[test]
 fn rows_without_256_byte_alignment_read_back_unpadded() {
-    // 1366 px is 5464 B per row; the GPU copy pads it to 5632 B.
-    let rect = shape(10, [1300.0, 700.0, 66.0, 68.0], &json!({ "fillColor": "#00ff00" }));
+    // 1366 px is 5464 B per row; the GPU copy pads it to 5632 B. The rectangle runs past the
+    // bottom-right corner, so the last pixel is fully inside it.
+    let rect = shape(10, [1300.0, 700.0, 100.0, 100.0], &json!({ "fillColor": "#00ff00" }));
     let project = project(json!({ "kind": "color", "color": "#ff0000" }), vec![rect], &[]);
     let size = Size::new(1366.0, 768.0);
     let Some(gpu) = gpu() else { return };

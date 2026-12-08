@@ -270,6 +270,7 @@ Zmiany względem planu:
 - Odczyt jest na razie synchroniczny, jeden bufor. Pierścień 3 buforów wchodzi w kroku E razem z pętlą, bo dopiero tam jest co nakładać.
 - `quad.wgsl` (tekstury) i `image` przechodzą do kroku G, gdzie są pierwsze tekstury.
 - Rozmiar klatki to profil wyjścia zaokrąglony do parzystych boków (`frame_size`), bo `yuv420p` tego wymaga.
+- Testy GPU przeszły też na Windows (DX12, binarka z `cargo xwin` uruchomiona z WSL). Tam wyszło, że `fwidth` daje na skosach dwa razy miększą krawędź niż na lavapipe; wygładzanie liczy teraz długość gradientu. Fixtura jest wkompilowana (`include_str!`), więc binarka testów działa poza WSL.
 
 ### D. Sesja: scena programu na zewnątrz (0,25 dnia)
 
