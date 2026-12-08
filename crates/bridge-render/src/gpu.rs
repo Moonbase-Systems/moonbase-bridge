@@ -8,13 +8,14 @@ use std::sync::{Arc, OnceLock};
 
 use bridge_contract::RendererInfo;
 use bridge_project::{
-    Asset, AssetId, BlendMode, ElementKind, GradientKind, Project, SceneElement, ShapeSettings, ShapeType,
+    Asset, AssetId, BlendMode, ElementId, ElementKind, GradientKind, Project, SceneElement, ShapeSettings, ShapeType,
 };
 use bytemuck::{Pod, Zeroable};
 
 use crate::color::{self, Rgba};
 use crate::geometry::{Affine, Rect, Size};
 use crate::layout::{Background, DrawItem, DrawList, MediaSizes, MetadataSizes, element_asset};
+use crate::text::TextLayer;
 use crate::textures::{AssetDir, TextureLayout, TextureStatus, Textures};
 
 /// Format of the target and of every frame read back: 8-bit RGBA, sRGB values, alpha 1.
@@ -348,6 +349,11 @@ enum Draw<'a> {
         index: usize,
         texture: &'a Asset,
     },
+    Text {
+        blend: usize,
+        index: usize,
+        element: &'a ElementId,
+    },
 }
 
 /// Draws a [`DrawList`] into an off-screen target and reads it back.
@@ -361,6 +367,7 @@ pub struct Compositor {
     picture_pipelines: [wgpu::RenderPipeline; 4],
     texture_layout: TextureLayout,
     textures: Textures,
+    text: TextLayer,
 }
 
 const BLENDS: [BlendMode; 4] = [
@@ -394,7 +401,9 @@ impl Compositor {
             immediate_size: 0,
         });
         let picture_pipelines = BLENDS.map(|blend| pipeline(device, &layout, &shader, blend, "picture"));
-        let textures = Textures::new(device.limits().max_texture_dimension_2d);
+        let max_side = device.limits().max_texture_dimension_2d;
+        let textures = Textures::new(max_side);
+        let text = TextLayer::new(device, &gpu.queue, max_side);
 
         Self {
             gpu,
@@ -405,6 +414,7 @@ impl Compositor {
             picture_pipelines,
             texture_layout,
             textures,
+            text,
         }
     }
 
@@ -439,6 +449,7 @@ impl Compositor {
     pub fn update_textures(&mut self, revision: u64) {
         self.textures
             .update(&self.gpu.device, &self.gpu.queue, &self.texture_layout, revision);
+        self.text.begin_frame(revision);
     }
 
     /// The state of `asset`'s picture. Starts decoding it when it is new.
@@ -640,6 +651,35 @@ impl Compositor {
                         logical,
                     ));
                 }
+                ElementKind::Text(text) => {
+                    self.text.warn_skipped(&item.element.id, &text.settings);
+                    let Some(placed) = self.text.place(
+                        &self.gpu.device,
+                        &self.gpu.queue,
+                        &self.texture_layout,
+                        &item.element.id,
+                        &text.settings,
+                        item.size,
+                    ) else {
+                        continue;
+                    };
+                    draws.push(Draw::Text {
+                        blend: blend_index(item.blend),
+                        index: pictures.len(),
+                        element: &item.element.id,
+                    });
+                    pictures.push(picture_uniform(
+                        item.transform
+                            .then_after(Affine::translate(placed.origin.0, placed.origin.1)),
+                        Rect::new(0.0, 0.0, placed.size.0, placed.size.1),
+                        Rect::new(0.0, 0.0, placed.size.0, placed.size.1),
+                        Rect::new(0.0, 0.0, 1.0, 1.0),
+                        0.0,
+                        item.opacity,
+                        true,
+                        logical,
+                    ));
+                }
                 _ => {}
             }
         }
@@ -681,6 +721,14 @@ impl Compositor {
                         pass.set_pipeline(&self.picture_pipelines[*blend]);
                         pass.set_bind_group(0, &self.pictures.bind_group, &[self.pictures.offset(*index)]);
                         pass.set_bind_group(1, &texture.bind_group, &[]);
+                    }
+                    Draw::Text { blend, index, element } => {
+                        let Some(texture) = self.text.bind_group(element) else {
+                            continue;
+                        };
+                        pass.set_pipeline(&self.picture_pipelines[*blend]);
+                        pass.set_bind_group(0, &self.pictures.bind_group, &[self.pictures.offset(*index)]);
+                        pass.set_bind_group(1, texture, &[]);
                     }
                 }
                 pass.draw(0..6, 0..1);

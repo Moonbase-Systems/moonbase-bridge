@@ -13,6 +13,7 @@ pub mod gpu;
 pub mod layout;
 pub mod order;
 pub mod program;
+mod text;
 pub mod textures;
 
 pub use color::Rgba;
