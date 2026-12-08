@@ -74,6 +74,9 @@ pub(crate) struct Textures {
     jobs: mpsc::Sender<(String, PathBuf)>,
     results: mpsc::Receiver<DecodeResult>,
     revision: u64,
+    /// Counts revision changes. Revisions are Studio timestamps, so their difference says
+    /// nothing about how many edits passed.
+    generation: u64,
 }
 
 impl Textures {
@@ -99,6 +102,7 @@ impl Textures {
             jobs,
             results,
             revision: 0,
+            generation: 0,
         }
     }
 
@@ -112,7 +116,7 @@ impl Textures {
     pub(crate) fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layout: &TextureLayout, revision: u64) {
         while let Ok((sha256, result)) = self.results.try_recv() {
             let entry = match result {
-                Ok(decoded) => Entry::Ready(upload(device, queue, layout, &decoded, revision)),
+                Ok(decoded) => Entry::Ready(upload(device, queue, layout, &decoded, self.generation)),
                 Err(error) => {
                     tracing::warn!(%sha256, %error, "picture does not decode");
                     Entry::Failed(error)
@@ -128,8 +132,10 @@ impl Textures {
         }
         if revision != self.revision {
             self.revision = revision;
+            self.generation += 1;
+            let generation = self.generation;
             self.entries.retain(|_, entry| match entry {
-                Entry::Ready(texture) => revision.saturating_sub(texture.last_used) < KEEP_REVISIONS,
+                Entry::Ready(texture) => generation - texture.last_used < KEEP_REVISIONS,
                 Entry::Failed(_) => false,
                 Entry::Loading | Entry::Missing => true,
             });
@@ -168,10 +174,10 @@ impl Textures {
 
     /// The uploaded picture of `asset`, marked as drawn in this revision.
     pub(crate) fn get(&mut self, asset: &Asset) -> Option<&Texture> {
-        let revision = self.revision;
+        let generation = self.generation;
         match self.entries.get_mut(asset.sha256()?)? {
             Entry::Ready(texture) => {
-                texture.last_used = revision;
+                texture.last_used = generation;
                 Some(texture)
             }
             _ => None,
@@ -270,7 +276,7 @@ fn upload(
     queue: &wgpu::Queue,
     layout: &TextureLayout,
     decoded: &Decoded,
-    revision: u64,
+    generation: u64,
 ) -> Texture {
     let extent = wgpu::Extent3d {
         width: decoded.width,
@@ -307,7 +313,7 @@ fn upload(
     Texture {
         size: Size::new(f64::from(decoded.width), f64::from(decoded.height)),
         bind_group,
-        last_used: revision,
+        last_used: generation,
     }
 }
 
