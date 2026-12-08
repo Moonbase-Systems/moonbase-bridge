@@ -85,13 +85,13 @@ Szczegóły, decyzje i kolejność kroków: [stage-6-encoder.md](./stage-6-encod
 
 Szczegóły, decyzje i kolejność kroków: [stage-7-render.md](./stage-7-render.md).
 
-- [ ] `wgpu` (D3D12 / Vulkan), kanwa z `settings.outputProfile`.
-- [ ] Kolejność to indeks `scene.elements`, 0 na spodzie, a członkowie grupy według `group.elementIds`, jak w Pixi. Widoczność, transform, crop, krycie, tło.
-- [ ] Rozmieszczenie zgodne z podglądem Pixi w `layers/studio/app/infrastructure/pixi/`. Testy porównawcze na tych samych fixturach.
-- [ ] Obrazy, tekst (`glyphon`, bez obrysu i cienia), kolor. Bajty assetów Studio wysyła do cache Bridge samo (`storageKey` zostaje).
+- [x] `wgpu` (D3D12 / Vulkan), kanwa z `settings.outputProfile`.
+- [x] Kolejność to indeks `scene.elements`, 0 na spodzie, a członkowie grupy według `group.elementIds`, jak w Pixi. Widoczność, transform, crop, krycie, tło.
+- [x] Rozmieszczenie zgodne z podglądem Pixi w `layers/studio/app/infrastructure/pixi/`. Testy porównawcze na tych samych fixturach.
+- [x] Obrazy, tekst (`glyphon`, bez obrysu i cienia), kolor. Bajty assetów Studio wysyła do cache Bridge samo (`storageKey` zostaje).
 - [x] Surowe klatki do stdin `ffmpeg` zamiast planszy testowej.
-- [ ] Monitor programu w Studio: MJPEG po HTTP o niskim klatkażu. Edytor zostaje w Pixi.
-- [ ] `program.setScene`: zmiana kompozycji bez zrywania RTMP (FR-06).
+- [x] Monitor programu w Studio: MJPEG po HTTP o niskim klatkażu. Edytor zostaje w Pixi.
+- [x] `program.setScene`: zmiana kompozycji bez zrywania RTMP (FR-06).
 
 ## 8. Urządzenia: `bridge-platform` (STU-26, STU-65)
 
