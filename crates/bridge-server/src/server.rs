@@ -26,6 +26,7 @@ use tower_http::cors::{AllowHeaders, AllowOrigin, AllowPrivateNetwork, CorsLayer
 use crate::app::Application;
 use crate::assets::{AssetStore, StoreError};
 use crate::linger::LingeringListener;
+use crate::preview::{PreviewSource, program_mjpeg};
 use crate::publisher::Publisher;
 use crate::socket;
 
@@ -42,6 +43,8 @@ pub struct Config {
     pub capabilities: Capabilities,
     /// Where uploaded files go. `None` answers `404` on `/assets` (no `asset_upload` feature).
     pub assets: Option<Arc<AssetStore>>,
+    /// Program frames for `GET /program.mjpeg`. `None` answers `404` (no `program_preview` feature).
+    pub preview: Option<PreviewSource>,
 }
 
 /// Failure to start the listener.
@@ -138,6 +141,7 @@ impl Server {
             shutdown: shutdown_rx,
             hello,
             assets: config.assets,
+            preview: config.preview,
         };
         let router = router(state);
 
@@ -191,6 +195,7 @@ pub(crate) struct AppState<A> {
     pub(crate) shutdown: watch::Receiver<bool>,
     pub(crate) hello: Arc<BridgeHello>,
     pub(crate) assets: Option<Arc<AssetStore>>,
+    pub(crate) preview: Option<PreviewSource>,
 }
 
 impl<A> Clone for AppState<A> {
@@ -204,6 +209,7 @@ impl<A> Clone for AppState<A> {
             shutdown: self.shutdown.clone(),
             hello: Arc::clone(&self.hello),
             assets: self.assets.clone(),
+            preview: self.preview.clone(),
         }
     }
 }
@@ -218,6 +224,7 @@ fn router<A: Application>(state: AppState<A>) -> Router {
             "/assets/{sha256}",
             put(asset_upload::<A>).layer(DefaultBodyLimit::disable()),
         )
+        .route("/program.mjpeg", get(program_mjpeg::<A>))
         .layer(cors)
         .with_state(state)
 }
@@ -341,12 +348,12 @@ fn error_response(status: StatusCode, code: ErrorCode, message: String) -> Respo
         .into_response()
 }
 
-enum OriginDecision {
+pub(crate) enum OriginDecision {
     Allow(String),
     Reject(String),
 }
 
-fn decide_origin(allowed: &[HeaderValue], header: Option<&HeaderValue>) -> OriginDecision {
+pub(crate) fn decide_origin(allowed: &[HeaderValue], header: Option<&HeaderValue>) -> OriginDecision {
     let Some(header) = header else {
         return OriginDecision::Allow(String::from("-"));
     };
