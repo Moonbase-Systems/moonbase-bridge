@@ -241,6 +241,28 @@ impl TextureLayout {
             nearest: sampler(wgpu::FilterMode::Nearest, "picture-nearest"),
         }
     }
+
+    /// A bind group for `view` on this layout. Pictures and text textures share it.
+    pub(crate) fn bind(&self, device: &wgpu::Device, view: &wgpu::TextureView, label: &'static str) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &self.bind_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.linear),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.nearest),
+                },
+            ],
+        })
+    }
 }
 
 fn upload(
@@ -281,24 +303,7 @@ fn upload(
         extent,
     );
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("picture"),
-        layout: &layout.bind_layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(&layout.linear),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::Sampler(&layout.nearest),
-            },
-        ],
-    });
+    let bind_group = layout.bind(device, &view, "picture");
     Texture {
         size: Size::new(f64::from(decoded.width), f64::from(decoded.height)),
         bind_group,

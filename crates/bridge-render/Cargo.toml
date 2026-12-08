@@ -17,6 +17,7 @@ bridge-project.workspace = true
 bridge-session.workspace = true
 bytemuck.workspace = true
 csscolorparser.workspace = true
+glyphon.workspace = true
 image.workspace = true
 pollster.workspace = true
 thiserror.workspace = true
