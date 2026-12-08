@@ -1,0 +1,22 @@
+{
+  "frame": {
+    "width": 1920,
+    "height": 1080
+  },
+  "scenes": [
+    {
+      "sceneId": "00000000-0000-4000-8000-000000000002",
+      "background": {
+        "kind": "none"
+      },
+      "items": []
+    },
+    {
+      "sceneId": "00000000-0000-4000-8000-000000000003",
+      "background": {
+        "kind": "none"
+      },
+      "items": []
+    }
+  ]
+}
