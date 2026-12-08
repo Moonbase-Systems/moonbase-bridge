@@ -294,13 +294,29 @@ Zmiany względem planu:
 
 ### F. Encoder: surowe klatki na stdin (1 dzień)
 
-- [ ] `Input::RawPipe { format }` w `args.rs` według D6, snapshot argumentów obok istniejących. `anullsrc` zamiast `sine` dla `RawPipe`.
-- [ ] Pisarz w `FfmpegOutput`: zegar, powtórzenie ostatniej klatki, pomijanie przy pełnym potoku, `encoderSkippedFrames`. Zatrzymanie przez zamknięcie stdin.
-- [ ] Atrapa `fake-ffmpeg`: tryb `raw` czyta `W*H*4` bajtów na klatkę, liczy klatki, kończy się na EOF. Scenariusz `slow-reader` do testu pomijania.
-- [ ] Wpięcie w `main.rs`: renderer startuje przy starcie Bridge, `FfmpegOutput` dostaje `FrameBus`. `--test-pattern` zostawia plansze.
-- [ ] Test integracyjny przez WebSocket: `session.load` (scena z kształtami) → `stream.start` → `live` → `program.setScene` ×5 → `stop`. Atrapa raportuje ciągłe klatki i jeden PID (D11).
-- [ ] Pomiar `just e2e-rtmp` z `RawPipe` 1080p30: `speed`, CPU. Na Windows to samo z AMF i `libx264`. Wynik decyduje o kroku K.
+- [x] `Input::RawPipe` w `args.rs` według D6, snapshot argumentów obok istniejących. `anullsrc` zamiast `sine`.
+- [x] Pisarz w `process.rs`: zegar, powtórzenie ostatniej klatki (czarna przed pierwszą), pomijanie przy pełnym potoku, `encoderSkippedFrames` w `Telemetry`. Zatrzymanie przez zamknięcie stdin.
+- [x] Atrapa `fake-ffmpeg`: przy `-i pipe:0` czyta `W*H*4` bajtów na klatkę, raportuje je jako `frame=`, kończy się na EOF. Scenariusz `slowread` do testu pomijania.
+- [x] Wpięcie w `main.rs`: GPU otwierane przy starcie, `capabilities.renderer`, renderer na `ProgramView` sesji, `FfmpegOutput` dostaje `FrameBus`. `--test-pattern` (i `MOONBASE_BRIDGE_TEST_PATTERN`) zostawia planszę. Bez GPU `stream.start` odpowiada `not_supported` z `render_unavailable`.
+- [x] Test integracyjny przez WebSocket (`bridge-encoder/tests/session.rs`): `session.load` → `stream.start` → `live` → `program.setScene` ×5 → `stop`. Atrapa liczy co najmniej 80 % klatek zegara, PID się nie zmienia.
+- [x] Pomiar 1080p30 (`publishes_program_output_at_1080p30`, `--release`, 8–30 s):
+
+| Maszyna | Render | Encoder | `speed` | fps | Pominięte przez pisarza | Spóźnione w renderze |
+| --- | --- | --- | --- | --- | --- | --- |
+| WSL | llvmpipe (Vulkan) | libx264 | 1,00 | 30,1 | 0 | 2 |
+| Windows | RX 9070 XT (DX12) | libx264 | 1,01 | 30,2 | 0 | 0 |
+| Windows | RX 9070 XT (DX12) | h264_amf, 30 s | 0,993 | 29,8 | 0 | 0 |
+
+  `speed` to średnia od startu, więc AMF z dłuższym startem dochodzi do 1 wolniej (0,976 po 8 s, 0,993 po 30 s). Pisarz nie pominął żadnej klatki. **Krok K nie jest potrzebny.**
 - [ ] **Mini kamień milowy:** kształty i kolory z projektu w VLC z MediaMTX, zmiana sceny w Studio widoczna w VLC bez przerwy.
+
+Zmiany względem planu:
+
+- `RawPipe` nie ma pola `format`. Dojdzie razem z krokiem K, jeśli kiedyś będzie potrzebny.
+- Pisarz nie liczy pominięć przed `live`: `ffmpeg` otwiera wtedy encoder i połączenie, a zablokowany potok to czekanie, nie brak wydajności. Zegar przesuwa się zamiast pomijać, więc po starcie nie ma od razu kilkudziesięciu „pominiętych” klatek.
+- Strumień ma rozmiar profilu zaokrąglony do parzystych boków, tak jak klatki. Gdy profil zmieni się w trakcie (`project.update`), strumień zachowuje rozmiar ze startu, a pisarz powtarza ostatnią pasującą klatkę i raz loguje ostrzeżenie.
+- `Output::unavailable_reason` w sesji daje `details.reason` dla `not_supported`.
+- Test e2e na Windows: `MOONBASE_E2E_PROBE=0` pomija `ffprobe`, bo obok jest tylko `ffmpeg.exe`.
 
 ### G. Assety: wysyłka z Studio i obrazy (1,5 dnia)
 
@@ -326,7 +342,7 @@ Zmiany względem planu:
 - [ ] Studio: monitor „Program” obok edytora, mały i zawsze widoczny jak monitor PGM w mikserze (miejsce do ustalenia w UI: prawy panel albo pasek nad kanwą). Ramka w kolorze „na antenie” przy `live`. `<img>` tylko przy `features` z `program_preview` i sesji `ready` / `running`. Bez Bridge monitora nie ma. Pauza strumienia, gdy panel jest schowany albo karta w tle (`visibilitychange`).
 - [ ] Studio: `capabilities.renderer.software` jako ostrzeżenie.
 
-### K. Konwersja `yuv420p` na GPU (0,5–1 dnia, tylko gdy F pokazał `speed` < 1)
+### K. Konwersja `yuv420p` na GPU (0,5–1 dnia, tylko gdy F pokazał `speed` < 1) — niepotrzebna, pomiar w F
 
 - [ ] Shader obliczeniowy RGBA → Y, U, V (BT.709, zakres ograniczony), odczyt trzech płaszczyzn.
 - [ ] `RawPipe { format: Yuv420p }`, `-pix_fmt yuv420p` na wejściu, `-colorspace bt709 -color_range tv` na wyjściu.

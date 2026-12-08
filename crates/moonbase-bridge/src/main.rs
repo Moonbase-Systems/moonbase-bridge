@@ -16,16 +16,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use bridge_contract::{
-    CONTRACT_VERSION, Capabilities, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_PROGRAM_PREVIEW, FEATURE_SCREEN_CAPTURE,
-    FEATURE_SOURCE_PREVIEW, RendererInfo, ServerFrame,
-};
+use bridge_contract::{CONTRACT_VERSION, Capabilities, DevicePlatform, EncoderInfo, RendererInfo};
 use bridge_encoder::{FfmpegConfig, FfmpegOutput, Input, ShutdownTrigger, Telemetry, shutdown_pair};
-use bridge_platform::{CpuReason, DeviceWatcher, SourceManager};
-use bridge_render::{AssetDir, Compositor, FrameBus, Gpu, PreviewSubscription, ProgramRenderer, Size, SourceEvent};
-use bridge_server::{
-    AssetStore, Config, PreviewMeter, PreviewPixels, PreviewSource, PreviewWatch, ProgramPreview, Publisher, Server,
-};
+use bridge_render::{Compositor, FrameBus, Gpu, ProgramRenderer, Size};
+use bridge_server::{Config, Publisher, Server};
 use bridge_session::{Clock, SessionApp, SimulatedOutput};
 use clap::Parser;
 use time::OffsetDateTime;
@@ -67,23 +61,6 @@ enum OutputChoice {
 struct Render {
     compositor: Compositor,
     bus: FrameBus,
-    /// Captures for the editor's source previews. `None` when the manager did not start.
-    sources: Option<Arc<SourceManager>>,
-}
-
-/// Sends the renderer's source reports to every Studio connection.
-fn forward_source_events(publisher: Publisher) -> mpsc::UnboundedSender<SourceEvent> {
-    let (events, mut receiver) = mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        while let Some(event) = receiver.recv().await {
-            let frame = match event {
-                SourceEvent::Error(payload) => ServerFrame::SourceError { payload },
-                SourceEvent::Recovered(payload) => ServerFrame::SourceRecovered { payload },
-            };
-            publisher.publish(&frame);
-        }
-    });
-    events
 }
 
 /// The session with its output, and the renderer that draws its Program scene.
@@ -91,8 +68,6 @@ struct App {
     session: Session,
     /// Dropping it stops the render thread.
     _renderer: Option<ProgramRenderer>,
-    /// Dropping it stops the device polling thread.
-    _devices: Option<DeviceWatcher>,
 }
 
 enum Session {
@@ -101,29 +76,16 @@ enum Session {
 }
 
 impl App {
-    fn new(
-        publisher: Publisher,
-        choice: OutputChoice,
-        render: Option<Render>,
-        devices: Option<DeviceWatcher>,
-        previews: Option<&Arc<Hub>>,
-        meter: Option<Arc<PreviewMeter>>,
-    ) -> Self {
+    fn new(publisher: Publisher, choice: OutputChoice, render: Option<Render>) -> Self {
         let clock: Clock = Arc::new(rfc3339_now);
-        let device_list = devices.as_ref().map(DeviceWatcher::devices);
         let (session, program, telemetry) = match choice {
             OutputChoice::Simulated => {
                 let app = SessionApp::new(publisher.clone(), Arc::clone(&clock), |reporter| {
                     SimulatedOutput::new(reporter, SIMULATED_CONNECT)
                 });
-                let app = match device_list {
-                    Some(list) => app.with_devices(list),
-                    None => app,
-                };
                 let program = app.program();
                 let (_, telemetry) = watch::channel(Telemetry::default());
-                stats::spawn(publisher, app.session_state(), telemetry, None, clock);
-                Self::Simulated(app)
+                (Session::Simulated(app), program, telemetry)
             }
             OutputChoice::Ffmpeg {
                 config,
@@ -134,16 +96,12 @@ impl App {
                 let app = SessionApp::new(publisher.clone(), Arc::clone(&clock), |reporter| {
                     FfmpegOutput::new(config, reporter, telemetry, Some(shutdown))
                 });
-                stats::spawn(publisher, app.session_state(), receiver, None, clock);
-                Self::Ffmpeg(app)
+                let program = app.program();
+                (Session::Ffmpeg(app), program, receiver)
             }
         };
-        if let Some(hub) = previews {
-            hub.set_program(program.clone());
-        }
-        let events = forward_source_events(publisher.clone());
         let renderer = render.and_then(|render| {
-            ProgramRenderer::spawn_with_events(render.compositor, program, render.bus, Some(events))
+            ProgramRenderer::spawn(render.compositor, program, render.bus)
                 .inspect_err(|error| tracing::error!(%error, "cannot start the Program Output thread"))
                 .ok()
         });
@@ -152,11 +110,10 @@ impl App {
             Session::Ffmpeg(app) => app.session_state(),
         };
         let render_stats = renderer.as_ref().map(|renderer| renderer.stats().clone());
-        stats::spawn(publisher, state, telemetry, render_stats, meter, clock);
+        stats::spawn(publisher, state, telemetry, render_stats, clock);
         Self {
             session,
             _renderer: renderer,
-            _devices: devices,
         }
     }
 }
@@ -178,34 +135,15 @@ impl bridge_server::Application for App {
 }
 
 /// Opens the GPU for Program Output. `None` leaves Bridge without a renderer.
-fn open_renderer(capture_path: CapturePathChoice, gpu: Option<&str>) -> Option<(Render, RendererInfo)> {
-    match Gpu::open(gpu) {
+fn open_renderer() -> Option<(Render, RendererInfo)> {
+    match Gpu::new() {
         Ok(gpu) => {
             let info = gpu.info().clone();
             // The loop resizes to the loaded profile; this is only the first target.
-            let mut compositor = Compositor::new(gpu, Size::new(1920.0, 1080.0));
-            // The renderer owns the manager through its compositor: screens are captured only
-            // while the Program scene shows them, and the sessions close with the renderer.
-            let (share, no_share) = match compositor.gpu_share() {
-                Some(share) if capture_path == CapturePathChoice::Auto => (Some(share), CpuReason::GpuPathDisabled),
-                Some(_) => (None, CpuReason::GpuPathDisabled),
-                None => (None, CpuReason::NotDx12),
-            };
-            let sources = match SourceManager::spawn(bridge_platform::system_sessions(share, no_share)) {
-                Ok(sources) => {
-                    let sources = Arc::new(sources);
-                    compositor.set_sources(Arc::clone(&sources));
-                    Some(sources)
-                }
-                Err(error) => {
-                    tracing::error!(%error, "cannot start the source manager; screens stay empty");
-                    None
-                }
-            };
+            let compositor = Compositor::new(gpu, Size::new(1920.0, 1080.0));
             let render = Render {
                 compositor,
                 bus: FrameBus::new(),
-                sources,
             };
             Some((render, info))
         }
@@ -249,20 +187,7 @@ async fn main() -> Result<()> {
     let origins = cli.origins.len();
     let simulate = cli.simulate_output;
     let test_pattern = cli.test_pattern;
-    let asset_dir = cli.asset_dir.clone().map_or_else(logging::default_asset_dir, Ok)?;
-    let assets = AssetStore::open(&asset_dir)
-        .inspect_err(|error| {
-            tracing::error!(%error, dir = %asset_dir.display(), "cannot open the asset directory; pictures stay empty");
-        })
-        .ok()
-        .map(Arc::new);
-    let (mut render, renderer_info) = open_renderer(cli.capture_path, cli.gpu.as_deref()).unzip();
-    if let (Some(render), Some(assets)) = (&mut render, &assets) {
-        render.compositor.set_assets(AssetDir {
-            dir: assets.dir().to_owned(),
-            arrivals: assets.arrivals(),
-        });
-    }
+    let (render, renderer_info) = open_renderer().unzip();
 
     let (mut features, preview) = preview_and_features(render.as_ref(), assets.is_some());
     let meter = Arc::default();
@@ -312,10 +237,10 @@ async fn main() -> Result<()> {
                 encoders: encoders.clone(),
                 features,
                 project_format_versions: bridge_project::SUPPORTED_FORMAT_VERSIONS.to_vec(),
-                renderer: None,
+                renderer: renderer_info.clone(),
             },
         },
-        move |publisher| App::new(publisher, choice, render, devices, hub.as_ref(), Some(meter)),
+        move |publisher| App::new(publisher, choice, render),
     )
     .await?;
     let addr = server.local_addr();
