@@ -17,11 +17,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bridge_contract::{
-    CONTRACT_VERSION, Capabilities, DevicePlatform, EncoderInfo, FEATURE_ASSET_UPLOAD, RendererInfo, ServerFrame,
+    CONTRACT_VERSION, Capabilities, DevicePlatform, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_PROGRAM_PREVIEW,
+    RendererInfo, ServerFrame,
 };
 use bridge_encoder::{FfmpegConfig, FfmpegOutput, Input, ShutdownTrigger, Telemetry, shutdown_pair};
-use bridge_render::{AssetDir, Compositor, FrameBus, Gpu, ProgramRenderer, Size, SourceEvent};
-use bridge_server::{AssetStore, Config, Publisher, Server};
+use bridge_render::{AssetDir, Compositor, FrameBus, Gpu, PreviewSubscription, ProgramRenderer, Size, SourceEvent};
+use bridge_server::{
+    AssetStore, Config, PreviewPixels, PreviewSource, PreviewWatch, ProgramPreview, Publisher, Server,
+};
 use bridge_session::{Clock, SessionApp, SimulatedOutput};
 use clap::Parser;
 use time::OffsetDateTime;
@@ -220,10 +223,7 @@ async fn main() -> Result<()> {
         });
     }
 
-    let mut features = Vec::new();
-    if assets.is_some() {
-        features.push(FEATURE_ASSET_UPLOAD.to_owned());
-    }
+    let (mut features, preview) = preview_and_features(render.as_ref(), assets.is_some());
     let mut encoders = Vec::new();
     let mut trigger: Option<ShutdownTrigger> = None;
     let choice = if simulate {
@@ -261,6 +261,7 @@ async fn main() -> Result<()> {
             origins: cli.origins,
             bridge_version: env!("CARGO_PKG_VERSION").to_owned(),
             assets: assets.clone(),
+            preview,
             capabilities: Capabilities {
                 device_platform: bridge_platform::device_platform(),
                 encoders: encoders.clone(),
@@ -305,14 +306,6 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Source previews, where sources are captured (Windows with a renderer).
-fn source_preview_hub(render: Option<&Render>, max: usize, features: &mut Vec<String>) -> Option<Arc<Hub>> {
-    let manager = render?.sources.clone()?;
-    let hub = cfg!(windows).then(|| Arc::new(Hub::new(manager, max)))?;
-    features.push(FEATURE_SOURCE_PREVIEW.to_owned());
-    Some(hub)
-}
-
 /// Feature flags and the preview source that follow from a renderer and an asset directory.
 fn preview_and_features(render: Option<&Render>, assets: bool) -> (Vec<String>, Option<PreviewSource>) {
     let mut features = Vec::new();
@@ -322,9 +315,6 @@ fn preview_and_features(render: Option<&Render>, assets: bool) -> (Vec<String>, 
     let preview = render.map(|render| PreviewSource(Arc::new(LivePreview(render.bus.clone()))));
     if preview.is_some() {
         features.push(FEATURE_PROGRAM_PREVIEW.to_owned());
-    }
-    if render.is_some() && cfg!(windows) {
-        features.push(FEATURE_SCREEN_CAPTURE.to_owned());
     }
     (features, preview)
 }
@@ -342,8 +332,12 @@ struct LiveWatch(PreviewSubscription);
 
 impl PreviewWatch for LiveWatch {
     fn latest(&self) -> Option<Arc<PreviewPixels>> {
-        self.0
-            .latest()
-            .map(|frame| Arc::new(PreviewPixels::memory(frame.width, frame.height, frame.data.clone())))
+        self.0.latest().map(|frame| {
+            Arc::new(PreviewPixels {
+                width: frame.width,
+                height: frame.height,
+                rgba: frame.data.clone(),
+            })
+        })
     }
 }

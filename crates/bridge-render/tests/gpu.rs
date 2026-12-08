@@ -23,6 +23,24 @@ fn render(project: &Project) -> Option<Frame> {
 }
 
 #[test]
+fn preview_is_a_smaller_copy_of_the_frame() {
+    let Some(gpu) = gpu() else { return };
+    let size = Size::new(WIDTH, HEIGHT);
+    let mut compositor = Compositor::new(gpu, size);
+    let project = project(json!({ "kind": "color", "color": "#ff0000" }), vec![], &[]);
+    let list = layout(&project, &project.scenes[0], size, &MetadataSizes);
+    compositor.request_preview(40);
+    let _ = compositor.render(&list).expect("frame");
+    let preview = compositor.take_preview().or_else(|| {
+        let _ = compositor.render(&list).expect("frame");
+        compositor.take_preview()
+    });
+    let preview = preview.expect("preview");
+    assert_eq!((preview.width, preview.height), (40, 20));
+    assert_pixel(&preview, 4, 4, [255, 0, 0, 255]);
+}
+
+#[test]
 fn empty_scene_is_opaque_black() {
     let Some(frame) = render(&project(json!({ "kind": "none" }), vec![], &[])) else {
         return;
