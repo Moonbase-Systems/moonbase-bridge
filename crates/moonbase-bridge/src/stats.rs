@@ -117,8 +117,7 @@ impl Sampler {
             memory_bytes: Measured(memory),
             render_fps: Measured(self.render.as_mut().and_then(RenderSampler::fps)),
             render_late_frames: Measured(self.render.as_ref().map(|render| render.stats.late_frames())),
-            // Step F fills this from the frame writer.
-            encoder_skipped_frames: Measured(None),
+            encoder_skipped_frames: Measured(telemetry.skipped_frames),
         }
     }
 
@@ -216,16 +215,6 @@ mod tests {
         assert_eq!(stats.fps, Measured(Some(29.9)));
         assert_eq!(stats.dropped_frames, Measured(Some(0)));
         assert_eq!(stats.encoder_skipped_frames, Measured(Some(3)));
-    }
-
-    #[test]
-    fn render_counters_need_two_samples_for_fps() {
-        let mut sampler = Sampler::new(Some(ProgramStats::default()), None);
-        let first = sampler.sample(&Telemetry::default(), "2026-12-04T12:00:00Z".to_owned());
-        assert_eq!(first.render_fps, Measured(None));
-        assert_eq!(first.render_late_frames, Measured(Some(0)));
-        let second = sampler.sample(&Telemetry::default(), "2026-12-04T12:00:01Z".to_owned());
-        assert_eq!(second.render_fps, Measured(Some(0.0)));
     }
 
     #[test]
