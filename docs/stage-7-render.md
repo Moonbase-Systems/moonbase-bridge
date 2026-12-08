@@ -12,35 +12,6 @@ Rozpisanie etapu 7 z [plan.md](./plan.md). Cel: Bridge rysuje scenę programu na
 - Studio, `infrastructure/pixi/`: `composition-geometry.ts` (kotwica, crop, fit, wyrównanie tekstu, gradient), `composition-scene-sync.ts` (kolejność korzeni i grup), `pixi-composition-engine.ts` (reszta). Pixi rysuje shape, text, image, video, camera, screen, animation, overlay. Z efektów działa blur i maska alfa.
 - Kamień milowy etapu 6 sprawdzony w przeglądarce na Windows 8 grudnia 2026. Etap 6 jest na `dev`. Ta gałąź to `feature/program-output`.
 
-## Stan
-
-Etap 7 jest zamknięty. Kroki 0 oraz A–H, J i M są zrobione. Krok K nie jest potrzebny: pomiar w F dał `speed` około 1. Sprawdzone:
-
-- `just e2e-rtmp` na lavapipe: 1920×1080 przy 30 kl./s, środek klatki ze sceny kolorowej `backgrounds.json` (`#1e293b`) w tolerancji 16 po przejściu przez `yuv420p`.
-- Kamień milowy na Windows sprawdzony 8 grudnia 2026, punkty 1–9: RX 9070 XT na D3D12, `h264_amf`, MediaMTX w WSL, VLC na Windows.
-- Punkt 8: test e2e w wersji release na Windows, 30 minut 1080p30 ze sceną `elements-all`: `speed` 1,0, 30 kl./s renderu i kodera, 0 spóźnionych klatek renderu, 0 pominiętych przez pisarza, 0 zgubionych przez `ffmpeg`. Pamięć prywatna procesu stała, 379,9 MB od pierwszej do ostatniej minuty.
-- Opóźnienie od edycji do VLC to głównie bufor odtwarzacza (domyślnie 1000 ms). Przy buforze 200 ms zmiana jest widoczna w ciągu sekundy, a monitor „Program” pokazuje ją od razu.
-
-Poprawki po sprawdzeniu na Windows:
-
-- Cache obrazów i tekstu liczył wiek wpisu jako różnicę numerów rewizji. Rewizje ze Studio to czas w mikrosekundach, więc każda edycja zwalniała wszystkie obrazy i przez kilka klatek znikały z programu. Teraz liczona jest liczba zmian rewizji (test `an_edit_keeps_the_picture_on_screen_however_far_the_revision_jumps`).
-
-## Spis z Studio
-
-Stan `moonbase-studio-web` na `dev` z 8 grudnia 2026.
-
-**Fonty.** Pole „Font” (`InspectorCardText.vue`) oferuje `Arial`, `Inter` i `Roboto`, a zapisany spoza listy font dopisuje na początek. Studio nie ładuje ani `Inter`, ani `Roboto` (`googleFonts` w `moonbase-core` ładuje `Space Grotesk`, `Space Mono` i `Lalezar`). Podgląd Pixi rysuje więc `Roboto` fontem systemowym, a Windows bez zainstalowanego Roboto podstawia inny krój. Bridge i podgląd będą się różnić, dopóki Studio nie ładuje tych samych plików. Wniosek: Studio dostaje `Inter` i `Roboto` z tych samych plików co Bridge (`@nuxt/fonts`, lokalnie). To mała zmiana w Studio, do zrobienia w kroku H.
-
-**Domyślne `TextSettings`** (`createDefaultTextElementSettings`): `fontFamily: Roboto`, `fontSize: 48`, `fontWeight: 400`, `fontStyle: normal`, `color: #ffffff`, `textAlign: left`, `verticalAlign: top`, `lineHeight: 1.2`, `letterSpacing: 0`, `wrap: true`, `overflow: clip`, `maxLines: null`, `backgroundColor: null`, `backgroundOpacity: 0`, `padding: 8`, `strokeColor: null`, `strokeWidth: 0`, `shadow: null`, `underline: false`, `strikethrough: false`, `sizing: dynamic`.
-
-**Fit i crop** (`pixi-composition-engine.ts`, `fitContentRect`, `cropFrame`):
-
-- Crop wycina najpierw prostokąt ze źródła. Fit liczy się dla rozmiaru wyciętego fragmentu, nie całego źródła.
-- `none`: skala 1, fragment wyśrodkowany w pudełku. `cover`: skala `max`, wyśrodkowany. `contain`: skala `min`, wyśrodkowany. `fill`: rozciągnięty do pudełka.
-- Zawartość zawsze jest przycięta do pudełka (maska `clipTo` z `cornerRadius`), więc `cover` i `none` nie wychodzą poza ramkę elementu.
-
-**Kolejność grup** (`buildSceneListRoots`): grupa stoi na miejscu swojego najniższego członka w `scene.elements`. Element z `parentGroupId` wskazującym nieistniejącą grupę nie jest rysowany wcale. Bridge robi to samo i loguje `warn`.
-
 ## Decyzje
 
 ### D1. Crate `bridge-render`
@@ -91,7 +62,7 @@ Pixi miesza w przestrzeni sRGB bez linearyzacji, na alfie premultiplikowanej. Ro
 - Odbicie (`flipX`, `flipY`) wokół środka pudełka, po skali i obrocie, tak jak kontener `flip` w Pixi.
 - Crop to ułamki rozmiaru źródła, obcięte jak w `cropFrame` (min. 1 px). Fit (`contain`, `cover`, `fill`, `none`) jak `fitContentRect`, środkowane w pudełku. `cover` przycina do pudełka, `none` też.
 - `cornerRadius` przycina zawartość do zaokrąglonego pudełka (SDF w shaderze zamiast maski Pixi).
-- Grupy jak w Pixi: kolejność korzeni z `buildSceneListRoots` (grupa stoi na miejscu swojego najniższego członka), członkowie grupy w kolejności `group.elementIds` i tylko wtedy, gdy ich `parentGroupId` wskazuje tę grupę (`planSceneSync`). Transform grupy jest rodzicem transformu członka, a krycie się mnoży, bo Pixi v8 nie izoluje warstwy grupy. `architecture.md` mówi dziś o kolejności z indeksu `scene.elements` i dostaje zdanie o grupach.
+- Grupy jak w Pixi: kolejność korzeni z `buildSceneListRoots`, członkowie grupy w kolejności `group.elementIds` i tylko wtedy, gdy ich `parentGroupId` wskazuje tę grupę (`planSceneSync`). Transform grupy jest rodzicem transformu członka, a krycie się mnoży, bo Pixi v8 nie izoluje warstwy grupy. `architecture.md` mówi dziś o kolejności z indeksu `scene.elements` i dostaje zdanie o grupach.
 - `visibility: false` i `audioVisual` nie trafiają do `DrawList`.
 
 `layout(project, scene_id, frame, sizes) -> DrawList` jest czystą funkcją. `sizes` to znane rozmiary źródeł (obraz, wideo). `DrawItem` niesie macierz 3×3 pudełka, prostokąt UV, krycie, tryb mieszania, promień i rodzaj zawartości.
@@ -108,7 +79,7 @@ Tekst nie wchodzi do testu liczbowego poza pudełkiem i wyrównaniem bloku: łam
 ### D5. Pętla programu i klatki
 
 - `ProgramRenderer` działa na własnym wątku systemowym (nie w tokio), bo `wgpu` czeka na GPU blokująco.
-- Wejście: `watch<ProgramView>` z `SessionApp` (D11): dokument i scena programu razem. Każdy tik czyta oba, przelicza `DrawList` tylko po zmianie rewizji, sceny albo rozmiaru źródła.
+- Wejście: `watch<Option<Arc<LoadedProject>>>` (jest) i nowy `watch<Option<SceneId>>` ze sceną programu z `SessionApp` (D11). Każdy tik czyta oba, przelicza `DrawList` tylko po zmianie rewizji, sceny albo rozmiaru źródła.
 - Zegar: tik co `1/rate` z `Rate` (ułamek z `bridge-encoder`, przeniesiony do `bridge-contract` albo do `bridge-render`). Numer klatki liczony od startu (`start + n * period`), więc 29.97 nie dryfuje.
 - Wyjście: `FrameBus` = `watch<Option<Arc<Frame>>>`, `Frame { seq, pts, width, height, format, data: Bytes }`. Konsumenci (encoder, podgląd) biorą najnowszą klatkę. Brak kolejek w rendererze.
 - Odczyt: pierścień 3 buforów `MAP_READ`. Klatka `n` jest kopiowana do bufora, a mapowana jest klatka `n-2`. Opóźnienie 2 klatek, bez czekania na GPU w każdym tiku. Wiersze mają wyrównanie 256 B, kopiujemy je do ciągłego `Bytes`.
@@ -148,7 +119,7 @@ Wybór: C. Kopia dzieje się sama, więc dla operatora to jest „Bridge ma plik
 - `PUT /assets/{sha256}` z ciałem pliku. Bridge liczy skrót w locie i odrzuca niezgodny. Ta sama lista `Origin` co `/ws`, ten sam preflight, limit 1 GiB. Plik leży w `{data_dir}/assets/{sha256}` (`directories`). Ten sam plik w dwóch projektach leży raz.
 - `POST /assets/missing` z listą skrótów zwraca te, których Bridge nie ma. Bez komendy WebSocket: duże ciało nie mieści się w ramce 16 MiB i nie może blokować zdarzeń.
 - Kiedy Studio wysyła: od razu przy imporcie, gdy Bridge jest połączony, oraz po każdym `session.load` i `project.update` z nowym skrótem (tylko braki). Po ponownym podłączeniu Bridge kopia dociera sama.
-- Bridge szuka bajtów po `metadata.sha256`. Brak skrótu albo brak pliku: element jest pusty, a Bridge wysyła `source.error` z `code: "asset_missing"` (raz na asset i rewizję). Gdy plik dojdzie, renderer ładuje teksturę i wysyła istniejące zdarzenie `source.recovered`.
+- Bridge szuka bajtów po `metadata.sha256`. Brak skrótu albo brak pliku: element jest pusty, a Bridge wysyła `source.error` z `code: "asset_missing"` (raz na asset i rewizję). Gdy plik dojdzie, renderer ładuje teksturę i wysyła `source.error` z `cleared: true` (nowe pole, opcjonalne).
 - Sprzątanie cache: pliki nieużywane od 30 dni, przy starcie Bridge. Bez limitu rozmiaru w tym etapie.
 - `remoteUrl`: obraz z `remoteUrl` to `source.error` `unsupported` (Studio go dziś nie tworzy). Wideo z `remoteUrl` wchodzi z wideo z pliku w etapie 8.
 - Ścieżka na dysku Bridge (droga A) może dojść później jako trzeci rodzaj `location` dla plików, których nie chcemy trzymać w przeglądarce (np. wielogodzinne nagrania). Wtedy wybór pliku robi Studio przez listę katalogów z Bridge, nie okno systemowe.
@@ -183,7 +154,7 @@ Etap 7 przygotowuje tylko miejsce: `DrawItem` ma rodzaj zawartości „klatka ze
 ### D10. Tekst
 
 - `glyphon` (na `cosmic-text`), jedna `TextAtlas` na renderer.
-- Fonty: Studio oferuje w polu „Font” `Arial`, `Inter` i `Roboto` (spis z kroku A). Bridge dołącza `Inter` (OFL) i `Roboto` (Apache 2.0) w `assets/fonts/` przez `include_bytes!`, z plikami licencji. `Arial` bierze z systemu przez `fontdb`, a bez niego `Arimo` (Apache 2.0, metrycznie zgodny z Arial). Potem fonty systemowe. Nieznana rodzina: `Roboto` i `warn` raz.
+- Fonty: Bridge dołącza fonty, które Studio oferuje w polu „Font” (lista do spisania z Studio w kroku A), z licencjami OFL / Apache w `assets/fonts/` i `include_bytes!`. Potem systemowe przez `fontdb`. Nieznana rodzina: domyślna (`Roboto`) i `warn` raz.
 - Pudełko, `padding`, `textAlign`, `verticalAlign`, `backgroundColor` z `backgroundOpacity` jak `alignTextBlock` i Pixi. `wrap` łamie na szerokości pudełka, `maxLines` i `overflow: clip | ellipsis` obcinają.
 - `underline` i `strikethrough` jako prostokąty pod linią bazową.
 - Obrys (`strokeColor`, `strokeWidth`) i cień (`shadow`): etap 8, razem z blurem, z którego korzysta cień. W etapie 7 pomijane z `warn` raz na element. Różnice z Pixi zapisane w tym dokumencie, nie ukryte.
@@ -191,7 +162,7 @@ Etap 7 przygotowuje tylko miejsce: `DrawItem` ma rodzaj zawartości „klatka ze
 
 ### D11. Scena programu i `program.setScene`
 
-- `SessionApp::program()` daje `watch::Receiver<ProgramView>`, gdzie `ProgramView { project, scene_id }`. Projekt i scena przychodzą w jednym wysłaniu, na końcu tej samej porcji efektów. Dwa osobne kanały pozwoliłyby rendererowi zobaczyć nowy dokument ze sceną starego i narysować pustą klatkę na antenie.
+- `SessionApp` wystawia `program_scene() -> watch::Receiver<Option<SceneId>>`, wysyłany przy efekcie `ProgramChanged` pod tym samym mutexem.
 - Zmiana sceny to nowa `DrawList` w następnym tiku. Proces `ffmpeg`, potok i zegar pisarza się nie zmieniają. To jest FR-06.
 - Przejścia (fade, slide) to etap 10. Teraz zawsze cięcie, także gdy scena ma `defaultTransitionId`.
 - Test: w trakcie `live` na atrapie `ffmpeg` pięć `program.setScene`, ten sam PID, ciągłe numery klatek w atrapie, klatka po zmianie ma kolor nowej sceny.
@@ -202,7 +173,7 @@ Wszystko opcjonalne, więc minor:
 
 - `capabilities.renderer`: `{ adapter, backend, software }` albo `null`, gdy nie ma GPU ani adaptera programowego. Studio pokazuje `software: true` jako ostrzeżenie w zakładce „Pomiar”.
 - `capabilities.features`: `program_preview` (D13), `asset_upload` (D7).
-- `source.error`: znane `code`: `asset_missing`, `decode_failed`, `unsupported` (obok istniejącego `device_lost`). Nowe pole `assetId?`. Powrót źródła to istniejące `source.recovered`.
+- `source.error`: znane `code`: `asset_missing`, `decode_failed`, `unsupported`. Nowe pole `cleared?: boolean` i `assetId?`.
 - `runtime.stats`: `renderFps` (`Measured<f64>`), `renderLateFrames`, `encoderSkippedFrames`. `null` bez renderu.
 - `stream.start` bez renderu: `not_supported` z `details.reason = "render_unavailable"`, chyba że Bridge działa z `--test-pattern`.
 - `contract.md`: opis `PUT /assets/{sha256}`, `POST /assets/missing`, `GET /program.mjpeg`, zdanie o cięciu przy `program.setScene`.
@@ -247,155 +218,73 @@ Każdy krok da się zmergować osobno, z zielonym CI. Szacunki zakładają jedn�
 
 ### A. Dokumenty, kontrakt 1.4, spis różnic (0,5 dnia)
 
-- [x] `contract.md` i typy według D12, `CONTRACT_VERSION` 1.4, `just schema`, nowy schemat `asset-list.json` (`POST /assets/missing`), przykłady `source-error-asset-missing.json`, `runtime-stats-render.json`, `asset-list.json`, `bridge-hello.json` z `renderer`. Studio: `pnpm bridge:types`.
-- [x] ADR-002: `csscolorparser`, `bytes`. Nowe ADR-010 (assety, D7) i ADR-011 (render i podgląd, D1, D2, D5, D6, D13). ADR-007: `/assets` i `/program.mjpeg`.
-- [x] `architecture.md`: `bridge-render` z „planowanych” do tabeli, `ProgramRenderer` i `FrameBus` na schemacie sesji, zdanie o grupach (D3).
-- [x] Spis z Studio: lista fontów w polu „Font”, wartości domyślne `TextSettings`, zachowanie Pixi dla `fitMode: none` i `cover` przy cropie. Wynik w sekcji „Spis z Studio”.
+- [ ] `contract.md` i typy według D12, `CONTRACT_VERSION` 1.4, `just schema`, przykłady `source-error-asset-missing.json`, `hello-renderer.json`. Studio: `pnpm bridge:types`.
+- [ ] ADR-002: `csscolorparser`, `bytes`. Nowy ADR-011: render (D1, D2, D5, D6). ADR-007: `/assets` i `/program.mjpeg` (D7, D13).
+- [ ] `architecture.md`: `bridge-render` z „planowanych” do tabeli, `ProgramRenderer` i `FrameBus` na schemacie sesji, zdanie o grupach (D3).
+- [ ] Spis z Studio: lista fontów w polu „Font”, wartości domyślne `TextSettings`, zachowanie Pixi dla `fitMode: none` i `cover` przy cropie. Wynik w tym dokumencie.
 
 ### B. `bridge-render`: część czysta i zgodność liczbowa (1 dzień)
 
-- [x] `color.rs`: CSS → premultiplied (`csscolorparser`), testy hex 3/4/6/8, nazwy, `rgba()`, `hsl()`, błąd.
-- [x] `order.rs`: port `buildSceneListRoots` i korzeni `planSceneSync`, sprawdzany na `groups.json`.
-- [x] `geometry.rs` i `layout.rs`: port `composition-geometry.ts` (macierz kontenera Pixi, odbicie, `cropFrame`, `fitContentRect`), `DrawList` z tłem, kryciem, mieszaniem i zawartością obrazu.
-- [x] Studio: `pnpm bridge:fixtures` zapisuje wzorce do `crates/bridge-render/tests/fixtures/layout/` (D4.1).
-- [x] Test zgodności: każda fixtura, każda scena, tolerancja 0,01 px. **Bramka: layout zgodny z podglądem Pixi na fixturach.**
-
-Zmiany względem planu:
-
-- Wzorzec liczy prawdziwe Pixi, nie kopia jego matematyki. `applyPlacement` i `createTransformNode` przeszły z silnika do `infrastructure/pixi/pixi-placement.ts`. Silnik i generator (`infrastructure/pixi/bridge-layout.ts`) wołają tę samą funkcję, a narożniki są odczytane z kontenerów przez `toGlobal`. Generator leży w `infrastructure/pixi`, bo tylko tam wolno importować Pixi.
-- Wzorzec trzyma narożniki pudełka i prostokąta zawartości (cztery punkty w pikselach wyjścia), UV cropu, krycie z grupą, tryb mieszania (własny, potem grupy, potem `normal`) i promień. Ukryte elementy są pominięte. Tło obrazkowe ma prostokąt `cover`.
-- Rozmiar obrazu do fitu bierze `MetadataSizes` z `asset.metadata`. Renderer poda rozmiar wczytanej tekstury przez ten sam trait `MediaSizes`.
-- `alignTextBlock` nie wchodzi do wzorca: wymaga pomiaru tekstu. Wyrównanie bloku sprawdzi krok H.
-- Test łapie błędy: odwrócony kierunek obrotu daje przesunięcie o 167 px na `groups.json`.
+- [ ] `color.rs`: CSS → premultiplied, testy tabelaryczne (hex 3/4/6/8, nazwy, `rgb()`, `hsla()`, błąd).
+- [ ] `order.rs`: port `planSceneSync` i `buildSceneListRoots`. Testy na `groups.json`.
+- [ ] `layout.rs`: port `composition-geometry.ts`, `DrawList`. Testy jednostkowe na przypadkach z `composition-scene-sync.spec.ts`.
+- [ ] Studio: `pnpm bridge:fixtures` zapisuje `*.layout.json` (D4.1). Generator w `serialization/bridge-fixtures.ts`, korzysta z tych samych funkcji co Pixi, nie z kopii.
+- [ ] Test zgodności: każda fixtura, każda scena, tolerancja 0,01 px. **Bramka: render zgodny z podglądem Pixi na fixturach.**
 
 ### C. `bridge-render`: GPU, kształty i tła (1,5 dnia)
 
-- [x] `gpu.rs`: adapter według D1 (DX12 / Vulkan, `WGPU_BACKEND` nadpisuje, potem adapter zapasowy), log adaptera, `RendererInfo`, `RenderError::NoAdapter`.
-- [x] Cel `Rgba8Unorm`, pipeline'y per tryb mieszania (D2), `shape.wgsl` (SDF prostokąta z promieniem, elipsy i trójkąta, obrys na środku konturu, gradient liniowy i radialny do 8 stopów).
-- [x] Odczyt z wyrównaniem wierszy, test na 1366×768 (wiersz 5464 B, w buforze 5632 B).
-- [x] Tła `color` i `none`, `shape` ze wszystkimi wariantami.
-- [x] Testy pikseli na lavapipe w `crates/bridge-render/tests/gpu.rs`. CI instaluje `mesa-vulkan-drivers` i ustawia `BRIDGE_REQUIRE_GPU=1`, żeby brak adaptera był błędem, a nie pominięciem. `just test-win` na WARP.
-- [x] Zależności przez `cargo deny`: `wgpu`, `bytemuck`, `csscolorparser`, `pollster`.
-
-Zmiany względem planu:
-
-- Zamiast snapshotów PNG są sondy pojedynczych pikseli z wartościami policzonymi ręcznie (kolor, mieszanie, krycie, grupa, krawędzie kształtów). Nie zależą od wygładzania danego adaptera, nie trzeba trzymać plików binarnych ani crate `image` w tym kroku.
-- Odczyt jest na razie synchroniczny, jeden bufor. Pierścień 3 buforów wchodzi w kroku E razem z pętlą, bo dopiero tam jest co nakładać.
-- `quad.wgsl` (tekstury) i `image` przechodzą do kroku G, gdzie są pierwsze tekstury.
-- Rozmiar klatki to profil wyjścia zaokrąglony do parzystych boków (`frame_size`), bo `yuv420p` tego wymaga.
-- Testy GPU przeszły też na Windows (DX12, binarka z `cargo xwin` uruchomiona z WSL). Tam wyszło, że `fwidth` daje na skosach dwa razy miększą krawędź niż na lavapipe; wygładzanie liczy teraz długość gradientu. Fixtura jest wkompilowana (`include_str!`), więc binarka testów działa poza WSL.
+- [ ] `gpu/device.rs`: adapter według D1, log adaptera, `RenderError::NoAdapter`.
+- [ ] Cel `Rgba8Unorm`, pipeline'y per tryb mieszania (D2), `shape.wgsl` (SDF), `quad.wgsl`.
+- [ ] `readback.rs`: pierścień 3 buforów, wyrównanie wierszy, test na szerokości, której wiersz nie dzieli się przez 256 B (np. 1366×768: wiersz 5464 B, w buforze 5632 B).
+- [ ] Tła `color` i `none`, `shape` ze wszystkimi wariantami.
+- [ ] Snapshoty PNG na lavapipe (D4.2) w `crates/bridge-render/tests/snapshots/`. CI: `apt install mesa-vulkan-drivers`, `WGPU_BACKEND=vulkan`. `just test-win` na WARP.
+- [ ] Zależności przez `cargo deny`: `wgpu`, `bytemuck`, `csscolorparser`, `image` (bez domyślnych cech: `png`, `jpeg`, `webp`, `gif`).
 
 ### D. Sesja: scena programu na zewnątrz (0,25 dnia)
 
-- [x] `SessionApp::program()` według D11, test przez WebSocket: `session.load`, `program.setScene`, `project.update` usuwający scenę programu.
+- [ ] `SessionApp::program_scene()` według D11, test: `session.load`, `program.setScene`, `project.update` usuwający scenę, każda zmiana w `watch`.
 
-### E. Pętla programu i `FrameBus` (1 dzień) ✅
+### E. Pętla programu i `FrameBus` (1 dzień)
 
-- [x] `program.rs`: wątek `program-output`, zegar z `Rate` (`start + frame_time(n)`), budzenie i usypianie według konsumentów (D5).
-- [x] `FrameBus` i licznik konsumentów (`FrameSubscription` jako uchwyt RAII, `Condvar` budzi wątek).
-- [x] Pierścień 3 buforów odczytu w `Compositor::submit`, `flush` czeka na wszystkie.
-- [x] Liczby: `renderFps`, `renderLateFrames` w samplerze `runtime.stats` (na razie `None`, bo `main.rs` wpina renderer w kroku F).
-- [x] Testy na lavapipe i DX12: 30 klatek w 1 s (27–33), zmiana sceny najpóźniej 4 klatki później, brak konsumenta = brak klatek, bez projektu nic nie rysuje.
+- [ ] `program.rs`: wątek, zegar z `Rate`, przeliczenie `DrawList` po zmianie, budzenie i usypianie według konsumentów (D5).
+- [ ] `FrameBus` i licznik konsumentów (`Arc<AtomicUsize>` z uchwytem RAII).
+- [ ] Liczby: `renderFps`, `renderLateFrames` do samplera `runtime.stats`.
+- [ ] Testy na lavapipe: 30 klatek w ~1 s ± 10 %, zmiana sceny widoczna w następnej klatce, brak konsumenta = brak tików.
 
-Zmiany względem planu:
+### F. Encoder: surowe klatki na stdin (1 dzień)
 
-- `Rate` przeszedł z `bridge-encoder` do `bridge-project` (`bridge_encoder::Rate` zostaje jako reeksport), bo potrzebują go encoder i renderer, a żaden nie powinien zależeć od drugiego tylko dla zegara. Doszły `frame_time` i `frame_at`.
-- `DrawList` jest liczony w każdym tiku zamiast po zmianie rewizji. To mikrosekundy, a pożyczanie z dokumentu między tikami komplikowało kod. Wrócimy do tego, jeśli profil pokaże koszt.
-- `Frame` ma `seq` (numer tiku), bez `pts`: o czasie decyduje zegar pisarza (D6).
-- Gdy ostatni konsument odchodzi, renderer czyści szynę (`None`), żeby nowy konsument nie dostał starej klatki. Po przebudzeniu zegar startuje od nowa, więc sen nie liczy się jako spóźnione klatki.
-- `bridge-render` zależy od `bridge-session` (typ `ProgramView`). Sesja nie zależy od renderera.
-
-### F. Encoder: surowe klatki na stdin (1 dzień) ✅
-
-- [x] `Input::RawPipe` w `args.rs` według D6, snapshot argumentów obok istniejących. `anullsrc` zamiast `sine`.
-- [x] Pisarz w `process.rs`: zegar, powtórzenie ostatniej klatki (czarna przed pierwszą), pomijanie przy pełnym potoku, `encoderSkippedFrames` w `Telemetry`. Zatrzymanie przez zamknięcie stdin.
-- [x] Atrapa `fake-ffmpeg`: przy `-i pipe:0` czyta `W*H*4` bajtów na klatkę, raportuje je jako `frame=`, kończy się na EOF. Scenariusz `slowread` do testu pomijania.
-- [x] Wpięcie w `main.rs`: GPU otwierane przy starcie, `capabilities.renderer`, renderer na `ProgramView` sesji, `FfmpegOutput` dostaje `FrameBus`. `--test-pattern` (i `MOONBASE_BRIDGE_TEST_PATTERN`) zostawia planszę. Bez GPU `stream.start` odpowiada `not_supported` z `render_unavailable`.
-- [x] Test integracyjny przez WebSocket (`bridge-encoder/tests/session.rs`): `session.load` → `stream.start` → `live` → `program.setScene` ×5 → `stop`. Atrapa liczy co najmniej 80 % klatek zegara, PID się nie zmienia.
-- [x] Pomiar 1080p30 (`publishes_program_output_at_1080p30`, `--release`, 8–30 s):
-
-| Maszyna | Render | Encoder | `speed` | fps | Pominięte przez pisarza | Spóźnione w renderze |
-| --- | --- | --- | --- | --- | --- | --- |
-| WSL | llvmpipe (Vulkan) | libx264 | 1,00 | 30,1 | 0 | 2 |
-| Windows | RX 9070 XT (DX12) | libx264 | 1,01 | 30,2 | 0 | 0 |
-| Windows | RX 9070 XT (DX12) | h264_amf, 30 s | 0,993 | 29,8 | 0 | 0 |
-
-  `speed` to średnia od startu, więc AMF z dłuższym startem dochodzi do 1 wolniej (0,976 po 8 s, 0,993 po 30 s). Pisarz nie pominął żadnej klatki. **Krok K nie jest potrzebny.**
-- [x] **Mini kamień milowy:** kształty i kolory z projektu w VLC z MediaMTX, zmiana sceny w Studio widoczna w VLC bez przerwy. Sprawdzone na Windows 8 grudnia 2026 (RX 9070 XT, DX12).
-
-Zmiany względem planu:
-
-- `RawPipe` nie ma pola `format`. Dojdzie razem z krokiem K, jeśli kiedyś będzie potrzebny.
-- Pisarz nie liczy pominięć przed `live`: `ffmpeg` otwiera wtedy encoder i połączenie, a zablokowany potok to czekanie, nie brak wydajności. Zegar przesuwa się zamiast pomijać, więc po starcie nie ma od razu kilkudziesięciu „pominiętych” klatek.
-- Strumień ma rozmiar profilu zaokrąglony do parzystych boków, tak jak klatki. Gdy profil zmieni się w trakcie (`project.update`), strumień zachowuje rozmiar ze startu, a pisarz powtarza ostatnią pasującą klatkę i raz loguje ostrzeżenie.
-- `Output::unavailable_reason` w sesji daje `details.reason` dla `not_supported`.
-- Test e2e na Windows: `MOONBASE_E2E_PROBE=0` pomija `ffprobe`, bo obok jest tylko `ffmpeg.exe`.
+- [ ] `Input::RawPipe { format }` w `args.rs` według D6, snapshot argumentów obok istniejących. `anullsrc` zamiast `sine` dla `RawPipe`.
+- [ ] Pisarz w `FfmpegOutput`: zegar, powtórzenie ostatniej klatki, pomijanie przy pełnym potoku, `encoderSkippedFrames`. Zatrzymanie przez zamknięcie stdin.
+- [ ] Atrapa `fake-ffmpeg`: tryb `raw` czyta `W*H*4` bajtów na klatkę, liczy klatki, kończy się na EOF. Scenariusz `slow-reader` do testu pomijania.
+- [ ] Wpięcie w `main.rs`: renderer startuje przy starcie Bridge, `FfmpegOutput` dostaje `FrameBus`. `--test-pattern` zostawia plansze.
+- [ ] Test integracyjny przez WebSocket: `session.load` (scena z kształtami) → `stream.start` → `live` → `program.setScene` ×5 → `stop`. Atrapa raportuje ciągłe klatki i jeden PID (D11).
+- [ ] Pomiar `just e2e-rtmp` z `RawPipe` 1080p30: `speed`, CPU. Na Windows to samo z AMF i `libx264`. Wynik decyduje o kroku K.
+- [ ] **Mini kamień milowy:** kształty i kolory z projektu w VLC z MediaMTX, zmiana sceny w Studio widoczna w VLC bez przerwy.
 
 ### G. Assety: wysyłka z Studio i obrazy (1,5 dnia)
 
-- [x] Bridge: `PUT /assets/{sha256}`, `POST /assets/missing` w `bridge-server` (strumieniowy zapis na dysk, skrót w locie, limit, `Origin`). Cache według D7. Testy: zły skrót, przekroczony limit, obce `Origin`, ten sam plik w dwóch projektach.
-- [x] `bridge-project`: `AssetMetadata.sha256: Option<String>`.
-- [x] Studio: `metadata.sha256` w schemacie Zod (opcjonalne), liczenie przy imporcie i przy otwarciu projektu bez skrótu, fixtury z `sha256`.
-- [x] `textures.rs`: dekodowanie w wątku roboczym (nie w tiku), cache po `sha256`, zwalnianie tekstur nieużywanych przez 2 rewizje.
-- [x] Tło `image`, element `image` z fit, cropem, promieniem i `smoothing`.
-- [x] `source.error` `asset_missing` i `source.recovered` (D7).
-- [x] Studio: port `BridgeAssetUploader` w `ports/`, adapter `fetch` w `infrastructure/bridge/`. Przy imporcie (gdy Bridge jest połączony), po `session.load` i po `project.update` z nowym skrótem: `POST /assets/missing`, wysyłka braków po kolei. Stan wysyłki w `bridge-connection.store` (ile zostało), wskaźnik w zakładce „Pomiar”. Testy funkcji porównania w `application/`.
-- [x] Testy pikseli z obrazami (`tests/pictures.rs`) zamiast snapshotów PNG, tak jak w kroku C.
-
-Zmiany względem planu (część Bridge):
-
-- `AssetStore` leży w `bridge-server`. Renderer dostaje tylko katalog i licznik przybyć (`AssetDir`), więc `bridge-render` nie zależy od serwera.
-- Katalog: `%LOCALAPPDATA%\\MoonBase\\Bridge\\assets` na Windows, `~/.local/share/moonbase/bridge/assets` na Linuksie, flaga `--asset-dir` / `MOONBASE_BRIDGE_ASSET_DIR`. Bez katalogu nie ma cechy `asset_upload`.
-- Wysyłka idzie do `tmp/` i dopiero po zgodnym skrócie jest przenoszona na miejsce, więc renderer nie zobaczy połowy pliku. Sprzątanie przy starcie usuwa też porzucone wysyłki.
-- Formaty: PNG, JPEG, WebP, GIF (pierwsza klatka), BMP. SVG i AVIF to `decode_failed`. Obraz większy niż limit GPU jest zmniejszany przy dekodowaniu.
-- Tło obrazkowe nie ma `sourceId`, więc jego brak tylko trafia do logu. Studio i tak wysyła wszystkie skróty z dokumentu.
-- `unsupported` raz na źródło dla `browser` i `animation`. `overlay` nie ma źródła, więc bez zdarzenia.
-- Zdarzenia źródeł idą tylko wtedy, gdy renderer rysuje (transmisja albo podgląd). Studio nie czeka na nie z wysyłką.
-
-Zmiany względem planu (część Studio):
-
-- Wysyłka nie jest przypięta do odpowiedzi na `session.load` / `project.update`. `useBridgeAssetUpload` patrzy na zbiór skrótów w dokumencie i na otwarte zgłoszenia `asset_missing`: zmiana któregokolwiek, a także nowe połączenie, uruchamia jedno przejście (`POST /assets/missing`, potem `PUT` po kolei). Plik może więc dojść przed dokumentem albo po nim, Bridge i tak rysuje go po przybyciu.
-- Stan połączenia trzyma otwarte `source.error` według `sourceId` (`source.recovered` je zdejmuje). To jest też miejsce na późniejsze pokazywanie błędów źródeł.
-- Skrót liczy się przy imporcie obrazu i dźwięku. Projekt otwarty z katalogu albo kopia robocza bez skrótów dostaje je przy otwarciu. Kopia robocza zmieniona w ten sposób nie oferuje zapisanej rewizji Bridge, bo to już inny dokument.
-- Fixtury mają zastępczy `sha256` (kody znaków nazwy w hex), bo pliki w nich nie istnieją.
-- Wskaźnik w „Pomiarze”: wiersz „Pliki dla Bridge” (zostało / nie wysłano / wszystkie na miejscu). Nieudane przejście nie jest powtarzane samo, następne wywołuje kolejna zmiana albo ponowne połączenie.
+- [ ] Bridge: `PUT /assets/{sha256}`, `POST /assets/missing` w `bridge-server` (strumieniowy zapis na dysk, skrót w locie, limit, `Origin`). Cache według D7. Testy: zły skrót, przekroczony limit, obce `Origin`, ten sam plik w dwóch projektach.
+- [ ] `bridge-project`: `AssetMetadata.sha256: Option<String>`.
+- [ ] Studio: `metadata.sha256` w schemacie Zod (opcjonalne), liczenie przy imporcie i przy otwarciu projektu bez skrótu, fixtury z `sha256`.
+- [ ] `textures.rs`: dekodowanie w wątku roboczym (nie w tiku), cache po `sha256`, zwalnianie tekstur nieużywanych przez 2 rewizje.
+- [ ] Tło `image`, element `image` z fit, cropem, promieniem i `smoothing`.
+- [ ] `source.error` `asset_missing` i `cleared` (D7).
+- [ ] Studio: port `BridgeAssetUploader` w `ports/`, adapter `fetch` w `infrastructure/bridge/`. Przy imporcie (gdy Bridge jest połączony), po `session.load` i po `project.update` z nowym skrótem: `POST /assets/missing`, wysyłka braków po kolei. Stan wysyłki w `bridge-connection.store` (ile zostało), wskaźnik w zakładce „Pomiar”. Testy funkcji porównania w `application/`.
+- [ ] Snapshoty PNG z obrazem testowym (`transform-crop`, `backgrounds`).
 
 ### H. Tekst (1–1,5 dnia)
 
-- [x] `text.rs` według D10, fonty z kroku A w `assets/fonts/` z plikami licencji, `cargo deny` na `glyphon`.
-- [x] Testy: pudełko i wyrównanie zgodne z `*.layout.json`, łamanie i `maxLines` na przypadkach tabelarycznych, snapshot PNG z kilkoma wariantami.
-- [x] Studio: `Inter` i `Roboto` ładowane z tych samych plików co w Bridge (`@nuxt/fonts`, lokalnie), żeby podgląd nie zależał od fontów systemu (spis z kroku A).
-- [x] Spis różnic z Pixi (obrys i cień do etapu 8, kerning) w tym dokumencie.
-
-Zmiany względem planu:
-
-- Sondy pikseli zamiast snapshotów PNG, tak jak w krokach C i G: krawędź glifu na DX12 nie jest taka jak na lavapipe. Sprawdzane jest miejsce atramentu, tło, wyrównanie do prawej i dołu, podkreślenie oraz krycie grupy.
-- `alignTextBlock` jest w Bridge i zgadza się z wektorem Studio (prawy dół, pudełko 300×100, blok 100×40, padding 8 → 192, 52). Pudełka tekstu w `*.layout.json` bez zmian: wyrównanie bloku nie wchodzi do fixtury, bo szerokość linii liczy cosmic-text.
-- Tło, podkreślenie i przekreślenie to prostokąty rysowane naszym mieszaniem wokół glifów, nie własne glify glyphonu. Atlas nie mieści tła całego kadru, a przekreślenie ma leżeć na glifach.
-- Aktualne pliki Google Fonts dla Inter, Roboto i Arimo są na OFL, nie na Apache 2.0. Font zmienny przekracza limit 500 KB z hooka, więc w repozytorium są cztery instancje statyczne (400, 700, kursywa, kursywa pogrubiona). Rodzina w tablicy nazw zostaje `Inter`, `Roboto` i `Arimo`. Inna waga dostaje najbliższy z tych krojów.
-- `letterSpacing` w Studio jest w pikselach, a cosmic-text liczy je w em. Bridge dzieli przez `fontSize`.
-- `@nuxt/fonts` 0.13 bierze te pliki po nazwie (`inter.ttf`, `inter-bold.ttf`, `inter-italic.ttf`, `inter-bold-italic.ttf` i tak samo Roboto).
-
-Różnice z podglądem Pixi, świadome:
-
-- Obrys i cień tekstu dochodzą w etapie 8, razem z blurem. W etapie 7 są pomijane, z jednym `warn` na element.
-- Łamanie wierszy i kerning pochodzą z cosmic-text i nie zgadzają się z przeglądarką co do piksela. Test liczbowy pilnuje pudełka i `alignTextBlock`, nie kształtu glifów.
-- Podkreślenie i przekreślenie używają ascentu linii z cosmic-text, więc mogą siedzieć o piksel obok kreski Pixi.
-- Efekty elementu (`effects[]`) nadal nie są rysowane.
+- [ ] `text.rs` według D10, fonty z kroku A w `assets/fonts/` z plikami licencji, `cargo deny` na `glyphon`.
+- [ ] Testy: pudełko i wyrównanie zgodne z `*.layout.json`, łamanie i `maxLines` na przypadkach tabelarycznych, snapshot PNG z kilkoma wariantami.
+- [ ] Spis różnic z Pixi (obrys i cień do etapu 8, kerning) w tym dokumencie.
 
 ### J. Monitor programu w Studio (1 dzień)
 
-- [x] Bridge: `GET /program.mjpeg` według D13, pomniejszenie na GPU, JPEG w zadaniu `spawn_blocking`. Test: dwie klatki z granicą `multipart`, budzenie renderera.
-- [x] Studio: monitor „Program” obok edytora, mały i zawsze widoczny jak monitor PGM w mikserze (miejsce do ustalenia w UI: prawy panel albo pasek nad kanwą). Ramka w kolorze „na antenie” przy `live`. `<img>` tylko przy `features` z `program_preview` i sesji `ready` / `running`. Bez Bridge monitora nie ma. Pauza strumienia, gdy panel jest schowany albo karta w tle (`visibilitychange`).
-- [x] Studio: `capabilities.renderer.software` jako ostrzeżenie.
+- [ ] Bridge: `GET /program.mjpeg` według D13, pomniejszenie na GPU, JPEG w zadaniu `spawn_blocking`. Test: dwie klatki z granicą `multipart`, budzenie renderera.
+- [ ] Studio: monitor „Program” obok edytora, mały i zawsze widoczny jak monitor PGM w mikserze (miejsce do ustalenia w UI: prawy panel albo pasek nad kanwą). Ramka w kolorze „na antenie” przy `live`. `<img>` tylko przy `features` z `program_preview` i sesji `ready` / `running`. Bez Bridge monitora nie ma. Pauza strumienia, gdy panel jest schowany albo karta w tle (`visibilitychange`).
+- [ ] Studio: `capabilities.renderer.software` jako ostrzeżenie.
 
-Zmiany względem planu:
-
-- Monitor stoi w pasku nad kanwą edytora, wyrównany do prawej, szerokość 320 px. Ramka jest czerwona, gdy RTMP jest w `live`.
-- GPU zmniejsza do najszerszego otwartego klienta. Węższy klient jest jeszcze raz zmniejszany przy kodowaniu JPEG (jakość 75), bo to już mała klatka.
-- Odczyt podglądu jest o jedną klatkę za programem i nie czeka na GPU w tiku, tak jak odczyt pełnej klatki.
-
-### K. Konwersja `yuv420p` na GPU (0,5–1 dnia, tylko gdy F pokazał `speed` < 1) — niepotrzebna, pomiar w F
+### K. Konwersja `yuv420p` na GPU (0,5–1 dnia, tylko gdy F pokazał `speed` < 1)
 
 - [ ] Shader obliczeniowy RGBA → Y, U, V (BT.709, zakres ograniczony), odczyt trzech płaszczyzn.
 - [ ] `RawPipe { format: Yuv420p }`, `-pix_fmt yuv420p` na wejściu, `-colorspace bt709 -color_range tv` na wyjściu.
@@ -405,9 +294,9 @@ Litery I i L są wolne: wideo z pliku oraz blur z cieniem i obrysem tekstu przes
 
 ### M. Kamień milowy i domknięcie (0,5–1 dnia)
 
-- [x] `just e2e-rtmp` z `RawPipe`: `ffprobe` widzi rozdzielczość i klatkaż `outputProfile`, kolor piksela w środku klatki z projektu `backgrounds.json` ± tolerancja (`ffmpeg -frames:v 1` z RTMP). Na lavapipe, 8 grudnia 2026: 1920×1080, `30/1`, środek `#1e293b` w tolerancji 16.
-- [x] Sprawdzenie na Windows według listy niżej (8 grudnia 2026, punkty 1–9).
-- [x] `plan.md`: punkty etapu 7 odhaczone, sekcja „Stan” w tym dokumencie.
+- [ ] `just e2e-rtmp` z `RawPipe`: `ffprobe` widzi rozdzielczość i klatkaż `outputProfile`, kolor piksela w środku klatki z projektu `backgrounds.json` ± tolerancja (`ffmpeg -frames:v 1` z RTMP).
+- [ ] Sprawdzenie na Windows według listy niżej.
+- [ ] `plan.md`: punkty etapu 7 odhaczone, sekcja „Stan” w tym dokumencie.
 
 ## Kamień milowy
 
