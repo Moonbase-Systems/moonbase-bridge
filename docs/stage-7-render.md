@@ -349,10 +349,26 @@ Zmiany względem planu (część Studio):
 
 ### H. Tekst (1–1,5 dnia)
 
-- [ ] `text.rs` według D10, fonty z kroku A w `assets/fonts/` z plikami licencji, `cargo deny` na `glyphon`.
-- [ ] Testy: pudełko i wyrównanie zgodne z `*.layout.json`, łamanie i `maxLines` na przypadkach tabelarycznych, snapshot PNG z kilkoma wariantami.
-- [ ] Studio: `Inter` i `Roboto` ładowane z tych samych plików co w Bridge (`@nuxt/fonts`, lokalnie), żeby podgląd nie zależał od fontów systemu (spis z kroku A).
-- [ ] Spis różnic z Pixi (obrys i cień do etapu 8, kerning) w tym dokumencie.
+- [x] `text.rs` według D10, fonty z kroku A w `assets/fonts/` z plikami licencji, `cargo deny` na `glyphon`.
+- [x] Testy: pudełko i wyrównanie zgodne z `*.layout.json`, łamanie i `maxLines` na przypadkach tabelarycznych, snapshot PNG z kilkoma wariantami.
+- [x] Studio: `Inter` i `Roboto` ładowane z tych samych plików co w Bridge (`@nuxt/fonts`, lokalnie), żeby podgląd nie zależał od fontów systemu (spis z kroku A).
+- [x] Spis różnic z Pixi (obrys i cień do etapu 8, kerning) w tym dokumencie.
+
+Zmiany względem planu:
+
+- Sondy pikseli zamiast snapshotów PNG, tak jak w krokach C i G: krawędź glifu na DX12 nie jest taka jak na lavapipe. Sprawdzane jest miejsce atramentu, tło, wyrównanie do prawej i dołu, podkreślenie oraz krycie grupy.
+- `alignTextBlock` jest w Bridge i zgadza się z wektorem Studio (prawy dół, pudełko 300×100, blok 100×40, padding 8 → 192, 52). Pudełka tekstu w `*.layout.json` bez zmian: wyrównanie bloku nie wchodzi do fixtury, bo szerokość linii liczy cosmic-text.
+- Tło, podkreślenie i przekreślenie to prostokąty rysowane naszym mieszaniem wokół glifów, nie własne glify glyphonu. Atlas nie mieści tła całego kadru, a przekreślenie ma leżeć na glifach.
+- Aktualne pliki Google Fonts dla Inter, Roboto i Arimo są na OFL, nie na Apache 2.0. Font zmienny przekracza limit 500 KB z hooka, więc w repozytorium są cztery instancje statyczne (400, 700, kursywa, kursywa pogrubiona). Rodzina w tablicy nazw zostaje `Inter`, `Roboto` i `Arimo`. Inna waga dostaje najbliższy z tych krojów.
+- `letterSpacing` w Studio jest w pikselach, a cosmic-text liczy je w em. Bridge dzieli przez `fontSize`.
+- `@nuxt/fonts` 0.13 bierze te pliki po nazwie (`inter.ttf`, `inter-bold.ttf`, `inter-italic.ttf`, `inter-bold-italic.ttf` i tak samo Roboto).
+
+Różnice z podglądem Pixi, świadome:
+
+- Obrys i cień tekstu dochodzą w etapie 8, razem z blurem. W etapie 7 są pomijane, z jednym `warn` na element.
+- Łamanie wierszy i kerning pochodzą z cosmic-text i nie zgadzają się z przeglądarką co do piksela. Test liczbowy pilnuje pudełka i `alignTextBlock`, nie kształtu glifów.
+- Podkreślenie i przekreślenie używają ascentu linii z cosmic-text, więc mogą siedzieć o piksel obok kreski Pixi.
+- Efekty elementu (`effects[]`) nadal nie są rysowane.
 
 ### J. Monitor programu w Studio (1 dzień)
 
