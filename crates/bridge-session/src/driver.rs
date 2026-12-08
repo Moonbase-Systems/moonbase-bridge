@@ -8,9 +8,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
-use bridge_contract::{
-    ClientFrame, Device, DevicesChanged, ErrorCode, ErrorPayload, SceneId, ServerFrame, SessionState, WindowsListed,
-};
+use bridge_contract::{ClientFrame, DevicesChanged, ErrorCode, ErrorPayload, SceneId, ServerFrame, SessionState};
 use bridge_project::Scene;
 use bridge_server::{Application, Publisher, Snapshot};
 use tokio::sync::{mpsc, watch};
