@@ -13,7 +13,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::args::{EncoderJob, build_args, redacted_args};
+use bridge_render::{Frame, FrameSubscription};
+use tokio::task::JoinHandle;
+
+use crate::args::{EncoderJob, Input, build_args, redacted_args};
 use crate::child_guard;
 use crate::classify::{FailureReason, classify};
 use crate::progress::{EncoderProgress, ProgressParser};
@@ -32,6 +35,9 @@ pub struct Telemetry {
     pub encoder: Option<String>,
     /// Last `-progress` block of the running process.
     pub progress: Option<EncoderProgress>,
+    /// Ticks the frame writer skipped because `ffmpeg` did not take frames fast enough.
+    /// `None` without a frame writer (test pattern).
+    pub skipped_frames: Option<u64>,
 }
 
 /// Limits for one run.
@@ -100,6 +106,7 @@ pub(crate) async fn run(
     events: mpsc::UnboundedSender<RunEvent>,
     stop: oneshot::Receiver<()>,
     telemetry: watch::Sender<Telemetry>,
+    frames: Option<FrameSubscription>,
 ) -> io::Result<()> {
     let mut command = ffmpeg_command(ffmpeg);
     command
@@ -132,9 +139,24 @@ pub(crate) async fn run(
         pid: child.id(),
         encoder: Some(job.encoder.clone()),
         progress: None,
+        skipped_frames: frames.as_ref().map(|_| 0),
     });
 
-    let result = supervise(&mut child, &job, timing, &events, stop, &telemetry).await;
+    let writer = match (job.input, frames) {
+        (Input::RawPipe, Some(frames)) => child.stdin.take().map(|stdin| {
+            let writer = FrameWriter {
+                stdin,
+                frames,
+                width: job.width,
+                height: job.height,
+                rate: job.rate,
+                telemetry: telemetry.clone(),
+            };
+            tokio::spawn(writer.run())
+        }),
+        _ => None,
+    };
+    let result = supervise(&mut child, &job, timing, &events, stop, &telemetry, writer).await;
     telemetry.send_replace(Telemetry::default());
     result
 }
@@ -146,6 +168,7 @@ async fn supervise(
     events: &mpsc::UnboundedSender<RunEvent>,
     mut stop: oneshot::Receiver<()>,
     telemetry: &watch::Sender<Telemetry>,
+    writer: Option<JoinHandle<()>>,
 ) -> io::Result<()> {
     let tail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL)));
     let stderr_task = child.stderr.take().map(|stderr| {
@@ -188,9 +211,18 @@ async fn supervise(
     loop {
         tokio::select! {
             _ = &mut stop => {
+                if let Some(writer) = writer {
+                    // `ffmpeg` reads frames from stdin: closing it is the end of the input.
+                    writer.abort();
+                    let _ = writer.await;
+                    return finish(child, timing.stop_grace).await;
+                }
                 return graceful_stop(child, stdin.take(), timing.stop_grace).await;
             }
             status = child.wait() => {
+                if let Some(writer) = &writer {
+                    writer.abort();
+                }
                 let status = status.ok();
                 if let Some(task) = stderr_task {
                     let _ = tokio::time::timeout(STDERR_DRAIN, task).await;
@@ -218,6 +250,9 @@ async fn supervise(
                 telemetry.send_modify(|telemetry| telemetry.progress = Some(block));
             }
             () = &mut deadline, if !live => {
+                if let Some(writer) = &writer {
+                    writer.abort();
+                }
                 tracing::warn!(timeout = ?timing.connect_timeout, "ffmpeg did not connect in time");
                 let _ = child.kill().await;
                 let stderr: Vec<String> = tail.lock().unwrap_or_else(PoisonError::into_inner).iter().cloned().collect();
@@ -240,10 +275,90 @@ async fn graceful_stop(child: &mut Child, stdin: Option<ChildStdin>, grace: Dura
         let _ = stdin.write_all(b"q\n").await;
         let _ = stdin.flush().await;
     }
+    finish(child, grace).await
+}
+
+/// Waits `grace` for `ffmpeg` to finish, then kills it.
+async fn finish(child: &mut Child, grace: Duration) -> io::Result<()> {
     if let Ok(status) = tokio::time::timeout(grace, child.wait()).await {
         tracing::info!(status = ?status.ok(), "ffmpeg stopped");
         return Ok(());
     }
-    tracing::warn!(?grace, "ffmpeg ignored q, killing it");
+    tracing::warn!(?grace, "ffmpeg did not finish, killing it");
     child.kill().await
+}
+
+/// Feeds Program frames to `ffmpeg` on the stream clock (D6).
+///
+/// The writer's clock is the only clock of the stream: `ffmpeg` gets one frame per tick and
+/// counts timestamps from frames. When the renderer has nothing new, the last frame goes again.
+/// When `ffmpeg` does not take frames in time, the writer skips ticks instead of queueing them.
+struct FrameWriter {
+    stdin: ChildStdin,
+    frames: FrameSubscription,
+    width: u32,
+    height: u32,
+    rate: bridge_project::Rate,
+    telemetry: watch::Sender<Telemetry>,
+}
+
+impl FrameWriter {
+    async fn run(mut self) {
+        let black = black_frame(self.width, self.height);
+        let mut last: Option<Arc<Frame>> = None;
+        let mut start = tokio::time::Instant::now();
+        let mut tick: u64 = 0;
+        let mut skipped: u64 = 0;
+        let mut mismatch_logged = false;
+        loop {
+            tokio::time::sleep_until(start + self.rate.frame_time(tick)).await;
+            if let Some(frame) = self.frames.latest() {
+                if frame.width == self.width && frame.height == self.height {
+                    last = Some(frame);
+                } else if !mismatch_logged {
+                    // The profile changed after `stream.start`; the stream keeps its size.
+                    tracing::warn!(
+                        frame = ?(frame.width, frame.height),
+                        stream = ?(self.width, self.height),
+                        "Program frame size differs from the stream, repeating the last frame"
+                    );
+                    mismatch_logged = true;
+                }
+            }
+            let bytes = last.as_ref().map_or(black.as_slice(), |frame| frame.data.as_slice());
+            if self.stdin.write_all(bytes).await.is_err() {
+                // `ffmpeg` is gone; the supervisor reports why.
+                return;
+            }
+
+            let now = tokio::time::Instant::now();
+            let current = self.rate.frame_at(now.duration_since(start));
+            if current <= tick + 1 {
+                tick += 1;
+            } else if self.live() {
+                skipped += current - (tick + 1);
+                tick = current;
+                self.telemetry
+                    .send_modify(|telemetry| telemetry.skipped_frames = Some(skipped));
+            } else {
+                // Before the publication is up, `ffmpeg` is still opening the encoder and the
+                // connection. That wait is not a skip: move the clock instead.
+                tick += 1;
+                start = now.checked_sub(self.rate.frame_time(tick)).unwrap_or(now);
+            }
+        }
+    }
+
+    fn live(&self) -> bool {
+        self.telemetry
+            .borrow()
+            .progress
+            .as_ref()
+            .is_some_and(EncoderProgress::wrote_output)
+    }
+}
+
+/// Opaque black, for the ticks before the renderer's first frame.
+fn black_frame(width: u32, height: u32) -> Vec<u8> {
+    [0, 0, 0, 255].repeat(width as usize * height as usize)
 }

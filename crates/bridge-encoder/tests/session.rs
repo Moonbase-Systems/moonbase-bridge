@@ -10,7 +10,9 @@ use bridge_contract::{
     CONTRACT_VERSION, Capabilities, ClientFrame, ClientHello, ClientInfo, DevicePlatform, Empty, ErrorCode,
     ProjectBlob, RequestId, RtmpState, ServerFrame, SessionLoad, SessionState,
 };
+use bridge_contract::{ProgramSetScene, SceneId};
 use bridge_encoder::{FfmpegConfig, FfmpegOutput, LIBX264, Telemetry, info, spec};
+use bridge_render::{Compositor, FrameBus, Gpu, ProgramRenderer, Size};
 use bridge_server::{Config, Server};
 use bridge_session::{Clock, SessionApp};
 use futures_util::{SinkExt, StreamExt};
@@ -40,10 +42,32 @@ fn clock() -> Clock {
 
 struct Running {
     addr: std::net::SocketAddr,
+    telemetry: watch::Receiver<Telemetry>,
+    _renderer: Option<ProgramRenderer>,
     _stop: oneshot::Sender<()>,
 }
 
 async fn start() -> Running {
+    start_with(None).await
+}
+
+/// Bridge with Program Output, or `None` without a GPU adapter.
+async fn start_rendering() -> Option<Running> {
+    let gpu = match Gpu::new() {
+        Ok(gpu) => gpu,
+        Err(error) if std::env::var_os("BRIDGE_REQUIRE_GPU").is_none() => {
+            #[expect(clippy::print_stderr, reason = "tells why the test did nothing")]
+            {
+                eprintln!("skipping: {error}");
+            }
+            return None;
+        }
+        Err(error) => panic!("BRIDGE_REQUIRE_GPU is set: {error}"),
+    };
+    Some(start_with(Some(Compositor::new(gpu, Size::new(320.0, 180.0)))).await)
+}
+
+async fn start_with(compositor: Option<Compositor>) -> Running {
     let encoders = vec![info(spec(LIBX264).expect("x264"))];
     let config = Config {
         port: 0,
@@ -59,11 +83,18 @@ async fn start() -> Running {
     };
     let mut ffmpeg = FfmpegConfig::new(Some(PathBuf::from(env!("CARGO_BIN_EXE_fake-ffmpeg"))), encoders);
     ffmpeg.stop_grace = Duration::from_millis(400);
+    let bus = FrameBus::new();
+    if compositor.is_some() {
+        ffmpeg = ffmpeg.with_program(bus.clone());
+    }
+    let (telemetry_tx, telemetry) = watch::channel(Telemetry::default());
+    let mut renderer = None;
     let (server, _) = Server::bind(config, |publisher| {
-        SessionApp::new(publisher, clock(), |reporter| {
-            let (telemetry, _) = watch::channel(Telemetry::default());
-            FfmpegOutput::new(ffmpeg, reporter, telemetry, None)
-        })
+        let app = SessionApp::new(publisher, clock(), |reporter| {
+            FfmpegOutput::new(ffmpeg, reporter, telemetry_tx, None)
+        });
+        renderer = compositor.map(|compositor| ProgramRenderer::spawn(compositor, app.program(), bus).expect("thread"));
+        app
     })
     .await
     .expect("bind");
@@ -76,7 +107,12 @@ async fn start() -> Running {
             })
             .await;
     });
-    Running { addr, _stop: stop }
+    Running {
+        addr,
+        telemetry,
+        _renderer: renderer,
+        _stop: stop,
+    }
 }
 
 struct Client {
@@ -155,8 +191,24 @@ impl Client {
         }
     }
 
+    /// Sends a command and waits for its ack, skipping the state frames before it.
+    async fn command_and_skip(&mut self, frame: impl FnOnce(RequestId) -> ClientFrame) {
+        let id = self.send(frame).await;
+        loop {
+            match self.frame().await {
+                ServerFrame::Ack { id: got, .. } if got.as_ref() == id => return,
+                ServerFrame::Error { .. } => panic!("{id} failed"),
+                _ => {}
+            }
+        }
+    }
+
     async fn load(&mut self, scenario: &str) {
-        let project = match document(scenario) {
+        self.load_document(document(scenario)).await;
+    }
+
+    async fn load_document(&mut self, document: Value) {
+        let project = match document {
             Value::Object(map) => ProjectBlob(map),
             _ => unreachable!(),
         };
@@ -227,4 +279,55 @@ async fn a_refused_connection_is_an_rtmp_error_and_bridge_keeps_working() {
     assert_eq!(studio.session().await, SessionState::Stopping);
     assert_eq!(studio.rtmp().await.state, RtmpState::Idle);
     assert_eq!(studio.session().await, SessionState::Ready);
+}
+
+#[tokio::test]
+async fn program_output_flows_through_scene_changes_without_a_restart() {
+    let Some(running) = start_rendering().await else { return };
+    let mut studio = Client::open(&running).await;
+    let mut document = document("live");
+    document["project"]["settings"]["outputProfile"]["width"] = json!(320);
+    document["project"]["settings"]["outputProfile"]["height"] = json!(180);
+    let scenes: Vec<String> = document["project"]["scenes"]
+        .as_array()
+        .expect("scenes")
+        .iter()
+        .map(|scene| scene["id"].as_str().expect("id").to_owned())
+        .collect();
+    studio.load_document(document).await;
+
+    studio.command(stream("start")).await;
+    assert_eq!(studio.session().await, SessionState::Running);
+    assert_eq!(studio.rtmp().await.state, RtmpState::Connecting);
+    assert_eq!(studio.rtmp().await.state, RtmpState::Live);
+
+    let telemetry = running.telemetry.clone();
+    let pid = telemetry.borrow().pid.expect("ffmpeg runs");
+    let frames = || telemetry.borrow().progress.as_ref().and_then(|p| p.frame).unwrap_or(0);
+    let before = frames();
+    let started = std::time::Instant::now();
+    for round in 0..5 {
+        let scene = SceneId::from(scenes[(round + 1) % scenes.len()].as_str());
+        studio
+            .command_and_skip(|id| ClientFrame::ProgramSetScene {
+                id,
+                payload: ProgramSetScene { scene_id: scene },
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "about 30")]
+    let expected = (started.elapsed().as_secs_f64() * 30.0) as u64;
+    let got = frames() - before;
+    assert!(got * 10 >= expected * 8, "{got} frames, the clock asked for {expected}");
+    assert_eq!(telemetry.borrow().pid, Some(pid), "a scene change restarted ffmpeg");
+
+    studio.command_and_skip(stream("stop")).await;
+    timeout(Duration::from_secs(5), async {
+        while telemetry.borrow().pid.is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("ffmpeg stopped");
 }

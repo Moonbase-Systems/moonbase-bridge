@@ -15,8 +15,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use bridge_contract::{CONTRACT_VERSION, Capabilities, DevicePlatform, EncoderInfo};
-use bridge_encoder::{FfmpegConfig, FfmpegOutput, ShutdownTrigger, Telemetry, shutdown_pair};
+use bridge_contract::{CONTRACT_VERSION, Capabilities, DevicePlatform, EncoderInfo, RendererInfo};
+use bridge_encoder::{FfmpegConfig, FfmpegOutput, Input, ShutdownTrigger, Telemetry, shutdown_pair};
+use bridge_render::{Compositor, FrameBus, Gpu, ProgramRenderer, Size};
 use bridge_server::{Config, Publisher, Server};
 use bridge_session::{Clock, SessionApp, SimulatedOutput};
 use clap::Parser;
@@ -54,23 +55,35 @@ enum OutputChoice {
     },
 }
 
-/// The session with that output.
-enum App {
+/// The GPU side of Program Output, ready before the session exists.
+struct Render {
+    compositor: Compositor,
+    bus: FrameBus,
+}
+
+/// The session with its output, and the renderer that draws its Program scene.
+struct App {
+    session: Session,
+    /// Dropping it stops the render thread.
+    _renderer: Option<ProgramRenderer>,
+}
+
+enum Session {
     Simulated(SessionApp<SimulatedOutput>),
     Ffmpeg(SessionApp<FfmpegOutput>),
 }
 
 impl App {
-    fn new(publisher: Publisher, choice: OutputChoice) -> Self {
+    fn new(publisher: Publisher, choice: OutputChoice, render: Option<Render>) -> Self {
         let clock: Clock = Arc::new(rfc3339_now);
-        match choice {
+        let (session, program, telemetry) = match choice {
             OutputChoice::Simulated => {
                 let app = SessionApp::new(publisher.clone(), Arc::clone(&clock), |reporter| {
                     SimulatedOutput::new(reporter, SIMULATED_CONNECT)
                 });
+                let program = app.program();
                 let (_, telemetry) = watch::channel(Telemetry::default());
-                stats::spawn(publisher, app.session_state(), telemetry, None, clock);
-                Self::Simulated(app)
+                (Session::Simulated(app), program, telemetry)
             }
             OutputChoice::Ffmpeg {
                 config,
@@ -81,25 +94,60 @@ impl App {
                 let app = SessionApp::new(publisher.clone(), Arc::clone(&clock), |reporter| {
                     FfmpegOutput::new(config, reporter, telemetry, Some(shutdown))
                 });
-                stats::spawn(publisher, app.session_state(), receiver, None, clock);
-                Self::Ffmpeg(app)
+                let program = app.program();
+                (Session::Ffmpeg(app), program, receiver)
             }
+        };
+        let renderer = render.and_then(|render| {
+            ProgramRenderer::spawn(render.compositor, program, render.bus)
+                .inspect_err(|error| tracing::error!(%error, "cannot start the Program Output thread"))
+                .ok()
+        });
+        let state = match &session {
+            Session::Simulated(app) => app.session_state(),
+            Session::Ffmpeg(app) => app.session_state(),
+        };
+        let render_stats = renderer.as_ref().map(|renderer| renderer.stats().clone());
+        stats::spawn(publisher, state, telemetry, render_stats, clock);
+        Self {
+            session,
+            _renderer: renderer,
         }
     }
 }
 
 impl bridge_server::Application for App {
     async fn snapshot(&self) -> bridge_server::Snapshot {
-        match self {
-            Self::Simulated(app) => app.snapshot().await,
-            Self::Ffmpeg(app) => app.snapshot().await,
+        match &self.session {
+            Session::Simulated(app) => app.snapshot().await,
+            Session::Ffmpeg(app) => app.snapshot().await,
         }
     }
 
     async fn handle(&self, command: bridge_contract::ClientFrame) -> Result<(), bridge_contract::ErrorPayload> {
-        match self {
-            Self::Simulated(app) => app.handle(command).await,
-            Self::Ffmpeg(app) => app.handle(command).await,
+        match &self.session {
+            Session::Simulated(app) => app.handle(command).await,
+            Session::Ffmpeg(app) => app.handle(command).await,
+        }
+    }
+}
+
+/// Opens the GPU for Program Output. `None` leaves Bridge without a renderer.
+fn open_renderer() -> Option<(Render, RendererInfo)> {
+    match Gpu::new() {
+        Ok(gpu) => {
+            let info = gpu.info().clone();
+            // The loop resizes to the loaded profile; this is only the first target.
+            let compositor = Compositor::new(gpu, Size::new(1920.0, 1080.0));
+            let render = Render {
+                compositor,
+                bus: FrameBus::new(),
+            };
+            Some((render, info))
+        }
+        Err(error) => {
+            tracing::error!(%error, "no GPU for Program Output; stream.start needs --test-pattern");
+            None
         }
     }
 }
@@ -136,6 +184,8 @@ async fn main() -> Result<()> {
     let _log_guard = logging::init(&log_dir, &cli.log_filter)?;
     let origins = cli.origins.len();
     let simulate = cli.simulate_output;
+    let test_pattern = cli.test_pattern;
+    let (render, renderer_info) = open_renderer().unzip();
 
     let mut features = Vec::new();
     let mut encoders = Vec::new();
@@ -149,8 +199,17 @@ async fn main() -> Result<()> {
         let (shutdown_trigger, shutdown) = shutdown_pair();
         trigger = Some(shutdown_trigger);
         let (telemetry, _) = watch::channel(Telemetry::default());
+        let mut config = FfmpegConfig::new(ffmpeg, working);
+        if !test_pattern {
+            // Without a renderer the input stays Program Output, so `stream.start` explains why
+            // it cannot start (`render_unavailable`) instead of publishing a test pattern.
+            config.input = Input::RawPipe;
+            if let Some(render) = &render {
+                config = config.with_program(render.bus.clone());
+            }
+        }
         OutputChoice::Ffmpeg {
-            config: FfmpegConfig::new(ffmpeg, working),
+            config,
             telemetry,
             shutdown,
         }
@@ -166,10 +225,10 @@ async fn main() -> Result<()> {
                 encoders: encoders.clone(),
                 features,
                 project_format_versions: bridge_project::SUPPORTED_FORMAT_VERSIONS.to_vec(),
-                renderer: None,
+                renderer: renderer_info.clone(),
             },
         },
-        move |publisher| App::new(publisher, choice),
+        move |publisher| App::new(publisher, choice, render),
     )
     .await?;
     let addr = server.local_addr();
@@ -182,6 +241,8 @@ async fn main() -> Result<()> {
         %addr,
         origins,
         simulate_output = simulate,
+        test_pattern,
+        renderer = ?renderer_info.as_ref().map(|info| format!("{} ({})", info.adapter, info.backend)),
         encoders = ?encoders.iter().map(|encoder| encoder.id.as_str()).collect::<Vec<_>>(),
         log_dir = %log_dir.display(),
         "bridge started",

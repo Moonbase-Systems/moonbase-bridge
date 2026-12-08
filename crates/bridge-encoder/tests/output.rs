@@ -4,7 +4,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use bridge_contract::ErrorCode;
-use bridge_encoder::{FfmpegConfig, FfmpegOutput, LIBX264, Telemetry, info, probe_encoders, shutdown_pair, spec};
+use bridge_encoder::{
+    FfmpegConfig, FfmpegOutput, Input, LIBX264, RENDER_UNAVAILABLE, Telemetry, info, probe_encoders, shutdown_pair,
+    spec,
+};
+use bridge_render::FrameBus;
 use bridge_session::{Output, OutputCommand, OutputEvent, Reporter, StreamSettings};
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
@@ -246,4 +250,74 @@ async fn the_probe_keeps_only_encoders_that_encode() {
             .as_deref(),
         Some("ffmpeg version fake-7.1 Copyright (c) the MoonBase tests")
     );
+}
+
+/// Small raw frames keep the pipe cheap in debug builds.
+fn raw_settings(scenario: &str) -> StreamSettings {
+    StreamSettings {
+        width: 320,
+        height: 181,
+        ..settings(scenario)
+    }
+}
+
+#[tokio::test]
+async fn raw_frames_flow_at_the_stream_rate_and_stop_closes_stdin() {
+    let bus = FrameBus::new();
+    let mut h = harness_with(config().with_program(bus.clone()));
+    assert!(h.output.available());
+    h.output.command(OutputCommand::Start(raw_settings("live")));
+    assert_eq!(h.report().await, OutputEvent::Live);
+    assert_eq!(bus.consumers(), 1, "the writer wakes the renderer");
+
+    let read = |h: &Harness| {
+        h.telemetry
+            .borrow()
+            .progress
+            .as_ref()
+            .and_then(|p| p.frame)
+            .unwrap_or(0)
+    };
+    let before = read(&h);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let frames = read(&h) - before;
+    assert!((25..=35).contains(&frames), "{frames} frames in one second at 30 fps");
+    assert_eq!(h.telemetry.borrow().skipped_frames, Some(0));
+
+    // `fake-ffmpeg` ignores `q` in raw mode: only EOF on stdin ends it before the grace runs out.
+    let stopping = std::time::Instant::now();
+    h.output.command(OutputCommand::Stop);
+    assert_eq!(h.report().await, OutputEvent::Stopped);
+    assert!(
+        stopping.elapsed() < Duration::from_millis(400),
+        "ffmpeg had to be killed"
+    );
+    assert_eq!(bus.consumers(), 0, "the writer let the renderer sleep");
+}
+
+#[tokio::test]
+async fn a_slow_reader_makes_the_writer_skip_ticks() {
+    let bus = FrameBus::new();
+    let mut h = harness_with(config().with_program(bus));
+    h.output.command(OutputCommand::Start(raw_settings("slowread")));
+    assert_eq!(h.report().await, OutputEvent::Live);
+    timeout(
+        Duration::from_secs(3),
+        h.telemetry
+            .wait_for(|t| t.skipped_frames.is_some_and(|skipped| skipped > 5)),
+    )
+    .await
+    .expect("skipped ticks")
+    .expect("telemetry");
+    h.output.command(OutputCommand::Stop);
+    assert_eq!(h.report().await, OutputEvent::Stopped);
+}
+
+#[tokio::test]
+async fn program_output_without_a_renderer_is_unavailable() {
+    let mut config = config();
+    config.input = Input::RawPipe;
+    let h = harness_with(config);
+    assert!(!h.output.available());
+    assert_eq!(h.output.unavailable_reason(), Some(RENDER_UNAVAILABLE));
 }

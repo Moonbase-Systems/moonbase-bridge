@@ -11,17 +11,21 @@
 //! | `auth` | “Authentication failed” on stderr, exit 1 |
 //! | `drop` | live for 300 ms, then “Broken pipe” and exit 1 |
 //! | `hang` | live, ignores `q` |
+//! | `slowread` | with `-i pipe:0`: takes one frame per 100 ms |
+//!
+//! With `-f rawvideo … -s WxH … -i pipe:0` it reads raw RGBA frames from stdin instead of
+//! waiting for `q`, reports the frames read as `frame=`, and ends cleanly on EOF.
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use std::io::{Read, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const SCENARIOS: [&str; 6] = ["live", "slow", "refuse", "auth", "drop", "hang"];
+const SCENARIOS: [&str; 7] = ["live", "slow", "refuse", "auth", "drop", "hang", "slowread"];
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -56,10 +60,38 @@ fn main() -> ExitCode {
         .split('/')
         .find(|segment| SCENARIOS.contains(segment))
         .unwrap_or("live");
-    publish(scenario, &target)
+    let raw = args
+        .iter()
+        .any(|arg| arg == "pipe:0")
+        .then(|| frame_bytes(&args))
+        .flatten();
+    publish(scenario, &target, raw)
 }
 
-fn publish(scenario: &str, target: &str) -> ExitCode {
+/// Bytes per raw RGBA frame from `-s WxH`.
+fn frame_bytes(args: &[String]) -> Option<usize> {
+    let size = args
+        .iter()
+        .position(|arg| arg == "-s")
+        .and_then(|index| args.get(index + 1))?;
+    let (width, height) = size.split_once('x')?;
+    Some(width.parse::<usize>().ok()? * height.parse::<usize>().ok()? * 4)
+}
+
+/// Reads frames until EOF, counting them.
+fn read_frames(frame_bytes: usize, slow: bool, frames: &AtomicU64, quit: &AtomicBool) {
+    let mut buffer = vec![0_u8; frame_bytes];
+    let mut stdin = std::io::stdin().lock();
+    while stdin.read_exact(&mut buffer).is_ok() {
+        frames.fetch_add(1, Ordering::SeqCst);
+        if slow {
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    quit.store(true, Ordering::SeqCst);
+}
+
+fn publish(scenario: &str, target: &str, raw: Option<usize>) -> ExitCode {
     match scenario {
         "refuse" => {
             thread::sleep(Duration::from_millis(50));
@@ -76,7 +108,13 @@ fn publish(scenario: &str, target: &str) -> ExitCode {
     }
 
     let quit = Arc::new(AtomicBool::new(false));
-    if scenario != "hang" {
+    let read = Arc::new(AtomicU64::new(0));
+    if let Some(frame_bytes) = raw {
+        let quit = Arc::clone(&quit);
+        let read = Arc::clone(&read);
+        let slow = scenario == "slowread";
+        thread::spawn(move || read_frames(frame_bytes, slow, &read, &quit));
+    } else if scenario != "hang" {
         let quit = Arc::clone(&quit);
         thread::spawn(move || {
             let mut byte = [0_u8; 1];
@@ -101,7 +139,11 @@ fn publish(scenario: &str, target: &str) -> ExitCode {
             eprintln!("[flv @ 0x1] Failed to write packet: Broken pipe");
             return ExitCode::FAILURE;
         }
-        frame += 3;
+        frame = if raw.is_some() {
+            read.load(Ordering::SeqCst)
+        } else {
+            frame + 3
+        };
         let size = if scenario == "slow" { 0 } else { frame * 18_000 };
         let _ = write!(
             stdout,

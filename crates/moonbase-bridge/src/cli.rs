@@ -39,6 +39,12 @@ pub(crate) struct Cli {
     /// Path to `ffmpeg`. Defaults to `ffmpeg` next to this executable, then `PATH`.
     #[arg(long, env = "MOONBASE_BRIDGE_FFMPEG")]
     pub(crate) ffmpeg: Option<PathBuf>,
+
+    /// Publish `ffmpeg`'s test pattern and tone instead of Program Output.
+    ///
+    /// Checks the encoder and the RTMP link on a machine without a usable GPU.
+    #[arg(long, env = "MOONBASE_BRIDGE_TEST_PATTERN")]
+    pub(crate) test_pattern: bool,
 }
 
 #[cfg(test)]

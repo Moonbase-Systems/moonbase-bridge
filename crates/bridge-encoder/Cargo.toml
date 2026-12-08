@@ -21,6 +21,7 @@ doc = false
 [dependencies]
 bridge-contract.workspace = true
 bridge-project.workspace = true
+bridge-render.workspace = true
 bridge-session.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "process", "sync", "time"] }
@@ -39,6 +40,7 @@ windows-sys = { workspace = true, features = [
 
 [dev-dependencies]
 bridge-contract.workspace = true
+bridge-render.workspace = true
 bridge-server.workspace = true
 futures-util.workspace = true
 pretty_assertions.workspace = true

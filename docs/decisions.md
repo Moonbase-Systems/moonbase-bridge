@@ -49,7 +49,7 @@
   - Linux: NVENC or VAAPI.
 - At start Bridge test-encodes three frames with each candidate and lists only the ones that work. A build lists `h264_nvenc` without an NVIDIA card, so the encoder list alone proves nothing. The probe runs before the port opens; it takes about 0.1 s on Linux and 4 s on Windows when `ffmpeg.exe` loads from a WSL path.
 - Bridge finds `ffmpeg` through `--ffmpeg`, then next to its own executable, then `PATH`.
-- `stream.start` reports `live` once `ffmpeg -progress` shows bytes written to the output. No data within 10 s is `connect_timeout`. `stop` writes `q` to stdin and kills the process after 5 s.
+- `stream.start` reports `live` once `ffmpeg -progress` shows bytes written to the output. No data within 10 s is `connect_timeout`. `stop` writes `q` to stdin (test pattern) or closes stdin (Program Output) and kills the process after 5 s.
 - The child is tied to Bridge: a Job Object with kill-on-close on Windows, `PR_SET_PDEATHSIG` on Linux. A crashed Bridge does not leave `ffmpeg` publishing on the operator's key. On Windows the child starts with `CREATE_NO_WINDOW`, because a release Bridge has no console.
 - The Windows package ships a GPL build of FFmpeg (BtbN, pinned by SHA-256 in the `justfile`) as a separate program, with its `LICENSE.txt` and a link to the sources.
 
