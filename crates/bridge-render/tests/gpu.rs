@@ -4,90 +4,12 @@
 //! adapter. Without a GPU adapter (no lavapipe or WARP) the tests skip with a message, unless
 //! `BRIDGE_REQUIRE_GPU` is set, as in CI.
 
-use bridge_contract::ProjectBlob;
+mod common;
+
 use bridge_project::Project;
-use bridge_render::{Compositor, Frame, Gpu, MetadataSizes, Size, layout};
-use serde_json::{Value, json};
-
-const WIDTH: f64 = 200.0;
-const HEIGHT: f64 = 100.0;
-
-fn transform(x: f64, y: f64, width: f64, height: f64) -> Value {
-    json!({
-        "x": x, "y": y, "width": width, "height": height,
-        "scaleX": 1, "scaleY": 1, "rotation": 0, "anchorX": 0.5, "anchorY": 0.5,
-        "flipX": false, "flipY": false, "keepAspectRatio": false
-    })
-}
-
-/// A shape element; `settings` overrides the defaults of a blue rectangle.
-fn shape(id: u32, [x, y, width, height]: [f64; 4], settings: &Value) -> Value {
-    let mut all = json!({
-        "shapeType": "rectangle", "fillColor": "#0000ff", "fillOpacity": 1,
-        "strokeColor": null, "strokeWidth": 0, "cornerRadius": 0, "gradient": null
-    });
-    for (key, value) in settings.as_object().expect("settings") {
-        all[key] = value.clone();
-    }
-    json!({
-        "id": format!("00000000-0000-4000-8000-{id:012}"),
-        "name": format!("Shape {id}"),
-        "parentGroupId": null,
-        "transform": transform(x, y, width, height),
-        "crop": { "left": 0, "right": 0, "top": 0, "bottom": 0 },
-        "appearance": { "opacity": 1 },
-        "effects": [],
-        "visibility": true,
-        "locked": false,
-        "type": "shape",
-        "sourceId": "00000000-0000-4000-8000-000000000999",
-        "settings": all
-    })
-}
-
-/// The Studio fixture with every element type, reduced to one scene and a small frame.
-fn project(background: Value, elements: Vec<Value>, groups: &[Value]) -> Project {
-    let mut document: Value = serde_json::from_str(include_str!(
-        "../../bridge-project/tests/fixtures/studio/elements-all.json"
-    ))
-    .expect("json");
-    let project = &mut document["project"];
-    project["settings"]["outputProfile"]["width"] = json!(WIDTH);
-    project["settings"]["outputProfile"]["height"] = json!(HEIGHT);
-    let shape_source = project["sources"]
-        .as_array()
-        .and_then(|sources| sources.iter().find(|source| source["type"] == "shape"))
-        .expect("shape source")["id"]
-        .clone();
-    let elements = elements
-        .into_iter()
-        .map(|mut element| {
-            element["sourceId"] = shape_source.clone();
-            element
-        })
-        .collect::<Vec<_>>();
-    let scene = &mut project["scenes"][0];
-    scene["background"] = background;
-    scene["elements"] = json!(elements);
-    scene["groups"] = json!(groups);
-    project["scenes"] = json!([scene.clone()]);
-    let Value::Object(map) = document else { unreachable!() };
-    bridge_project::parse(&ProjectBlob(map)).expect("project").project
-}
-
-fn gpu() -> Option<Gpu> {
-    match Gpu::new() {
-        Ok(gpu) => Some(gpu),
-        Err(error) if std::env::var_os("BRIDGE_REQUIRE_GPU").is_none() => {
-            #[expect(clippy::print_stderr, reason = "tells why the test did nothing")]
-            {
-                eprintln!("skipping: {error}");
-            }
-            None
-        }
-        Err(error) => panic!("BRIDGE_REQUIRE_GPU is set: {error}"),
-    }
-}
+use bridge_render::{Compositor, Frame, MetadataSizes, Size, layout};
+use common::{HEIGHT, WIDTH, assert_pixel, gpu, project, shape, transform};
+use serde_json::json;
 
 fn render(project: &Project) -> Option<Frame> {
     let size = Size::new(WIDTH, HEIGHT);
@@ -98,18 +20,6 @@ fn render(project: &Project) -> Option<Frame> {
             .render(&layout(project, scene, size, &MetadataSizes))
             .expect("frame"),
     )
-}
-
-#[track_caller]
-fn assert_pixel(frame: &Frame, x: u32, y: u32, want: [u8; 4]) {
-    let got = frame.pixel(x, y);
-    let off = got
-        .iter()
-        .zip(want)
-        .map(|(got, want)| got.abs_diff(want))
-        .max()
-        .unwrap_or(0);
-    assert!(off <= 2, "pixel ({x}, {y}) is {got:?}, want {want:?}");
 }
 
 #[test]

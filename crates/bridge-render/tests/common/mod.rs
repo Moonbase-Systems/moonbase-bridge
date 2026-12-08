@@ -6,8 +6,6 @@ use bridge_contract::ProjectBlob;
 use bridge_project::Project;
 use bridge_render::{Frame, Gpu};
 use serde_json::{Value, json};
-use sha2::Digest;
-use std::fmt::Write as _;
 
 pub(crate) const WIDTH: f64 = 200.0;
 pub(crate) const HEIGHT: f64 = 100.0;
@@ -60,11 +58,6 @@ pub(crate) fn scene(id: u32, background: Value, elements: Vec<Value>, groups: &[
 
 /// The Studio fixture with every element type, with these scenes and a small frame.
 pub(crate) fn project_with(scenes: Vec<Value>) -> Project {
-    parse(document_with(scenes))
-}
-
-/// [`project_with`] as JSON, to change before [`parse`].
-pub(crate) fn document_with(scenes: Vec<Value>) -> Value {
     let mut document: Value = serde_json::from_str(include_str!(
         "../../../bridge-project/tests/fixtures/studio/elements-all.json"
     ))
@@ -81,71 +74,12 @@ pub(crate) fn document_with(scenes: Vec<Value>) -> Value {
     let mut scenes = scenes;
     for scene in &mut scenes {
         for element in scene["elements"].as_array_mut().expect("elements") {
-            if element["type"] == "shape" {
-                element["sourceId"] = shape_source.clone();
-            }
+            element["sourceId"] = shape_source.clone();
         }
     }
     project["scenes"] = json!(scenes);
-    document
-}
-
-/// The document as Bridge reads it.
-pub(crate) fn parse(document: Value) -> Project {
     let Value::Object(map) = document else { unreachable!() };
     bridge_project::parse(&ProjectBlob(map)).expect("project").project
-}
-
-/// The fixture's image source, which shows [`IMAGE_ASSET`].
-pub(crate) const IMAGE_SOURCE: &str = "00000000-0000-4000-8000-000000000009";
-/// The fixture's image asset.
-pub(crate) const IMAGE_ASSET: &str = "00000000-0000-4000-8000-000000000003";
-
-/// An `image` element showing the fixture's image source.
-pub(crate) fn picture(id: u32, [x, y, width, height]: [f64; 4], fit: &str, radius: f64, smoothing: bool) -> Value {
-    json!({
-        "id": format!("00000000-0000-4000-8000-{id:012}"),
-        "name": format!("Picture {id}"),
-        "parentGroupId": null,
-        "transform": transform(x, y, width, height),
-        "crop": { "left": 0, "right": 0, "top": 0, "bottom": 0 },
-        "appearance": { "opacity": 1 },
-        "effects": [],
-        "visibility": true,
-        "locked": false,
-        "type": "image",
-        "sourceId": IMAGE_SOURCE,
-        "settings": { "fitMode": fit, "cornerRadius": radius, "maskSourceId": null, "smoothing": smoothing }
-    })
-}
-
-/// Points the fixture's image asset at `sha256` with this pixel size.
-pub(crate) fn set_image_asset(document: &mut Value, sha256: &str, width: u32, height: u32) {
-    let assets = document["project"]["assets"].as_array_mut().expect("assets");
-    let asset = assets
-        .iter_mut()
-        .find(|asset| asset["id"] == IMAGE_ASSET)
-        .expect("image asset");
-    asset["metadata"] = json!({ "mimeType": "image/png", "width": width, "height": height, "sha256": sha256 });
-}
-
-/// Writes `pixels` (RGBA rows) as a PNG named by its SHA-256 into `dir`. Returns the digest.
-pub(crate) fn store_png(dir: &std::path::Path, width: u32, height: u32, pixels: &[u8]) -> String {
-    let mut png = Vec::new();
-    image::ImageEncoder::write_image(
-        image::codecs::png::PngEncoder::new(&mut png),
-        pixels,
-        width,
-        height,
-        image::ExtendedColorType::Rgba8,
-    )
-    .expect("png");
-    let digest = sha2::Sha256::digest(&png).iter().fold(String::new(), |mut out, byte| {
-        let _ = write!(out, "{byte:02x}");
-        out
-    });
-    std::fs::write(dir.join(&digest), &png).expect("write png");
-    digest
 }
 
 /// One scene with these parts.

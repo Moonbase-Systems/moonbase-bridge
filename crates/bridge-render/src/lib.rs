@@ -5,15 +5,17 @@
 //! checked against layout fixtures Studio generates (`tests/layout.rs`).
 //!
 //! [`Compositor`] draws a [`DrawList`] with `wgpu` into an off-screen target and reads the
-//! frame back.
+//! frame back. [`ProgramRenderer`] runs it on the Program clock and feeds the [`FrameBus`].
 
 pub mod color;
 pub mod geometry;
 pub mod gpu;
 pub mod layout;
 pub mod order;
+pub mod program;
 
 pub use color::Rgba;
 pub use geometry::{Affine, Rect, Size};
 pub use gpu::{Compositor, Frame, Gpu, RenderError, frame_size};
 pub use layout::{Background, Content, DrawItem, DrawList, MediaSizes, MetadataSizes, layout};
+pub use program::{FrameBus, FrameSubscription, ProgramRenderer, ProgramStats};

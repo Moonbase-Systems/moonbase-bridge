@@ -4,6 +4,7 @@
 //! gamma-encoded values, and so does Program Output (ADR-011).
 
 use std::num::NonZeroU64;
+use std::sync::{Arc, OnceLock};
 
 use bridge_contract::RendererInfo;
 use bridge_project::{BlendMode, ElementKind, GradientKind, ShapeSettings, ShapeType};
@@ -117,6 +118,8 @@ pub fn frame_size(profile: Size) -> (u32, u32) {
 /// One frame read back from the GPU.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
+    /// Frame number on the Program clock.
+    pub seq: u64,
     /// Width in pixels.
     pub width: u32,
     /// Height in pixels.
@@ -149,31 +152,41 @@ struct ShapeUniform {
     stop_offsets: [[f32; 4]; 2],
 }
 
-/// Draws a [`DrawList`] into an off-screen target and reads it back.
+/// Readback buffers in flight. Frame `n` is copied while frames `n-1` and `n-2` may still be
+/// on their way back, so the render loop never waits for the GPU in the common case (D5).
+const RING: usize = 3;
+
+/// The target, its readback ring, and the size they were made for.
 #[derive(Debug)]
-pub struct Compositor {
-    gpu: Gpu,
+struct Target {
     logical: Size,
     width: u32,
     height: u32,
-    target: wgpu::Texture,
+    texture: wgpu::Texture,
     view: wgpu::TextureView,
-    readback: wgpu::Buffer,
     padded_row: u32,
-    uniforms: wgpu::Buffer,
-    uniform_stride: u64,
-    uniform_capacity: u64,
-    bind_layout: wgpu::BindGroupLayout,
-    bind_group: wgpu::BindGroup,
-    shape_pipelines: [wgpu::RenderPipeline; 4],
+    slots: [Slot; RING],
+    next: usize,
 }
 
-impl Compositor {
-    /// A compositor for frames of the output profile `logical` size.
-    pub fn new(gpu: Gpu, logical: Size) -> Self {
+#[derive(Debug)]
+struct Slot {
+    buffer: wgpu::Buffer,
+    pending: Option<Pending>,
+}
+
+/// A copy submitted to a slot and mapped asynchronously.
+#[derive(Debug)]
+struct Pending {
+    seq: u64,
+    submission: wgpu::SubmissionIndex,
+    mapped: Arc<OnceLock<Result<(), wgpu::BufferAsyncError>>>,
+}
+
+impl Target {
+    fn new(device: &wgpu::Device, logical: Size) -> Self {
         let (width, height) = frame_size(logical);
-        let device = &gpu.device;
-        let target = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("program-target"),
             size: wgpu::Extent3d {
                 width,
@@ -187,14 +200,80 @@ impl Compositor {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let padded_row = (width * BYTES_PER_PIXEL).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("program-readback"),
-            size: u64::from(padded_row) * u64::from(height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
+        let slots = std::array::from_fn(|_| Slot {
+            buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("program-readback"),
+                size: u64::from(padded_row) * u64::from(height),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }),
+            pending: None,
         });
+        Self {
+            logical,
+            width,
+            height,
+            texture,
+            view,
+            padded_row,
+            slots,
+            next: 0,
+        }
+    }
+
+    /// Copies the mapped slot into a frame and frees the slot.
+    fn take(&mut self, index: usize) -> Result<Frame, RenderError> {
+        let slot = &mut self.slots[index];
+        let Some(pending) = slot.pending.take() else {
+            return Err(RenderError::Readback("slot has no frame".to_owned()));
+        };
+        match pending.mapped.get() {
+            Some(Ok(())) => {}
+            Some(Err(error)) => return Err(RenderError::Readback(error.to_string())),
+            None => return Err(RenderError::Readback("frame is not mapped yet".to_owned())),
+        }
+        let row = (self.width * BYTES_PER_PIXEL) as usize;
+        let mut data = Vec::with_capacity(row * self.height as usize);
+        {
+            let mapped = slot
+                .buffer
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|error| RenderError::Readback(error.to_string()))?;
+            for line in mapped.chunks(self.padded_row as usize) {
+                data.extend_from_slice(&line[..row]);
+            }
+        }
+        slot.buffer.unmap();
+        Ok(Frame {
+            seq: pending.seq,
+            width: self.width,
+            height: self.height,
+            data,
+        })
+    }
+}
+
+/// Draws a [`DrawList`] into an off-screen target and reads it back.
+#[derive(Debug)]
+pub struct Compositor {
+    gpu: Gpu,
+    target: Target,
+    uniforms: wgpu::Buffer,
+    uniform_stride: u64,
+    uniform_capacity: u64,
+    bind_layout: wgpu::BindGroupLayout,
+    bind_group: wgpu::BindGroup,
+    shape_pipelines: [wgpu::RenderPipeline; 4],
+}
+
+impl Compositor {
+    /// A compositor for frames of the output profile `logical` size.
+    pub fn new(gpu: Gpu, logical: Size) -> Self {
+        let device = &gpu.device;
+        let target = Target::new(device, logical);
 
         let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment);
         let uniform_stride = (size_of::<ShapeUniform>() as u64).next_multiple_of(alignment);
@@ -229,13 +308,7 @@ impl Compositor {
 
         Self {
             gpu,
-            logical,
-            width,
-            height,
             target,
-            view,
-            readback,
-            padded_row,
             uniforms,
             uniform_stride,
             uniform_capacity: 64,
@@ -252,11 +325,130 @@ impl Compositor {
 
     /// Pixel size of every frame.
     pub fn size(&self) -> (u32, u32) {
-        (self.width, self.height)
+        (self.target.width, self.target.height)
     }
 
-    /// Draws `list` and waits for the pixels.
+    /// The output profile size the compositor draws for.
+    pub fn logical(&self) -> Size {
+        self.target.logical
+    }
+
+    /// Draws for a new output profile size. Frames in flight are dropped.
+    pub fn resize(&mut self, logical: Size) {
+        if logical != self.target.logical {
+            self.target = Target::new(&self.gpu.device, logical);
+        }
+    }
+
+    /// Draws `list` and waits for its pixels.
     pub fn render(&mut self, list: &DrawList<'_>) -> Result<Frame, RenderError> {
+        let mut newest = self.submit(list, 0)?;
+        if let Some(frame) = self.flush()? {
+            newest = Some(frame);
+        }
+        newest.ok_or_else(|| RenderError::Readback("no frame came back".to_owned()))
+    }
+
+    /// Draws `list` as frame `seq` and starts its readback without waiting for it.
+    ///
+    /// Returns the newest frame that has come back meanwhile, if any. Waits only when all
+    /// [`RING`] buffers are still in flight.
+    pub fn submit(&mut self, list: &DrawList<'_>, seq: u64) -> Result<Option<Frame>, RenderError> {
+        let index = self.target.next;
+        self.target.next = (index + 1) % RING;
+        let mut newest = None;
+        if let Some(pending) = &self.target.slots[index].pending {
+            self.wait(&pending.submission)?;
+            newest = self.collect()?;
+        }
+
+        let mut encoder = self.draw(list);
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.target.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.target.slots[index].buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.target.padded_row),
+                    rows_per_image: Some(self.target.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.target.width,
+                height: self.target.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let submission = self.gpu.queue.submit([encoder.finish()]);
+        let mapped = Arc::new(OnceLock::new());
+        let done = Arc::clone(&mapped);
+        self.target.slots[index]
+            .buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = done.set(result);
+            });
+        self.target.slots[index].pending = Some(Pending {
+            seq,
+            submission,
+            mapped,
+        });
+
+        self.gpu
+            .device
+            .poll(wgpu::PollType::Poll)
+            .map_err(|error| RenderError::Readback(error.to_string()))?;
+        Ok(self.collect()?.or(newest))
+    }
+
+    /// Waits for every frame in flight and returns the newest.
+    pub fn flush(&mut self) -> Result<Option<Frame>, RenderError> {
+        self.gpu
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|error| RenderError::Readback(error.to_string()))?;
+        self.collect()
+    }
+
+    fn wait(&self, submission: &wgpu::SubmissionIndex) -> Result<(), RenderError> {
+        self.gpu
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission.clone()),
+                timeout: None,
+            })
+            .map(|_| ())
+            .map_err(|error| RenderError::Readback(error.to_string()))
+    }
+
+    /// Takes every slot whose map finished; keeps only the newest frame.
+    fn collect(&mut self) -> Result<Option<Frame>, RenderError> {
+        let mut ready: Vec<(u64, usize)> = self
+            .target
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| {
+                let pending = slot.pending.as_ref()?;
+                pending.mapped.get().is_some().then_some((pending.seq, index))
+            })
+            .collect();
+        ready.sort_unstable();
+        let mut newest = None;
+        for (_, index) in ready {
+            newest = Some(self.target.take(index)?);
+        }
+        Ok(newest)
+    }
+
+    /// Records the draw of `list` into the target.
+    fn draw(&mut self, list: &DrawList<'_>) -> wgpu::CommandEncoder {
+        let logical = self.target.logical;
         let shapes: Vec<(usize, ShapeUniform)> = list
             .items
             .iter()
@@ -264,7 +456,7 @@ impl Compositor {
                 let ElementKind::Shape(shape) = &item.element.kind else {
                     return None;
                 };
-                shape_uniform(item, &shape.settings, self.logical).map(|uniform| (blend_index(item.blend), uniform))
+                shape_uniform(item, &shape.settings, logical).map(|uniform| (blend_index(item.blend), uniform))
             })
             .collect();
         self.reserve(shapes.len() as u64);
@@ -284,7 +476,7 @@ impl Compositor {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("program"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.view,
+                    view: &self.target.view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -304,29 +496,7 @@ impl Compositor {
                 pass.draw(0..6, 0..1);
             }
         }
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.target,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &self.readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(self.padded_row),
-                    rows_per_image: Some(self.height),
-                },
-            },
-            wgpu::Extent3d {
-                width: self.width,
-                height: self.height,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.gpu.queue.submit([encoder.finish()]);
-        self.read_back()
+        encoder
     }
 
     fn reserve(&mut self, count: u64) {
@@ -338,38 +508,6 @@ impl Compositor {
         self.uniforms = uniforms;
         self.bind_group = bind_group;
         self.uniform_capacity = capacity;
-    }
-
-    fn read_back(&self) -> Result<Frame, RenderError> {
-        let slice = self.readback.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = tx.send(result);
-        });
-        self.gpu
-            .device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| RenderError::Readback(error.to_string()))?;
-        rx.recv()
-            .map_err(|error| RenderError::Readback(error.to_string()))?
-            .map_err(|error| RenderError::Readback(error.to_string()))?;
-
-        let row = (self.width * BYTES_PER_PIXEL) as usize;
-        let mut data = Vec::with_capacity(row * self.height as usize);
-        {
-            let mapped = slice
-                .get_mapped_range()
-                .map_err(|error| RenderError::Readback(error.to_string()))?;
-            for line in mapped.chunks(self.padded_row as usize) {
-                data.extend_from_slice(&line[..row]);
-            }
-        }
-        self.readback.unmap();
-        Ok(Frame {
-            width: self.width,
-            height: self.height,
-            data,
-        })
     }
 }
 
