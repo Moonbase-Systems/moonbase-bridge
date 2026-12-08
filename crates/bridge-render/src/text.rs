@@ -371,6 +371,8 @@ pub(crate) struct TextLayer {
     entries: HashMap<ElementId, Entry>,
     warned: HashSet<(ElementId, &'static str)>,
     revision: u64,
+    /// Counts revision changes; see `Textures`.
+    generation: u64,
     max_side: u32,
 }
 
@@ -399,6 +401,7 @@ impl TextLayer {
             entries: HashMap::new(),
             warned: HashSet::new(),
             revision: 0,
+            generation: 0,
             max_side,
         }
     }
@@ -409,8 +412,10 @@ impl TextLayer {
             return;
         }
         self.revision = revision;
+        self.generation += 1;
+        let generation = self.generation;
         self.entries
-            .retain(|_, entry| revision.saturating_sub(entry.last_used) < KEEP_REVISIONS);
+            .retain(|_, entry| generation - entry.last_used < KEEP_REVISIONS);
     }
 
     /// Stroke and shadow are skipped. The warning is once per element, not once per frame.
@@ -449,7 +454,7 @@ impl TextLayer {
         if let Some(entry) = self.entries.get_mut(id)
             && entry.key == key
         {
-            entry.last_used = self.revision;
+            entry.last_used = self.generation;
             return Some(Placement {
                 origin: entry.placement.origin,
                 size: entry.placement.size,
@@ -613,7 +618,7 @@ impl TextLayer {
                 origin: sheet.origin,
                 size: (f64::from(width), f64::from(height)),
             },
-            last_used: self.revision,
+            last_used: self.generation,
         })
     }
 

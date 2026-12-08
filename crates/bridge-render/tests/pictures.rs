@@ -134,3 +134,28 @@ fn a_missing_file_leaves_the_element_empty() {
     let frame = bench.render(&project);
     assert_pixel(&frame, 50, 50, [0, 0, 0, 255]);
 }
+
+/// Studio's revisions are timestamps in microseconds, so one edit moves the number by millions.
+/// A picture still on screen must survive the edit, and one off screen goes after two edits.
+#[test]
+fn an_edit_keeps_the_picture_on_screen_however_far_the_revision_jumps() {
+    let Some(mut bench) = bench() else { return };
+    let sha = store_png(bench.dir.path(), 1, 1, &[255, 0, 0, 255]);
+    let element = picture(10, [0.0, 0.0, 100.0, 100.0], "fill", 0.0, true);
+    let project = project(json!({ "kind": "none" }), vec![element], &sha, 1, 1);
+    let asset = project.asset(&common::IMAGE_ASSET.into()).expect("asset").clone();
+    bench.render(&project);
+
+    let size = Size::new(WIDTH, HEIGHT);
+    let edit = 1_765_000_000_000_000;
+    bench.compositor.update_textures(edit);
+    assert_eq!(bench.compositor.texture_status(&asset), TextureStatus::Ready);
+    let list = layout(&project, &project.scenes[0], size, &bench.compositor.media_sizes());
+    let frame = bench.compositor.render(&list).expect("frame");
+    assert_pixel(&frame, 50, 50, RED);
+
+    // Two more edits without drawing the picture free it; asking again starts a new decode.
+    bench.compositor.update_textures(edit + 2_000_000);
+    bench.compositor.update_textures(edit + 5_000_000);
+    assert_eq!(bench.compositor.texture_status(&asset), TextureStatus::Loading);
+}
