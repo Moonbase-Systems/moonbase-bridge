@@ -2,7 +2,7 @@
 
 The types live in `bridge-contract`. `schema/` is generated from them (`just schema`) and is what Studio turns into TypeScript. This document is the conversation those types describe. The decisions are in [ADR-006](./decisions.md).
 
-`CONTRACT_VERSION` is `1.3`. The rules below are binding from `1.0` on. `1.1` added `capabilities.projectFormatVersions` and `session.state.programSceneId`. `1.2` added the error codes `stream_not_configured` and `output_failed` and fills `capabilities.encoders`. A new error code is a minor change: Studio treats a code it does not know as a generic failure. `1.3` added `session.state.projectId` and `projectName`.
+`CONTRACT_VERSION` is `1.4`. The rules below are binding from `1.0` on. `1.1` added `capabilities.projectFormatVersions` and `session.state.programSceneId`. `1.2` added the error codes `stream_not_configured` and `output_failed` and fills `capabilities.encoders`. A new error code is a minor change: Studio treats a code it does not know as a generic failure. `1.3` added `session.state.projectId` and `projectName`. `1.4` added `capabilities.renderer`, the features `program_preview` and `asset_upload`, `source.error.assetId`, the `runtime.stats` fields `renderFps`, `renderLateFrames`, and `encoderSkippedFrames`, and the HTTP endpoints `/assets` and `/program.mjpeg`.
 
 ## Frame
 
@@ -72,7 +72,7 @@ sequenceDiagram
 
 Bridge does not accept any other command before `hello`. The answer is `error` with `handshake_required` and the command's `id`.
 
-`os` and `arch` are the strings from `std::env::consts` (`windows`, `linux`, `x86_64`, `aarch64`). `capabilities.devicePlatform` is `media_foundation`, `v4l2`, or `none`. `encoders` lists the H.264 encoders that passed a test encode on this machine, most preferred first. It is empty when `ffmpeg` is missing. `features` lists flags added in a minor version, for example `program_preview`. `simulated_output` means Bridge runs with `--simulate-output`: `stream.start` goes through every RTMP state, but nothing is published. `projectFormatVersions` lists the project `formatVersion` values Bridge reads, for example `[4]`. A 1.0 Bridge omits it.
+`os` and `arch` are the strings from `std::env::consts` (`windows`, `linux`, `x86_64`, `aarch64`). `capabilities.devicePlatform` is `media_foundation`, `v4l2`, or `none`. `encoders` lists the H.264 encoders that passed a test encode on this machine, most preferred first. It is empty when `ffmpeg` is missing. `features` lists flags added in a minor version: `program_preview` (`GET /program.mjpeg` works) and `asset_upload` (`/assets` works). Studio uses an endpoint only when its flag is present. `simulated_output` means Bridge runs with `--simulate-output`: `stream.start` goes through every RTMP state, but nothing is published. `projectFormatVersions` lists the project `formatVersion` values Bridge reads, for example `[4]`. A 1.0 Bridge omits it. `renderer` is `{ adapter, backend, software }` for the GPU adapter that draws the Program Output, or `null` when Bridge has none. `software: true` means WARP or lavapipe, which may not keep up with the frame rate. A 1.3 Bridge omits it.
 
 `GET /health` returns `contract`, `bridgeVersion`, `os`, and `arch` (the `HealthResponse` type). It does not open a session.
 
@@ -93,8 +93,8 @@ Studio to Bridge. Each row is one `type`. The payload is the object inside `payl
 | `hello` | `{ contract, client: { name, version } }` | First command. Studio sends `name: "studio"`. |
 | `session.load` | `{ revision, project }` | Whole project file (`ProjectFile`, today `formatVersion` 4). Answered after Bridge has parsed it. |
 | `project.update` | `{ revision, baseRevision, project }` | Whole document after a committed edit. Undo does not travel. `baseRevision` must be the revision Bridge has loaded, or the answer is `revision_conflict` and Studio sends `session.load`. |
-| `program.setScene` | `{ sceneId }` | Switch Program. Does not drop RTMP. An id that is not in the loaded project is `invalid_payload`. |
-| `stream.start` | `{}` | Start the program and the publication. Stream settings come from the loaded document (`settings.output`, `settings.outputProfile`, `settings.audio`) and are frozen until `stream.stop`. A document without a usable RTMP address is `stream_not_configured`. A Bridge without an output answers `not_supported`. |
+| `program.setScene` | `{ sceneId }` | Switch Program with a cut. Does not drop RTMP or restart `ffmpeg`. An id that is not in the loaded project is `invalid_payload`. |
+| `stream.start` | `{}` | Start the program and the publication. Stream settings come from the loaded document (`settings.output`, `settings.outputProfile`, `settings.audio`) and are frozen until `stream.stop`. A document without a usable RTMP address is `stream_not_configured`. A Bridge without an output answers `not_supported`. A Bridge without a renderer answers `not_supported` with `details.reason = "render_unavailable"`. |
 | `stream.stop` | `{}` | Stop the program. The loaded project stays. |
 | `stream.pause` | `{}` | Disconnect RTMP. The process and the project stay. Studio does not send it: a disconnected RTMP ends the broadcast for viewers. Kept for compatibility. |
 | `stream.resume` | `{}` | Publish again after pause, or retry after an RTMP error, with the settings frozen at `stream.start`. |
@@ -134,8 +134,8 @@ Bridge to Studio. No `id`.
 | `session.state` | `{ state, revision?, programSceneId?, projectId?, projectName?, error? }` |
 | `rtmp.state` | `{ state, since, error? }` |
 | `devices.changed` | `{ devices }` |
-| `runtime.stats` | `{ at, fps, bitrateKbps, speed, droppedFrames, cpuPercent, memoryBytes }` |
-| `source.error` | `{ sourceId, elementId?, code, message }` |
+| `runtime.stats` | `{ at, fps, bitrateKbps, speed, droppedFrames, cpuPercent, memoryBytes, renderFps, renderLateFrames, encoderSkippedFrames }` |
+| `source.error` | `{ sourceId, elementId?, assetId?, code, message }` |
 | `source.recovered` | `{ sourceId }` |
 
 `since` and `at` are RFC 3339 strings.
@@ -150,7 +150,7 @@ Bridge to Studio. No `id`.
 | `url` | Address with the key masked (`rtmp://host/app/****`). |
 | `stderr` | Last lines of `ffmpeg` output, key masked. For logs. |
 
-`runtime.stats` is sent once a second while the session is `running` or `stopping`. It is not part of the snapshot. `cpuPercent` and `memoryBytes` cover Bridge and `ffmpeg` together; `cpuPercent` is a share of the whole machine (0–100). While paused or after an RTMP error the `ffmpeg` fields are `null`.
+`runtime.stats` is sent once a second while the session is `running` or `stopping`. It is not part of the snapshot. `cpuPercent` and `memoryBytes` cover Bridge and `ffmpeg` together; `cpuPercent` is a share of the whole machine (0–100). While paused or after an RTMP error the `ffmpeg` fields are `null`. `renderFps` is the rate the Program Output drew in the last second, `renderLateFrames` counts render ticks the GPU missed since the renderer started, and `encoderSkippedFrames` counts frames `ffmpeg` did not take in time since `stream.start`. A 1.3 Bridge omits the three fields, which Studio reads as `null`.
 
 `projectId` and `projectName` name the loaded project. A tab with another project open does not send it while the session is `running` or `stopping`: it waits for the stream to stop, so a reload or a second tab never replaces a program on air.
 
@@ -158,7 +158,16 @@ Bridge to Studio. No `id`.
 
 `Device` is `{ id, kind, name, isDefault }`. `kind` is `camera`, `audio_input`, `audio_output`, or `display`. `devices.changed` replaces the previous list.
 
-`runtime.stats` is one sample. Every measurement is present. A missing sample is `null`, not `0` and not an omitted field. `source.error` does not stop the rest of the program. Its `code` is a short string, not an `ErrorCode`.
+`runtime.stats` is one sample. Every measurement is present. A missing sample is `null`, not `0` and not an omitted field. `source.error` does not stop the rest of the program. The element stays empty on Program. Its `code` is a short string, not an `ErrorCode`:
+
+| `code` | When |
+| --- | --- |
+| `asset_missing` | The file of `assetId` is not in the Bridge cache. Studio sends it with `PUT /assets/{sha256}`. |
+| `decode_failed` | The file is there, but Bridge cannot decode it. |
+| `unsupported` | This Bridge does not draw the source or element type yet. |
+| `device_lost` | A device the source uses disappeared. |
+
+A newer Bridge may add codes. Studio shows an unknown code as a generic source failure. Bridge sends `source.error` once per source and cause, not every frame. `source.recovered` follows when the source draws again, for example after the missing file arrives.
 
 ## Project document
 
@@ -169,7 +178,7 @@ Bridge reads `ProjectFile` and never writes it. The model is `bridge-project`.
 - A known `type` with a bad field rejects the whole document with `invalid_project`, in every session state. Studio validates with Zod before sending, so this is a Studio bug.
 - Bridge also rejects a duplicate scene, source, asset, or element id. A project without scenes is valid: a new Studio project has none. A reference to a missing source, asset, or channel is a warning in the log. The element is drawn as a missing source.
 
-A rejected document is a rejected command. The session and the loaded project stay as they were. When Bridge accepts a document and later fails to open what it needs (an asset, a device), the answer is `ack` and the failure arrives as `session.state` with `error`.
+A rejected document is a rejected command. The session and the loaded project stay as they were. When Bridge accepts a document and later fails to open what it needs (an asset, a device), the answer is `ack`, the session stays as it is, and the failure arrives as `source.error` for that source.
 
 ## Project revisions
 
@@ -195,6 +204,22 @@ Editing one Bridge from two Studio tabs is not supported. Bridge does not enforc
 - After `session.load` the Program scene is the one that was on Program, if the new document still has it. Otherwise it is the first scene, or none when the document has no scenes.
 - `project.update` that removes the Program scene moves Program to the first scene (or none) and sends `session.state` with the new `programSceneId`.
 - `program.setScene` is valid in `ready` and `running`.
+- A Program change is a cut on the next frame, also when the scene has `defaultTransitionId`. The publication, the `ffmpeg` process, and the frame clock do not change.
+
+## HTTP endpoints
+
+All endpoints listen on the same address as `/ws` and accept the same `Origin` list (ADR-007). An endpoint behind a feature flag answers `404` when the flag is not in `capabilities.features`.
+
+| Endpoint | Flag | Body | Answer |
+| --- | --- | --- | --- |
+| `GET /health` | — | — | `HealthResponse` |
+| `POST /assets/missing` | `asset_upload` | `AssetList`: SHA-256 of every file the document uses | `AssetList`: the ones Bridge does not have |
+| `PUT /assets/{sha256}` | `asset_upload` | the file, at most 1 GiB | `204`. `400` when the body does not hash to `{sha256}`, `413` when it is too large |
+| `GET /program.mjpeg?fps=&width=` | `program_preview` | — | `multipart/x-mixed-replace` JPEG frames of the Program Output |
+
+Files are addressed by content. Studio keeps the digest in `asset.metadata.sha256`, and Bridge looks the file up by that digest. The same file used by two projects is stored once. Studio sends files on import while Bridge is connected, and after `session.load` and `project.update` for the digests `POST /assets/missing` returns. An error body is `ErrorPayload`.
+
+`/program.mjpeg` takes `fps` from 1 to 15 (default 5) and `width` from 160 to 1280 (default 640). Values out of range are clamped. The height follows the output frame. The stream runs while the client reads it. An `<img>` does not send `Origin`, so another page can show the picture but cannot read its pixels.
 
 ## States
 
