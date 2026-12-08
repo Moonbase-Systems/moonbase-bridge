@@ -372,9 +372,15 @@ Różnice z podglądem Pixi, świadome:
 
 ### J. Monitor programu w Studio (1 dzień)
 
-- [ ] Bridge: `GET /program.mjpeg` według D13, pomniejszenie na GPU, JPEG w zadaniu `spawn_blocking`. Test: dwie klatki z granicą `multipart`, budzenie renderera.
-- [ ] Studio: monitor „Program” obok edytora, mały i zawsze widoczny jak monitor PGM w mikserze (miejsce do ustalenia w UI: prawy panel albo pasek nad kanwą). Ramka w kolorze „na antenie” przy `live`. `<img>` tylko przy `features` z `program_preview` i sesji `ready` / `running`. Bez Bridge monitora nie ma. Pauza strumienia, gdy panel jest schowany albo karta w tle (`visibilitychange`).
-- [ ] Studio: `capabilities.renderer.software` jako ostrzeżenie.
+- [x] Bridge: `GET /program.mjpeg` według D13, pomniejszenie na GPU, JPEG w zadaniu `spawn_blocking`. Test: dwie klatki z granicą `multipart`, budzenie renderera.
+- [x] Studio: monitor „Program” obok edytora, mały i zawsze widoczny jak monitor PGM w mikserze (miejsce do ustalenia w UI: prawy panel albo pasek nad kanwą). Ramka w kolorze „na antenie” przy `live`. `<img>` tylko przy `features` z `program_preview` i sesji `ready` / `running`. Bez Bridge monitora nie ma. Pauza strumienia, gdy panel jest schowany albo karta w tle (`visibilitychange`).
+- [x] Studio: `capabilities.renderer.software` jako ostrzeżenie.
+
+Zmiany względem planu:
+
+- Monitor stoi w pasku nad kanwą edytora, wyrównany do prawej, szerokość 320 px. Ramka jest czerwona, gdy RTMP jest w `live`.
+- GPU zmniejsza do najszerszego otwartego klienta. Węższy klient jest jeszcze raz zmniejszany przy kodowaniu JPEG (jakość 75), bo to już mała klatka.
+- Odczyt podglądu jest o jedną klatkę za programem i nie czeka na GPU w tiku, tak jak odczyt pełnej klatki.
 
 ### K. Konwersja `yuv420p` na GPU (0,5–1 dnia, tylko gdy F pokazał `speed` < 1) — niepotrzebna, pomiar w F
 

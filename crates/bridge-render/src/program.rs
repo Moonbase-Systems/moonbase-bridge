@@ -29,6 +29,8 @@ const IDLE_POLL: Duration = Duration::from_millis(50);
 #[derive(Debug, Clone)]
 pub struct FrameBus {
     frames: watch::Sender<Option<Arc<Frame>>>,
+    /// Downscaled copy for `GET /program.mjpeg`.
+    preview: watch::Sender<Option<Arc<Frame>>>,
     demand: Arc<Demand>,
 }
 
@@ -42,6 +44,9 @@ struct Demand {
 struct DemandState {
     consumers: usize,
     shutdown: bool,
+    /// Open preview clients, `(id, width)`.
+    previews: Vec<(u64, u32)>,
+    next_preview: u64,
 }
 
 impl Demand {
@@ -66,6 +71,7 @@ impl FrameBus {
     pub fn new() -> Self {
         Self {
             frames: watch::Sender::new(None),
+            preview: watch::Sender::new(None),
             demand: Arc::default(),
         }
     }
@@ -91,6 +97,65 @@ impl FrameBus {
 
     fn publish(&self, frame: Option<Arc<Frame>>) {
         self.frames.send_replace(frame);
+    }
+
+    /// Publishes the downscaled frame the monitor encodes.
+    pub fn publish_preview(&self, frame: Option<Arc<Frame>>) {
+        self.preview.send_replace(frame);
+    }
+
+    /// Starts a monitor client: the renderer draws, and the preview is at least `width` wide.
+    pub fn open_preview(&self, width: u32) -> PreviewSubscription {
+        let subscription = self.subscribe();
+        let id = {
+            let mut state = self.demand.lock();
+            let id = state.next_preview;
+            state.next_preview = state.next_preview.wrapping_add(1);
+            state.previews.push((id, width));
+            id
+        };
+        PreviewSubscription {
+            frames: self.preview.subscribe(),
+            subscription,
+            id,
+            demand: Arc::clone(&self.demand),
+        }
+    }
+
+    /// Widest open monitor, or `0` when nobody is watching.
+    pub fn preview_width(&self) -> u32 {
+        self.demand
+            .lock()
+            .previews
+            .iter()
+            .map(|(_, width)| *width)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// One `GET /program.mjpeg` client. Dropping it lets the renderer sleep when it was the last consumer.
+#[derive(Debug)]
+pub struct PreviewSubscription {
+    frames: watch::Receiver<Option<Arc<Frame>>>,
+    #[expect(dead_code, reason = "dropping the subscription is what releases the renderer")]
+    subscription: FrameSubscription,
+    id: u64,
+    demand: Arc<Demand>,
+}
+
+impl PreviewSubscription {
+    /// The newest preview, including one already seen. The monitor repeats it.
+    pub fn latest(&self) -> Option<Arc<Frame>> {
+        self.frames.borrow().clone()
+    }
+}
+
+impl Drop for PreviewSubscription {
+    fn drop(&mut self) {
+        self.demand.update(|state| {
+            state.previews.retain(|(id, _)| *id != self.id);
+        });
     }
 }
 
@@ -316,12 +381,18 @@ impl Loop {
                 },
             };
             self.check_sources(&list, project.revision);
+            self.compositor.request_preview(self.bus.preview_width());
             match self.compositor.submit(&list, tick.next) {
                 Ok(frame) => {
                     self.failing = false;
                     if let Some(frame) = frame {
                         self.stats.counters.frames.fetch_add(1, Ordering::Relaxed);
                         self.bus.publish(Some(Arc::new(frame)));
+                    }
+                    if self.bus.preview_width() > 0
+                        && let Some(preview) = self.compositor.take_preview()
+                    {
+                        self.bus.publish_preview(Some(Arc::new(preview)));
                     }
                 }
                 Err(error) => {
