@@ -5,7 +5,7 @@
 //! the box center. Images get their crop and fit when their size is known.
 
 use bridge_project::{
-    Asset, AssetId, BlendMode, ElementKind, FitMode, Project, Scene, SceneBackground, SceneElement, SourceKind,
+    AssetId, BlendMode, ElementKind, FitMode, Project, Scene, SceneBackground, SceneElement, SourceKind,
 };
 
 use crate::geometry::{Affine, Rect, Size, crop_frame, fit_content_rect, placement};
@@ -25,21 +25,16 @@ pub trait MediaSizes {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MetadataSizes;
 
-/// The asset an `image` element shows, through its source.
-pub fn element_asset<'a>(project: &'a Project, element: &SceneElement) -> Option<&'a Asset> {
-    let ElementKind::Image(image) = &element.kind else {
-        return None;
-    };
-    let source = project.source(&image.source_id)?;
-    let SourceKind::Image(asset) = &source.kind else {
-        return None;
-    };
-    project.asset(&asset.asset_id)
-}
-
 impl MediaSizes for MetadataSizes {
     fn element(&self, project: &Project, element: &SceneElement) -> Option<Size> {
-        self.asset(project, &element_asset(project, element)?.id)
+        let ElementKind::Image(image) = &element.kind else {
+            return None;
+        };
+        let source = project.source(&image.source_id)?;
+        let SourceKind::Image(asset) = &source.kind else {
+            return None;
+        };
+        self.asset(project, &asset.asset_id)
     }
 
     fn asset(&self, project: &Project, asset: &AssetId) -> Option<Size> {
@@ -60,8 +55,6 @@ pub enum Background<'a> {
     Image {
         /// The picture.
         asset_id: &'a AssetId,
-        /// Its entry in the document, `None` when the id is dangling.
-        asset: Option<&'a Asset>,
         /// Where it goes, in output pixels.
         rect: Option<Rect>,
     },
@@ -93,8 +86,6 @@ pub struct DrawItem<'a> {
     pub corner_radius: f64,
     /// Fitted and cropped source, when its size is known.
     pub content: Option<Content>,
-    /// The picture of an `image` element.
-    pub asset: Option<&'a Asset>,
 }
 
 impl DrawItem<'_> {
@@ -181,7 +172,6 @@ fn item<'a>(
             .unwrap_or(BlendMode::Normal),
         corner_radius: corner_radius(element),
         content,
-        asset: element_asset(project, element),
     })
 }
 
@@ -212,7 +202,6 @@ fn background<'a>(project: &'a Project, scene: &'a Scene, frame: Size, sizes: &d
         SceneBackground::Color(color) => Background::Color(&color.color),
         SceneBackground::Image(image) => Background::Image {
             asset_id: &image.asset_id,
-            asset: project.asset(&image.asset_id),
             rect: sizes
                 .asset(project, &image.asset_id)
                 .map(|size| fit_content_rect(FitMode::Cover, frame, size)),

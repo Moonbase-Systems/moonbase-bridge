@@ -13,35 +13,11 @@ workspace = true
 
 [dependencies]
 bridge-contract.workspace = true
-bridge-platform.workspace = true
 bridge-project.workspace = true
-bridge-session.workspace = true
-bytemuck.workspace = true
 csscolorparser.workspace = true
-glyphon.workspace = true
-image.workspace = true
-pollster.workspace = true
-thiserror.workspace = true
-tokio = { workspace = true, features = ["sync"] }
 tracing.workspace = true
-wgpu.workspace = true
 
 [dev-dependencies]
-image = { workspace = true, features = ["png"] }
 pretty_assertions.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
-tempfile.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = [
-  "Win32_Foundation",
-  "Win32_Graphics_Direct3D",
-  "Win32_Graphics_Direct3D11",
-  "Win32_Graphics_Direct3D12",
-  "Win32_Graphics_Dxgi",
-  "Win32_Graphics_Dxgi_Common",
-  "Win32_Security",
-  "Win32_System_Threading",
-] }

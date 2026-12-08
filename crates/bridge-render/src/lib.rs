@@ -3,24 +3,12 @@
 //! The pure part turns the Program scene into a [`DrawList`]: drawing order, placement, crop,
 //! fit, opacity, and blend mode, as the Studio preview computes them. It has no GPU and is
 //! checked against layout fixtures Studio generates (`tests/layout.rs`).
-//!
-//! [`Compositor`] draws a [`DrawList`] with `wgpu` into an off-screen target and reads the
-//! frame back. [`ProgramRenderer`] runs it on the Program clock and feeds the [`FrameBus`].
 
 pub mod color;
 pub mod geometry;
-pub mod gpu;
 pub mod layout;
-mod live;
 pub mod order;
-pub mod program;
-mod shared_texture;
-mod text;
-pub mod textures;
 
 pub use color::Rgba;
 pub use geometry::{Affine, Rect, Size};
-pub use gpu::{Compositor, Frame, Gpu, RenderError, frame_size};
 pub use layout::{Background, Content, DrawItem, DrawList, MediaSizes, MetadataSizes, layout};
-pub use program::{FrameBus, FrameSubscription, PreviewSubscription, ProgramRenderer, ProgramStats, SourceEvent};
-pub use textures::{AssetDir, TextureStatus};
