@@ -20,7 +20,7 @@
 | Logging | `tracing`, `tracing-subscriber`, `tracing-appender` (session log file) |
 | Errors | `thiserror` in libraries, `anyhow` in the executable |
 | CLI | `clap` |
-| Rendering | `wgpu` (D3D12 / Vulkan), `glyphon` for text |
+| Rendering | `wgpu` (D3D12 / Vulkan), `glyphon` for text, `csscolorparser` for CSS colors, `bytes` for frame buffers |
 | Images and animations | `image` (PNG, GIF, animated WebP, APNG) |
 | Cameras | `windows` (Media Foundation `IMFSourceReader`) / `v4l` (V4L2, without libv4l) |
 | Screen capture | `windows-capture` (Windows.Graphics.Capture) / `ashpd` (ScreenCast portal) + `pipewire` |
@@ -137,6 +137,8 @@ A browser may open the socket only when its `Origin` is on the allow list. The d
 
 A frame larger than 16 MiB closes the socket with `1009`. A socket that falls more than 64 events behind is closed with `1008`. The next connection receives a fresh snapshot. Shutdown closes open sockets with `1001`.
 
+From contract 1.4 the same listener serves `POST /assets/missing`, `PUT /assets/{sha256}` (ADR-010), and `GET /program.mjpeg` (ADR-011), with the same `Origin` list and preflight. An `<img>` does not send `Origin`, so another page can embed the Program picture. It cannot read the pixels, because Bridge sends no CORS header for it. That is accepted on the operator's machine. A one-time token in the URL from `bridge.hello` is the fix if it is not.
+
 **Why:** The operator runs Studio and Bridge on the same machine. Loopback plus an origin list keeps a random tab from starting a stream, without a pairing code in this stage. Several tabs are normal: a reload overlaps the old socket, and a second window should see the same session. Rejecting the second client would make that reconnect race the close of the first.
 
 ---
@@ -158,3 +160,42 @@ The key is on the `ffmpeg` command line, so another process of the same user can
 FR-03 (temporary hold of the broadcast) is met by switching Program to a scene prepared for a break, which keeps the publication up. That is a scene in the project, not a Bridge feature.
 
 **Why:** `stream.pause` disconnects RTMP. Twitch ends the broadcast at once and YouTube soon after, so viewers see the stream end, not a break. A break slate on Program does what an operator means by pause.
+
+---
+
+## ADR-010: Project files: Studio owns them, Bridge keeps a copy
+
+**Decision:** Studio keeps the bytes of imported files (`location.kind = storageKey`, in IndexedDB) and stays their owner. Bridge keeps a content-addressed copy on its own disk and fills it without the operator:
+
+- Studio computes the SHA-256 of a file on import and stores it in `asset.metadata.sha256`. The document format does not change: the field is optional.
+- Studio sends a file with `PUT /assets/{sha256}` on import while Bridge is connected, and after `session.load` and `project.update` for the digests that `POST /assets/missing` reports.
+- Bridge checks the digest while it writes and stores the file in `{data_dir}/assets/{sha256}`. The same file in two projects is stored once. Files unused for 30 days are removed at start.
+- A file Bridge does not have is `source.error` / `asset_missing`. The element is empty on Program until the file arrives, then `source.recovered` follows.
+
+Bridge does not read paths from the document, does not open a file dialog, and does not keep a library of its own. A path on the Bridge machine may come later as a third `location` kind for very large files, chosen in Studio from a listing Bridge serves.
+
+The `browser` source is a separate question. It needs an engine that renders a page off screen (CEF, WebView2, WebKitGTK), not files.
+
+**Why:** Studio is an `https` page: a file picked in the browser has no path. Studio must keep showing images without Bridge (Standalone mode, ADR-010 in `moonbase-studio-web`), and a project package must stay portable between machines. A path stored in the document would break both. Copying over loopback costs seconds even for a large video. The digest makes the copy idempotent and catches a file replaced under the same asset.
+
+---
+
+## ADR-011: Program Output on the GPU
+
+**Decision:** `bridge-render` draws the Program scene with `wgpu` into an off-screen `Rgba8Unorm` texture the size of `settings.outputProfile`, rounded to even numbers. There is no window and no surface.
+
+- Backends: D3D12 on Windows, Vulkan on Linux. A hardware adapter first, then the software one (WARP, lavapipe), which is logged as a warning and reported as `capabilities.renderer.software`. Tests run on lavapipe in CI and in WSL, and on WARP in `just test-win`.
+- Blending follows the Studio preview in Pixi: sRGB values without linearization, premultiplied alpha, `normal`, `add`, `multiply`, and `screen` as fixed-function blend states. A group multiplies the opacity of its members, without an isolated layer.
+- Placement is a port of `composition-geometry.ts` and `composition-scene-sync.ts`: anchor as pivot, flip around the box center, crop as fractions, fit modes, and group members in `group.elementIds` order. A pure `layout()` function produces a draw list without the GPU. Studio exports the same layout for its fixtures (`*.layout.json`), and Bridge must match it within 0.01 px.
+- The renderer runs on its own OS thread and reads frames back through a ring of three mapped buffers, two frames behind. The newest frame is published on a `watch` channel (`FrameBus`). It sleeps when nobody consumes frames.
+- The encoder reads raw frames from stdin (`-f rawvideo -pix_fmt rgba`). A writer task owns the stream clock: it writes one frame per tick, repeats the last frame when the renderer is late, and skips a tick when `ffmpeg` does not take the frame in time. `ffmpeg` therefore gets a constant frame rate, and timestamps follow the frame count. Stop closes stdin. Audio is `anullsrc` until the program mix exists.
+- `program.setScene` swaps the draw list on the next tick. The process, the pipe, and the clock do not change.
+- Studio keeps its own editor preview in Pixi. Bridge serves the Program picture as MJPEG (`GET /program.mjpeg`, 1–15 fps, up to 1280 px wide), scaled on the GPU and encoded on the CPU, for a Program monitor next to the editor.
+
+**Why:**
+
+- Pixi blends in sRGB. Linear blending would make semi-transparent layers and gradients brighter on air than in the editor.
+- Numbers exported from the Studio code are a deterministic check that needs neither a GPU nor a browser. Pixel snapshots only guard the renderer against regressions.
+- A frame clock in the writer keeps the stream at a constant rate whatever the GPU does. Queuing frames would only turn a slow encoder into growing delay.
+- An editor that waits for Bridge for every drag would lag by a render, an encode, and a decode, and Studio must work without Bridge anyway. Professional mixers also pair an editing preview with a separate Program monitor. MJPEG into an `<img>` needs no decoder code and stays out of the WebSocket event queue. H.264 with WebCodecs can replace it behind the same panel if a full-rate monitor is needed.
+- Rendering a video file, cameras, blur, text outline and shadow, and transitions are later stages.

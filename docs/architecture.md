@@ -19,9 +19,9 @@ The transport is local (127.0.0.1). The command set, the session states, and the
 
 ## Program Output
 
-There is exactly one Program Output. It draws the active scene in `scene.elements` order (index 0 at the bottom), with visibility, transform, crop, opacity, and background. The same frame, together with the program mix, goes to the encoder. No second render path exists for the stream.
+There is exactly one Program Output. It draws the active scene in `scene.elements` order (index 0 at the bottom), with visibility, transform, crop, opacity, and background. A group is drawn at the position of its lowest member in that order, and its members follow `group.elementIds`, as in the Studio preview (`buildSceneListRoots`). The group transform is the parent of each member's transform, and the opacities multiply. The same frame, together with the program mix, goes to the encoder. No second render path exists for the stream.
 
-Placement semantics (anchor, crop, flip, fit mode) follow the Studio preview in `moonbase-studio-web/layers/studio/app/infrastructure/pixi/`, so the editor preview and Program Output agree.
+Placement semantics (anchor, crop, flip, fit mode) follow the Studio preview in `moonbase-studio-web/layers/studio/app/infrastructure/pixi/`, so the editor preview and Program Output agree. Studio exports the layout of its fixtures, and `bridge-render` must match it (ADR-011).
 
 Program state and RTMP state are separate:
 
@@ -37,6 +37,7 @@ Program state and RTMP state are separate:
 | `bridge-project` | any | Serde model of `ProjectFile`, read-only. Tested on fixtures Studio generates |
 | `bridge-session` | any | Session and RTMP machines as plain data: commands and output reports in, state and effects out |
 | `bridge-server` | any | Axum HTTP and WebSocket on `127.0.0.1`. No command logic |
+| `bridge-render` | any (GPU) | `wgpu` compositor that produces the Program Output: layout from the project, off-screen render, frame readback, `FrameBus`, MJPEG preview |
 | `bridge-encoder` | any | `ffmpeg` child process behind the `Output` port: command line, `-progress` parser, failure reasons, encoder probe |
 | `moonbase-bridge` | any | Executable: CLI, logging, signal handling, wiring, `runtime.stats` sampler. Picks the output: `ffmpeg`, or simulated with `--simulate-output` |
 
@@ -44,7 +45,6 @@ Planned as the work in Linear progresses:
 
 | Crate | Platform | Purpose |
 | --- | --- | --- |
-| `bridge-render` | any (GPU) | wgpu compositor that produces the Program Output |
 | `bridge-audio` | any | Program mix and the DSP chain |
 | `bridge-platform` | per OS | Device backends behind `CameraBackend`, `ScreenBackend`, `AudioBackend` |
 
@@ -74,11 +74,19 @@ Studio ──command──► bridge-server ──► SessionApp ──► Sessi
                                           ▼               ▼
                                        Output        Publisher (events to every tab)
                               (FfmpegOutput, or      watch<LoadedProject> (render, mix)
-                               simulated)            watch<SessionState> (stats sampler)
-                                    │
+                               simulated)            watch<Program scene>  (render)
+                                    │                watch<SessionState> (stats sampler)
                                     ▼ telemetry (pid, -progress)
                               runtime.stats sampler ──► Publisher
+
+watch<LoadedProject> + watch<Program scene>
+        │
+        ▼
+ProgramRenderer ──► FrameBus (newest frame) ──┬──► frame writer in FfmpegOutput ──► ffmpeg stdin
+(bridge-render, own thread)                   └──► GET /program.mjpeg
 ```
+
+`ProgramRenderer` reads the loaded project and the Program scene, draws on its own thread, and publishes the newest frame. The frame writer inside `FfmpegOutput` owns the stream clock (ADR-011).
 
 Commands and output reports change the session under one mutex and publish their events before it is released. A new tab subscribes to events before it reads the snapshot, so an output report that lands during the handshake is not lost.
 
