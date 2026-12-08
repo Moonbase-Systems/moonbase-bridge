@@ -119,7 +119,7 @@ fn check_background(what: &str, got: &Background<'_>, want: &Value) {
     match (got, want["kind"].as_str()) {
         (Background::None, Some("none")) => {}
         (Background::Color(color), Some("color")) => assert_eq!(Some(*color), want["color"].as_str(), "{what}"),
-        (Background::Image { asset_id, rect, .. }, Some("image")) => {
+        (Background::Image { asset_id, rect }, Some("image")) => {
             assert_eq!(Some(asset_id.as_ref()), want["assetId"].as_str(), "{what}");
             let got = rect.map(|rect| [rect.x, rect.y, rect.width, rect.height]);
             let want: Option<[f64; 4]> = serde_json::from_value(want["rect"].clone()).expect("rect");
