@@ -25,6 +25,7 @@ bytemuck = { version = "1.25.2", features = ["derive"] }
 clap = { version = "4.6.7", features = ["derive", "env"] }
 directories = "6.0.0"
 futures-util = "0.3.31"
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 http = "1.5.0"
 libc = "0.2.191"
 jsonschema = { version = "0.63.1", default-features = false }
@@ -34,7 +35,9 @@ schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 serde_path_to_error = "0.1.20"
+sha2 = "0.11.3"
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
+tempfile = "3.27.0"
 thiserror = "2.0.21"
 time = { version = "0.3.55", features = ["formatting"] }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "signal"] }

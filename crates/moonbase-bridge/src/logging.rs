@@ -21,6 +21,19 @@ pub(crate) fn default_log_dir() -> Result<PathBuf> {
     Ok(log_dir_under(&dirs))
 }
 
+/// Per-user directory for copies of Studio's files (ADR-010).
+///
+/// - Windows: `%LOCALAPPDATA%\MoonBase\Bridge\assets`
+/// - Elsewhere: `$XDG_DATA_HOME/moonbase/bridge/assets` (`~/.local/share/...`)
+pub(crate) fn default_asset_dir() -> Result<PathBuf> {
+    let dirs = BaseDirs::new().context("cannot determine the user's home directory")?;
+    Ok(if cfg!(windows) {
+        dirs.data_local_dir().join("MoonBase").join("Bridge").join("assets")
+    } else {
+        dirs.data_local_dir().join("moonbase").join("bridge").join("assets")
+    })
+}
+
 #[cfg(windows)]
 fn log_dir_under(dirs: &BaseDirs) -> PathBuf {
     dirs.data_local_dir().join("MoonBase").join("Bridge").join("logs")
