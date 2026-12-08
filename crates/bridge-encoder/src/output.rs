@@ -16,8 +16,8 @@ use crate::args::{EncoderJob, Input};
 use crate::classify::FailureReason;
 use crate::encoders::pick;
 use crate::process::{RunEvent, Telemetry, Timing, failure, run};
-use crate::rate::Rate;
 use crate::target::Target;
+use bridge_project::Rate;
 
 /// How long `ffmpeg` may take to put data on the wire.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);

@@ -1,0 +1,114 @@
+//! Helpers shared by the GPU tests.
+
+#![allow(dead_code, reason = "each test crate uses a different part")]
+
+use bridge_contract::ProjectBlob;
+use bridge_project::Project;
+use bridge_render::{Frame, Gpu};
+use serde_json::{Value, json};
+
+pub(crate) const WIDTH: f64 = 200.0;
+pub(crate) const HEIGHT: f64 = 100.0;
+
+pub(crate) fn transform(x: f64, y: f64, width: f64, height: f64) -> Value {
+    json!({
+        "x": x, "y": y, "width": width, "height": height,
+        "scaleX": 1, "scaleY": 1, "rotation": 0, "anchorX": 0.5, "anchorY": 0.5,
+        "flipX": false, "flipY": false, "keepAspectRatio": false
+    })
+}
+
+/// A shape element; `settings` overrides the defaults of a blue rectangle.
+pub(crate) fn shape(id: u32, [x, y, width, height]: [f64; 4], settings: &Value) -> Value {
+    let mut all = json!({
+        "shapeType": "rectangle", "fillColor": "#0000ff", "fillOpacity": 1,
+        "strokeColor": null, "strokeWidth": 0, "cornerRadius": 0, "gradient": null
+    });
+    for (key, value) in settings.as_object().expect("settings") {
+        all[key] = value.clone();
+    }
+    json!({
+        "id": format!("00000000-0000-4000-8000-{id:012}"),
+        "name": format!("Shape {id}"),
+        "parentGroupId": null,
+        "transform": transform(x, y, width, height),
+        "crop": { "left": 0, "right": 0, "top": 0, "bottom": 0 },
+        "appearance": { "opacity": 1 },
+        "effects": [],
+        "visibility": true,
+        "locked": false,
+        "type": "shape",
+        "sourceId": "00000000-0000-4000-8000-000000000999",
+        "settings": all
+    })
+}
+
+/// A scene with the given id suffix, background, elements, and groups.
+pub(crate) fn scene(id: u32, background: Value, elements: Vec<Value>, groups: &[Value]) -> Value {
+    let mut scene = json!({
+        "id": format!("00000000-0000-4000-8000-{id:012}"),
+        "name": format!("Scene {id}"),
+        "settings": { "defaultTransitionId": null },
+        "groups": groups
+    });
+    scene["background"] = background;
+    scene["elements"] = Value::Array(elements);
+    scene
+}
+
+/// The Studio fixture with every element type, with these scenes and a small frame.
+pub(crate) fn project_with(scenes: Vec<Value>) -> Project {
+    let mut document: Value = serde_json::from_str(include_str!(
+        "../../../bridge-project/tests/fixtures/studio/elements-all.json"
+    ))
+    .expect("json");
+    let project = &mut document["project"];
+    project["settings"]["outputProfile"]["width"] = json!(WIDTH);
+    project["settings"]["outputProfile"]["height"] = json!(HEIGHT);
+    project["settings"]["outputProfile"]["frameRate"] = json!(30);
+    let shape_source = project["sources"]
+        .as_array()
+        .and_then(|sources| sources.iter().find(|source| source["type"] == "shape"))
+        .expect("shape source")["id"]
+        .clone();
+    let mut scenes = scenes;
+    for scene in &mut scenes {
+        for element in scene["elements"].as_array_mut().expect("elements") {
+            element["sourceId"] = shape_source.clone();
+        }
+    }
+    project["scenes"] = json!(scenes);
+    let Value::Object(map) = document else { unreachable!() };
+    bridge_project::parse(&ProjectBlob(map)).expect("project").project
+}
+
+/// One scene with these parts.
+pub(crate) fn project(background: Value, elements: Vec<Value>, groups: &[Value]) -> Project {
+    project_with(vec![scene(2, background, elements, groups)])
+}
+
+pub(crate) fn gpu() -> Option<Gpu> {
+    match Gpu::new() {
+        Ok(gpu) => Some(gpu),
+        Err(error) if std::env::var_os("BRIDGE_REQUIRE_GPU").is_none() => {
+            #[expect(clippy::print_stderr, reason = "tells why the test did nothing")]
+            {
+                eprintln!("skipping: {error}");
+            }
+            None
+        }
+        Err(error) => panic!("BRIDGE_REQUIRE_GPU is set: {error}"),
+    }
+}
+
+#[track_caller]
+pub(crate) fn assert_pixel(frame: &Frame, x: u32, y: u32, want: [u8; 4]) {
+    let got = frame.pixel(x, y);
+    let off = got
+        .iter()
+        .zip(want)
+        .map(|(got, want)| got.abs_diff(want))
+        .max()
+        .unwrap_or(0);
+    assert!(off <= 2, "pixel ({x}, {y}) is {got:?}, want {want:?}");
+}

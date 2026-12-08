@@ -252,6 +252,7 @@ name = "bridge-encoder"
 version = "0.1.0"
 dependencies = [
  "bridge-contract",
+ "bridge-project",
  "bridge-server",
  "bridge-session",
  "futures-util",
@@ -282,6 +283,7 @@ version = "0.1.0"
 dependencies = [
  "bridge-contract",
  "bridge-project",
+ "bridge-session",
  "bytemuck",
  "csscolorparser",
  "pollster",
@@ -289,6 +291,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
  "tracing",
  "wgpu",
 ]
@@ -1044,6 +1047,7 @@ dependencies = [
  "bridge-contract",
  "bridge-encoder",
  "bridge-project",
+ "bridge-render",
  "bridge-server",
  "bridge-session",
  "clap",
