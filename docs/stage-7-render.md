@@ -12,6 +12,10 @@ Rozpisanie etapu 7 z [plan.md](./plan.md). Cel: Bridge rysuje scenę programu na
 - Studio, `infrastructure/pixi/`: `composition-geometry.ts` (kotwica, crop, fit, wyrównanie tekstu, gradient), `composition-scene-sync.ts` (kolejność korzeni i grup), `pixi-composition-engine.ts` (reszta). Pixi rysuje shape, text, image, video, camera, screen, animation, overlay. Z efektów działa blur i maska alfa.
 - Kamień milowy etapu 6 sprawdzony w przeglądarce na Windows 8 grudnia 2026. Etap 6 jest na `dev`. Ta gałąź to `feature/program-output`.
 
+## Stan
+
+Kroki 0 oraz A–H i J są zrobione. Krok K nie jest potrzebny: pomiar w F dał `speed` około 1. `just e2e-rtmp` na lavapipe widzi 1920×1080 przy 30 kl./s, a środek klatki ze sceny kolorowej `backgrounds.json` (`#1e293b`) mieści się w tolerancji 16 po przejściu przez `yuv420p`. Zostaje sprawdzenie na Windows według listy kamienia milowego.
+
 ## Spis z Studio
 
 Stan `moonbase-studio-web` na `dev` z 8 grudnia 2026.
@@ -392,7 +396,7 @@ Litery I i L są wolne: wideo z pliku oraz blur z cieniem i obrysem tekstu przes
 
 ### M. Kamień milowy i domknięcie (0,5–1 dnia)
 
-- [ ] `just e2e-rtmp` z `RawPipe`: `ffprobe` widzi rozdzielczość i klatkaż `outputProfile`, kolor piksela w środku klatki z projektu `backgrounds.json` ± tolerancja (`ffmpeg -frames:v 1` z RTMP).
+- [x] `just e2e-rtmp` z `RawPipe`: `ffprobe` widzi rozdzielczość i klatkaż `outputProfile`, kolor piksela w środku klatki z projektu `backgrounds.json` ± tolerancja (`ffmpeg -frames:v 1` z RTMP). Na lavapipe, 8 grudnia 2026: 1920×1080, `30/1`, środek `#1e293b` w tolerancji 16.
 - [ ] Sprawdzenie na Windows według listy niżej.
 - [ ] `plan.md`: punkty etapu 7 odhaczone, sekcja „Stan” w tym dokumencie.
 
