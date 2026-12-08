@@ -159,3 +159,70 @@ fn waits_for_a_document() {
     let frame = wait_for(&running.bus, Duration::from_secs(5), |_| true).expect("frame");
     assert_eq!((frame.width, frame.height), (200, 100));
 }
+
+#[test]
+fn a_missing_picture_is_reported_once_and_recovers_when_its_file_arrives() {
+    use bridge_render::{AssetDir, ProgramRenderer as Renderer, SourceEvent};
+    use common::{document_with, parse, picture, set_image_asset, store_png};
+
+    let Some(gpu) = gpu() else { return };
+    let dir = tempfile::tempdir().expect("dir");
+    let staging = tempfile::tempdir().expect("staging");
+    // The file exists only in `staging` until the "upload" below.
+    let sha = store_png(staging.path(), 1, 1, &[255, 0, 0, 255]);
+    let mut document = document_with(vec![scene(
+        RED,
+        json!({ "kind": "none" }),
+        vec![picture(10, [0.0, 0.0, 100.0, 100.0], "fill", 0.0, true)],
+        &[],
+    )]);
+    set_image_asset(&mut document, &sha, 1, 1);
+    let loaded = Arc::new(LoadedProject {
+        revision: 1,
+        project: parse(document),
+        issues: Vec::new(),
+    });
+
+    let mut compositor = Compositor::new(gpu, Size::new(WIDTH, HEIGHT));
+    let (arrivals, arrivals_rx) = watch::channel(0_u64);
+    compositor.set_assets(AssetDir {
+        dir: dir.path().to_owned(),
+        arrivals: arrivals_rx,
+    });
+    let (_view, receiver) = watch::channel(view(&loaded, RED));
+    let bus = FrameBus::new();
+    let (events_tx, events) = std::sync::mpsc::channel();
+    let (tokio_tx, mut tokio_rx) = tokio::sync::mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        while let Some(event) = tokio_rx.blocking_recv() {
+            if events_tx.send(event).is_err() {
+                return;
+            }
+        }
+    });
+    let _renderer = Renderer::spawn_with_events(compositor, receiver, bus.clone(), Some(tokio_tx)).expect("thread");
+    let _subscription = bus.subscribe();
+
+    let first = events.recv_timeout(Duration::from_secs(5)).expect("source.error");
+    let SourceEvent::Error(error) = first else {
+        panic!("expected an error, got {first:?}")
+    };
+    assert_eq!(error.code, "asset_missing");
+    assert_eq!(error.source_id.as_ref(), common::IMAGE_SOURCE);
+    assert_eq!(error.asset_id.as_deref(), Some(common::IMAGE_ASSET));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(events.try_recv().is_err(), "the error went out more than once");
+
+    std::fs::copy(staging.path().join(&sha), dir.path().join(&sha)).expect("upload");
+    arrivals.send_modify(|count| *count += 1);
+    let recovered = events.recv_timeout(Duration::from_secs(5)).expect("source.recovered");
+    assert!(
+        matches!(recovered, SourceEvent::Recovered(ref payload) if payload.source_id.as_ref() == common::IMAGE_SOURCE)
+    );
+    assert!(
+        wait_for(&bus, Duration::from_secs(5), |frame| frame.pixel(50, 50)
+            == [255, 0, 0, 255])
+        .is_some(),
+        "the picture never showed"
+    );
+}

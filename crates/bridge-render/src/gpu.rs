@@ -7,12 +7,15 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, OnceLock};
 
 use bridge_contract::RendererInfo;
-use bridge_project::{BlendMode, ElementKind, GradientKind, ShapeSettings, ShapeType};
+use bridge_project::{
+    Asset, AssetId, BlendMode, ElementKind, GradientKind, Project, SceneElement, ShapeSettings, ShapeType,
+};
 use bytemuck::{Pod, Zeroable};
 
 use crate::color::{self, Rgba};
-use crate::geometry::Size;
-use crate::layout::{Background, DrawItem, DrawList};
+use crate::geometry::{Affine, Rect, Size};
+use crate::layout::{Background, DrawItem, DrawList, MediaSizes, MetadataSizes, element_asset};
+use crate::textures::{AssetDir, TextureLayout, TextureStatus, Textures};
 
 /// Format of the target and of every frame read back: 8-bit RGBA, sRGB values, alpha 1.
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -256,18 +259,116 @@ impl Target {
     }
 }
 
+/// Dynamic-offset uniform blocks of one type, one per draw.
+#[derive(Debug)]
+struct Uniforms {
+    label: &'static str,
+    block: u64,
+    stride: u64,
+    capacity: u64,
+    layout: wgpu::BindGroupLayout,
+    buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
+
+impl Uniforms {
+    fn new(device: &wgpu::Device, label: &'static str, block: usize) -> Self {
+        let block = block as u64;
+        let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment);
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: NonZeroU64::new(block),
+                },
+                count: None,
+            }],
+        });
+        let stride = block.next_multiple_of(alignment);
+        let (buffer, bind_group) = uniform_buffer(device, &layout, label, block, stride * 64);
+        Self {
+            label,
+            block,
+            stride,
+            capacity: 64,
+            layout,
+            buffer,
+            bind_group,
+        }
+    }
+
+    /// Writes `blocks` from offset 0, growing the buffer when needed.
+    fn write<T: Pod>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, blocks: &[T]) {
+        let count = blocks.len() as u64;
+        if count > self.capacity {
+            self.capacity = count.next_power_of_two();
+            (self.buffer, self.bind_group) = uniform_buffer(
+                device,
+                &self.layout,
+                self.label,
+                self.block,
+                self.stride * self.capacity,
+            );
+        }
+        for (index, block) in blocks.iter().enumerate() {
+            queue.write_buffer(&self.buffer, index as u64 * self.stride, bytemuck::bytes_of(block));
+        }
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "offsets stay far below 4 GiB")]
+    fn offset(&self, index: usize) -> u32 {
+        (index as u64 * self.stride) as u32
+    }
+}
+
+/// Uniform block of `quad.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct PictureUniform {
+    row0: [f32; 4],
+    row1: [f32; 4],
+    size: [f32; 4],
+    content: [f32; 4],
+    uv: [f32; 4],
+    mode: [u32; 4],
+}
+
+/// One draw in list order.
+enum Draw<'a> {
+    Shape {
+        blend: usize,
+        index: usize,
+    },
+    Picture {
+        blend: usize,
+        index: usize,
+        texture: &'a Asset,
+    },
+}
+
 /// Draws a [`DrawList`] into an off-screen target and reads it back.
 #[derive(Debug)]
 pub struct Compositor {
     gpu: Gpu,
     target: Target,
-    uniforms: wgpu::Buffer,
-    uniform_stride: u64,
-    uniform_capacity: u64,
-    bind_layout: wgpu::BindGroupLayout,
-    bind_group: wgpu::BindGroup,
+    shapes: Uniforms,
+    pictures: Uniforms,
     shape_pipelines: [wgpu::RenderPipeline; 4],
+    picture_pipelines: [wgpu::RenderPipeline; 4],
+    texture_layout: TextureLayout,
+    textures: Textures,
 }
+
+const BLENDS: [BlendMode; 4] = [
+    BlendMode::Normal,
+    BlendMode::Add,
+    BlendMode::Multiply,
+    BlendMode::Screen,
+];
 
 impl Compositor {
     /// A compositor for frames of the output profile `logical` size.
@@ -275,46 +376,35 @@ impl Compositor {
         let device = &gpu.device;
         let target = Target::new(device, logical);
 
-        let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment);
-        let uniform_stride = (size_of::<ShapeUniform>() as u64).next_multiple_of(alignment);
-        let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("shape"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: true,
-                    min_binding_size: NonZeroU64::new(size_of::<ShapeUniform>() as u64),
-                },
-                count: None,
-            }],
-        });
-        let (uniforms, bind_group) = uniform_buffer(device, &bind_layout, uniform_stride, 64);
-
+        let shapes = Uniforms::new(device, "shape", size_of::<ShapeUniform>());
         let shader = device.create_shader_module(wgpu::include_wgsl!("shape.wgsl"));
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("shape"),
-            bind_group_layouts: &[Some(&bind_layout)],
+            bind_group_layouts: &[Some(&shapes.layout)],
             immediate_size: 0,
         });
-        let shape_pipelines = [
-            BlendMode::Normal,
-            BlendMode::Add,
-            BlendMode::Multiply,
-            BlendMode::Screen,
-        ]
-        .map(|blend| pipeline(device, &layout, &shader, blend));
+        let shape_pipelines = BLENDS.map(|blend| pipeline(device, &layout, &shader, blend, "shape"));
+
+        let pictures = Uniforms::new(device, "picture", size_of::<PictureUniform>());
+        let texture_layout = TextureLayout::new(device);
+        let shader = device.create_shader_module(wgpu::include_wgsl!("quad.wgsl"));
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("picture"),
+            bind_group_layouts: &[Some(&pictures.layout), Some(&texture_layout.bind_layout)],
+            immediate_size: 0,
+        });
+        let picture_pipelines = BLENDS.map(|blend| pipeline(device, &layout, &shader, blend, "picture"));
+        let textures = Textures::new(device.limits().max_texture_dimension_2d);
 
         Self {
             gpu,
             target,
-            uniforms,
-            uniform_stride,
-            uniform_capacity: 64,
-            bind_layout,
-            bind_group,
+            shapes,
+            pictures,
             shape_pipelines,
+            picture_pipelines,
+            texture_layout,
+            textures,
         }
     }
 
@@ -338,6 +428,37 @@ impl Compositor {
         if logical != self.target.logical {
             self.target = Target::new(&self.gpu.device, logical);
         }
+    }
+
+    /// Reads pictures from `assets`.
+    pub fn set_assets(&mut self, assets: AssetDir) {
+        self.textures.set_assets(assets);
+    }
+
+    /// Uploads decoded pictures and drops ones unused since `revision - 2`. Once per frame.
+    pub fn update_textures(&mut self, revision: u64) {
+        self.textures
+            .update(&self.gpu.device, &self.gpu.queue, &self.texture_layout, revision);
+    }
+
+    /// The state of `asset`'s picture. Starts decoding it when it is new.
+    pub fn texture_status(&mut self, asset: &Asset) -> TextureStatus {
+        self.textures.status(asset)
+    }
+
+    /// Whether `asset`'s picture is uploaded.
+    pub(crate) fn texture_status_ready(&mut self, asset: Option<&Asset>) -> bool {
+        asset.is_some_and(|asset| self.textures.status(asset) == TextureStatus::Ready)
+    }
+
+    /// Whether a picture is still decoding.
+    pub fn textures_loading(&self) -> bool {
+        self.textures.loading()
+    }
+
+    /// Sizes for [`layout`](crate::layout()): decoded pictures first, then the document's metadata.
+    pub fn media_sizes(&self) -> impl MediaSizes + '_ {
+        TextureSizes(&self.textures)
     }
 
     /// Draws `list` and waits for its pixels.
@@ -448,26 +569,84 @@ impl Compositor {
 
     /// Records the draw of `list` into the target.
     fn draw(&mut self, list: &DrawList<'_>) -> wgpu::CommandEncoder {
-        let logical = self.target.logical;
-        let shapes: Vec<(usize, ShapeUniform)> = list
-            .items
-            .iter()
-            .filter_map(|item| {
-                let ElementKind::Shape(shape) = &item.element.kind else {
-                    return None;
-                };
-                shape_uniform(item, &shape.settings, logical).map(|uniform| (blend_index(item.blend), uniform))
-            })
-            .collect();
-        self.reserve(shapes.len() as u64);
-        for (index, (_, uniform)) in shapes.iter().enumerate() {
-            self.gpu.queue.write_buffer(
-                &self.uniforms,
-                index as u64 * self.uniform_stride,
-                bytemuck::bytes_of(uniform),
-            );
-        }
+        let (draws, shapes, pictures) = self.plan(list);
+        self.shapes.write(&self.gpu.device, &self.gpu.queue, &shapes);
+        self.pictures.write(&self.gpu.device, &self.gpu.queue, &pictures);
+        self.encode(list, &draws)
+    }
 
+    /// The draws of `list` in order, with their uniform blocks. Pictures not ready are skipped.
+    fn plan<'a>(&mut self, list: &DrawList<'a>) -> (Vec<Draw<'a>>, Vec<ShapeUniform>, Vec<PictureUniform>) {
+        let logical = self.target.logical;
+        let mut shapes = Vec::new();
+        let mut pictures = Vec::new();
+        let mut draws = Vec::new();
+
+        if let Background::Image {
+            asset: Some(asset),
+            rect: Some(rect),
+            ..
+        } = &list.background
+            && self.textures.get(asset).is_some()
+        {
+            let frame = Rect::from_size(logical);
+            draws.push(Draw::Picture {
+                blend: 0,
+                index: pictures.len(),
+                texture: asset,
+            });
+            pictures.push(picture_uniform(
+                Affine::IDENTITY,
+                frame,
+                *rect,
+                Rect::new(0.0, 0.0, 1.0, 1.0),
+                0.0,
+                1.0,
+                true,
+                logical,
+            ));
+        }
+        for item in &list.items {
+            match &item.element.kind {
+                ElementKind::Shape(shape) => {
+                    if let Some(uniform) = shape_uniform(item, &shape.settings, logical) {
+                        draws.push(Draw::Shape {
+                            blend: blend_index(item.blend),
+                            index: shapes.len(),
+                        });
+                        shapes.push(uniform);
+                    }
+                }
+                ElementKind::Image(image) => {
+                    let (Some(asset), Some(content)) = (item.asset, item.content) else {
+                        continue;
+                    };
+                    if self.textures.get(asset).is_none() {
+                        continue;
+                    }
+                    draws.push(Draw::Picture {
+                        blend: blend_index(item.blend),
+                        index: pictures.len(),
+                        texture: asset,
+                    });
+                    pictures.push(picture_uniform(
+                        item.transform,
+                        Rect::from_size(item.size),
+                        content.rect,
+                        content.uv,
+                        item.corner_radius,
+                        item.opacity,
+                        image.settings.smoothing,
+                        logical,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        (draws, shapes, pictures)
+    }
+
+    fn encode(&mut self, list: &DrawList<'_>, draws: &[Draw<'_>]) -> wgpu::CommandEncoder {
         let mut encoder = self
             .gpu
             .device
@@ -489,49 +668,113 @@ impl Compositor {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            for (index, (blend, _)) in shapes.iter().enumerate() {
-                pass.set_pipeline(&self.shape_pipelines[*blend]);
-                #[expect(clippy::cast_possible_truncation, reason = "offsets stay far below 4 GiB")]
-                pass.set_bind_group(0, &self.bind_group, &[(index as u64 * self.uniform_stride) as u32]);
+            for draw in draws {
+                match draw {
+                    Draw::Shape { blend, index } => {
+                        pass.set_pipeline(&self.shape_pipelines[*blend]);
+                        pass.set_bind_group(0, &self.shapes.bind_group, &[self.shapes.offset(*index)]);
+                    }
+                    Draw::Picture { blend, index, texture } => {
+                        let Some(texture) = self.textures.get(texture) else {
+                            continue;
+                        };
+                        pass.set_pipeline(&self.picture_pipelines[*blend]);
+                        pass.set_bind_group(0, &self.pictures.bind_group, &[self.pictures.offset(*index)]);
+                        pass.set_bind_group(1, &texture.bind_group, &[]);
+                    }
+                }
                 pass.draw(0..6, 0..1);
             }
         }
         encoder
     }
+}
 
-    fn reserve(&mut self, count: u64) {
-        if count <= self.uniform_capacity {
-            return;
-        }
-        let capacity = count.next_power_of_two();
-        let (uniforms, bind_group) = uniform_buffer(&self.gpu.device, &self.bind_layout, self.uniform_stride, capacity);
-        self.uniforms = uniforms;
-        self.bind_group = bind_group;
-        self.uniform_capacity = capacity;
+/// Picture sizes from the decoded textures, else from the document.
+struct TextureSizes<'t>(&'t Textures);
+
+impl MediaSizes for TextureSizes<'_> {
+    fn element(&self, project: &Project, element: &SceneElement) -> Option<Size> {
+        let asset = element_asset(project, element)?;
+        self.0.size(asset).or_else(|| MetadataSizes.asset(project, &asset.id))
+    }
+
+    fn asset(&self, project: &Project, asset: &AssetId) -> Option<Size> {
+        project
+            .asset(asset)
+            .and_then(|entry| self.0.size(entry))
+            .or_else(|| MetadataSizes.asset(project, asset))
+    }
+}
+
+/// Box pixels to clip space for `transform`, as `row0` and `row1`.
+#[expect(clippy::cast_possible_truncation, reason = "GPU math is f32")]
+fn clip_rows(t: Affine, logical: Size) -> ([f32; 4], [f32; 4]) {
+    let (sx, sy) = (2.0 / logical.width, 2.0 / logical.height);
+    (
+        [(t.a * sx) as f32, (t.c * sx) as f32, (t.tx * sx - 1.0) as f32, 0.0],
+        [(-t.b * sy) as f32, (-t.d * sy) as f32, (1.0 - t.ty * sy) as f32, 0.0],
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::cast_possible_truncation,
+    reason = "one GPU block"
+)]
+fn picture_uniform(
+    transform: Affine,
+    frame: Rect,
+    content: Rect,
+    uv: Rect,
+    corner_radius: f64,
+    opacity: f64,
+    smoothing: bool,
+    logical: Size,
+) -> PictureUniform {
+    let (row0, row1) = clip_rows(transform, logical);
+    PictureUniform {
+        row0,
+        row1,
+        size: [
+            frame.width as f32,
+            frame.height as f32,
+            corner_radius.max(0.0) as f32,
+            opacity.clamp(0.0, 1.0) as f32,
+        ],
+        content: [
+            content.x as f32,
+            content.y as f32,
+            content.width as f32,
+            content.height as f32,
+        ],
+        uv: [uv.x as f32, uv.y as f32, uv.width as f32, uv.height as f32],
+        mode: [u32::from(smoothing), 0, 0, 0],
     }
 }
 
 fn uniform_buffer(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
-    stride: u64,
-    capacity: u64,
+    label: &str,
+    block: u64,
+    size: u64,
 ) -> (wgpu::Buffer, wgpu::BindGroup) {
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("shape-uniforms"),
-        size: stride * capacity,
+        label: Some(label),
+        size,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("shape"),
+        label: Some(label),
         layout,
         entries: &[wgpu::BindGroupEntry {
             binding: 0,
             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                 buffer: &buffer,
                 offset: 0,
-                size: NonZeroU64::new(size_of::<ShapeUniform>() as u64),
+                size: NonZeroU64::new(block),
             }),
         }],
     });
@@ -570,9 +813,10 @@ fn pipeline(
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
     blend: BlendMode,
+    label: &str,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("shape"),
+        label: Some(label),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
@@ -681,11 +925,10 @@ fn shape_uniform(item: &DrawItem<'_>, settings: &ShapeSettings, logical: Size) -
         ShapeType::Triangle => 2,
         ShapeType::Rectangle | ShapeType::Unknown => 0,
     };
-    let t = item.transform;
-    let (sx, sy) = (2.0 / logical.width, 2.0 / logical.height);
+    let (row0, row1) = clip_rows(item.transform, logical);
     Some(ShapeUniform {
-        row0: [(t.a * sx) as f32, (t.c * sx) as f32, (t.tx * sx - 1.0) as f32, 0.0],
-        row1: [(-t.b * sy) as f32, (-t.d * sy) as f32, (1.0 - t.ty * sy) as f32, 0.0],
+        row0,
+        row1,
         size: [
             item.size.width as f32,
             item.size.height as f32,

@@ -40,6 +40,10 @@ pub(crate) struct Cli {
     #[arg(long, env = "MOONBASE_BRIDGE_FFMPEG")]
     pub(crate) ffmpeg: Option<PathBuf>,
 
+    /// Where copies of Studio's files go. Defaults to the per-user data directory.
+    #[arg(long, env = "MOONBASE_BRIDGE_ASSET_DIR")]
+    pub(crate) asset_dir: Option<PathBuf>,
+
     /// Publish `ffmpeg`'s test pattern and tone instead of Program Output.
     ///
     /// Checks the encoder and the RTMP link on a machine without a usable GPU.

@@ -74,9 +74,6 @@ pub(crate) struct Textures {
     jobs: mpsc::Sender<(String, PathBuf)>,
     results: mpsc::Receiver<DecodeResult>,
     revision: u64,
-    /// Counts revision changes. Revisions are Studio timestamps, so their difference says
-    /// nothing about how many edits passed.
-    generation: u64,
 }
 
 impl Textures {
@@ -102,7 +99,6 @@ impl Textures {
             jobs,
             results,
             revision: 0,
-            generation: 0,
         }
     }
 
@@ -116,7 +112,7 @@ impl Textures {
     pub(crate) fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layout: &TextureLayout, revision: u64) {
         while let Ok((sha256, result)) = self.results.try_recv() {
             let entry = match result {
-                Ok(decoded) => Entry::Ready(upload(device, queue, layout, &decoded, self.generation)),
+                Ok(decoded) => Entry::Ready(upload(device, queue, layout, &decoded, revision)),
                 Err(error) => {
                     tracing::warn!(%sha256, %error, "picture does not decode");
                     Entry::Failed(error)
@@ -132,10 +128,8 @@ impl Textures {
         }
         if revision != self.revision {
             self.revision = revision;
-            self.generation += 1;
-            let generation = self.generation;
             self.entries.retain(|_, entry| match entry {
-                Entry::Ready(texture) => generation - texture.last_used < KEEP_REVISIONS,
+                Entry::Ready(texture) => revision.saturating_sub(texture.last_used) < KEEP_REVISIONS,
                 Entry::Failed(_) => false,
                 Entry::Loading | Entry::Missing => true,
             });
@@ -174,10 +168,10 @@ impl Textures {
 
     /// The uploaded picture of `asset`, marked as drawn in this revision.
     pub(crate) fn get(&mut self, asset: &Asset) -> Option<&Texture> {
-        let generation = self.generation;
+        let revision = self.revision;
         match self.entries.get_mut(asset.sha256()?)? {
             Entry::Ready(texture) => {
-                texture.last_used = generation;
+                texture.last_used = revision;
                 Some(texture)
             }
             _ => None,
@@ -247,28 +241,6 @@ impl TextureLayout {
             nearest: sampler(wgpu::FilterMode::Nearest, "picture-nearest"),
         }
     }
-
-    /// A bind group for `view` on this layout. Pictures and text textures share it.
-    pub(crate) fn bind(&self, device: &wgpu::Device, view: &wgpu::TextureView, label: &'static str) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(label),
-            layout: &self.bind_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.linear),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.nearest),
-                },
-            ],
-        })
-    }
 }
 
 fn upload(
@@ -276,7 +248,7 @@ fn upload(
     queue: &wgpu::Queue,
     layout: &TextureLayout,
     decoded: &Decoded,
-    generation: u64,
+    revision: u64,
 ) -> Texture {
     let extent = wgpu::Extent3d {
         width: decoded.width,
@@ -309,11 +281,28 @@ fn upload(
         extent,
     );
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let bind_group = layout.bind(device, &view, "picture");
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("picture"),
+        layout: &layout.bind_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&layout.linear),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&layout.nearest),
+            },
+        ],
+    });
     Texture {
         size: Size::new(f64::from(decoded.width), f64::from(decoded.height)),
         bind_group,
-        last_used: generation,
+        last_used: revision,
     }
 }
 

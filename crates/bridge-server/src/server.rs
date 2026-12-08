@@ -43,10 +43,6 @@ pub struct Config {
     pub capabilities: Capabilities,
     /// Where uploaded files go. `None` answers `404` on `/assets` (no `asset_upload` feature).
     pub assets: Option<Arc<AssetStore>>,
-    /// Program frames for `GET /program.mjpeg`. `None` answers `404` (no `program_preview` feature).
-    pub preview: Option<PreviewSource>,
-    /// Sources for `GET /sources/{sourceId}.mjpeg`. `None` answers `404`.
-    pub source_previews: Option<SourcePreviewSource>,
 }
 
 /// Failure to start the listener.
@@ -143,8 +139,6 @@ impl Server {
             shutdown: shutdown_rx,
             hello,
             assets: config.assets,
-            preview: config.preview,
-            source_previews: config.source_previews,
         };
         let router = router(state);
 
@@ -198,8 +192,6 @@ pub(crate) struct AppState<A> {
     pub(crate) shutdown: watch::Receiver<bool>,
     pub(crate) hello: Arc<BridgeHello>,
     pub(crate) assets: Option<Arc<AssetStore>>,
-    pub(crate) preview: Option<PreviewSource>,
-    pub(crate) source_previews: Option<SourcePreviewSource>,
 }
 
 impl<A> Clone for AppState<A> {
@@ -213,8 +205,6 @@ impl<A> Clone for AppState<A> {
             shutdown: self.shutdown.clone(),
             hello: Arc::clone(&self.hello),
             assets: self.assets.clone(),
-            preview: self.preview.clone(),
-            source_previews: self.source_previews.clone(),
         }
     }
 }
@@ -229,8 +219,6 @@ fn router<A: Application>(state: AppState<A>) -> Router {
             "/assets/{sha256}",
             put(asset_upload::<A>).layer(DefaultBodyLimit::disable()),
         )
-        .route("/program.mjpeg", get(program_mjpeg::<A>))
-        .route("/sources/{file}", get(source_mjpeg::<A>))
         .layer(cors)
         .with_state(state)
 }
@@ -354,7 +342,7 @@ fn error_response(status: StatusCode, code: ErrorCode, message: String) -> Respo
         .into_response()
 }
 
-pub(crate) enum OriginDecision {
+enum OriginDecision {
     Allow(String),
     Reject(String),
 }
