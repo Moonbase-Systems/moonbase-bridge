@@ -122,7 +122,8 @@ impl App {
                 };
                 let program = app.program();
                 let (_, telemetry) = watch::channel(Telemetry::default());
-                (Session::Simulated(app), program, telemetry)
+                stats::spawn(publisher, app.session_state(), telemetry, None, clock);
+                Self::Simulated(app)
             }
             OutputChoice::Ffmpeg {
                 config,
@@ -133,12 +134,8 @@ impl App {
                 let app = SessionApp::new(publisher.clone(), Arc::clone(&clock), |reporter| {
                     FfmpegOutput::new(config, reporter, telemetry, Some(shutdown))
                 });
-                let app = match device_list {
-                    Some(list) => app.with_devices(list),
-                    None => app,
-                };
-                let program = app.program();
-                (Session::Ffmpeg(app), program, receiver)
+                stats::spawn(publisher, app.session_state(), receiver, None, clock);
+                Self::Ffmpeg(app)
             }
         };
         if let Some(hub) = previews {

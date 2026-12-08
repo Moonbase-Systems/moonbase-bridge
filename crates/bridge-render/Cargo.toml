@@ -14,10 +14,12 @@ workspace = true
 [dependencies]
 bridge-contract.workspace = true
 bridge-project.workspace = true
+bridge-session.workspace = true
 bytemuck.workspace = true
 csscolorparser.workspace = true
 pollster.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 tracing.workspace = true
 wgpu.workspace = true
 

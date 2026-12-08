@@ -13,7 +13,6 @@ anyhow.workspace = true
 bridge-contract.workspace = true
 bridge-encoder.workspace = true
 bridge-project.workspace = true
-bridge-platform.workspace = true
 bridge-render.workspace = true
 bridge-server.workspace = true
 bridge-session.workspace = true
