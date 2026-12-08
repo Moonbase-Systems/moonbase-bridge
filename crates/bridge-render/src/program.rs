@@ -10,13 +10,17 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use bridge_project::Rate;
+use std::collections::HashMap;
+
+use bridge_contract::{SourceError, SourceId, SourceRecovered, source_error_code};
+use bridge_project::{ElementKind, Rate};
 use bridge_session::ProgramView;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use crate::geometry::Size;
 use crate::gpu::{Compositor, Frame};
-use crate::layout::{Background, DrawList, MetadataSizes, layout};
+use crate::layout::{Background, DrawList, layout};
+use crate::textures::TextureStatus;
 
 /// How long the loop waits before looking again when no document is loaded.
 const IDLE_POLL: Duration = Duration::from_millis(50);
@@ -140,6 +144,49 @@ impl ProgramStats {
     }
 }
 
+/// What the loop tells Studio about sources, as `source.error` and `source.recovered`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceEvent {
+    /// A source cannot draw.
+    Error(SourceError),
+    /// A source that failed draws again.
+    Recovered(SourceRecovered),
+}
+
+/// Sends each source problem once per cause and document revision, and its recovery (D7).
+#[derive(Debug, Default)]
+struct SourceReports {
+    events: Option<mpsc::UnboundedSender<SourceEvent>>,
+    reported: HashMap<SourceId, (String, u64)>,
+}
+
+impl SourceReports {
+    fn failed(&mut self, error: SourceError, revision: u64) {
+        let cause = (error.code.clone(), revision);
+        if self.reported.get(&error.source_id) == Some(&cause) {
+            return;
+        }
+        tracing::warn!(source = %error.source_id, code = %error.code, "{}", error.message);
+        self.reported.insert(error.source_id.clone(), cause);
+        self.send(SourceEvent::Error(error));
+    }
+
+    fn drawing(&mut self, source_id: &SourceId) {
+        if self.reported.remove(source_id).is_some() {
+            tracing::info!(source = %source_id, "source draws again");
+            self.send(SourceEvent::Recovered(SourceRecovered {
+                source_id: source_id.clone(),
+            }));
+        }
+    }
+
+    fn send(&self, event: SourceEvent) {
+        if let Some(events) = &self.events {
+            let _ = events.send(event);
+        }
+    }
+}
+
 /// The running loop. Dropping it stops the thread and waits for it.
 #[derive(Debug)]
 pub struct ProgramRenderer {
@@ -151,6 +198,16 @@ pub struct ProgramRenderer {
 impl ProgramRenderer {
     /// Starts the loop on its own thread.
     pub fn spawn(compositor: Compositor, view: watch::Receiver<ProgramView>, bus: FrameBus) -> std::io::Result<Self> {
+        Self::spawn_with_events(compositor, view, bus, None)
+    }
+
+    /// [`spawn`](Self::spawn), reporting source problems on `events`.
+    pub fn spawn_with_events(
+        compositor: Compositor,
+        view: watch::Receiver<ProgramView>,
+        bus: FrameBus,
+        events: Option<mpsc::UnboundedSender<SourceEvent>>,
+    ) -> std::io::Result<Self> {
         let stats = ProgramStats::default();
         let demand = Arc::clone(&bus.demand);
         let program = Loop {
@@ -159,6 +216,10 @@ impl ProgramRenderer {
             bus,
             stats: stats.clone(),
             failing: false,
+            reports: SourceReports {
+                events,
+                reported: HashMap::new(),
+            },
         };
         let thread = std::thread::Builder::new()
             .name("program-output".to_owned())
@@ -203,6 +264,7 @@ struct Loop {
     stats: ProgramStats,
     /// A draw failed and was logged; the next failures stay quiet until one succeeds.
     failing: bool,
+    reports: SourceReports,
 }
 
 impl Loop {
@@ -245,13 +307,15 @@ impl Loop {
                 continue;
             }
 
+            self.compositor.update_textures(project.revision);
             let list = match view.scene() {
-                Some(scene) => layout(&project.project, scene, size, &MetadataSizes),
+                Some(scene) => layout(&project.project, scene, size, &self.compositor.media_sizes()),
                 None => DrawList {
                     background: Background::None,
                     items: Vec::new(),
                 },
             };
+            self.check_sources(&list, project.revision);
             match self.compositor.submit(&list, tick.next) {
                 Ok(frame) => {
                     self.failing = false;
@@ -276,6 +340,67 @@ impl Loop {
                 .late
                 .fetch_add(next - (tick.next + 1), Ordering::Relaxed);
             clock = Some(Clock { next, ..tick });
+        }
+    }
+
+    /// Starts loading pictures and reports sources that cannot draw.
+    fn check_sources(&mut self, list: &DrawList<'_>, revision: u64) {
+        if let Background::Image { asset: Some(asset), .. } = &list.background
+            && self.compositor.texture_status(asset) == TextureStatus::Missing
+        {
+            // A background has no source to report on; Studio uploads every digest anyway.
+            tracing::trace!(asset = %asset.id, "background picture is not here yet");
+        }
+        for item in &list.items {
+            let element = item.element;
+            let (source_id, problem) = match &element.kind {
+                ElementKind::Image(image) => {
+                    let problem = match item.asset {
+                        None => Some((
+                            source_error_code::ASSET_MISSING,
+                            "the image source has no asset".to_owned(),
+                        )),
+                        Some(asset) => match self.compositor.texture_status(asset) {
+                            TextureStatus::Ready | TextureStatus::Loading => None,
+                            TextureStatus::Missing => Some((
+                                source_error_code::ASSET_MISSING,
+                                format!("the file of asset {} is not in the Bridge cache", asset.id),
+                            )),
+                            TextureStatus::Unsupported => Some((
+                                source_error_code::UNSUPPORTED,
+                                format!("asset {} is not a stored file", asset.id),
+                            )),
+                            TextureStatus::Failed(error) => Some((source_error_code::DECODE_FAILED, error)),
+                        },
+                    };
+                    (&image.source_id, problem)
+                }
+                ElementKind::Browser(source) | ElementKind::Animation(source) => (
+                    &source.source_id,
+                    Some((
+                        source_error_code::UNSUPPORTED,
+                        "Program Output does not draw this source yet".to_owned(),
+                    )),
+                ),
+                _ => continue,
+            };
+            match problem {
+                Some((code, message)) => self.reports.failed(
+                    SourceError {
+                        source_id: source_id.clone(),
+                        element_id: Some(element.id.to_string()),
+                        asset_id: item.asset.map(|asset| asset.id.to_string()),
+                        code: code.to_owned(),
+                        message,
+                    },
+                    revision,
+                ),
+                None => {
+                    if self.compositor.texture_status_ready(item.asset) {
+                        self.reports.drawing(source_id);
+                    }
+                }
+            }
         }
     }
 

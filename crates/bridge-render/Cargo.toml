@@ -17,6 +17,7 @@ bridge-project.workspace = true
 bridge-session.workspace = true
 bytemuck.workspace = true
 csscolorparser.workspace = true
+image.workspace = true
 pollster.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
@@ -24,6 +25,9 @@ tracing.workspace = true
 wgpu.workspace = true
 
 [dev-dependencies]
+image = { workspace = true, features = ["png"] }
 pretty_assertions.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true

@@ -74,8 +74,6 @@ async fn start_with(compositor: Option<Compositor>) -> Running {
         origins: vec!["http://localhost:3000".to_owned()],
         bridge_version: "0.0.0".to_owned(),
         assets: None,
-        preview: None,
-        source_previews: None,
         capabilities: Capabilities {
             device_platform: DevicePlatform::None,
             encoders: encoders.clone(),

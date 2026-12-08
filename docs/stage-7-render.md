@@ -320,14 +320,24 @@ Zmiany względem planu:
 
 ### G. Assety: wysyłka z Studio i obrazy (1,5 dnia)
 
-- [ ] Bridge: `PUT /assets/{sha256}`, `POST /assets/missing` w `bridge-server` (strumieniowy zapis na dysk, skrót w locie, limit, `Origin`). Cache według D7. Testy: zły skrót, przekroczony limit, obce `Origin`, ten sam plik w dwóch projektach.
-- [ ] `bridge-project`: `AssetMetadata.sha256: Option<String>`.
+- [x] Bridge: `PUT /assets/{sha256}`, `POST /assets/missing` w `bridge-server` (strumieniowy zapis na dysk, skrót w locie, limit, `Origin`). Cache według D7. Testy: zły skrót, przekroczony limit, obce `Origin`, ten sam plik w dwóch projektach.
+- [x] `bridge-project`: `AssetMetadata.sha256: Option<String>`.
 - [ ] Studio: `metadata.sha256` w schemacie Zod (opcjonalne), liczenie przy imporcie i przy otwarciu projektu bez skrótu, fixtury z `sha256`.
-- [ ] `textures.rs`: dekodowanie w wątku roboczym (nie w tiku), cache po `sha256`, zwalnianie tekstur nieużywanych przez 2 rewizje.
-- [ ] Tło `image`, element `image` z fit, cropem, promieniem i `smoothing`.
-- [ ] `source.error` `asset_missing` i `source.recovered` (D7).
+- [x] `textures.rs`: dekodowanie w wątku roboczym (nie w tiku), cache po `sha256`, zwalnianie tekstur nieużywanych przez 2 rewizje.
+- [x] Tło `image`, element `image` z fit, cropem, promieniem i `smoothing`.
+- [x] `source.error` `asset_missing` i `source.recovered` (D7).
 - [ ] Studio: port `BridgeAssetUploader` w `ports/`, adapter `fetch` w `infrastructure/bridge/`. Przy imporcie (gdy Bridge jest połączony), po `session.load` i po `project.update` z nowym skrótem: `POST /assets/missing`, wysyłka braków po kolei. Stan wysyłki w `bridge-connection.store` (ile zostało), wskaźnik w zakładce „Pomiar”. Testy funkcji porównania w `application/`.
-- [ ] Snapshoty PNG z obrazem testowym (`transform-crop`, `backgrounds`).
+- [x] Testy pikseli z obrazami (`tests/pictures.rs`) zamiast snapshotów PNG, tak jak w kroku C.
+
+Zmiany względem planu (część Bridge):
+
+- `AssetStore` leży w `bridge-server`. Renderer dostaje tylko katalog i licznik przybyć (`AssetDir`), więc `bridge-render` nie zależy od serwera.
+- Katalog: `%LOCALAPPDATA%\\MoonBase\\Bridge\\assets` na Windows, `~/.local/share/moonbase/bridge/assets` na Linuksie, flaga `--asset-dir` / `MOONBASE_BRIDGE_ASSET_DIR`. Bez katalogu nie ma cechy `asset_upload`.
+- Wysyłka idzie do `tmp/` i dopiero po zgodnym skrócie jest przenoszona na miejsce, więc renderer nie zobaczy połowy pliku. Sprzątanie przy starcie usuwa też porzucone wysyłki.
+- Formaty: PNG, JPEG, WebP, GIF (pierwsza klatka), BMP. SVG i AVIF to `decode_failed`. Obraz większy niż limit GPU jest zmniejszany przy dekodowaniu.
+- Tło obrazkowe nie ma `sourceId`, więc jego brak tylko trafia do logu. Studio i tak wysyła wszystkie skróty z dokumentu.
+- `unsupported` raz na źródło dla `browser` i `animation`. `overlay` nie ma źródła, więc bez zdarzenia.
+- Zdarzenia źródeł idą tylko wtedy, gdy renderer rysuje (transmisja albo podgląd). Studio nie czeka na nie z wysyłką.
 
 ### H. Tekst (1–1,5 dnia)
 
