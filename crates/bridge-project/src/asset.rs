@@ -107,4 +107,16 @@ pub struct AssetMetadata {
     pub height: Option<f64>,
     /// Play length.
     pub duration_ms: Option<f64>,
+    /// Lowercase hex SHA-256 of the file. Bridge finds its copy by it (ADR-010). Older
+    /// documents have none until Studio computes it.
+    #[serde(default)]
+    pub sha256: Option<String>,
+}
+
+impl Asset {
+    /// The digest Bridge looks the file up by, when the document has a valid one.
+    pub fn sha256(&self) -> Option<&str> {
+        let digest = self.metadata.as_ref()?.sha256.as_deref()?;
+        (digest.len() == 64 && digest.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))).then_some(digest)
+    }
 }

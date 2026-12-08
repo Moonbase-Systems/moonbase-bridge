@@ -15,15 +15,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use bridge_contract::{CONTRACT_VERSION, Capabilities, DevicePlatform, EncoderInfo, RendererInfo};
+use bridge_contract::{
+    CONTRACT_VERSION, Capabilities, DevicePlatform, EncoderInfo, FEATURE_ASSET_UPLOAD, RendererInfo, ServerFrame,
+};
 use bridge_encoder::{FfmpegConfig, FfmpegOutput, Input, ShutdownTrigger, Telemetry, shutdown_pair};
-use bridge_render::{Compositor, FrameBus, Gpu, ProgramRenderer, Size};
-use bridge_server::{Config, Publisher, Server};
+use bridge_render::{AssetDir, Compositor, FrameBus, Gpu, ProgramRenderer, Size, SourceEvent};
+use bridge_server::{AssetStore, Config, Publisher, Server};
 use bridge_session::{Clock, SessionApp, SimulatedOutput};
 use clap::Parser;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use crate::cli::Cli;
 
@@ -59,6 +61,21 @@ enum OutputChoice {
 struct Render {
     compositor: Compositor,
     bus: FrameBus,
+}
+
+/// Sends the renderer's source reports to every Studio connection.
+fn forward_source_events(publisher: Publisher) -> mpsc::UnboundedSender<SourceEvent> {
+    let (events, mut receiver) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(event) = receiver.recv().await {
+            let frame = match event {
+                SourceEvent::Error(payload) => ServerFrame::SourceError { payload },
+                SourceEvent::Recovered(payload) => ServerFrame::SourceRecovered { payload },
+            };
+            publisher.publish(&frame);
+        }
+    });
+    events
 }
 
 /// The session with its output, and the renderer that draws its Program scene.
@@ -98,8 +115,9 @@ impl App {
                 (Session::Ffmpeg(app), program, receiver)
             }
         };
+        let events = forward_source_events(publisher.clone());
         let renderer = render.and_then(|render| {
-            ProgramRenderer::spawn(render.compositor, program, render.bus)
+            ProgramRenderer::spawn_with_events(render.compositor, program, render.bus, Some(events))
                 .inspect_err(|error| tracing::error!(%error, "cannot start the Program Output thread"))
                 .ok()
         });
@@ -185,9 +203,25 @@ async fn main() -> Result<()> {
     let origins = cli.origins.len();
     let simulate = cli.simulate_output;
     let test_pattern = cli.test_pattern;
-    let (render, renderer_info) = open_renderer().unzip();
+    let asset_dir = cli.asset_dir.clone().map_or_else(logging::default_asset_dir, Ok)?;
+    let assets = AssetStore::open(&asset_dir)
+        .inspect_err(|error| {
+            tracing::error!(%error, dir = %asset_dir.display(), "cannot open the asset directory; pictures stay empty");
+        })
+        .ok()
+        .map(Arc::new);
+    let (mut render, renderer_info) = open_renderer().unzip();
+    if let (Some(render), Some(assets)) = (&mut render, &assets) {
+        render.compositor.set_assets(AssetDir {
+            dir: assets.dir().to_owned(),
+            arrivals: assets.arrivals(),
+        });
+    }
 
     let mut features = Vec::new();
+    if assets.is_some() {
+        features.push(FEATURE_ASSET_UPLOAD.to_owned());
+    }
     let mut encoders = Vec::new();
     let mut trigger: Option<ShutdownTrigger> = None;
     let choice = if simulate {
@@ -220,6 +254,7 @@ async fn main() -> Result<()> {
             port: cli.port,
             origins: cli.origins,
             bridge_version: env!("CARGO_PKG_VERSION").to_owned(),
+            assets: assets.clone(),
             capabilities: Capabilities {
                 device_platform: DevicePlatform::None,
                 encoders: encoders.clone(),
@@ -245,6 +280,7 @@ async fn main() -> Result<()> {
         renderer = ?renderer_info.as_ref().map(|info| format!("{} ({})", info.adapter, info.backend)),
         encoders = ?encoders.iter().map(|encoder| encoder.id.as_str()).collect::<Vec<_>>(),
         log_dir = %log_dir.display(),
+        asset_dir = %asset_dir.display(),
         "bridge started",
     );
 

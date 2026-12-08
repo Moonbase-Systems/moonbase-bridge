@@ -1,5 +1,6 @@
 //! Transport behavior against a real listener on `127.0.0.1`.
 
+use std::fmt::Write as _;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use bridge_contract::{
     CLOSE_CONTRACT_MISMATCH, CONTRACT_VERSION, ClientFrame, ClientHello, ClientInfo, DevicePlatform, DevicesChanged,
     Empty, ErrorCode, MAX_FRAME_BYTES, ServerFrame, SessionState, Version,
 };
-use bridge_server::{Application, BindError, Config, Connections, Publisher, Server, Snapshot};
+use bridge_server::{Application, AssetStore, BindError, Config, Connections, Publisher, Server, Snapshot};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -178,6 +179,7 @@ fn test_config(port: u16) -> Config {
         port,
         origins: vec!["http://localhost:3000".to_owned(), "http://127.0.0.1:3000".to_owned()],
         bridge_version: VERSION.to_owned(),
+        assets: None,
         capabilities: bridge_contract::Capabilities {
             device_platform: DevicePlatform::None,
             encoders: Vec::new(),
@@ -189,10 +191,14 @@ fn test_config(port: u16) -> Config {
 }
 
 async fn start() -> Running {
+    start_with(test_config(0)).await
+}
+
+async fn start_with(config: Config) -> Running {
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let probe = Probe::new();
     let app = probe.clone();
-    let (server, publisher) = Server::bind(test_config(0), move |_publisher| app).await.expect("bind");
+    let (server, publisher) = Server::bind(config, move |_publisher| app).await.expect("bind");
     let addr = server.local_addr();
     let connections = server.connections();
     let task = tokio::spawn(async move {
@@ -397,7 +403,14 @@ impl HttpResponse {
 }
 
 async fn http(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str)]) -> HttpResponse {
+    http_body(addr, method, path, headers, &[]).await
+}
+
+async fn http_body(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> HttpResponse {
     let mut extra = String::new();
+    if !body.is_empty() || method != "GET" {
+        let _ = write!(extra, "Content-Length: {}\r\n", body.len());
+    }
     for (name, value) in headers {
         extra.push_str(name);
         extra.push_str(": ");
@@ -407,6 +420,8 @@ async fn http(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str
     let request = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{extra}\r\n");
     let mut stream = TcpStream::connect(addr).await.expect("tcp");
     stream.write_all(request.as_bytes()).await.expect("write");
+    // The server may answer before reading the whole body (`413`); a refused write is fine.
+    let _ = stream.write_all(body).await;
     let mut raw = Vec::new();
     timeout(Duration::from_secs(2), stream.read_to_end(&mut raw))
         .await
@@ -774,4 +789,113 @@ async fn second_hello_on_the_same_socket_sends_a_fresh_snapshot() {
     assert_snapshot(&read_frames(&mut socket, 4).await, "c-2");
     assert_eq!(running.probe.snapshots(), 2);
     assert_eq!(running.probe.handles(), 0);
+}
+
+const STUDIO: (&str, &str) = ("Origin", "http://localhost:3000");
+/// SHA-256 of `hello world`.
+const HELLO_SHA: &str = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
+
+async fn start_with_assets(dir: &std::path::Path) -> Running {
+    let mut config = test_config(0);
+    config.assets = Some(Arc::new(AssetStore::open(dir).expect("store").with_limit(64)));
+    start_with(config).await
+}
+
+#[tokio::test]
+async fn assets_upload_and_missing_round_trip() {
+    let dir = tempfile::tempdir().expect("dir");
+    let running = start_with_assets(dir.path()).await;
+    let other = "0".repeat(64);
+    let list = format!(r#"{{"sha256":["{HELLO_SHA}","{other}"]}}"#);
+    let json = ("Content-Type", "application/json");
+
+    let missing = http_body(
+        running.addr,
+        "POST",
+        "/assets/missing",
+        &[STUDIO, json],
+        list.as_bytes(),
+    )
+    .await;
+    assert_eq!(missing.status, 200, "{}", missing.body);
+    let body: Value = serde_json::from_str(&missing.body).expect("json");
+    assert_eq!(body["sha256"], serde_json::json!([HELLO_SHA, other]));
+
+    let path = format!("/assets/{HELLO_SHA}");
+    let put = http_body(running.addr, "PUT", &path, &[STUDIO], b"hello world").await;
+    assert_eq!(put.status, 204, "{}", put.body);
+    assert_eq!(
+        std::fs::read(dir.path().join(HELLO_SHA)).expect("stored"),
+        b"hello world"
+    );
+
+    let missing = http_body(
+        running.addr,
+        "POST",
+        "/assets/missing",
+        &[STUDIO, json],
+        list.as_bytes(),
+    )
+    .await;
+    let body: Value = serde_json::from_str(&missing.body).expect("json");
+    assert_eq!(body["sha256"], serde_json::json!([other]));
+}
+
+#[tokio::test]
+async fn assets_refuse_a_wrong_digest_a_large_body_and_a_foreign_origin() {
+    let dir = tempfile::tempdir().expect("dir");
+    let running = start_with_assets(dir.path()).await;
+    let path = format!("/assets/{HELLO_SHA}");
+
+    let wrong = http_body(running.addr, "PUT", &path, &[STUDIO], b"goodbye world").await;
+    assert_eq!(wrong.status, 400);
+    let error: Value = serde_json::from_str(&wrong.body).expect("error json");
+    assert_eq!(error["code"], "invalid_payload");
+
+    let large = http_body(running.addr, "PUT", &path, &[STUDIO], &[b'x'; 100]).await;
+    assert_eq!(large.status, 413);
+
+    let foreign = http_body(
+        running.addr,
+        "PUT",
+        &path,
+        &[("Origin", "http://evil.example")],
+        b"hello world",
+    )
+    .await;
+    assert_eq!(foreign.status, 403);
+    assert!(!dir.path().join(HELLO_SHA).exists());
+
+    let bad_name = http_body(running.addr, "PUT", "/assets/..%2Fescape", &[STUDIO], b"x").await;
+    assert_eq!(bad_name.status, 400);
+}
+
+#[tokio::test]
+async fn assets_are_not_found_without_a_store() {
+    let running = start().await;
+    let response = http_body(running.addr, "POST", "/assets/missing", &[STUDIO], b"{}").await;
+    assert_eq!(response.status, 404);
+}
+
+#[tokio::test]
+async fn assets_preflight_allows_put_from_studio() {
+    let dir = tempfile::tempdir().expect("dir");
+    let running = start_with_assets(dir.path()).await;
+    let response = http(
+        running.addr,
+        "OPTIONS",
+        &format!("/assets/{HELLO_SHA}"),
+        &[STUDIO, ("Access-Control-Request-Method", "PUT")],
+    )
+    .await;
+    assert_eq!(response.status, 200);
+    assert_eq!(
+        response.header("access-control-allow-origin"),
+        Some("http://localhost:3000")
+    );
+    assert!(
+        response
+            .header("access-control-allow-methods")
+            .is_some_and(|methods| methods.contains("PUT"))
+    );
 }

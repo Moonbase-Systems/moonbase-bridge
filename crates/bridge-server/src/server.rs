@@ -6,20 +6,25 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use axum::extract::State;
+use axum::body::Body;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::WebSocketUpgrade;
-use axum::http::header::ORIGIN;
-use axum::http::{HeaderValue, Method, StatusCode};
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::header::{CONTENT_LENGTH, ORIGIN};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use bridge_contract::{BridgeHello, CONTRACT_VERSION, Capabilities, HealthResponse};
+use bridge_contract::{
+    AssetList, BridgeHello, CONTRACT_VERSION, Capabilities, ErrorCode, ErrorPayload, HealthResponse,
+};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, watch};
 use tower_http::cors::{AllowHeaders, AllowOrigin, AllowPrivateNetwork, CorsLayer};
 
 use crate::app::Application;
+use crate::assets::{AssetStore, StoreError};
 use crate::linger::LingeringListener;
 use crate::publisher::Publisher;
 use crate::socket;
@@ -35,6 +40,8 @@ pub struct Config {
     pub bridge_version: String,
     /// Device backend, encoders, and feature flags announced in `bridge.hello`.
     pub capabilities: Capabilities,
+    /// Where uploaded files go. `None` answers `404` on `/assets` (no `asset_upload` feature).
+    pub assets: Option<Arc<AssetStore>>,
 }
 
 /// Failure to start the listener.
@@ -130,6 +137,7 @@ impl Server {
             connections: Arc::clone(&connections),
             shutdown: shutdown_rx,
             hello,
+            assets: config.assets,
         };
         let router = router(state);
 
@@ -182,6 +190,7 @@ pub(crate) struct AppState<A> {
     pub(crate) connections: Arc<AtomicUsize>,
     pub(crate) shutdown: watch::Receiver<bool>,
     pub(crate) hello: Arc<BridgeHello>,
+    pub(crate) assets: Option<Arc<AssetStore>>,
 }
 
 impl<A> Clone for AppState<A> {
@@ -194,6 +203,7 @@ impl<A> Clone for AppState<A> {
             connections: Arc::clone(&self.connections),
             shutdown: self.shutdown.clone(),
             hello: Arc::clone(&self.hello),
+            assets: self.assets.clone(),
         }
     }
 }
@@ -203,6 +213,11 @@ fn router<A: Application>(state: AppState<A>) -> Router {
     Router::new()
         .route("/health", get(health::<A>))
         .route("/ws", get(ws::<A>))
+        .route("/assets/missing", post(assets_missing::<A>))
+        .route(
+            "/assets/{sha256}",
+            put(asset_upload::<A>).layer(DefaultBodyLimit::disable()),
+        )
         .layer(cors)
         .with_state(state)
 }
@@ -211,7 +226,7 @@ fn cors_layer(origins: &[HeaderValue]) -> CorsLayer {
     let allowed = origins.to_vec();
     CorsLayer::new()
         .allow_origin(AllowOrigin::list(origins.to_vec()))
-        .allow_methods([Method::GET])
+        .allow_methods([Method::GET, Method::POST, Method::PUT])
         .allow_headers(AllowHeaders::mirror_request())
         .allow_private_network(AllowPrivateNetwork::predicate(move |origin, _parts| {
             allowed.iter().any(|candidate| candidate == origin)
@@ -229,7 +244,7 @@ async fn health<A: Application>(State(state): State<AppState<A>>) -> Json<Health
 
 async fn ws<A: Application>(
     State(state): State<AppState<A>>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
     match decide_origin(&state.origins, headers.get(ORIGIN)) {
@@ -245,6 +260,85 @@ async fn ws<A: Application>(
             StatusCode::FORBIDDEN.into_response()
         }
     }
+}
+
+/// `POST /assets/missing`: the digests Bridge does not have.
+async fn assets_missing<A: Application>(
+    State(state): State<AppState<A>>,
+    headers: HeaderMap,
+    body: Result<Json<AssetList>, JsonRejection>,
+) -> Response {
+    let store = match asset_access(&state, &headers) {
+        Ok(store) => store,
+        Err(status) => return status.into_response(),
+    };
+    match body {
+        Ok(Json(list)) => Json(AssetList {
+            sha256: store.missing(&list.sha256),
+        })
+        .into_response(),
+        Err(rejection) => error_response(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::InvalidPayload,
+            rejection.body_text(),
+        ),
+    }
+}
+
+/// `PUT /assets/{sha256}`: one file, checked against its digest while it streams to disk.
+async fn asset_upload<A: Application>(
+    State(state): State<AppState<A>>,
+    Path(sha256): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let store = match asset_access(&state, &headers) {
+        Ok(store) => store,
+        Err(status) => return status.into_response(),
+    };
+    let declared = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok());
+    match store.store(&sha256, declared, body.into_data_stream()).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "asset upload refused");
+            let status = match error {
+                StoreError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+                StoreError::BadName(_) | StoreError::Mismatch { .. } | StoreError::Body(_) => StatusCode::BAD_REQUEST,
+                StoreError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            let code = if status == StatusCode::INTERNAL_SERVER_ERROR {
+                ErrorCode::Internal
+            } else {
+                ErrorCode::InvalidPayload
+            };
+            error_response(status, code, error.to_string())
+        }
+    }
+}
+
+/// The store, or the status that refuses the request: `403` for a foreign `Origin`, `404`
+/// when this Bridge does not take uploads.
+fn asset_access<A>(state: &AppState<A>, headers: &HeaderMap) -> Result<Arc<AssetStore>, StatusCode> {
+    if let OriginDecision::Reject(origin) = decide_origin(&state.origins, headers.get(ORIGIN)) {
+        tracing::warn!(origin, "rejected asset request origin");
+        return Err(StatusCode::FORBIDDEN);
+    }
+    state.assets.clone().ok_or(StatusCode::NOT_FOUND)
+}
+
+fn error_response(status: StatusCode, code: ErrorCode, message: String) -> Response {
+    (
+        status,
+        Json(ErrorPayload {
+            code,
+            message,
+            details: None,
+        }),
+    )
+        .into_response()
 }
 
 enum OriginDecision {
