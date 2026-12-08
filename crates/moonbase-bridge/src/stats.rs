@@ -3,10 +3,11 @@
 //! FPS, bitrate, speed, and dropped frames come from `ffmpeg -progress`. CPU and memory are
 //! Bridge and `ffmpeg` together. A measurement Bridge does not have is `null`.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bridge_contract::{Measured, RuntimeStats, ServerFrame, SessionState};
 use bridge_encoder::Telemetry;
+use bridge_render::ProgramStats;
 use bridge_server::Publisher;
 use bridge_session::Clock;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
@@ -15,15 +16,16 @@ use tokio::sync::watch;
 /// How often a sample goes out.
 const PERIOD: Duration = Duration::from_secs(1);
 
-/// Starts the sampler task.
+/// Starts the sampler task. `render` is `None` while Program Output does not run.
 pub(crate) fn spawn(
     publisher: Publisher,
     session: watch::Receiver<SessionState>,
     telemetry: watch::Receiver<Telemetry>,
+    render: Option<ProgramStats>,
     clock: Clock,
 ) {
     tokio::spawn(async move {
-        let mut sampler = Sampler::new();
+        let mut sampler = Sampler::new(render);
         let mut interval = tokio::time::interval(PERIOD);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -43,10 +45,32 @@ struct Sampler {
     system: Option<System>,
     bridge: Pid,
     cores: f32,
+    render: Option<RenderSampler>,
+}
+
+/// Turns the renderer's growing frame counter into frames per second.
+struct RenderSampler {
+    stats: ProgramStats,
+    last: Option<(Instant, u64)>,
+}
+
+impl RenderSampler {
+    /// Frames per second since the last call, `None` on the first one.
+    fn fps(&mut self) -> Option<f64> {
+        let now = (Instant::now(), self.stats.frames());
+        let fps = self.last.and_then(|(at, frames)| {
+            let seconds = now.0.duration_since(at).as_secs_f64();
+            #[expect(clippy::cast_precision_loss, reason = "frame counts stay far below 2^52")]
+            let drawn = now.1.saturating_sub(frames) as f64;
+            (seconds > 0.0).then(|| drawn / seconds)
+        });
+        self.last = Some(now);
+        fps
+    }
 }
 
 impl Sampler {
-    fn new() -> Self {
+    fn new(render: Option<ProgramStats>) -> Self {
         #[expect(clippy::cast_precision_loss, reason = "core counts are small")]
         let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get) as f32;
         Self {
@@ -55,6 +79,7 @@ impl Sampler {
                 .ok(),
             bridge: Pid::from_u32(std::process::id()),
             cores,
+            render: render.map(|stats| RenderSampler { stats, last: None }),
         }
     }
 
@@ -85,9 +110,9 @@ impl Sampler {
             dropped_frames: Measured(progress.and_then(|p| p.dropped_frames)),
             cpu_percent: Measured(cpu.map(|cpu: f32| f64::from((cpu / self.cores).clamp(0.0, 100.0)))),
             memory_bytes: Measured(memory),
-            // Stage 7 fills these once the Program Output renders.
-            render_fps: Measured(None),
-            render_late_frames: Measured(None),
+            render_fps: Measured(self.render.as_mut().and_then(RenderSampler::fps)),
+            render_late_frames: Measured(self.render.as_ref().map(|render| render.stats.late_frames())),
+            // Step F fills this from the frame writer.
             encoder_skipped_frames: Measured(None),
         }
     }
@@ -101,7 +126,7 @@ mod tests {
 
     #[test]
     fn without_ffmpeg_only_the_process_is_measured() {
-        let stats = Sampler::new().sample(&Telemetry::default(), "2026-12-04T12:00:00Z".to_owned());
+        let stats = Sampler::new(None).sample(&Telemetry::default(), "2026-12-04T12:00:00Z".to_owned());
         assert_eq!(stats.fps, Measured(None));
         assert_eq!(stats.bitrate_kbps, Measured(None));
         assert!(stats.memory_bytes.0.is_some_and(|bytes| bytes > 0));
@@ -121,8 +146,18 @@ mod tests {
                 ..EncoderProgress::default()
             }),
         };
-        let stats = Sampler::new().sample(&telemetry, "2026-12-04T12:00:00Z".to_owned());
+        let stats = Sampler::new(None).sample(&telemetry, "2026-12-04T12:00:00Z".to_owned());
         assert_eq!(stats.fps, Measured(Some(29.9)));
         assert_eq!(stats.dropped_frames, Measured(Some(0)));
+    }
+
+    #[test]
+    fn render_counters_need_two_samples_for_fps() {
+        let mut sampler = Sampler::new(Some(ProgramStats::default()));
+        let first = sampler.sample(&Telemetry::default(), "2026-12-04T12:00:00Z".to_owned());
+        assert_eq!(first.render_fps, Measured(None));
+        assert_eq!(first.render_late_frames, Measured(Some(0)));
+        let second = sampler.sample(&Telemetry::default(), "2026-12-04T12:00:01Z".to_owned());
+        assert_eq!(second.render_fps, Measured(Some(0.0)));
     }
 }

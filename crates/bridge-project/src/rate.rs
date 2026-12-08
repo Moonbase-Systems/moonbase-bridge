@@ -1,6 +1,7 @@
-//! Frame rate as the fraction `ffmpeg` expects.
+//! Frame rate of the output profile as the fraction `ffmpeg` expects, and the frame clock.
 
 use std::fmt;
+use std::time::Duration;
 
 /// A frame rate as `num/den`, for example `30000/1001` for 29.97.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +39,18 @@ impl Rate {
             num: thousandths / divisor,
             den: 1000 / divisor,
         }
+    }
+
+    /// When frame `n` starts, counted from frame 0. Exact for NTSC rates: 29.97 does not drift.
+    pub fn frame_time(self, n: u64) -> Duration {
+        let nanos = u128::from(n) * u128::from(self.den) * 1_000_000_000 / u128::from(self.num.max(1));
+        Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+    }
+
+    /// The frame `elapsed` falls into.
+    pub fn frame_at(self, elapsed: Duration) -> u64 {
+        let frames = elapsed.as_nanos() * u128::from(self.num) / (u128::from(self.den.max(1)) * 1_000_000_000);
+        u64::try_from(frames).unwrap_or(u64::MAX)
     }
 
     /// The rate as a number.
@@ -85,6 +98,19 @@ mod tests {
         for (fps, expected) in cases {
             assert_eq!(Rate::from_fps(fps).to_string(), expected, "{fps}");
         }
+    }
+
+    #[test]
+    fn frame_times_do_not_drift() {
+        let rate = Rate::from_fps(29.97);
+        assert_eq!(rate.frame_time(0), Duration::ZERO);
+        assert_eq!(rate.frame_time(30_000), Duration::from_secs(1001));
+        assert_eq!(rate.frame_at(Duration::from_secs(1001)), 30_000);
+        assert_eq!(
+            rate.frame_at(rate.frame_time(17).saturating_sub(Duration::from_nanos(1))),
+            16
+        );
+        assert_eq!(Rate::from_fps(30.0).frame_time(1), Duration::from_nanos(33_333_333));
     }
 
     #[test]

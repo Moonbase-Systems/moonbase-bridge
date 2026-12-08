@@ -276,12 +276,21 @@ Zmiany względem planu:
 
 - [x] `SessionApp::program()` według D11, test przez WebSocket: `session.load`, `program.setScene`, `project.update` usuwający scenę programu.
 
-### E. Pętla programu i `FrameBus` (1 dzień)
+### E. Pętla programu i `FrameBus` (1 dzień) ✅
 
-- [ ] `program.rs`: wątek, zegar z `Rate`, przeliczenie `DrawList` po zmianie, budzenie i usypianie według konsumentów (D5).
-- [ ] `FrameBus` i licznik konsumentów (`Arc<AtomicUsize>` z uchwytem RAII).
-- [ ] Liczby: `renderFps`, `renderLateFrames` do samplera `runtime.stats`.
-- [ ] Testy na lavapipe: 30 klatek w ~1 s ± 10 %, zmiana sceny widoczna w następnej klatce, brak konsumenta = brak tików.
+- [x] `program.rs`: wątek `program-output`, zegar z `Rate` (`start + frame_time(n)`), budzenie i usypianie według konsumentów (D5).
+- [x] `FrameBus` i licznik konsumentów (`FrameSubscription` jako uchwyt RAII, `Condvar` budzi wątek).
+- [x] Pierścień 3 buforów odczytu w `Compositor::submit`, `flush` czeka na wszystkie.
+- [x] Liczby: `renderFps`, `renderLateFrames` w samplerze `runtime.stats` (na razie `None`, bo `main.rs` wpina renderer w kroku F).
+- [x] Testy na lavapipe i DX12: 30 klatek w 1 s (27–33), zmiana sceny najpóźniej 4 klatki później, brak konsumenta = brak klatek, bez projektu nic nie rysuje.
+
+Zmiany względem planu:
+
+- `Rate` przeszedł z `bridge-encoder` do `bridge-project` (`bridge_encoder::Rate` zostaje jako reeksport), bo potrzebują go encoder i renderer, a żaden nie powinien zależeć od drugiego tylko dla zegara. Doszły `frame_time` i `frame_at`.
+- `DrawList` jest liczony w każdym tiku zamiast po zmianie rewizji. To mikrosekundy, a pożyczanie z dokumentu między tikami komplikowało kod. Wrócimy do tego, jeśli profil pokaże koszt.
+- `Frame` ma `seq` (numer tiku), bez `pts`: o czasie decyduje zegar pisarza (D6).
+- Gdy ostatni konsument odchodzi, renderer czyści szynę (`None`), żeby nowy konsument nie dostał starej klatki. Po przebudzeniu zegar startuje od nowa, więc sen nie liczy się jako spóźnione klatki.
+- `bridge-render` zależy od `bridge-session` (typ `ProgramView`). Sesja nie zależy od renderera.
 
 ### F. Encoder: surowe klatki na stdin (1 dzień)
 

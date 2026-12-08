@@ -69,7 +69,7 @@ impl App {
                     SimulatedOutput::new(reporter, SIMULATED_CONNECT)
                 });
                 let (_, telemetry) = watch::channel(Telemetry::default());
-                stats::spawn(publisher, app.session_state(), telemetry, clock);
+                stats::spawn(publisher, app.session_state(), telemetry, None, clock);
                 Self::Simulated(app)
             }
             OutputChoice::Ffmpeg {
@@ -81,7 +81,7 @@ impl App {
                 let app = SessionApp::new(publisher.clone(), Arc::clone(&clock), |reporter| {
                     FfmpegOutput::new(config, reporter, telemetry, Some(shutdown))
                 });
-                stats::spawn(publisher, app.session_state(), receiver, clock);
+                stats::spawn(publisher, app.session_state(), receiver, None, clock);
                 Self::Ffmpeg(app)
             }
         }

@@ -1,8 +1,8 @@
 //! The `ffmpeg` command line for one publication.
 
 use crate::encoders::{global_args, video_args};
-use crate::rate::Rate;
 use crate::target::Target;
+use bridge_project::Rate;
 
 /// Where the picture and sound come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

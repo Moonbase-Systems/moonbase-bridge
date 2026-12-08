@@ -13,10 +13,10 @@ mod output;
 mod probe;
 mod process;
 mod progress;
-mod rate;
 mod target;
 
 pub use args::{EncoderJob, Input, build_args, redacted_args};
+pub use bridge_project::Rate;
 pub use classify::{FailureReason, classify};
 pub use encoders::{EncoderSpec, LIBX264, Pick, candidates, candidates_for, info, pick, spec};
 pub use locate::{EXE_NAME, locate};
@@ -26,5 +26,4 @@ pub use output::{
 pub use probe::{probe_encoders, version};
 pub use process::Telemetry;
 pub use progress::{EncoderProgress, ProgressParser};
-pub use rate::Rate;
 pub use target::{MASK, Target};

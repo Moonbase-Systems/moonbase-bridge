@@ -19,6 +19,7 @@ mod element_settings;
 mod error;
 mod ids;
 mod project;
+mod rate;
 mod scene;
 mod settings;
 mod source;
@@ -49,6 +50,7 @@ pub use element_settings::{
 pub use error::{IdKind, ParseError};
 pub use ids::{AssetId, ChannelId, EffectId, ElementId, GroupId, ProjectId, TransitionId};
 pub use project::Project;
+pub use rate::Rate;
 pub use scene::{ColorBackground, ImageBackground, Scene, SceneBackground, SceneGroup, SceneSettings};
 pub use settings::{
     AUTO_ENCODER, AudioSettings, DEFAULT_AUDIO_BITRATE_KBPS, DEFAULT_KEYFRAME_INTERVAL_SEC, DEFAULT_VIDEO_BITRATE_KBPS,
