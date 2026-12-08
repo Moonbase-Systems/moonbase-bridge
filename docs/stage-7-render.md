@@ -322,11 +322,11 @@ Zmiany względem planu:
 
 - [x] Bridge: `PUT /assets/{sha256}`, `POST /assets/missing` w `bridge-server` (strumieniowy zapis na dysk, skrót w locie, limit, `Origin`). Cache według D7. Testy: zły skrót, przekroczony limit, obce `Origin`, ten sam plik w dwóch projektach.
 - [x] `bridge-project`: `AssetMetadata.sha256: Option<String>`.
-- [ ] Studio: `metadata.sha256` w schemacie Zod (opcjonalne), liczenie przy imporcie i przy otwarciu projektu bez skrótu, fixtury z `sha256`.
+- [x] Studio: `metadata.sha256` w schemacie Zod (opcjonalne), liczenie przy imporcie i przy otwarciu projektu bez skrótu, fixtury z `sha256`.
 - [x] `textures.rs`: dekodowanie w wątku roboczym (nie w tiku), cache po `sha256`, zwalnianie tekstur nieużywanych przez 2 rewizje.
 - [x] Tło `image`, element `image` z fit, cropem, promieniem i `smoothing`.
 - [x] `source.error` `asset_missing` i `source.recovered` (D7).
-- [ ] Studio: port `BridgeAssetUploader` w `ports/`, adapter `fetch` w `infrastructure/bridge/`. Przy imporcie (gdy Bridge jest połączony), po `session.load` i po `project.update` z nowym skrótem: `POST /assets/missing`, wysyłka braków po kolei. Stan wysyłki w `bridge-connection.store` (ile zostało), wskaźnik w zakładce „Pomiar”. Testy funkcji porównania w `application/`.
+- [x] Studio: port `BridgeAssetUploader` w `ports/`, adapter `fetch` w `infrastructure/bridge/`. Przy imporcie (gdy Bridge jest połączony), po `session.load` i po `project.update` z nowym skrótem: `POST /assets/missing`, wysyłka braków po kolei. Stan wysyłki w `bridge-connection.store` (ile zostało), wskaźnik w zakładce „Pomiar”. Testy funkcji porównania w `application/`.
 - [x] Testy pikseli z obrazami (`tests/pictures.rs`) zamiast snapshotów PNG, tak jak w kroku C.
 
 Zmiany względem planu (część Bridge):
@@ -338,6 +338,14 @@ Zmiany względem planu (część Bridge):
 - Tło obrazkowe nie ma `sourceId`, więc jego brak tylko trafia do logu. Studio i tak wysyła wszystkie skróty z dokumentu.
 - `unsupported` raz na źródło dla `browser` i `animation`. `overlay` nie ma źródła, więc bez zdarzenia.
 - Zdarzenia źródeł idą tylko wtedy, gdy renderer rysuje (transmisja albo podgląd). Studio nie czeka na nie z wysyłką.
+
+Zmiany względem planu (część Studio):
+
+- Wysyłka nie jest przypięta do odpowiedzi na `session.load` / `project.update`. `useBridgeAssetUpload` patrzy na zbiór skrótów w dokumencie i na otwarte zgłoszenia `asset_missing`: zmiana któregokolwiek, a także nowe połączenie, uruchamia jedno przejście (`POST /assets/missing`, potem `PUT` po kolei). Plik może więc dojść przed dokumentem albo po nim, Bridge i tak rysuje go po przybyciu.
+- Stan połączenia trzyma otwarte `source.error` według `sourceId` (`source.recovered` je zdejmuje). To jest też miejsce na późniejsze pokazywanie błędów źródeł.
+- Skrót liczy się przy imporcie obrazu i dźwięku. Projekt otwarty z katalogu albo kopia robocza bez skrótów dostaje je przy otwarciu. Kopia robocza zmieniona w ten sposób nie oferuje zapisanej rewizji Bridge, bo to już inny dokument.
+- Fixtury mają zastępczy `sha256` (kody znaków nazwy w hex), bo pliki w nich nie istnieją.
+- Wskaźnik w „Pomiarze”: wiersz „Pliki dla Bridge” (zostało / nie wysłano / wszystkie na miejscu). Nieudane przejście nie jest powtarzane samo, następne wywołuje kolejna zmiana albo ponowne połączenie.
 
 ### H. Tekst (1–1,5 dnia)
 
