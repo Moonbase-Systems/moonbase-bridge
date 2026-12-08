@@ -4,12 +4,91 @@
 //! adapter. Without a GPU adapter (no lavapipe or WARP) the tests skip with a message, unless
 //! `BRIDGE_REQUIRE_GPU` is set, as in CI.
 
-mod common;
-
+use bridge_contract::ProjectBlob;
 use bridge_project::Project;
-use bridge_render::{Compositor, Frame, MetadataSizes, Size, layout};
-use common::{HEIGHT, WIDTH, assert_pixel, gpu, project, shape, transform};
-use serde_json::json;
+use bridge_render::{Compositor, Frame, Gpu, MetadataSizes, Size, layout};
+use serde_json::{Value, json};
+
+const WIDTH: f64 = 200.0;
+const HEIGHT: f64 = 100.0;
+
+fn transform(x: f64, y: f64, width: f64, height: f64) -> Value {
+    json!({
+        "x": x, "y": y, "width": width, "height": height,
+        "scaleX": 1, "scaleY": 1, "rotation": 0, "anchorX": 0.5, "anchorY": 0.5,
+        "flipX": false, "flipY": false, "keepAspectRatio": false
+    })
+}
+
+/// A shape element; `settings` overrides the defaults of a blue rectangle.
+fn shape(id: u32, [x, y, width, height]: [f64; 4], settings: &Value) -> Value {
+    let mut all = json!({
+        "shapeType": "rectangle", "fillColor": "#0000ff", "fillOpacity": 1,
+        "strokeColor": null, "strokeWidth": 0, "cornerRadius": 0, "gradient": null
+    });
+    for (key, value) in settings.as_object().expect("settings") {
+        all[key] = value.clone();
+    }
+    json!({
+        "id": format!("00000000-0000-4000-8000-{id:012}"),
+        "name": format!("Shape {id}"),
+        "parentGroupId": null,
+        "transform": transform(x, y, width, height),
+        "crop": { "left": 0, "right": 0, "top": 0, "bottom": 0 },
+        "appearance": { "opacity": 1 },
+        "effects": [],
+        "visibility": true,
+        "locked": false,
+        "type": "shape",
+        "sourceId": "00000000-0000-4000-8000-000000000999",
+        "settings": all
+    })
+}
+
+/// The Studio fixture with every element type, reduced to one scene and a small frame.
+fn project(background: Value, elements: Vec<Value>, groups: &[Value]) -> Project {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../bridge-project/tests/fixtures/studio/elements-all.json"
+    );
+    let mut document: Value = serde_json::from_str(&std::fs::read_to_string(path).expect("fixture")).expect("json");
+    let project = &mut document["project"];
+    project["settings"]["outputProfile"]["width"] = json!(WIDTH);
+    project["settings"]["outputProfile"]["height"] = json!(HEIGHT);
+    let shape_source = project["sources"]
+        .as_array()
+        .and_then(|sources| sources.iter().find(|source| source["type"] == "shape"))
+        .expect("shape source")["id"]
+        .clone();
+    let elements = elements
+        .into_iter()
+        .map(|mut element| {
+            element["sourceId"] = shape_source.clone();
+            element
+        })
+        .collect::<Vec<_>>();
+    let scene = &mut project["scenes"][0];
+    scene["background"] = background;
+    scene["elements"] = json!(elements);
+    scene["groups"] = json!(groups);
+    project["scenes"] = json!([scene.clone()]);
+    let Value::Object(map) = document else { unreachable!() };
+    bridge_project::parse(&ProjectBlob(map)).expect("project").project
+}
+
+fn gpu() -> Option<Gpu> {
+    match Gpu::new() {
+        Ok(gpu) => Some(gpu),
+        Err(error) if std::env::var_os("BRIDGE_REQUIRE_GPU").is_none() => {
+            #[expect(clippy::print_stderr, reason = "tells why the test did nothing")]
+            {
+                eprintln!("skipping: {error}");
+            }
+            None
+        }
+        Err(error) => panic!("BRIDGE_REQUIRE_GPU is set: {error}"),
+    }
+}
 
 fn render(project: &Project) -> Option<Frame> {
     let size = Size::new(WIDTH, HEIGHT);
@@ -22,22 +101,16 @@ fn render(project: &Project) -> Option<Frame> {
     )
 }
 
-#[test]
-fn preview_is_a_smaller_copy_of_the_frame() {
-    let Some(gpu) = gpu() else { return };
-    let size = Size::new(WIDTH, HEIGHT);
-    let mut compositor = Compositor::new(gpu, size);
-    let project = project(json!({ "kind": "color", "color": "#ff0000" }), vec![], &[]);
-    let list = layout(&project, &project.scenes[0], size, &MetadataSizes);
-    compositor.request_preview(40);
-    let _ = compositor.render(&list).expect("frame");
-    let preview = compositor.take_preview().or_else(|| {
-        let _ = compositor.render(&list).expect("frame");
-        compositor.take_preview()
-    });
-    let preview = preview.expect("preview");
-    assert_eq!((preview.width, preview.height), (40, 20));
-    assert_pixel(&preview, 4, 4, [255, 0, 0, 255]);
+#[track_caller]
+fn assert_pixel(frame: &Frame, x: u32, y: u32, want: [u8; 4]) {
+    let got = frame.pixel(x, y);
+    let off = got
+        .iter()
+        .zip(want)
+        .map(|(got, want)| got.abs_diff(want))
+        .max()
+        .unwrap_or(0);
+    assert!(off <= 2, "pixel ({x}, {y}) is {got:?}, want {want:?}");
 }
 
 #[test]
@@ -186,9 +259,8 @@ fn group_moves_and_fades_its_members() {
 
 #[test]
 fn rows_without_256_byte_alignment_read_back_unpadded() {
-    // 1366 px is 5464 B per row; the GPU copy pads it to 5632 B. The rectangle runs past the
-    // bottom-right corner, so the last pixel is fully inside it.
-    let rect = shape(10, [1300.0, 700.0, 100.0, 100.0], &json!({ "fillColor": "#00ff00" }));
+    // 1366 px is 5464 B per row; the GPU copy pads it to 5632 B.
+    let rect = shape(10, [1300.0, 700.0, 66.0, 68.0], &json!({ "fillColor": "#00ff00" }));
     let project = project(json!({ "kind": "color", "color": "#ff0000" }), vec![rect], &[]);
     let size = Size::new(1366.0, 768.0);
     let Some(gpu) = gpu() else { return };

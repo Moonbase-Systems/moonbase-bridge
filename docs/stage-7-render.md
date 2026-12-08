@@ -257,12 +257,19 @@ Zmiany względem planu:
 
 ### C. `bridge-render`: GPU, kształty i tła (1,5 dnia)
 
-- [ ] `gpu/device.rs`: adapter według D1, log adaptera, `RenderError::NoAdapter`.
-- [ ] Cel `Rgba8Unorm`, pipeline'y per tryb mieszania (D2), `shape.wgsl` (SDF), `quad.wgsl`.
-- [ ] `readback.rs`: pierścień 3 buforów, wyrównanie wierszy, test na szerokości, której wiersz nie dzieli się przez 256 B (np. 1366×768: wiersz 5464 B, w buforze 5632 B).
-- [ ] Tła `color` i `none`, `shape` ze wszystkimi wariantami.
-- [ ] Snapshoty PNG na lavapipe (D4.2) w `crates/bridge-render/tests/snapshots/`. CI: `apt install mesa-vulkan-drivers`, `WGPU_BACKEND=vulkan`. `just test-win` na WARP.
-- [ ] Zależności przez `cargo deny`: `wgpu`, `bytemuck`, `csscolorparser`, `image` (bez domyślnych cech: `png`, `jpeg`, `webp`, `gif`).
+- [x] `gpu.rs`: adapter według D1 (DX12 / Vulkan, `WGPU_BACKEND` nadpisuje, potem adapter zapasowy), log adaptera, `RendererInfo`, `RenderError::NoAdapter`.
+- [x] Cel `Rgba8Unorm`, pipeline'y per tryb mieszania (D2), `shape.wgsl` (SDF prostokąta z promieniem, elipsy i trójkąta, obrys na środku konturu, gradient liniowy i radialny do 8 stopów).
+- [x] Odczyt z wyrównaniem wierszy, test na 1366×768 (wiersz 5464 B, w buforze 5632 B).
+- [x] Tła `color` i `none`, `shape` ze wszystkimi wariantami.
+- [x] Testy pikseli na lavapipe w `crates/bridge-render/tests/gpu.rs`. CI instaluje `mesa-vulkan-drivers` i ustawia `BRIDGE_REQUIRE_GPU=1`, żeby brak adaptera był błędem, a nie pominięciem. `just test-win` na WARP.
+- [x] Zależności przez `cargo deny`: `wgpu`, `bytemuck`, `csscolorparser`, `pollster`.
+
+Zmiany względem planu:
+
+- Zamiast snapshotów PNG są sondy pojedynczych pikseli z wartościami policzonymi ręcznie (kolor, mieszanie, krycie, grupa, krawędzie kształtów). Nie zależą od wygładzania danego adaptera, nie trzeba trzymać plików binarnych ani crate `image` w tym kroku.
+- Odczyt jest na razie synchroniczny, jeden bufor. Pierścień 3 buforów wchodzi w kroku E razem z pętlą, bo dopiero tam jest co nakładać.
+- `quad.wgsl` (tekstury) i `image` przechodzą do kroku G, gdzie są pierwsze tekstury.
+- Rozmiar klatki to profil wyjścia zaokrąglony do parzystych boków (`frame_size`), bo `yuv420p` tego wymaga.
 
 ### D. Sesja: scena programu na zewnątrz (0,25 dnia)
 

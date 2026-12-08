@@ -4,21 +4,14 @@
 //! gamma-encoded values, and so does Program Output (ADR-011).
 
 use std::num::NonZeroU64;
-use std::sync::{Arc, OnceLock};
 
-use bridge_contract::{AdapterInfo, RendererInfo, SourceId};
-use bridge_project::{
-    Asset, AssetId, BlendMode, ElementId, ElementKind, GradientKind, Project, Scene, SceneElement, ShapeSettings,
-    ShapeType,
-};
+use bridge_contract::RendererInfo;
+use bridge_project::{BlendMode, ElementKind, GradientKind, ShapeSettings, ShapeType};
 use bytemuck::{Pod, Zeroable};
 
 use crate::color::{self, Rgba};
-use crate::geometry::{Affine, Rect, Size};
-use crate::layout::{Background, DrawItem, DrawList, MediaSizes, MetadataSizes, element_asset};
-use crate::live::{self, LiveReport, LiveTextures};
-use crate::text::TextLayer;
-use crate::textures::{AssetDir, TextureLayout, TextureStatus, Textures};
+use crate::geometry::Size;
+use crate::layout::{Background, DrawItem, DrawList};
 
 /// Format of the target and of every frame read back: 8-bit RGBA, sRGB values, alpha 1.
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -53,75 +46,31 @@ impl Gpu {
     /// Opens the preferred adapter: a hardware one, else the software fallback (WARP on
     /// Windows, lavapipe on Linux). `WGPU_BACKEND` overrides the backend, for tests.
     pub fn new() -> Result<Self, RenderError> {
-        Self::open(None)
-    }
-
-    /// Like [`Gpu::new`], with `choice` picking the adapter: its index in
-    /// `capabilities.renderer.adapters`, or part of its name (`--gpu`).
-    pub fn open(choice: Option<&str>) -> Result<Self, RenderError> {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        let backends = wgpu::Backends::from_env().unwrap_or(default_backends());
-        descriptor.backends = backends;
+        descriptor.backends = wgpu::Backends::from_env().unwrap_or(default_backends());
         let instance = wgpu::Instance::new(descriptor);
-        let all = pollster::block_on(instance.enumerate_adapters(backends));
-        let infos: Vec<wgpu::AdapterInfo> = all.iter().map(wgpu::Adapter::get_info).collect();
 
-        let adapter = if let Some(choice) = choice {
-            let names: Vec<(String, String)> = infos
-                .iter()
-                .map(|info| (info.name.clone(), info.backend.to_str().to_owned()))
-                .collect();
-            let index = pick_adapter(&names, choice).map_err(RenderError::NoAdapter)?;
-            all[index].clone()
-        } else {
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+        }))
+        .or_else(|_| {
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter: false,
+                force_fallback_adapter: true,
                 compatible_surface: None,
                 apply_limit_buckets: false,
             }))
-            .or_else(|_| {
-                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::HighPerformance,
-                    force_fallback_adapter: true,
-                    compatible_surface: None,
-                    apply_limit_buckets: false,
-                }))
-            })
-            .map_err(|error| RenderError::NoAdapter(error.to_string()))?
-        };
+        })
+        .map_err(|error| RenderError::NoAdapter(error.to_string()))?;
 
         let adapter_info = adapter.get_info();
-        let software = adapter_info.device_type == wgpu::DeviceType::Cpu;
-        let backend = adapter_info.backend.to_str().to_owned();
-        let same = |other: &wgpu::AdapterInfo| {
-            other.name == adapter_info.name
-                && other.backend == adapter_info.backend
-                && other.vendor == adapter_info.vendor
-                && other.device == adapter_info.device
-        };
-        let mut adapters: Vec<AdapterInfo> = infos
-            .iter()
-            .map(|info| AdapterInfo {
-                name: info.name.clone(),
-                backend: info.backend.to_str().to_owned(),
-                software: info.device_type == wgpu::DeviceType::Cpu,
-                selected: same(info),
-            })
-            .collect();
-        if !adapters.iter().any(|adapter| adapter.selected) {
-            adapters.push(AdapterInfo {
-                name: adapter_info.name.clone(),
-                backend: backend.clone(),
-                software,
-                selected: true,
-            });
-        }
         let info = RendererInfo {
             adapter: adapter_info.name.clone(),
-            backend,
-            software,
-            adapters,
+            backend: adapter_info.backend.to_str().to_owned(),
+            software: adapter_info.device_type == wgpu::DeviceType::Cpu,
         };
         if info.software {
             tracing::warn!(adapter = %info.adapter, backend = %info.backend, "software GPU adapter, Program Output may not keep up");
@@ -142,32 +91,6 @@ impl Gpu {
     pub fn info(&self) -> &RendererInfo {
         &self.info
     }
-}
-
-/// The adapter `choice` names: its index in `adapters`, else the first whose name contains it
-/// (ignoring case). An unknown choice lists what is there.
-fn pick_adapter(adapters: &[(String, String)], choice: &str) -> Result<usize, String> {
-    if let Ok(index) = choice.trim().parse::<usize>()
-        && index < adapters.len()
-    {
-        return Ok(index);
-    }
-    let needle = choice.trim().to_lowercase();
-    if let Some(index) = adapters
-        .iter()
-        .position(|(name, _)| name.to_lowercase().contains(&needle))
-    {
-        return Ok(index);
-    }
-    let list: Vec<String> = adapters
-        .iter()
-        .enumerate()
-        .map(|(index, (name, backend))| format!("{index}: {name} ({backend})"))
-        .collect();
-    Err(format!(
-        "no GPU adapter matches \"{choice}\"; available: {}",
-        list.join(", ")
-    ))
 }
 
 fn default_backends() -> wgpu::Backends {
@@ -194,8 +117,6 @@ pub fn frame_size(profile: Size) -> (u32, u32) {
 /// One frame read back from the GPU.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
-    /// Frame number on the Program clock.
-    pub seq: u64,
     /// Width in pixels.
     pub width: u32,
     /// Height in pixels.
@@ -228,565 +149,32 @@ struct ShapeUniform {
     stop_offsets: [[f32; 4]; 2],
 }
 
-/// Readback buffers in flight. Frame `n` is copied while frames `n-1` and `n-2` may still be
-/// on their way back, so the render loop never waits for the GPU in the common case (D5).
-const RING: usize = 3;
-
-/// The target, its readback ring, and the size they were made for.
-#[derive(Debug)]
-struct Target {
-    logical: Size,
-    width: u32,
-    height: u32,
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
-    padded_row: u32,
-    slots: [Slot; RING],
-    next: usize,
-}
-
-#[derive(Debug)]
-struct Slot {
-    buffer: wgpu::Buffer,
-    pending: Option<Pending>,
-}
-
-/// A copy submitted to a slot and mapped asynchronously.
-#[derive(Debug)]
-struct Pending {
-    seq: u64,
-    submission: wgpu::SubmissionIndex,
-    mapped: Arc<OnceLock<Result<(), wgpu::BufferAsyncError>>>,
-}
-
-impl Target {
-    fn new(device: &wgpu::Device, logical: Size) -> Self {
-        let (width, height) = frame_size(logical);
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("program-target"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let padded_row = (width * BYTES_PER_PIXEL).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let slots = std::array::from_fn(|_| Slot {
-            buffer: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("program-readback"),
-                size: u64::from(padded_row) * u64::from(height),
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            }),
-            pending: None,
-        });
-        Self {
-            logical,
-            width,
-            height,
-            texture,
-            view,
-            padded_row,
-            slots,
-            next: 0,
-        }
-    }
-
-    /// Copies the mapped slot into a frame and frees the slot.
-    fn take(&mut self, index: usize) -> Result<Frame, RenderError> {
-        let slot = &mut self.slots[index];
-        let Some(pending) = slot.pending.take() else {
-            return Err(RenderError::Readback("slot has no frame".to_owned()));
-        };
-        match pending.mapped.get() {
-            Some(Ok(())) => {}
-            Some(Err(error)) => return Err(RenderError::Readback(error.to_string())),
-            None => return Err(RenderError::Readback("frame is not mapped yet".to_owned())),
-        }
-        let row = (self.width * BYTES_PER_PIXEL) as usize;
-        let mut data = Vec::with_capacity(row * self.height as usize);
-        {
-            let mapped = slot
-                .buffer
-                .slice(..)
-                .get_mapped_range()
-                .map_err(|error| RenderError::Readback(error.to_string()))?;
-            for line in mapped.chunks(self.padded_row as usize) {
-                data.extend_from_slice(&line[..row]);
-            }
-        }
-        slot.buffer.unmap();
-        Ok(Frame {
-            seq: pending.seq,
-            width: self.width,
-            height: self.height,
-            data,
-        })
-    }
-}
-
-/// Dynamic-offset uniform blocks of one type, one per draw.
-#[derive(Debug)]
-struct Uniforms {
-    label: &'static str,
-    block: u64,
-    stride: u64,
-    capacity: u64,
-    layout: wgpu::BindGroupLayout,
-    buffer: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
-}
-
-impl Uniforms {
-    fn new(device: &wgpu::Device, label: &'static str, block: usize) -> Self {
-        let block = block as u64;
-        let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment);
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some(label),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: true,
-                    min_binding_size: NonZeroU64::new(block),
-                },
-                count: None,
-            }],
-        });
-        let stride = block.next_multiple_of(alignment);
-        let (buffer, bind_group) = uniform_buffer(device, &layout, label, block, stride * 64);
-        Self {
-            label,
-            block,
-            stride,
-            capacity: 64,
-            layout,
-            buffer,
-            bind_group,
-        }
-    }
-
-    /// Writes `blocks` from offset 0, growing the buffer when needed.
-    fn write<T: Pod>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, blocks: &[T]) {
-        let count = blocks.len() as u64;
-        if count > self.capacity {
-            self.capacity = count.next_power_of_two();
-            (self.buffer, self.bind_group) = uniform_buffer(
-                device,
-                &self.layout,
-                self.label,
-                self.block,
-                self.stride * self.capacity,
-            );
-        }
-        for (index, block) in blocks.iter().enumerate() {
-            queue.write_buffer(&self.buffer, index as u64 * self.stride, bytemuck::bytes_of(block));
-        }
-    }
-
-    #[expect(clippy::cast_possible_truncation, reason = "offsets stay far below 4 GiB")]
-    fn offset(&self, index: usize) -> u32 {
-        (index as u64 * self.stride) as u32
-    }
-}
-
-/// Uniform block of `quad.wgsl`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct PictureUniform {
-    row0: [f32; 4],
-    row1: [f32; 4],
-    size: [f32; 4],
-    content: [f32; 4],
-    uv: [f32; 4],
-    mode: [u32; 4],
-}
-
-/// One draw in list order.
-enum Draw<'a> {
-    Shape {
-        blend: usize,
-        index: usize,
-    },
-    Picture {
-        blend: usize,
-        index: usize,
-        texture: &'a Asset,
-    },
-    Text {
-        blend: usize,
-        index: usize,
-        element: &'a ElementId,
-    },
-    Live {
-        blend: usize,
-        index: usize,
-        source: &'a SourceId,
-    },
-}
-
 /// Draws a [`DrawList`] into an off-screen target and reads it back.
 #[derive(Debug)]
 pub struct Compositor {
     gpu: Gpu,
-    target: Target,
-    shapes: Uniforms,
-    pictures: Uniforms,
+    logical: Size,
+    width: u32,
+    height: u32,
+    target: wgpu::Texture,
+    view: wgpu::TextureView,
+    readback: wgpu::Buffer,
+    padded_row: u32,
+    uniforms: wgpu::Buffer,
+    uniform_stride: u64,
+    uniform_capacity: u64,
+    bind_layout: wgpu::BindGroupLayout,
+    bind_group: wgpu::BindGroup,
     shape_pipelines: [wgpu::RenderPipeline; 4],
-    picture_pipelines: [wgpu::RenderPipeline; 4],
-    texture_layout: TextureLayout,
-    textures: Textures,
-    live: Box<LiveTextures>,
-    text: TextLayer,
-    scale: ScalePipeline,
-    /// Preview copy in flight, if a monitor asked for one.
-    preview: Option<PreviewCopy>,
-    /// Width of the preview to record on the next submit. `0` records nothing.
-    preview_width: u32,
 }
-
-const BLENDS: [BlendMode; 4] = [
-    BlendMode::Normal,
-    BlendMode::Add,
-    BlendMode::Multiply,
-    BlendMode::Screen,
-];
 
 impl Compositor {
     /// A compositor for frames of the output profile `logical` size.
     pub fn new(gpu: Gpu, logical: Size) -> Self {
+        let (width, height) = frame_size(logical);
         let device = &gpu.device;
-        let target = Target::new(device, logical);
-
-        let shapes = Uniforms::new(device, "shape", size_of::<ShapeUniform>());
-        let shader = device.create_shader_module(wgpu::include_wgsl!("shape.wgsl"));
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("shape"),
-            bind_group_layouts: &[Some(&shapes.layout)],
-            immediate_size: 0,
-        });
-        let shape_pipelines = BLENDS.map(|blend| pipeline(device, &layout, &shader, blend, "shape"));
-
-        let pictures = Uniforms::new(device, "picture", size_of::<PictureUniform>());
-        let texture_layout = TextureLayout::new(device);
-        let shader = device.create_shader_module(wgpu::include_wgsl!("quad.wgsl"));
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("picture"),
-            bind_group_layouts: &[Some(&pictures.layout), Some(&texture_layout.bind_layout)],
-            immediate_size: 0,
-        });
-        let picture_pipelines = BLENDS.map(|blend| pipeline(device, &layout, &shader, blend, "picture"));
-        let max_side = device.limits().max_texture_dimension_2d;
-        let textures = Textures::new(max_side);
-        let text = TextLayer::new(device, &gpu.queue, max_side);
-        let scale = ScalePipeline::new(device);
-
-        Self {
-            gpu,
-            target,
-            shapes,
-            pictures,
-            shape_pipelines,
-            picture_pipelines,
-            texture_layout,
-            textures,
-            live: Box::default(),
-            text,
-            scale,
-            preview: None,
-            preview_width: 0,
-        }
-    }
-
-    /// The preview recorded on the next [`submit`](Self::submit), in output pixels of width.
-    /// `0` records none. Height keeps the frame's aspect.
-    pub fn request_preview(&mut self, width: u32) {
-        self.preview_width = width;
-    }
-
-    /// The preview copy that has come back, if it was ready. Does not wait.
-    pub fn take_preview(&mut self) -> Option<Frame> {
-        let preview = self.preview.as_mut()?;
-        preview.pending.as_ref()?.mapped.get()?;
-        let pending = preview.pending.take()?;
-        if !matches!(pending.mapped.get(), Some(Ok(()))) {
-            return None;
-        }
-        let row = (preview.width * BYTES_PER_PIXEL) as usize;
-        let mut data = Vec::with_capacity(row * preview.height as usize);
-        {
-            let mapped = preview.buffer.slice(..).get_mapped_range().ok()?;
-            for line in mapped.chunks(preview.padded_row as usize) {
-                data.extend_from_slice(&line[..row]);
-            }
-        }
-        preview.buffer.unmap();
-        Some(Frame {
-            seq: pending.seq,
-            width: preview.width,
-            height: preview.height,
-            data,
-        })
-    }
-
-    /// The adapter in use.
-    pub fn info(&self) -> &RendererInfo {
-        self.gpu.info()
-    }
-
-    /// Pixel size of every frame.
-    pub fn size(&self) -> (u32, u32) {
-        (self.target.width, self.target.height)
-    }
-
-    /// The output profile size the compositor draws for.
-    pub fn logical(&self) -> Size {
-        self.target.logical
-    }
-
-    /// Draws for a new output profile size. Frames in flight are dropped.
-    pub fn resize(&mut self, logical: Size) {
-        if logical != self.target.logical {
-            self.target = Target::new(&self.gpu.device, logical);
-        }
-    }
-
-    /// Reads pictures from `assets`.
-    pub fn set_assets(&mut self, assets: AssetDir) {
-        self.textures.set_assets(assets);
-    }
-
-    /// Uploads decoded pictures and drops ones unused since `revision - 2`. Once per frame.
-    pub fn update_textures(&mut self, revision: u64) {
-        self.textures
-            .update(&self.gpu.device, &self.gpu.queue, &self.texture_layout, revision);
-        self.text.begin_frame(revision);
-    }
-
-    /// What capture needs to keep frames on the GPU. `None` when this renderer is not on
-    /// Direct3D 12, or the sharing could not be set up.
-    pub fn gpu_share(&mut self) -> Option<Arc<bridge_platform::GpuShare>> {
-        self.live.enable_gpu(&self.gpu.device, &self.gpu.queue)
-    }
-
-    /// Draws screens from the sessions `manager` shares.
-    pub fn set_sources(&mut self, manager: Arc<bridge_platform::SourceManager>) {
-        self.live.set_manager(manager);
-    }
-
-    /// Follows the live sources of `scene`: subscribes to new ones, releases the ones that left,
-    /// and uploads each one's newest frame. Once per frame, before the layout.
-    pub fn update_live(&mut self, project: &Project, scene: Option<&Scene>) {
-        let wanted = scene.map(|scene| live::wanted(project, scene)).unwrap_or_default();
-        self.live
-            .update(&self.gpu.device, &self.gpu.queue, &self.texture_layout, &wanted);
-    }
-
-    /// The live sources the Program scene shows, with their sessions.
-    pub fn live_sources(&self) -> Vec<(SourceId, bridge_platform::LiveSource)> {
-        self.live.live_sources()
-    }
-
-    /// What the live source `source` is doing.
-    pub(crate) fn live_report(&self, source: &SourceId) -> Option<LiveReport> {
-        self.live.report(source)
-    }
-
-    /// The state of `asset`'s picture. Starts decoding it when it is new.
-    pub fn texture_status(&mut self, asset: &Asset) -> TextureStatus {
-        self.textures.status(asset)
-    }
-
-    /// Whether `asset`'s picture is uploaded.
-    pub(crate) fn texture_status_ready(&mut self, asset: Option<&Asset>) -> bool {
-        asset.is_some_and(|asset| self.textures.status(asset) == TextureStatus::Ready)
-    }
-
-    /// Whether a picture is still decoding.
-    pub fn textures_loading(&self) -> bool {
-        self.textures.loading()
-    }
-
-    /// Sizes for [`layout`](crate::layout()): decoded pictures first, then the document's metadata.
-    pub fn media_sizes(&self) -> impl MediaSizes + '_ {
-        TextureSizes {
-            textures: &self.textures,
-            live: &self.live,
-        }
-    }
-
-    /// Draws `list` and waits for its pixels.
-    pub fn render(&mut self, list: &DrawList<'_>) -> Result<Frame, RenderError> {
-        let mut newest = self.submit(list, 0)?;
-        if let Some(frame) = self.flush()? {
-            newest = Some(frame);
-        }
-        newest.ok_or_else(|| RenderError::Readback("no frame came back".to_owned()))
-    }
-
-    /// Draws `list` as frame `seq` and starts its readback without waiting for it.
-    ///
-    /// Returns the newest frame that has come back meanwhile, if any. Waits only when all
-    /// [`RING`] buffers are still in flight.
-    pub fn submit(&mut self, list: &DrawList<'_>, seq: u64) -> Result<Option<Frame>, RenderError> {
-        let index = self.target.next;
-        self.target.next = (index + 1) % RING;
-        let mut newest = None;
-        if let Some(pending) = &self.target.slots[index].pending {
-            self.wait(&pending.submission)?;
-            newest = self.collect()?;
-        }
-
-        let mut encoder = self.draw(list);
-        let preview_seq = self.record_preview(&mut encoder, seq);
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.target.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &self.target.slots[index].buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(self.target.padded_row),
-                    rows_per_image: Some(self.target.height),
-                },
-            },
-            wgpu::Extent3d {
-                width: self.target.width,
-                height: self.target.height,
-                depth_or_array_layers: 1,
-            },
-        );
-        let submission = self.gpu.queue.submit([encoder.finish()]);
-        self.live.finish_tick();
-        let mapped = Arc::new(OnceLock::new());
-        let done = Arc::clone(&mapped);
-        self.target.slots[index]
-            .buffer
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                let _ = done.set(result);
-            });
-        self.target.slots[index].pending = Some(Pending {
-            seq,
-            submission,
-            mapped,
-        });
-
-        self.map_preview(preview_seq);
-        self.gpu
-            .device
-            .poll(wgpu::PollType::Poll)
-            .map_err(|error| RenderError::Readback(error.to_string()))?;
-        Ok(self.collect()?.or(newest))
-    }
-
-    /// Scales the frame into the preview target when one was requested and none is in flight.
-    /// Returns the sequence to map after submit.
-    fn record_preview(&mut self, encoder: &mut wgpu::CommandEncoder, seq: u64) -> Option<u64> {
-        let wanted = self.preview_width;
-        if wanted == 0 || self.preview.as_ref().is_some_and(|preview| preview.pending.is_some()) {
-            return None;
-        }
-        let (width, height) = preview_size(self.target.width, self.target.height, wanted);
-        self.ensure_preview(width, height);
-        let preview = self.preview.as_ref()?;
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("preview"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &preview.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.scale.pipeline);
-            pass.set_bind_group(0, &preview.source, &[]);
-            pass.draw(0..6, 0..1);
-        }
-        let preview = self.preview.as_ref()?;
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &preview.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &preview.buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(preview.padded_row),
-                    rows_per_image: Some(preview.height),
-                },
-            },
-            wgpu::Extent3d {
-                width: preview.width,
-                height: preview.height,
-                depth_or_array_layers: 1,
-            },
-        );
-        Some(seq)
-    }
-
-    fn map_preview(&mut self, seq: Option<u64>) {
-        let Some(seq) = seq else {
-            return;
-        };
-        let Some(preview) = self.preview.as_mut() else {
-            return;
-        };
-        let mapped = Arc::new(OnceLock::new());
-        let done = Arc::clone(&mapped);
-        preview.buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-            let _ = done.set(result);
-        });
-        preview.pending = Some(PreviewPending { seq, mapped });
-    }
-
-    fn ensure_preview(&mut self, width: u32, height: u32) {
-        let source_changed = self
-            .preview
-            .as_ref()
-            .is_none_or(|preview| preview.source_size != (self.target.width, self.target.height));
-        let size_changed = self
-            .preview
-            .as_ref()
-            .is_none_or(|preview| preview.width != width || preview.height != height);
-        if !size_changed && !source_changed {
-            return;
-        }
-        if let Some(preview) = self.preview.as_mut()
-            && let Some(pending) = preview.pending.take()
-            && pending.mapped.get().is_some()
-        {
-            preview.buffer.unmap();
-        }
-        let device = &self.gpu.device;
-        let padded_row = (width * BYTES_PER_PIXEL).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("preview"),
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("program-target"),
             size: wgpu::Extent3d {
                 width,
                 height,
@@ -799,222 +187,95 @@ impl Compositor {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let source_view = self.target.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let source = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("preview-source"),
-            layout: &self.scale.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&source_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.scale.sampler),
-                },
-            ],
-        });
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("preview-readback"),
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let padded_row = (width * BYTES_PER_PIXEL).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("program-readback"),
             size: u64::from(padded_row) * u64::from(height),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        self.preview = Some(PreviewCopy {
+
+        let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment);
+        let uniform_stride = (size_of::<ShapeUniform>() as u64).next_multiple_of(alignment);
+        let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shape"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: NonZeroU64::new(size_of::<ShapeUniform>() as u64),
+                },
+                count: None,
+            }],
+        });
+        let (uniforms, bind_group) = uniform_buffer(device, &bind_layout, uniform_stride, 64);
+
+        let shader = device.create_shader_module(wgpu::include_wgsl!("shape.wgsl"));
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shape"),
+            bind_group_layouts: &[Some(&bind_layout)],
+            immediate_size: 0,
+        });
+        let shape_pipelines = [
+            BlendMode::Normal,
+            BlendMode::Add,
+            BlendMode::Multiply,
+            BlendMode::Screen,
+        ]
+        .map(|blend| pipeline(device, &layout, &shader, blend));
+
+        Self {
+            gpu,
+            logical,
             width,
             height,
-            source_size: (self.target.width, self.target.height),
-            texture,
+            target,
             view,
-            source,
-            buffer,
+            readback,
             padded_row,
-            pending: None,
-        });
+            uniforms,
+            uniform_stride,
+            uniform_capacity: 64,
+            bind_layout,
+            bind_group,
+            shape_pipelines,
+        }
     }
 
-    /// Waits for every frame in flight and returns the newest.
-    pub fn flush(&mut self) -> Result<Option<Frame>, RenderError> {
-        self.gpu
-            .device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| RenderError::Readback(error.to_string()))?;
-        self.collect()
+    /// The adapter in use.
+    pub fn info(&self) -> &RendererInfo {
+        self.gpu.info()
     }
 
-    fn wait(&self, submission: &wgpu::SubmissionIndex) -> Result<(), RenderError> {
-        self.gpu
-            .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission.clone()),
-                timeout: None,
-            })
-            .map(|_| ())
-            .map_err(|error| RenderError::Readback(error.to_string()))
+    /// Pixel size of every frame.
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
     }
 
-    /// Takes every slot whose map finished; keeps only the newest frame.
-    fn collect(&mut self) -> Result<Option<Frame>, RenderError> {
-        let mut ready: Vec<(u64, usize)> = self
-            .target
-            .slots
+    /// Draws `list` and waits for the pixels.
+    pub fn render(&mut self, list: &DrawList<'_>) -> Result<Frame, RenderError> {
+        let shapes: Vec<(usize, ShapeUniform)> = list
+            .items
             .iter()
-            .enumerate()
-            .filter_map(|(index, slot)| {
-                let pending = slot.pending.as_ref()?;
-                pending.mapped.get().is_some().then_some((pending.seq, index))
+            .filter_map(|item| {
+                let ElementKind::Shape(shape) = &item.element.kind else {
+                    return None;
+                };
+                shape_uniform(item, &shape.settings, self.logical).map(|uniform| (blend_index(item.blend), uniform))
             })
             .collect();
-        ready.sort_unstable();
-        let mut newest = None;
-        for (_, index) in ready {
-            newest = Some(self.target.take(index)?);
+        self.reserve(shapes.len() as u64);
+        for (index, (_, uniform)) in shapes.iter().enumerate() {
+            self.gpu.queue.write_buffer(
+                &self.uniforms,
+                index as u64 * self.uniform_stride,
+                bytemuck::bytes_of(uniform),
+            );
         }
-        Ok(newest)
-    }
 
-    /// Records the draw of `list` into the target.
-    fn draw(&mut self, list: &DrawList<'_>) -> wgpu::CommandEncoder {
-        let (draws, shapes, pictures) = self.plan(list);
-        self.shapes.write(&self.gpu.device, &self.gpu.queue, &shapes);
-        self.pictures.write(&self.gpu.device, &self.gpu.queue, &pictures);
-        self.encode(list, &draws)
-    }
-
-    /// The draws of `list` in order, with their uniform blocks. Pictures not ready are skipped.
-    fn plan<'a>(&mut self, list: &DrawList<'a>) -> (Vec<Draw<'a>>, Vec<ShapeUniform>, Vec<PictureUniform>) {
-        let logical = self.target.logical;
-        let mut shapes = Vec::new();
-        let mut pictures = Vec::new();
-        let mut draws = Vec::new();
-
-        if let Background::Image {
-            asset: Some(asset),
-            rect: Some(rect),
-            ..
-        } = &list.background
-            && self.textures.get(asset).is_some()
-        {
-            let frame = Rect::from_size(logical);
-            draws.push(Draw::Picture {
-                blend: 0,
-                index: pictures.len(),
-                texture: asset,
-            });
-            pictures.push(picture_uniform(
-                Affine::IDENTITY,
-                frame,
-                *rect,
-                Rect::new(0.0, 0.0, 1.0, 1.0),
-                0.0,
-                1.0,
-                true,
-                logical,
-            ));
-        }
-        for item in &list.items {
-            match &item.element.kind {
-                ElementKind::Shape(shape) => {
-                    if let Some(uniform) = shape_uniform(item, &shape.settings, logical) {
-                        draws.push(Draw::Shape {
-                            blend: blend_index(item.blend),
-                            index: shapes.len(),
-                        });
-                        shapes.push(uniform);
-                    }
-                }
-                ElementKind::Image(image) => {
-                    let (Some(asset), Some(content)) = (item.asset, item.content) else {
-                        continue;
-                    };
-                    if self.textures.get(asset).is_none() {
-                        continue;
-                    }
-                    draws.push(Draw::Picture {
-                        blend: blend_index(item.blend),
-                        index: pictures.len(),
-                        texture: asset,
-                    });
-                    pictures.push(picture_uniform(
-                        item.transform,
-                        Rect::from_size(item.size),
-                        content.rect,
-                        content.uv,
-                        item.corner_radius,
-                        item.opacity,
-                        image.settings.smoothing,
-                        logical,
-                    ));
-                }
-                ElementKind::Screen(screen) => {
-                    self.plan_screen(item, &screen.source_id, &mut draws, &mut pictures, logical);
-                }
-                ElementKind::Text(text) => {
-                    self.text.warn_skipped(&item.element.id, &text.settings);
-                    let Some(placed) = self.text.place(
-                        &self.gpu.device,
-                        &self.gpu.queue,
-                        &self.texture_layout,
-                        &item.element.id,
-                        &text.settings,
-                        item.size,
-                    ) else {
-                        continue;
-                    };
-                    draws.push(Draw::Text {
-                        blend: blend_index(item.blend),
-                        index: pictures.len(),
-                        element: &item.element.id,
-                    });
-                    pictures.push(picture_uniform(
-                        item.transform
-                            .then_after(Affine::translate(placed.origin.0, placed.origin.1)),
-                        Rect::new(0.0, 0.0, placed.size.0, placed.size.1),
-                        Rect::new(0.0, 0.0, placed.size.0, placed.size.1),
-                        Rect::new(0.0, 0.0, 1.0, 1.0),
-                        0.0,
-                        item.opacity,
-                        true,
-                        logical,
-                    ));
-                }
-                _ => {}
-            }
-        }
-        (draws, shapes, pictures)
-    }
-
-    /// Adds the draw of a screen element, when its source has a frame and its size is known.
-    fn plan_screen<'a>(
-        &self,
-        item: &DrawItem<'a>,
-        source: &'a SourceId,
-        draws: &mut Vec<Draw<'a>>,
-        pictures: &mut Vec<PictureUniform>,
-        logical: Size,
-    ) {
-        let (Some(content), Some(_)) = (item.content, self.live.bind_group(source)) else {
-            return;
-        };
-        draws.push(Draw::Live {
-            blend: blend_index(item.blend),
-            index: pictures.len(),
-            source,
-        });
-        pictures.push(picture_uniform(
-            item.transform,
-            Rect::from_size(item.size),
-            content.rect,
-            content.uv,
-            item.corner_radius,
-            item.opacity,
-            true,
-            logical,
-        ));
-    }
-
-    fn encode(&mut self, list: &DrawList<'_>, draws: &[Draw<'_>]) -> wgpu::CommandEncoder {
         let mut encoder = self
             .gpu
             .device
@@ -1023,7 +284,7 @@ impl Compositor {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("program"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.target.view,
+                    view: &self.view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -1036,138 +297,103 @@ impl Compositor {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            for draw in draws {
-                match draw {
-                    Draw::Shape { blend, index } => {
-                        pass.set_pipeline(&self.shape_pipelines[*blend]);
-                        pass.set_bind_group(0, &self.shapes.bind_group, &[self.shapes.offset(*index)]);
-                    }
-                    Draw::Picture { blend, index, texture } => {
-                        let Some(texture) = self.textures.get(texture) else {
-                            continue;
-                        };
-                        pass.set_pipeline(&self.picture_pipelines[*blend]);
-                        pass.set_bind_group(0, &self.pictures.bind_group, &[self.pictures.offset(*index)]);
-                        pass.set_bind_group(1, &texture.bind_group, &[]);
-                    }
-                    Draw::Live { blend, index, source } => {
-                        let Some(bind_group) = self.live.bind_group(source) else {
-                            continue;
-                        };
-                        pass.set_pipeline(&self.picture_pipelines[*blend]);
-                        pass.set_bind_group(0, &self.pictures.bind_group, &[self.pictures.offset(*index)]);
-                        pass.set_bind_group(1, bind_group, &[]);
-                    }
-                    Draw::Text { blend, index, element } => {
-                        let Some(texture) = self.text.bind_group(element) else {
-                            continue;
-                        };
-                        pass.set_pipeline(&self.picture_pipelines[*blend]);
-                        pass.set_bind_group(0, &self.pictures.bind_group, &[self.pictures.offset(*index)]);
-                        pass.set_bind_group(1, texture, &[]);
-                    }
-                }
+            for (index, (blend, _)) in shapes.iter().enumerate() {
+                pass.set_pipeline(&self.shape_pipelines[*blend]);
+                #[expect(clippy::cast_possible_truncation, reason = "offsets stay far below 4 GiB")]
+                pass.set_bind_group(0, &self.bind_group, &[(index as u64 * self.uniform_stride) as u32]);
                 pass.draw(0..6, 0..1);
             }
         }
-        encoder
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.padded_row),
+                    rows_per_image: Some(self.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.gpu.queue.submit([encoder.finish()]);
+        self.read_back()
     }
-}
 
-/// Picture sizes from the decoded textures, else from the document.
-struct TextureSizes<'t> {
-    textures: &'t Textures,
-    live: &'t LiveTextures,
-}
-
-impl MediaSizes for TextureSizes<'_> {
-    fn element(&self, project: &Project, element: &SceneElement) -> Option<Size> {
-        if let ElementKind::Screen(screen) = &element.kind {
-            // The size of the newest frame. Until the first one arrives the element is empty.
-            return self.live.size(&screen.source_id);
+    fn reserve(&mut self, count: u64) {
+        if count <= self.uniform_capacity {
+            return;
         }
-        let asset = element_asset(project, element)?;
-        self.textures
-            .size(asset)
-            .or_else(|| MetadataSizes.asset(project, &asset.id))
+        let capacity = count.next_power_of_two();
+        let (uniforms, bind_group) = uniform_buffer(&self.gpu.device, &self.bind_layout, self.uniform_stride, capacity);
+        self.uniforms = uniforms;
+        self.bind_group = bind_group;
+        self.uniform_capacity = capacity;
     }
 
-    fn asset(&self, project: &Project, asset: &AssetId) -> Option<Size> {
-        project
-            .asset(asset)
-            .and_then(|entry| self.textures.size(entry))
-            .or_else(|| MetadataSizes.asset(project, asset))
-    }
-}
+    fn read_back(&self) -> Result<Frame, RenderError> {
+        let slice = self.readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        self.gpu
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|error| RenderError::Readback(error.to_string()))?;
+        rx.recv()
+            .map_err(|error| RenderError::Readback(error.to_string()))?
+            .map_err(|error| RenderError::Readback(error.to_string()))?;
 
-/// Box pixels to clip space for `transform`, as `row0` and `row1`.
-#[expect(clippy::cast_possible_truncation, reason = "GPU math is f32")]
-fn clip_rows(t: Affine, logical: Size) -> ([f32; 4], [f32; 4]) {
-    let (sx, sy) = (2.0 / logical.width, 2.0 / logical.height);
-    (
-        [(t.a * sx) as f32, (t.c * sx) as f32, (t.tx * sx - 1.0) as f32, 0.0],
-        [(-t.b * sy) as f32, (-t.d * sy) as f32, (1.0 - t.ty * sy) as f32, 0.0],
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    clippy::cast_possible_truncation,
-    reason = "one GPU block"
-)]
-fn picture_uniform(
-    transform: Affine,
-    frame: Rect,
-    content: Rect,
-    uv: Rect,
-    corner_radius: f64,
-    opacity: f64,
-    smoothing: bool,
-    logical: Size,
-) -> PictureUniform {
-    let (row0, row1) = clip_rows(transform, logical);
-    PictureUniform {
-        row0,
-        row1,
-        size: [
-            frame.width as f32,
-            frame.height as f32,
-            corner_radius.max(0.0) as f32,
-            opacity.clamp(0.0, 1.0) as f32,
-        ],
-        content: [
-            content.x as f32,
-            content.y as f32,
-            content.width as f32,
-            content.height as f32,
-        ],
-        uv: [uv.x as f32, uv.y as f32, uv.width as f32, uv.height as f32],
-        mode: [u32::from(smoothing), 0, 0, 0],
+        let row = (self.width * BYTES_PER_PIXEL) as usize;
+        let mut data = Vec::with_capacity(row * self.height as usize);
+        {
+            let mapped = slice
+                .get_mapped_range()
+                .map_err(|error| RenderError::Readback(error.to_string()))?;
+            for line in mapped.chunks(self.padded_row as usize) {
+                data.extend_from_slice(&line[..row]);
+            }
+        }
+        self.readback.unmap();
+        Ok(Frame {
+            width: self.width,
+            height: self.height,
+            data,
+        })
     }
 }
 
 fn uniform_buffer(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
-    label: &str,
-    block: u64,
-    size: u64,
+    stride: u64,
+    capacity: u64,
 ) -> (wgpu::Buffer, wgpu::BindGroup) {
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size,
+        label: Some("shape-uniforms"),
+        size: stride * capacity,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some(label),
+        label: Some("shape"),
         layout,
         entries: &[wgpu::BindGroupEntry {
             binding: 0,
             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                 buffer: &buffer,
                 offset: 0,
-                size: NonZeroU64::new(block),
+                size: NonZeroU64::new(size_of::<ShapeUniform>() as u64),
             }),
         }],
     });
@@ -1206,10 +432,9 @@ fn pipeline(
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
     blend: BlendMode,
-    label: &str,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(label),
+        label: Some("shape"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
@@ -1318,10 +543,11 @@ fn shape_uniform(item: &DrawItem<'_>, settings: &ShapeSettings, logical: Size) -
         ShapeType::Triangle => 2,
         ShapeType::Rectangle | ShapeType::Unknown => 0,
     };
-    let (row0, row1) = clip_rows(item.transform, logical);
+    let t = item.transform;
+    let (sx, sy) = (2.0 / logical.width, 2.0 / logical.height);
     Some(ShapeUniform {
-        row0,
-        row1,
+        row0: [(t.a * sx) as f32, (t.c * sx) as f32, (t.tx * sx - 1.0) as f32, 0.0],
+        row1: [(-t.b * sy) as f32, (-t.d * sy) as f32, (1.0 - t.ty * sy) as f32, 0.0],
         size: [
             item.size.width as f32,
             item.size.height as f32,
@@ -1336,108 +562,6 @@ fn shape_uniform(item: &DrawItem<'_>, settings: &ShapeSettings, logical: Size) -
         stop_colors,
         stop_offsets,
     })
-}
-
-#[derive(Debug)]
-struct ScalePipeline {
-    layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::RenderPipeline,
-    sampler: wgpu::Sampler,
-}
-
-impl ScalePipeline {
-    fn new(device: &wgpu::Device) -> Self {
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("preview"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("preview"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..wgpu::SamplerDescriptor::default()
-        });
-        let shader = device.create_shader_module(wgpu::include_wgsl!("scale.wgsl"));
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("preview"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("preview"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        Self {
-            layout,
-            pipeline,
-            sampler,
-        }
-    }
-}
-
-#[derive(Debug)]
-struct PreviewCopy {
-    width: u32,
-    height: u32,
-    source_size: (u32, u32),
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
-    source: wgpu::BindGroup,
-    buffer: wgpu::Buffer,
-    padded_row: u32,
-    pending: Option<PreviewPending>,
-}
-
-#[derive(Debug)]
-struct PreviewPending {
-    seq: u64,
-    mapped: Arc<OnceLock<Result<(), wgpu::BufferAsyncError>>>,
-}
-
-/// Preview pixel size: `width` across, the frame's aspect down, never larger than the frame.
-fn preview_size(source_width: u32, source_height: u32, width: u32) -> (u32, u32) {
-    let source_width = source_width.max(1);
-    let width = width.clamp(1, source_width);
-    let height = u32::try_from((u64::from(width) * u64::from(source_height)) / u64::from(source_width)).unwrap_or(1);
-    (width, height.max(1))
 }
 
 #[cfg(test)]
@@ -1455,31 +579,5 @@ mod tests {
     fn uniform_matches_the_wgsl_block() {
         // 8 vec4 + 8 stop colors + 2 offset vec4.
         assert_eq!(size_of::<ShapeUniform>(), 18 * 16);
-    }
-}
-
-#[cfg(test)]
-mod adapter_tests {
-    use super::*;
-
-    fn info(name: &str) -> (String, String) {
-        (name.to_owned(), "dx12".to_owned())
-    }
-
-    #[test]
-    fn an_adapter_is_picked_by_index_or_by_part_of_its_name() {
-        let adapters = [info("NVIDIA GeForce RTX 3060"), info("Intel(R) UHD Graphics 770")];
-        assert_eq!(pick_adapter(&adapters, "1"), Ok(1));
-        assert_eq!(pick_adapter(&adapters, "intel"), Ok(1));
-        assert_eq!(pick_adapter(&adapters, " RTX "), Ok(0));
-    }
-
-    #[test]
-    fn an_unknown_adapter_lists_the_available_ones() {
-        let adapters = [info("NVIDIA GeForce RTX 3060")];
-        let error = pick_adapter(&adapters, "radeon").expect_err("no match");
-        assert!(error.contains("0: NVIDIA GeForce RTX 3060"), "{error}");
-        // An index past the end is not an index: it is looked up as a name.
-        assert!(pick_adapter(&adapters, "7").is_err());
     }
 }
