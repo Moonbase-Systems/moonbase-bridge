@@ -12,6 +12,22 @@ Rozpisanie etapu 7 z [plan.md](./plan.md). Cel: Bridge rysuje scenę programu na
 - Studio, `infrastructure/pixi/`: `composition-geometry.ts` (kotwica, crop, fit, wyrównanie tekstu, gradient), `composition-scene-sync.ts` (kolejność korzeni i grup), `pixi-composition-engine.ts` (reszta). Pixi rysuje shape, text, image, video, camera, screen, animation, overlay. Z efektów działa blur i maska alfa.
 - Kamień milowy etapu 6 sprawdzony w przeglądarce na Windows 8 grudnia 2026. Etap 6 jest na `dev`. Ta gałąź to `feature/program-output`.
 
+## Spis z Studio
+
+Stan `moonbase-studio-web` na `dev` z 8 grudnia 2026.
+
+**Fonty.** Pole „Font” (`InspectorCardText.vue`) oferuje `Arial`, `Inter` i `Roboto`, a zapisany spoza listy font dopisuje na początek. Studio nie ładuje ani `Inter`, ani `Roboto` (`googleFonts` w `moonbase-core` ładuje `Space Grotesk`, `Space Mono` i `Lalezar`). Podgląd Pixi rysuje więc `Roboto` fontem systemowym, a Windows bez zainstalowanego Roboto podstawia inny krój. Bridge i podgląd będą się różnić, dopóki Studio nie ładuje tych samych plików. Wniosek: Studio dostaje `Inter` i `Roboto` z tych samych plików co Bridge (`@nuxt/fonts`, lokalnie). To mała zmiana w Studio, do zrobienia w kroku H.
+
+**Domyślne `TextSettings`** (`createDefaultTextElementSettings`): `fontFamily: Roboto`, `fontSize: 48`, `fontWeight: 400`, `fontStyle: normal`, `color: #ffffff`, `textAlign: left`, `verticalAlign: top`, `lineHeight: 1.2`, `letterSpacing: 0`, `wrap: true`, `overflow: clip`, `maxLines: null`, `backgroundColor: null`, `backgroundOpacity: 0`, `padding: 8`, `strokeColor: null`, `strokeWidth: 0`, `shadow: null`, `underline: false`, `strikethrough: false`, `sizing: dynamic`.
+
+**Fit i crop** (`pixi-composition-engine.ts`, `fitContentRect`, `cropFrame`):
+
+- Crop wycina najpierw prostokąt ze źródła. Fit liczy się dla rozmiaru wyciętego fragmentu, nie całego źródła.
+- `none`: skala 1, fragment wyśrodkowany w pudełku. `cover`: skala `max`, wyśrodkowany. `contain`: skala `min`, wyśrodkowany. `fill`: rozciągnięty do pudełka.
+- Zawartość zawsze jest przycięta do pudełka (maska `clipTo` z `cornerRadius`), więc `cover` i `none` nie wychodzą poza ramkę elementu.
+
+**Kolejność grup** (`buildSceneListRoots`): grupa stoi na miejscu swojego najniższego członka w `scene.elements`. Element z `parentGroupId` wskazującym nieistniejącą grupę nie jest rysowany wcale. Bridge robi to samo i loguje `warn`.
+
 ## Decyzje
 
 ### D1. Crate `bridge-render`
@@ -62,7 +78,7 @@ Pixi miesza w przestrzeni sRGB bez linearyzacji, na alfie premultiplikowanej. Ro
 - Odbicie (`flipX`, `flipY`) wokół środka pudełka, po skali i obrocie, tak jak kontener `flip` w Pixi.
 - Crop to ułamki rozmiaru źródła, obcięte jak w `cropFrame` (min. 1 px). Fit (`contain`, `cover`, `fill`, `none`) jak `fitContentRect`, środkowane w pudełku. `cover` przycina do pudełka, `none` też.
 - `cornerRadius` przycina zawartość do zaokrąglonego pudełka (SDF w shaderze zamiast maski Pixi).
-- Grupy jak w Pixi: kolejność korzeni z `buildSceneListRoots`, członkowie grupy w kolejności `group.elementIds` i tylko wtedy, gdy ich `parentGroupId` wskazuje tę grupę (`planSceneSync`). Transform grupy jest rodzicem transformu członka, a krycie się mnoży, bo Pixi v8 nie izoluje warstwy grupy. `architecture.md` mówi dziś o kolejności z indeksu `scene.elements` i dostaje zdanie o grupach.
+- Grupy jak w Pixi: kolejność korzeni z `buildSceneListRoots` (grupa stoi na miejscu swojego najniższego członka), członkowie grupy w kolejności `group.elementIds` i tylko wtedy, gdy ich `parentGroupId` wskazuje tę grupę (`planSceneSync`). Transform grupy jest rodzicem transformu członka, a krycie się mnoży, bo Pixi v8 nie izoluje warstwy grupy. `architecture.md` mówi dziś o kolejności z indeksu `scene.elements` i dostaje zdanie o grupach.
 - `visibility: false` i `audioVisual` nie trafiają do `DrawList`.
 
 `layout(project, scene_id, frame, sizes) -> DrawList` jest czystą funkcją. `sizes` to znane rozmiary źródeł (obraz, wideo). `DrawItem` niesie macierz 3×3 pudełka, prostokąt UV, krycie, tryb mieszania, promień i rodzaj zawartości.
@@ -119,7 +135,7 @@ Wybór: C. Kopia dzieje się sama, więc dla operatora to jest „Bridge ma plik
 - `PUT /assets/{sha256}` z ciałem pliku. Bridge liczy skrót w locie i odrzuca niezgodny. Ta sama lista `Origin` co `/ws`, ten sam preflight, limit 1 GiB. Plik leży w `{data_dir}/assets/{sha256}` (`directories`). Ten sam plik w dwóch projektach leży raz.
 - `POST /assets/missing` z listą skrótów zwraca te, których Bridge nie ma. Bez komendy WebSocket: duże ciało nie mieści się w ramce 16 MiB i nie może blokować zdarzeń.
 - Kiedy Studio wysyła: od razu przy imporcie, gdy Bridge jest połączony, oraz po każdym `session.load` i `project.update` z nowym skrótem (tylko braki). Po ponownym podłączeniu Bridge kopia dociera sama.
-- Bridge szuka bajtów po `metadata.sha256`. Brak skrótu albo brak pliku: element jest pusty, a Bridge wysyła `source.error` z `code: "asset_missing"` (raz na asset i rewizję). Gdy plik dojdzie, renderer ładuje teksturę i wysyła `source.error` z `cleared: true` (nowe pole, opcjonalne).
+- Bridge szuka bajtów po `metadata.sha256`. Brak skrótu albo brak pliku: element jest pusty, a Bridge wysyła `source.error` z `code: "asset_missing"` (raz na asset i rewizję). Gdy plik dojdzie, renderer ładuje teksturę i wysyła istniejące zdarzenie `source.recovered`.
 - Sprzątanie cache: pliki nieużywane od 30 dni, przy starcie Bridge. Bez limitu rozmiaru w tym etapie.
 - `remoteUrl`: obraz z `remoteUrl` to `source.error` `unsupported` (Studio go dziś nie tworzy). Wideo z `remoteUrl` wchodzi z wideo z pliku w etapie 8.
 - Ścieżka na dysku Bridge (droga A) może dojść później jako trzeci rodzaj `location` dla plików, których nie chcemy trzymać w przeglądarce (np. wielogodzinne nagrania). Wtedy wybór pliku robi Studio przez listę katalogów z Bridge, nie okno systemowe.
@@ -154,7 +170,7 @@ Etap 7 przygotowuje tylko miejsce: `DrawItem` ma rodzaj zawartości „klatka ze
 ### D10. Tekst
 
 - `glyphon` (na `cosmic-text`), jedna `TextAtlas` na renderer.
-- Fonty: Bridge dołącza fonty, które Studio oferuje w polu „Font” (lista do spisania z Studio w kroku A), z licencjami OFL / Apache w `assets/fonts/` i `include_bytes!`. Potem systemowe przez `fontdb`. Nieznana rodzina: domyślna (`Roboto`) i `warn` raz.
+- Fonty: Studio oferuje w polu „Font” `Arial`, `Inter` i `Roboto` (spis z kroku A). Bridge dołącza `Inter` (OFL) i `Roboto` (Apache 2.0) w `assets/fonts/` przez `include_bytes!`, z plikami licencji. `Arial` bierze z systemu przez `fontdb`, a bez niego `Arimo` (Apache 2.0, metrycznie zgodny z Arial). Potem fonty systemowe. Nieznana rodzina: `Roboto` i `warn` raz.
 - Pudełko, `padding`, `textAlign`, `verticalAlign`, `backgroundColor` z `backgroundOpacity` jak `alignTextBlock` i Pixi. `wrap` łamie na szerokości pudełka, `maxLines` i `overflow: clip | ellipsis` obcinają.
 - `underline` i `strikethrough` jako prostokąty pod linią bazową.
 - Obrys (`strokeColor`, `strokeWidth`) i cień (`shadow`): etap 8, razem z blurem, z którego korzysta cień. W etapie 7 pomijane z `warn` raz na element. Różnice z Pixi zapisane w tym dokumencie, nie ukryte.
@@ -173,7 +189,7 @@ Wszystko opcjonalne, więc minor:
 
 - `capabilities.renderer`: `{ adapter, backend, software }` albo `null`, gdy nie ma GPU ani adaptera programowego. Studio pokazuje `software: true` jako ostrzeżenie w zakładce „Pomiar”.
 - `capabilities.features`: `program_preview` (D13), `asset_upload` (D7).
-- `source.error`: znane `code`: `asset_missing`, `decode_failed`, `unsupported`. Nowe pole `cleared?: boolean` i `assetId?`.
+- `source.error`: znane `code`: `asset_missing`, `decode_failed`, `unsupported` (obok istniejącego `device_lost`). Nowe pole `assetId?`. Powrót źródła to istniejące `source.recovered`.
 - `runtime.stats`: `renderFps` (`Measured<f64>`), `renderLateFrames`, `encoderSkippedFrames`. `null` bez renderu.
 - `stream.start` bez renderu: `not_supported` z `details.reason = "render_unavailable"`, chyba że Bridge działa z `--test-pattern`.
 - `contract.md`: opis `PUT /assets/{sha256}`, `POST /assets/missing`, `GET /program.mjpeg`, zdanie o cięciu przy `program.setScene`.
@@ -218,10 +234,10 @@ Każdy krok da się zmergować osobno, z zielonym CI. Szacunki zakładają jedn�
 
 ### A. Dokumenty, kontrakt 1.4, spis różnic (0,5 dnia)
 
-- [ ] `contract.md` i typy według D12, `CONTRACT_VERSION` 1.4, `just schema`, przykłady `source-error-asset-missing.json`, `hello-renderer.json`. Studio: `pnpm bridge:types`.
-- [ ] ADR-002: `csscolorparser`, `bytes`. Nowy ADR-011: render (D1, D2, D5, D6). ADR-007: `/assets` i `/program.mjpeg` (D7, D13).
-- [ ] `architecture.md`: `bridge-render` z „planowanych” do tabeli, `ProgramRenderer` i `FrameBus` na schemacie sesji, zdanie o grupach (D3).
-- [ ] Spis z Studio: lista fontów w polu „Font”, wartości domyślne `TextSettings`, zachowanie Pixi dla `fitMode: none` i `cover` przy cropie. Wynik w tym dokumencie.
+- [x] `contract.md` i typy według D12, `CONTRACT_VERSION` 1.4, `just schema`, nowy schemat `asset-list.json` (`POST /assets/missing`), przykłady `source-error-asset-missing.json`, `runtime-stats-render.json`, `asset-list.json`, `bridge-hello.json` z `renderer`. Studio: `pnpm bridge:types`.
+- [x] ADR-002: `csscolorparser`, `bytes`. Nowe ADR-010 (assety, D7) i ADR-011 (render i podgląd, D1, D2, D5, D6, D13). ADR-007: `/assets` i `/program.mjpeg`.
+- [x] `architecture.md`: `bridge-render` z „planowanych” do tabeli, `ProgramRenderer` i `FrameBus` na schemacie sesji, zdanie o grupach (D3).
+- [x] Spis z Studio: lista fontów w polu „Font”, wartości domyślne `TextSettings`, zachowanie Pixi dla `fitMode: none` i `cover` przy cropie. Wynik w sekcji „Spis z Studio”.
 
 ### B. `bridge-render`: część czysta i zgodność liczbowa (1 dzień)
 
@@ -268,7 +284,7 @@ Każdy krok da się zmergować osobno, z zielonym CI. Szacunki zakładają jedn�
 - [ ] Studio: `metadata.sha256` w schemacie Zod (opcjonalne), liczenie przy imporcie i przy otwarciu projektu bez skrótu, fixtury z `sha256`.
 - [ ] `textures.rs`: dekodowanie w wątku roboczym (nie w tiku), cache po `sha256`, zwalnianie tekstur nieużywanych przez 2 rewizje.
 - [ ] Tło `image`, element `image` z fit, cropem, promieniem i `smoothing`.
-- [ ] `source.error` `asset_missing` i `cleared` (D7).
+- [ ] `source.error` `asset_missing` i `source.recovered` (D7).
 - [ ] Studio: port `BridgeAssetUploader` w `ports/`, adapter `fetch` w `infrastructure/bridge/`. Przy imporcie (gdy Bridge jest połączony), po `session.load` i po `project.update` z nowym skrótem: `POST /assets/missing`, wysyłka braków po kolei. Stan wysyłki w `bridge-connection.store` (ile zostało), wskaźnik w zakładce „Pomiar”. Testy funkcji porównania w `application/`.
 - [ ] Snapshoty PNG z obrazem testowym (`transform-crop`, `backgrounds`).
 
@@ -276,6 +292,7 @@ Każdy krok da się zmergować osobno, z zielonym CI. Szacunki zakładają jedn�
 
 - [ ] `text.rs` według D10, fonty z kroku A w `assets/fonts/` z plikami licencji, `cargo deny` na `glyphon`.
 - [ ] Testy: pudełko i wyrównanie zgodne z `*.layout.json`, łamanie i `maxLines` na przypadkach tabelarycznych, snapshot PNG z kilkoma wariantami.
+- [ ] Studio: `Inter` i `Roboto` ładowane z tych samych plików co w Bridge (`@nuxt/fonts`, lokalnie), żeby podgląd nie zależał od fontów systemu (spis z kroku A).
 - [ ] Spis różnic z Pixi (obrys i cień do etapu 8, kerning) w tym dokumencie.
 
 ### J. Monitor programu w Studio (1 dzień)
