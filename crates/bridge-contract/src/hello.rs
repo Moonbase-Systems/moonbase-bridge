@@ -31,6 +31,24 @@ pub struct EncoderInfo {
     pub hardware: bool,
 }
 
+/// `capabilities.features` value: `GET /program.mjpeg` serves the Program Output. Added in 1.4.
+pub const FEATURE_PROGRAM_PREVIEW: &str = "program_preview";
+/// `capabilities.features` value: `PUT /assets/{sha256}` and `POST /assets/missing` accept
+/// project files. Added in 1.4.
+pub const FEATURE_ASSET_UPLOAD: &str = "asset_upload";
+
+/// The GPU adapter that draws the Program Output. Added in 1.4.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RendererInfo {
+    /// Adapter name as the driver reports it, for example `NVIDIA GeForce RTX 3060`.
+    pub adapter: String,
+    /// Graphics API, for example `dx12` or `vulkan`.
+    pub backend: String,
+    /// `true` for a software adapter (WARP, lavapipe). It may not keep up with the frame rate.
+    pub software: bool,
+}
+
 /// What this Bridge build can do.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -49,6 +67,12 @@ pub struct Capabilities {
     /// 1.0 Bridge, which reads as an empty list.
     #[serde(default)]
     pub project_format_versions: Vec<u32>,
+    /// Adapter that draws the Program Output. Added in 1.4.
+    ///
+    /// `null` when Bridge has no renderer: then `stream.start` answers `not_supported` with
+    /// `details.reason = "render_unavailable"`. Absent from a 1.3 Bridge, which reads as `null`.
+    #[serde(default)]
+    pub renderer: Option<RendererInfo>,
 }
 
 /// First frame Bridge sends after the socket opens. It has no request id.
@@ -107,6 +131,18 @@ pub struct HealthResponse {
 mod tests {
     use super::*;
     use crate::version::Version;
+
+    #[test]
+    fn capabilities_without_renderer_read_as_none() {
+        let value = serde_json::json!({
+            "devicePlatform": "none",
+            "encoders": [],
+            "features": [],
+            "projectFormatVersions": [4],
+        });
+        let capabilities: Capabilities = serde_json::from_value(value).expect("1.3 capabilities");
+        assert_eq!(capabilities.renderer, None);
+    }
 
     #[test]
     fn health_fields_are_camel_case() {

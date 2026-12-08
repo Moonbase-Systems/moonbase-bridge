@@ -85,6 +85,10 @@ impl Sampler {
             dropped_frames: Measured(progress.and_then(|p| p.dropped_frames)),
             cpu_percent: Measured(cpu.map(|cpu: f32| f64::from((cpu / self.cores).clamp(0.0, 100.0)))),
             memory_bytes: Measured(memory),
+            // Stage 7 fills these once the Program Output renders.
+            render_fps: Measured(None),
+            render_late_frames: Measured(None),
+            encoder_skipped_frames: Measured(None),
         }
     }
 }

@@ -183,6 +183,7 @@ fn test_config(port: u16) -> Config {
             encoders: Vec::new(),
             features: Vec::new(),
             project_format_versions: Vec::new(),
+            renderer: None,
         },
     }
 }
@@ -254,7 +255,7 @@ fn assert_bridge_hello(frame: ServerFrame) {
 }
 
 enum Incoming {
-    Frame(ServerFrame),
+    Frame(Box<ServerFrame>),
     Close(Option<u16>),
 }
 
@@ -270,7 +271,7 @@ async fn next_incoming(socket: &mut Ws) -> Incoming {
                 let frame = serde_json::from_str(text.as_str()).unwrap_or_else(|error| {
                     panic!("not a server frame ({error}): {text}");
                 });
-                return Incoming::Frame(frame);
+                return Incoming::Frame(Box::new(frame));
             }
             Message::Close(frame) => return Incoming::Close(frame.map(|frame| u16::from(frame.code))),
             Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
@@ -281,7 +282,7 @@ async fn next_incoming(socket: &mut Ws) -> Incoming {
 
 async fn expect_frame(socket: &mut Ws) -> ServerFrame {
     match next_incoming(socket).await {
-        Incoming::Frame(frame) => frame,
+        Incoming::Frame(frame) => *frame,
         Incoming::Close(code) => panic!("expected a frame, socket closed with {code:?}"),
     }
 }

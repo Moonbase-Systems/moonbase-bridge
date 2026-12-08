@@ -24,12 +24,15 @@ mod version;
 pub use command::{DevicesList, ProgramSetScene, ProjectBlob, ProjectUpdate, SessionLoad};
 pub use device::{Device, DeviceKind};
 pub use error::{ErrorCode, ErrorPayload};
-pub use event::{DevicesChanged, Measured, RuntimeStats, SourceError, SourceRecovered};
+pub use event::{AssetList, DevicesChanged, Measured, RuntimeStats, SourceError, SourceRecovered, source_error_code};
 pub use frame::{
     CLIENT_COMMANDS, CLOSE_CONTRACT_MISMATCH, ClientFrame, ClientFrameError, Empty, MAX_FRAME_BYTES, RawFrame,
     ServerFrame, parse_client_frame,
 };
-pub use hello::{BridgeHello, Capabilities, ClientHello, ClientInfo, DevicePlatform, EncoderInfo, HealthResponse};
+pub use hello::{
+    BridgeHello, Capabilities, ClientHello, ClientInfo, DevicePlatform, EncoderInfo, FEATURE_ASSET_UPLOAD,
+    FEATURE_PROGRAM_PREVIEW, HealthResponse, RendererInfo,
+};
 pub use ids::{DeviceId, RequestId, SceneId, SourceId};
 pub use state::{RtmpState, RtmpStatePayload, SessionState, SessionStatePayload};
 pub use version::{CONTRACT_VERSION, Version};

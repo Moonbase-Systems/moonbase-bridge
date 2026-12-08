@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use bridge_contract::{CLIENT_COMMANDS, CONTRACT_VERSION, ClientFrame, HealthResponse, ServerFrame};
+use bridge_contract::{AssetList, CLIENT_COMMANDS, CONTRACT_VERSION, ClientFrame, HealthResponse, ServerFrame};
 use schemars::schema_for;
 use serde_json::{Value, json};
 
@@ -97,6 +97,18 @@ fn health_schema() {
             schema_for!(HealthResponse),
             "health",
             &format!("Body of GET /health. Contract {CONTRACT_VERSION}."),
+        ),
+    );
+}
+
+#[test]
+fn asset_list_schema() {
+    check(
+        "asset-list.json",
+        &generated(
+            schema_for!(AssetList),
+            "asset-list",
+            &format!("Body of POST /assets/missing, request and response. Contract {CONTRACT_VERSION}."),
         ),
     );
 }

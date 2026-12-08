@@ -166,6 +166,7 @@ async fn main() -> Result<()> {
                 encoders: encoders.clone(),
                 features,
                 project_format_versions: bridge_project::SUPPORTED_FORMAT_VERSIONS.to_vec(),
+                renderer: None,
             },
         },
         move |publisher| App::new(publisher, choice),
