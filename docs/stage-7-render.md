@@ -14,7 +14,16 @@ Rozpisanie etapu 7 z [plan.md](./plan.md). Cel: Bridge rysuje scenę programu na
 
 ## Stan
 
-Kroki 0 oraz A–H i J są zrobione. Krok K nie jest potrzebny: pomiar w F dał `speed` około 1. `just e2e-rtmp` na lavapipe widzi 1920×1080 przy 30 kl./s, a środek klatki ze sceny kolorowej `backgrounds.json` (`#1e293b`) mieści się w tolerancji 16 po przejściu przez `yuv420p`. Zostaje sprawdzenie na Windows według listy kamienia milowego.
+Etap 7 jest zamknięty. Kroki 0 oraz A–H, J i M są zrobione. Krok K nie jest potrzebny: pomiar w F dał `speed` około 1. Sprawdzone:
+
+- `just e2e-rtmp` na lavapipe: 1920×1080 przy 30 kl./s, środek klatki ze sceny kolorowej `backgrounds.json` (`#1e293b`) w tolerancji 16 po przejściu przez `yuv420p`.
+- Kamień milowy na Windows sprawdzony 8 grudnia 2026, punkty 1–9: RX 9070 XT na D3D12, `h264_amf`, MediaMTX w WSL, VLC na Windows.
+- Punkt 8: test e2e w wersji release na Windows, 30 minut 1080p30 ze sceną `elements-all`: `speed` 1,0, 30 kl./s renderu i kodera, 0 spóźnionych klatek renderu, 0 pominiętych przez pisarza, 0 zgubionych przez `ffmpeg`. Pamięć prywatna procesu stała, 379,9 MB od pierwszej do ostatniej minuty.
+- Opóźnienie od edycji do VLC to głównie bufor odtwarzacza (domyślnie 1000 ms). Przy buforze 200 ms zmiana jest widoczna w ciągu sekundy, a monitor „Program” pokazuje ją od razu.
+
+Poprawki po sprawdzeniu na Windows:
+
+- Cache obrazów i tekstu liczył wiek wpisu jako różnicę numerów rewizji. Rewizje ze Studio to czas w mikrosekundach, więc każda edycja zwalniała wszystkie obrazy i przez kilka klatek znikały z programu. Teraz liczona jest liczba zmian rewizji (test `an_edit_keeps_the_picture_on_screen_however_far_the_revision_jumps`).
 
 ## Spis z Studio
 
@@ -397,8 +406,8 @@ Litery I i L są wolne: wideo z pliku oraz blur z cieniem i obrysem tekstu przes
 ### M. Kamień milowy i domknięcie (0,5–1 dnia)
 
 - [x] `just e2e-rtmp` z `RawPipe`: `ffprobe` widzi rozdzielczość i klatkaż `outputProfile`, kolor piksela w środku klatki z projektu `backgrounds.json` ± tolerancja (`ffmpeg -frames:v 1` z RTMP). Na lavapipe, 8 grudnia 2026: 1920×1080, `30/1`, środek `#1e293b` w tolerancji 16.
-- [ ] Sprawdzenie na Windows według listy niżej.
-- [ ] `plan.md`: punkty etapu 7 odhaczone, sekcja „Stan” w tym dokumencie.
+- [x] Sprawdzenie na Windows według listy niżej (8 grudnia 2026, punkty 1–9).
+- [x] `plan.md`: punkty etapu 7 odhaczone, sekcja „Stan” w tym dokumencie.
 
 ## Kamień milowy
 
