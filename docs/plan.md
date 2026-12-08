@@ -79,20 +79,25 @@ Szczegóły, decyzje i kolejność kroków: [stage-6-encoder.md](./stage-6-encod
 - [x] Wyjście `ffmpeg` to stan RTMP `error`. Bridge żyje dalej.
 - [x] Panel monitoringu w Studio (STU-18). Brak pomiaru zostaje pustym polem.
 - [x] Windows: `ffmpeg.exe` obok binarki (`just fetch-ffmpeg-win`), paczka w etapie 10. Wybór kodera NVENC / QSV / AMF z powrotem na `libx264`.
-- [ ] **Kamień milowy:** przycisk Stream w Studio, plansza testowa w VLC z lokalnego serwera RTMP. Sprawdzone bez przeglądarki: `just e2e-rtmp` na Linuksie, AMF z `ffmpeg.exe` na Windows do MediaMTX w WSL.
+- [x] **Kamień milowy:** przycisk Stream w Studio, plansza testowa w VLC z lokalnego serwera RTMP. Sprawdzone w przeglądarce na Windows 8 grudnia 2026 (punkty 1–9 w `stage-6-encoder.md`). Wcześniej bez przeglądarki: `just e2e-rtmp` na Linuksie, AMF z `ffmpeg.exe` na Windows do MediaMTX w WSL.
 
 ## 7. Program Output: `bridge-render`
 
+Szczegóły, decyzje i kolejność kroków: [stage-7-render.md](./stage-7-render.md).
+
 - [ ] `wgpu` (D3D12 / Vulkan), kanwa z `settings.outputProfile`.
-- [ ] Kolejność to indeks `scene.elements`, 0 na spodzie. Widoczność, transform, crop, krycie, tło.
+- [ ] Kolejność to indeks `scene.elements`, 0 na spodzie, a członkowie grupy według `group.elementIds`, jak w Pixi. Widoczność, transform, crop, krycie, tło.
 - [ ] Rozmieszczenie zgodne z podglądem Pixi w `layers/studio/app/infrastructure/pixi/`. Testy porównawcze na tych samych fixturach.
-- [ ] Obrazy, tekst (`glyphon`), kolor. Potem wideo z pliku przez `ffmpeg` jako dekoder.
+- [ ] Obrazy, tekst (`glyphon`, bez obrysu i cienia), kolor. Bajty assetów Studio wysyła do cache Bridge samo (`storageKey` zostaje).
 - [ ] Surowe klatki do stdin `ffmpeg` zamiast planszy testowej.
-- [ ] Klatka programu w Studio: podgląd o niskim klatkażu (do decyzji: JPEG po WebSocket albo MJPEG po HTTP).
+- [ ] Monitor programu w Studio: MJPEG po HTTP o niskim klatkażu. Edytor zostaje w Pixi.
 - [ ] `program.setScene`: zmiana kompozycji bez zrywania RTMP (FR-06).
 
 ## 8. Urządzenia: `bridge-platform` (STU-26, STU-65)
 
+- [ ] Wideo z pliku przez `ffmpeg` jako dekoder (przeniesione z etapu 7).
+- [ ] Blur, maska alfa, obrys i cień tekstu w `bridge-render` (przeniesione z etapu 7).
+- [ ] Podgląd pojedynczego źródła z Bridge (kamera, ekran) jako tekstura w edytorze Pixi.
 - [ ] Najpierw Windows: lista kamer z Media Foundation, `deviceId` to symbolic link. Klatki do renderu.
 - [ ] Lista wejść i wyjść audio przez `cpal`.
 - [ ] Ekran: Windows.Graphics.Capture.
@@ -111,6 +116,7 @@ Szczegóły, decyzje i kolejność kroków: [stage-6-encoder.md](./stage-6-encod
 - [ ] Klatki kamer dla MoonBase AI i komenda rekomendacji ujęcia. Awaria AI nie gasi RTMP.
 - [ ] Przejścia między scenami na programie.
 - [ ] Nagrywanie na maszynie Bridge: katalog, `mkv` / `mov`, koder sprzętowy.
+- [ ] Źródło `browser` (np. nakładki StreamElements) renderowane w Bridge poza ekranem. Do decyzji: CEF offscreen albo WebView2 / WebKitGTK.
 - [ ] Paczki release z CI (`windows-x64`, `windows-arm64`, `linux-x64`, `linux-arm64`). Link „Pobierz Bridge” w Studio przy trybie Standalone.
 
 ## Bramki
@@ -127,5 +133,5 @@ Szczegóły, decyzje i kolejność kroków: [stage-6-encoder.md](./stage-6-encod
 - [x] STU-23: zestaw komend i stanów jest w [contract.md](./contract.md). Kontrakt jest w wersji 1.0.
 - [x] Port `9473` na `127.0.0.1`, flaga `--port` / `MOONBASE_BRIDGE_PORT`. Produkcyjna domena Studio wchodzi na listę `Origin` przez `--origin` albo `MOONBASE_BRIDGE_ORIGIN`, gdy adres będzie znany. Domyślnie dev to `http://localhost:3000` i `http://127.0.0.1:3000`.
 - [x] Wielu klientów naraz (ADR-007).
-- Format klatki programu w Studio.
+- [x] Format klatki programu w Studio: MJPEG po HTTP (stage-7-render.md, D13).
 - Sprawdzenie Local Network Access na produkcyjnym HTTPS Studio.
