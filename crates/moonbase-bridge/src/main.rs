@@ -16,11 +16,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bridge_contract::{
-    CONTRACT_VERSION, Capabilities, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_PROGRAM_PREVIEW, RendererInfo,
-    ServerFrame,
+    CONTRACT_VERSION, Capabilities, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_PROGRAM_PREVIEW, FEATURE_SCREEN_CAPTURE,
+    RendererInfo, ServerFrame,
 };
 use bridge_encoder::{FfmpegConfig, FfmpegOutput, Input, ShutdownTrigger, Telemetry, shutdown_pair};
-use bridge_platform::DeviceWatcher;
+use bridge_platform::{DeviceWatcher, SourceManager};
 use bridge_render::{AssetDir, Compositor, FrameBus, Gpu, PreviewSubscription, ProgramRenderer, Size, SourceEvent};
 use bridge_server::{
     AssetStore, Config, PreviewPixels, PreviewSource, PreviewWatch, ProgramPreview, Publisher, Server,
@@ -172,7 +172,13 @@ fn open_renderer() -> Option<(Render, RendererInfo)> {
         Ok(gpu) => {
             let info = gpu.info().clone();
             // The loop resizes to the loaded profile; this is only the first target.
-            let compositor = Compositor::new(gpu, Size::new(1920.0, 1080.0));
+            let mut compositor = Compositor::new(gpu, Size::new(1920.0, 1080.0));
+            // The renderer owns the manager through its compositor: screens are captured only
+            // while the Program scene shows them, and the sessions close with the renderer.
+            match SourceManager::spawn(bridge_platform::system_sessions()) {
+                Ok(sources) => compositor.set_sources(Arc::new(sources)),
+                Err(error) => tracing::error!(%error, "cannot start the source manager; screens stay empty"),
+            }
             let render = Render {
                 compositor,
                 bus: FrameBus::new(),
@@ -326,6 +332,9 @@ fn preview_and_features(render: Option<&Render>, assets: bool) -> (Vec<String>, 
     let preview = render.map(|render| PreviewSource(Arc::new(LivePreview(render.bus.clone()))));
     if preview.is_some() {
         features.push(FEATURE_PROGRAM_PREVIEW.to_owned());
+    }
+    if render.is_some() && cfg!(windows) {
+        features.push(FEATURE_SCREEN_CAPTURE.to_owned());
     }
     (features, preview)
 }

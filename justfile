@@ -87,6 +87,12 @@ devices-win:
     cargo xwin build --target {{ win_target }} -p bridge-platform --example devices
     ./target/{{ win_target }}/debug/examples/devices.exe
 
+# Capture the main display for a few seconds and save the last frame as capture.png
+[linux]
+capture-win seconds="3":
+    cargo xwin build --target {{ win_target }} -p bridge-platform --example capture
+    ./target/{{ win_target }}/debug/examples/capture.exe {{ seconds }} capture.png
+
 # Run the tests as Windows binaries
 [linux]
 test-win:

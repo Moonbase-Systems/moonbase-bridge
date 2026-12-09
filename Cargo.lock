@@ -286,6 +286,7 @@ name = "bridge-platform"
 version = "0.1.0"
 dependencies = [
  "bridge-contract",
+ "image",
  "pretty_assertions",
  "serde_json",
  "thiserror",

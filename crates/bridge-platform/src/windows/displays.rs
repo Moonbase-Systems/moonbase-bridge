@@ -5,11 +5,14 @@ use std::mem::size_of;
 
 use bridge_contract::{Device, DeviceKind, VideoMode};
 use windows::Win32::Devices::Display::{
-    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
-    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
-    QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_MODE_INFO,
+    DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+    DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
+    QueryDisplayConfig,
 };
-use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, WIN32_ERROR};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LPARAM, RECT, WIN32_ERROR};
+use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW};
+use windows::core::BOOL;
 
 use super::{device, wide};
 
@@ -109,4 +112,60 @@ pub(super) fn list() -> windows::core::Result<Vec<Device>> {
         devices.push(display);
     }
     Ok(devices)
+}
+
+struct Search {
+    gdi_name: String,
+    found: Option<HMONITOR>,
+}
+unsafe extern "system" fn visit(monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+    // SAFETY: `data` is the `Search` that `find_monitor` passed to `EnumDisplayMonitors`,
+    // alive for the whole enumeration.
+    let search = unsafe { &mut *(data.0 as *mut Search) };
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = u32::try_from(size_of::<MONITORINFOEXW>()).unwrap_or(u32::MAX);
+    // SAFETY: `info` has the size its `cbSize` says; `MONITORINFOEXW` extends `MONITORINFO`.
+    if unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast()) }.as_bool() && wide(&info.szDevice) == search.gdi_name
+    {
+        search.found = Some(monitor);
+        return BOOL(0);
+    }
+    BOOL(1)
+}
+
+/// The `HMONITOR` of the display whose monitor device path is `id` (D3). `None` when that
+/// monitor is not connected. The handle is only good until the next display change, so it is
+/// looked up whenever a session opens.
+pub(super) fn find_monitor(id: &str) -> windows::core::Result<Option<HMONITOR>> {
+    let (paths, _) = query()?;
+    let mut gdi_name = None;
+    for path in &paths {
+        let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+        target.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        target.header.size = u32::try_from(size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>()).unwrap_or(u32::MAX);
+        target.header.adapterId = path.targetInfo.adapterId;
+        target.header.id = path.targetInfo.id;
+        // SAFETY: `target` is a full request packet whose header says its size and kind.
+        if unsafe { DisplayConfigGetDeviceInfo(&raw mut target.header) } != 0 || wide(&target.monitorDevicePath) != id {
+            continue;
+        }
+        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+        source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        source.header.size = u32::try_from(size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>()).unwrap_or(u32::MAX);
+        source.header.adapterId = path.sourceInfo.adapterId;
+        source.header.id = path.sourceInfo.id;
+        // SAFETY: as above.
+        if unsafe { DisplayConfigGetDeviceInfo(&raw mut source.header) } == 0 {
+            gdi_name = Some(wide(&source.viewGdiDeviceName));
+        }
+        break;
+    }
+    let Some(gdi_name) = gdi_name else {
+        return Ok(None);
+    };
+
+    let mut search = Search { gdi_name, found: None };
+    // SAFETY: the callback only touches `search`, which outlives the call.
+    let _ = unsafe { EnumDisplayMonitors(None, None, Some(visit), LPARAM((&raw mut search) as isize)) };
+    Ok(search.found)
 }

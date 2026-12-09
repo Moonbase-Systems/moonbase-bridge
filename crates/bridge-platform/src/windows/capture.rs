@@ -1,0 +1,328 @@
+//! Screen capture with Windows.Graphics.Capture, copied through memory (the CPU path of D2).
+//!
+//! WGC hands out a Direct3D 11 texture per change of the screen. This session copies it into a
+//! staging texture, maps it, and publishes the bytes with the row pitch the driver gave. The GPU
+//! path replaces the map with a copy into a texture shared with the renderer.
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use windows::Foundation::TypedEventHandler;
+use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Graphics::SizeInt32;
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+    ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+use windows::core::{IInspectable, Interface};
+
+use super::displays;
+use crate::clock::MediaClock;
+use crate::frame::VideoFrame;
+use crate::live::{CapturePath, CpuReason, LiveError, LiveSink, LiveStatus};
+use crate::manager::{Session, SessionFactory, SessionKey};
+
+/// Opens WGC sessions.
+#[derive(Debug, Default)]
+pub(crate) struct WindowsSessions;
+
+impl SessionFactory for WindowsSessions {
+    fn open(&self, key: &SessionKey, sink: LiveSink) -> Result<Box<dyn Session>, LiveError> {
+        init_winrt();
+        match key {
+            SessionKey::Display { id, cursor } => {
+                let session = DisplayCapture::open(id, *cursor, &sink)?;
+                Ok(Box::new(session))
+            }
+            SessionKey::Window { .. } | SessionKey::Camera { .. } => Err(LiveError {
+                code: bridge_contract::source_error_code::UNSUPPORTED,
+                message: "this kind of source is not available in this build yet".to_owned(),
+            }),
+        }
+    }
+}
+
+fn init_winrt() {
+    thread_local! {
+        static INIT: () = {
+            // SAFETY: plain initialization of the calling thread for the life of the thread.
+            // A thread that is already initialized returns an error that does not matter.
+            let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+        };
+    }
+    INIT.with(|()| {});
+}
+
+fn failure(code: &'static str, message: impl Into<String>) -> LiveError {
+    LiveError {
+        code,
+        message: message.into(),
+    }
+}
+
+fn lost(error: &windows::core::Error) -> LiveError {
+    failure(
+        bridge_contract::source_error_code::DEVICE_LOST,
+        format!("screen capture failed: {error}"),
+    )
+}
+
+/// The Direct3D 11 device capture runs on, and the `WinRT` view of it.
+struct Gpu {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    winrt: IDirect3DDevice,
+}
+
+fn create_gpu() -> windows::core::Result<Gpu> {
+    let mut device = None;
+    let mut context = None;
+    // SAFETY: both out parameters are valid for writes. The default adapter keeps the first
+    // version simple; the GPU path creates the device on the renderer's adapter.
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&raw mut device),
+            None,
+            Some(&raw mut context),
+        )
+    }?;
+    let (device, context) = (
+        device.ok_or_else(windows::core::Error::empty)?,
+        context.ok_or_else(windows::core::Error::empty)?,
+    );
+    let dxgi: IDXGIDevice = device.cast()?;
+    // SAFETY: `dxgi` is a live DXGI device.
+    let winrt: IInspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }?;
+    Ok(Gpu {
+        device,
+        context,
+        winrt: winrt.cast()?,
+    })
+}
+
+/// A display captured through memory. Dropping it stops the capture.
+pub(crate) struct DisplayCapture {
+    session: GraphicsCaptureSession,
+    pool: Direct3D11CaptureFramePool,
+    frame_arrived: i64,
+    closed: i64,
+    item: GraphicsCaptureItem,
+}
+
+impl Session for DisplayCapture {}
+
+impl DisplayCapture {
+    fn open(id: &str, cursor: bool, sink: &LiveSink) -> Result<Self, LiveError> {
+        let monitor = displays::find_monitor(id)
+            .map_err(|error| lost(&error))?
+            .ok_or_else(|| {
+                failure(
+                    bridge_contract::source_error_code::DEVICE_LOST,
+                    "the display is not connected",
+                )
+            })?;
+        let gpu = create_gpu().map_err(|error| lost(&error))?;
+        let winrt = gpu.winrt.clone();
+        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .map_err(|error| lost(&error))?;
+        // SAFETY: `monitor` is a handle the enumeration just returned.
+        let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor) }.map_err(|error| lost(&error))?;
+        let size = item.Size().map_err(|error| lost(&error))?;
+        let pool =
+            Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)
+                .map_err(|error| lost(&error))?;
+        let session = pool.CreateCaptureSession(&item).map_err(|error| lost(&error))?;
+        let _ = session.SetIsCursorCaptureEnabled(cursor);
+        // Windows 11 can drop the yellow frame. Windows 10 cannot, and keeps drawing it.
+        if session.SetIsBorderRequired(false).is_err() {
+            tracing::info!("this Windows draws a border around the captured display");
+        }
+
+        sink.set_path(CapturePath::Cpu(CpuReason::GpuPathDisabled));
+        let state = Arc::new(Mutex::new(Copier::new(gpu, sink.clone())));
+        let handler_state = Arc::clone(&state);
+        let frame_arrived = pool
+            .FrameArrived(&TypedEventHandler::new(
+                move |pool: windows::core::Ref<'_, Direct3D11CaptureFramePool>, _| {
+                    if let Some(pool) = pool.as_ref() {
+                        handler_state
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .on_frame(pool);
+                    }
+                    Ok(())
+                },
+            ))
+            .map_err(|error| lost(&error))?;
+        let closed_sink = sink.clone();
+        let closed = item
+            .Closed(&TypedEventHandler::new(move |_, _| {
+                closed_sink.clear_frame();
+                closed_sink.set_status(LiveStatus::Failed(failure(
+                    bridge_contract::source_error_code::DEVICE_LOST,
+                    "the display was disconnected",
+                )));
+                Ok(())
+            }))
+            .map_err(|error| lost(&error))?;
+        session.StartCapture().map_err(|error| lost(&error))?;
+        tracing::info!(display = id, cursor, "screen capture started (CPU path)");
+        Ok(Self {
+            session,
+            pool,
+            frame_arrived,
+            closed,
+            item,
+        })
+    }
+}
+
+impl Drop for DisplayCapture {
+    fn drop(&mut self) {
+        let _ = self.pool.RemoveFrameArrived(self.frame_arrived);
+        let _ = self.item.RemoveClosed(self.closed);
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
+
+/// Copies arriving frames into memory.
+struct Copier {
+    gpu: Gpu,
+    sink: LiveSink,
+    staging: Option<(ID3D11Texture2D, u32, u32)>,
+    seq: u64,
+    pool_size: SizeInt32,
+}
+
+// SAFETY: a Direct3D 11 device may be used from any thread. The immediate context may not be used
+// from two threads at once, and every use of it goes through the `Mutex` that owns the `Copier`.
+unsafe impl Send for Copier {}
+
+impl Copier {
+    fn new(gpu: Gpu, sink: LiveSink) -> Self {
+        Self {
+            gpu,
+            sink,
+            staging: None,
+            seq: 0,
+            pool_size: SizeInt32::default(),
+        }
+    }
+
+    fn on_frame(&mut self, pool: &Direct3D11CaptureFramePool) {
+        // Take every queued frame and keep the newest: the renderer wants one picture per tick.
+        let mut newest = None;
+        while let Ok(frame) = pool.TryGetNextFrame() {
+            newest = Some(frame);
+        }
+        let Some(frame) = newest else {
+            return;
+        };
+        let result = (|| -> windows::core::Result<()> {
+            let content = frame.ContentSize()?;
+            if content != self.pool_size {
+                // The display changed its mode: the pool needs buffers of the new size.
+                if self.pool_size != SizeInt32::default() {
+                    pool.Recreate(&self.gpu.winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, content)?;
+                }
+                self.pool_size = content;
+            }
+            let captured_ns = capture_time(frame.SystemRelativeTime()?.Duration);
+            let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+            // SAFETY: the surface of a WGC frame is a Direct3D 11 texture.
+            let texture: ID3D11Texture2D = unsafe { access.GetInterface() }?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: `desc` is valid for writes.
+            unsafe { texture.GetDesc(&raw mut desc) };
+            let staging = self.staging_for(&desc)?;
+            // SAFETY: both textures are on this device and have the same size and format. The
+            // context is used under the lock of the `Mutex` around this `Copier` only.
+            unsafe { self.gpu.context.CopyResource(&staging, &texture) };
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            // SAFETY: `staging` has CPU read access; `mapped` is valid for writes.
+            unsafe {
+                self.gpu
+                    .context
+                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped))
+            }?;
+            let stride = mapped.RowPitch as usize;
+            let height = desc.Height as usize;
+            // SAFETY: a mapped staging texture has `RowPitch * Height` readable bytes.
+            let data = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), stride * height) }.to_vec();
+            // SAFETY: pairs the `Map` above.
+            unsafe { self.gpu.context.Unmap(&staging, 0) };
+            self.seq += 1;
+            self.sink.publish(VideoFrame::bgra(
+                self.seq,
+                captured_ns,
+                desc.Width,
+                desc.Height,
+                stride,
+                data,
+            ));
+            Ok(())
+        })();
+        if let Err(error) = result {
+            tracing::warn!(%error, "a captured frame could not be read");
+            self.sink.set_status(LiveStatus::Failed(lost(&error)));
+        }
+    }
+
+    fn staging_for(&mut self, desc: &D3D11_TEXTURE2D_DESC) -> windows::core::Result<ID3D11Texture2D> {
+        if let Some((texture, width, height)) = &self.staging
+            && *width == desc.Width
+            && *height == desc.Height
+        {
+            return Ok(texture.clone());
+        }
+        let wanted = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+            ..*desc
+        };
+        let mut texture = None;
+        // SAFETY: `wanted` is a full description and `texture` is valid for writes.
+        unsafe {
+            self.gpu
+                .device
+                .CreateTexture2D(&raw const wanted, None, Some(&raw mut texture))
+        }?;
+        let texture = texture.ok_or_else(windows::core::Error::empty)?;
+        self.staging = Some((texture.clone(), desc.Width, desc.Height));
+        Ok(texture)
+    }
+}
+
+/// The frame's `SystemRelativeTime` (QPC, in 100 ns units) on the [`MediaClock`].
+fn capture_time(system_relative_100ns: i64) -> u64 {
+    let (mut frequency, mut counter) = (0_i64, 0_i64);
+    // SAFETY: both counters are valid for writes.
+    let known = unsafe { QueryPerformanceFrequency(&raw mut frequency) }.is_ok()
+        && unsafe { QueryPerformanceCounter(&raw mut counter) }.is_ok()
+        && frequency > 0;
+    if !known {
+        return MediaClock::now_ns();
+    }
+    let now_ns = i128::from(counter) * 1_000_000_000 / i128::from(frequency);
+    let frame_ns = i128::from(system_relative_100ns) * 100;
+    let age_ns = u64::try_from((now_ns - frame_ns).max(0)).unwrap_or(0);
+    MediaClock::now_ns().saturating_sub(age_ns)
+}

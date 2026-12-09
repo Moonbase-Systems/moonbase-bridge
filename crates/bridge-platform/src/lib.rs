@@ -41,3 +41,30 @@ pub const fn device_platform() -> DevicePlatform {
         DevicePlatform::None
     }
 }
+
+/// Opens capture sessions on this operating system.
+pub fn system_sessions() -> Box<dyn SessionFactory> {
+    #[cfg(windows)]
+    {
+        Box::new(windows::WindowsSessions)
+    }
+    #[cfg(not(windows))]
+    {
+        Box::new(NoSessions)
+    }
+}
+
+/// A system without capture: every session fails as unsupported.
+#[cfg(not(windows))]
+#[derive(Debug, Default, Clone, Copy)]
+struct NoSessions;
+
+#[cfg(not(windows))]
+impl SessionFactory for NoSessions {
+    fn open(&self, _: &SessionKey, _: LiveSink) -> Result<Box<dyn Session>, LiveError> {
+        Err(LiveError {
+            code: bridge_contract::source_error_code::UNSUPPORTED,
+            message: "this system cannot capture screens yet".to_owned(),
+        })
+    }
+}
