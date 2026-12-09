@@ -105,6 +105,12 @@ unplug-win display="":
     cargo xwin build --target {{ win_target }} -p bridge-platform --example watch
     ./target/{{ win_target }}/debug/examples/watch.exe {{ display }}
 
+# Cost of the memory path (copy, map, upload) at one frame size
+[linux]
+readback-win width="3840" height="2160":
+    cargo xwin build --target {{ win_target }} -p bridge-render --example readback
+    ./target/{{ win_target }}/debug/examples/readback.exe {{ width }} {{ height }}
+
 # Draw the main display through the renderer on the GPU path and through memory, and compare
 [linux]
 screen-win seconds="5":

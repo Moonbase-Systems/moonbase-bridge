@@ -317,6 +317,10 @@ Zmiany względem planu:
 - `examples/screen.rs` (`just screen-win`) rysuje główny monitor obiema ścieżkami: GPU mediana 1,9 ms na tick, CPU 2,7 ms, różnica obrazów 0,000 (największa 0). Test z ±2 nie jest potrzebny, obrazy są identyczne.
 - `--gpu` przyjmuje numer z listy adapterów albo część nazwy. `--capture-path cpu` (`MOONBASE_BRIDGE_CAPTURE_PATH`) wymusza pamięć.
 - Odłączenie monitora: `GraphicsCaptureItem::Closed` nie przychodzi po wyjęciu kabla, a nieruchomy ekran i tak nie daje klatek. Sesja ma więc strażnika, który co sekundę sprawdza, czy monitor jest i ma ten sam uchwyt. Po utracie sesja odrzuca spóźnione klatki (jedna przychodzi jeszcze po zniknięciu i przestawiała status na `Live`). Sprawdzone wyjęciem kabla DP (`just unplug-win`): `device_lost` po ok. 1 s, obraz wraca ok. 1,5 s po podłączeniu.
+- Pomiar kosztu obu ścieżek na RX 9070 XT (`just readback-win`, build debug, więc kopia w pamięci jest zawyżona; nie mam monitora 4K, więc klatki są syntetyczne):
+  - 4K: ścieżka GPU kopiuje w 0,41 ms (p99 0,76), ścieżka pamięci potrzebuje 7,9 ms (p99 9,0): kopia do staging i Map 2,5, kopiowanie wierszy 2,0, wgrywanie do wgpu 3,4.
+  - 1080p: GPU 0,56 ms, pamięć 1,9 ms.
+  - Przy 30 kl./s klatka trwa 33 ms, więc pamięć mieści się z zapasem także w 4K, ale GPU zostawia sporo więcej CPU na kodowanie. Rysowanie 4K → 1080p to jeden przebieg shadera i nie zmienia wyniku (tick ze `screen`: GPU 1,9 ms, CPU 2,7 ms przy 1080p).
 - Jeszcze nie zrobione: podpowiedź przy `cpu` w „Pomiarze” w Studio (krok D) i pomiar 4K → 1080p.
 
 Najpierw ścieżka CPU, która sama wystarcza do zamknięcia etapu. Potem próba GPU jako punkt decyzyjny (D2).
