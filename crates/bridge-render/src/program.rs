@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use std::collections::HashMap;
 
 use bridge_contract::{SourceError, SourceId, SourceRecovered, source_error_code};
+use bridge_platform::LiveSource;
 use bridge_project::{ElementKind, Rate};
 use bridge_session::ProgramView;
 use tokio::sync::{mpsc, watch};
@@ -20,6 +21,7 @@ use tokio::sync::{mpsc, watch};
 use crate::geometry::Size;
 use crate::gpu::{Compositor, Frame};
 use crate::layout::{Background, DrawList, layout};
+use crate::live::LiveReport;
 use crate::textures::TextureStatus;
 
 /// How long the loop waits before looking again when no document is loaded.
@@ -189,6 +191,7 @@ impl Drop for FrameSubscription {
 #[derive(Debug, Clone, Default)]
 pub struct ProgramStats {
     counters: Arc<Counters>,
+    live: Arc<Mutex<Vec<(SourceId, LiveSource)>>>,
 }
 
 #[derive(Debug, Default)]
@@ -201,6 +204,11 @@ impl ProgramStats {
     /// Frames put on the bus since the start.
     pub fn frames(&self) -> u64 {
         self.counters.frames.load(Ordering::Relaxed)
+    }
+
+    /// The live sources the Program scene shows now, with their sessions.
+    pub fn live_sources(&self) -> Vec<(SourceId, LiveSource)> {
+        self.live.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Ticks skipped because drawing took longer than a frame (`renderLateFrames`).
@@ -373,6 +381,8 @@ impl Loop {
             }
 
             self.compositor.update_textures(project.revision);
+            self.compositor.update_live(&project.project, view.scene());
+            *self.stats.live.lock().unwrap_or_else(PoisonError::into_inner) = self.compositor.live_sources();
             let list = match view.scene() {
                 Some(scene) => layout(&project.project, scene, size, &self.compositor.media_sizes()),
                 None => DrawList {
@@ -445,6 +455,20 @@ impl Loop {
                         },
                     };
                     (&image.source_id, problem)
+                }
+                ElementKind::Screen(screen) => {
+                    let problem = match self.compositor.live_report(&screen.source_id) {
+                        Some(LiveReport::Failed(error)) => Some((error.code, error.message)),
+                        Some(LiveReport::Unsupported(reason)) => {
+                            Some((source_error_code::UNSUPPORTED, reason.to_owned()))
+                        }
+                        Some(LiveReport::Drawing) => {
+                            self.reports.drawing(&screen.source_id);
+                            None
+                        }
+                        Some(LiveReport::Waiting) | None => None,
+                    };
+                    (&screen.source_id, problem)
                 }
                 ElementKind::Browser(source) | ElementKind::Animation(source) => (
                     &source.source_id,

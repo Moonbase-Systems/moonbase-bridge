@@ -11,8 +11,10 @@ pub mod color;
 pub mod geometry;
 pub mod gpu;
 pub mod layout;
+mod live;
 pub mod order;
 pub mod program;
+mod shared_texture;
 mod text;
 pub mod textures;
 

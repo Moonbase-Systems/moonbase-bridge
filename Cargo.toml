@@ -17,6 +17,7 @@ bridge-session = { path = "crates/bridge-session" }
 bridge-server = { path = "crates/bridge-server" }
 bridge-encoder = { path = "crates/bridge-encoder" }
 bridge-render = { path = "crates/bridge-render" }
+bridge-platform = { path = "crates/bridge-platform" }
 
 anyhow = "1.0.104"
 axum = { version = "0.8.9", features = ["json", "ws"] }
@@ -48,6 +49,7 @@ tracing = "0.1.44"
 tracing-appender = "0.2.5"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 windows-sys = "0.61.2"
+windows = "0.62.2"
 wgpu = { version = "30.0.2", default-features = false, features = ["dx12", "std", "vulkan", "wgsl"] }
 
 [workspace.lints.rust]
