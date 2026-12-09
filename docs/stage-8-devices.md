@@ -316,7 +316,8 @@ Zmiany względem planu:
 - Po każdym ticku tekstury wracają do stanu `COMMON` (`transition_resources` do `PRESENT`), a renderer sygnalizuje fence `read_done`. Capture czeka na niego przed nadpisaniem miejsca, a gdy wolnego miejsca nie ma, pomija klatkę.
 - `examples/screen.rs` (`just screen-win`) rysuje główny monitor obiema ścieżkami: GPU mediana 1,9 ms na tick, CPU 2,7 ms, różnica obrazów 0,000 (największa 0). Test z ±2 nie jest potrzebny, obrazy są identyczne.
 - `--gpu` przyjmuje numer z listy adapterów albo część nazwy. `--capture-path cpu` (`MOONBASE_BRIDGE_CAPTURE_PATH`) wymusza pamięć.
-- Wyróżnione, jeszcze nie zrobione: `device_lost` / `source.recovered` przy odłączeniu monitora (sprawdzić na prawdziwym odłączeniu), podpowiedź przy `cpu` w „Pomiarze” w Studio (krok D) i pomiar 4K → 1080p.
+- Odłączenie monitora: `GraphicsCaptureItem::Closed` nie przychodzi po wyjęciu kabla, a nieruchomy ekran i tak nie daje klatek. Sesja ma więc strażnika, który co sekundę sprawdza, czy monitor jest i ma ten sam uchwyt. Po utracie sesja odrzuca spóźnione klatki (jedna przychodzi jeszcze po zniknięciu i przestawiała status na `Live`). Sprawdzone wyjęciem kabla DP (`just unplug-win`): `device_lost` po ok. 1 s, obraz wraca ok. 1,5 s po podłączeniu.
+- Jeszcze nie zrobione: podpowiedź przy `cpu` w „Pomiarze” w Studio (krok D) i pomiar 4K → 1080p.
 
 Najpierw ścieżka CPU, która sama wystarcza do zamknięcia etapu. Potem próba GPU jako punkt decyzyjny (D2).
 
@@ -328,7 +329,7 @@ Najpierw ścieżka CPU, która sama wystarcza do zamknięcia etapu. Potem próba
 - [x] **Punkt decyzyjny GPU:** program próbny `examples/gpu-share.rs`, 10 minut, kryterium przejścia z D2. Wynik (przeszło albo co nie zadziałało) w tym dokumencie.
 - [x] Po przejściu: ścieżka GPU w `shared_texture.rs`. Tekstura współdzielona z uchwytem NT, fence D3D11 ↔ D3D12, dwie tekstury na zmianę, import do wgpu przez `hal`. Wybór ścieżki według LUID karty i backendu, przejście na CPU przy błędzie współdzielenia. wgpu przypięte na `=30.0.2`. Bez przejścia: `gpu_path_disabled`, a ścieżka trafia do „Poza etapem”.
 - [x] `--gpu` / `MOONBASE_BRIDGE_GPU`, `capabilities.renderer.adapters`, `runtime.stats.sources` (D10). Studio: ścieżka każdego źródła w „Pomiarze” z podpowiedzią przy `cpu`.
-- [ ] `source.error` `device_lost` i `source.recovered` przy odłączeniu i powrocie monitora. Zamiast `unsupported` dla `screen` z `captureTarget: display`.
+- [x] `source.error` `device_lost` i `source.recovered` przy odłączeniu i powrocie monitora. Zamiast `unsupported` dla `screen` z `captureTarget: display`.
 - [x] Testy: atrapa `LiveSource` w `tests/live.rs`:
   - piksele;
   - nowa klatka podmienia teksturę;
