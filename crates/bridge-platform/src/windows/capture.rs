@@ -62,7 +62,11 @@ impl SessionFactory for WindowsSessions {
                 let session = DisplayCapture::open(id, *cursor, &sink, self.share.as_ref(), self.reason)?;
                 Ok(Box::new(session))
             }
-            SessionKey::Window { .. } | SessionKey::Camera { .. } => Err(LiveError {
+            SessionKey::Camera { id, request } => {
+                let session = super::camera::CameraCapture::open(id, *request, &sink)?;
+                Ok(Box::new(session))
+            }
+            SessionKey::Window { .. } => Err(LiveError {
                 code: bridge_contract::source_error_code::UNSUPPORTED,
                 message: "this kind of source is not available in this build yet".to_owned(),
             }),

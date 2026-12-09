@@ -175,20 +175,28 @@ impl VideoFrame {
 
     /// A copy of a memory frame scaled down to `width` pixels (never up), as RGBA with rows tight.
     /// Each output pixel is the mean of the source pixels it covers. `None` for frames that stay
-    /// on the GPU, for formats other than BGRA, and for frames whose bytes are short.
+    /// on the GPU, and for frames whose bytes are short.
     pub fn downscaled_rgba(&self, width: u32) -> Option<(u32, u32, Vec<u8>)> {
-        let FramePixels::Cpu {
-            format: PixelFormat::Bgra8,
-            data,
-            planes,
-        } = &self.pixels
-        else {
+        let FramePixels::Cpu { format, data, planes } = &self.pixels else {
             return None;
         };
         if !self.is_consistent() || width == 0 {
             return None;
         }
-        let stride = planes.first()?.stride;
+        // Cameras send YUV: the picture is converted first, then averaged like any other.
+        let converted;
+        let (data, stride): (&[u8], usize) = match format {
+            PixelFormat::Bgra8 => (data, planes.first()?.stride),
+            PixelFormat::Nv12 => {
+                converted = crate::camera::nv12_to_bgra(self.width, self.height, self.color, data, planes)?;
+                (&converted, self.width as usize * 4)
+            }
+            PixelFormat::Yuy2 => {
+                converted =
+                    crate::camera::yuy2_to_bgra(self.width, self.height, planes.first()?.stride, self.color, data)?;
+                (&converted, self.width as usize * 4)
+            }
+        };
         let (source_width, source_height) = (self.width as usize, self.height as usize);
         let out_width = (width as usize).min(source_width);
         let out_height = (source_height * out_width / source_width).max(1);

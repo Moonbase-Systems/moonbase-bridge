@@ -5,6 +5,7 @@
 //! Windows lists displays (`QueryDisplayConfig`), cameras (Media Foundation), and audio
 //! endpoints (`MMDevice`). Other systems get [`NoDevices`] until their backend lands.
 
+mod camera;
 mod clock;
 mod frame;
 mod list;
@@ -16,6 +17,7 @@ mod windows;
 
 use bridge_contract::DevicePlatform;
 
+pub use camera::{CameraFormat, CameraMode, CameraRequest, nv12_to_bgra, pick_mode, yuy2_to_bgra};
 pub use clock::MediaClock;
 pub use frame::{
     ColorInfo, ColorMatrix, ColorRange, FramePixels, GpuShare, NtHandle, PixelFormat, Plane, SLOTS, SharedFrame,
