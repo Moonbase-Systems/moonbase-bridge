@@ -27,20 +27,52 @@ Rozpisanie etapu 8 z [plan.md](./plan.md) (STU-26, STU-65). Cel: Bridge sam prze
 Wszystko, co zależy od systemu, trafia do nowego crate'a `bridge-platform`: lista urządzeń, przechwytywanie ekranu i kamer. `bridge-render` nie zna systemu. Dostaje klatki przez port, tak jak w etapie 7 dostaje katalog assetów przez `AssetDir`.
 
 ```rust
-pub struct VideoFrame { pub seq: u64, pub width: u32, pub height: u32, pub format: PixelFormat, pub data: Bytes }
+pub struct VideoFrame { pub seq: u64, pub width: u32, pub height: u32, pub pixels: FramePixels }
+pub enum FramePixels {
+    /// Klatka w pamięci CPU (ścieżka zapasowa, kamery USB, Linux bez DMA-BUF).
+    Cpu { format: PixelFormat, data: Bytes },
+    /// Klatka na GPU: współdzielona tekstura na karcie renderera (D2).
+    Gpu(SharedTexture),
+}
 pub enum PixelFormat { Bgra8, Nv12 }
 
 /// Źródło na żywo: ostatnia klatka, bez kolejki.
-pub struct LiveSource { pub frames: watch::Receiver<Option<Arc<VideoFrame>>>, pub status: watch::Receiver<LiveStatus> }
+pub struct LiveSource {
+    pub frames: watch::Receiver<Option<Arc<VideoFrame>>>,
+    pub status: watch::Receiver<LiveStatus>,
+    /// Którą ścieżką idą klatki i dlaczego (D2).
+    pub path: watch::Receiver<CapturePath>,
+}
 ```
 
 Za `cfg(windows)` i `cfg(target_os = "linux")` są implementacje. Na innych systemach lista jest pusta, a źródło to `unsupported`. Testy `bridge-render` używają atrapy `LiveSource`, która podaje klatki z pamięci.
 
-### D2. Ekran na Windows: `windows-capture`, klatka przez pamięć CPU
+### D2. Ekran na Windows: GPU domyślnie, CPU jako ścieżka zapasowa
 
-`windows-capture` obsługuje sesję Windows.Graphics.Capture i oddaje klatkę BGRA. Klatka jest kopiowana do `VideoFrame`, a renderer wgrywa ją do tekstury `Bgra8Unorm` (`queue.write_texture`), gdy `seq` się zmieni. 1080p to 8 MB na klatkę, czyli około 250 MB/s przy 30 kl./s. To mieści się w budżecie i nie wymaga dzielenia tekstur D3D11 ↔ D3D12.
+Aplikacja ma działać u różnych użytkowników, nie tylko na jednym komputerze: monitor 4K przy 144 Hz, laptop z dwiema kartami, słabszy procesor. Tak jak OBS, Bridge sam wybiera najszybszą możliwą ścieżkę, a gdy się nie da, przechodzi na zapasową i mówi dlaczego (decyzja operatora z 9 grudnia 2026).
 
-Przekazanie bez kopii (wspólny uchwyt D3D11 → D3D12) robimy dopiero wtedy, gdy pomiar pokaże `speed` < 1 albo spóźnione klatki renderu. Tak samo jak krok K w etapie 7.
+**Ścieżka GPU (domyślna).** Windows.Graphics.Capture oddaje klatkę jako teksturę D3D11 na GPU.
+
+- Urządzenie D3D11 do przechwytywania powstaje na tej samej karcie co wgpu (ten sam LUID z `RendererInfo`).
+- Klatka z puli WGC jest kopiowana na GPU do własnej tekstury współdzielonej (`D3D11_RESOURCE_MISC_SHARED_NTHANDLE`), bo pula odzyskuje swoje tekstury.
+- Strona D3D12 otwiera ją raz przez `OpenSharedHandle`, a wgpu dostaje ją przez `hal` (`texture_from_raw` na backendzie DX12).
+- Synchronizacja idzie przez wspólny fence: renderer czeka na wartość fence'a z klatki, zanim jej użyje.
+- Dwie tekstury na źródło na zmianę: jedna w zapisie, druga do odczytu.
+- Koszt: jedna kopia GPU → GPU, ułamek milisekundy nawet w 4K, zero pracy CPU.
+
+**Ścieżka CPU (zapasowa).** Klatka jest mapowana do pamięci, kopiowana do `VideoFrame` i wgrywana przez `queue.write_texture` do tekstury `Bgra8Unorm`. Bridge wybiera ją sam, gdy:
+
+- monitor jest podłączony do innej karty niż renderer (laptop z dwiema kartami);
+- renderer nie jest na DX12 (np. Vulkan na Windows albo WARP);
+- otwarcie współdzielonej tekstury albo fence'a się nie udało (stary sterownik).
+
+**Biblioteka.** `windows-capture` obsługuje sesję WGC. Jeśli nie pozwala utworzyć sesji na urządzeniu D3D11 z wybranej karty albo nie daje dostępu do surowej tekstury klatki, sesję WGC piszemy sami przez crate `windows` (`Direct3D11CaptureFramePool`, `GraphicsCaptureSession`). To jest pierwsze, co sprawdza krok C.
+
+**Ramka.** Na Windows 11 Bridge wyłącza żółtą ramkę przechwytywania (`IsBorderRequired = false`). Windows 10 jej nie wyłączy: zostaje, a log o tym mówi raz.
+
+**Raport ścieżki.** `CapturePath` to `gpu` albo `cpu { reason }`. Trafia do logu przy otwarciu sesji i do `runtime.stats` (D10). Studio pokazuje go w „Pomiarze” przy każdym źródle, a przy `cpu` daje podpowiedź z przyczyną.
+
+**Wybór karty.** Domyślnie Bridge bierze kartę o wysokiej wydajności (`PowerPreference::HighPerformance`), jak dziś. Flaga `--gpu <nazwa|indeks>` (`MOONBASE_BRIDGE_GPU`) wybiera inną, a `capabilities.renderer.adapters` podaje listę kart. Wybór karty w Studio przychodzi razem z kreatorem konfiguracji (etap 10), bo jest ustawieniem Bridge, nie dokumentu.
 
 Klatki przychodzą z odświeżaniem monitora. Renderer bierze ostatnią w swoim tiku, kolejki nie ma.
 
@@ -60,7 +92,7 @@ Operator potrzebuje okna w tym terminie (decyzja z 9 grudnia 2026). Okna różni
   2. w przeciwnym razie okno tego samego `exe` i tej samej klasy, z tytułem najbliższym zapisanemu (`ScreenSource` nie trzyma tytułu, więc bierze pierwsze; Studio może dopisać tytuł do `name` źródła);
   3. brak okna: `device_lost`, element pusty, ponowna próba co 2 s.
 
-Przechwytywanie idzie przez tę samą sesję WGC co monitor (`windows-capture` przyjmuje `HWND`). Zmiana rozmiaru okna zmienia rozmiar klatki, a fit elementu dopasowuje się sam, bo rozmiar mediów pochodzi z ostatniej klatki. Okno zminimalizowane nie daje nowych klatek: zostaje ostatnia.
+Przechwytywanie idzie przez tę samą sesję WGC co monitor (WGC przyjmuje `HWND`), więc okno ma te same dwie ścieżki co ekran (D2). Zmiana rozmiaru okna zmienia rozmiar klatki, a fit elementu dopasowuje się sam, bo rozmiar mediów pochodzi z ostatniej klatki. Okno zminimalizowane nie daje nowych klatek: zostaje ostatnia.
 
 Na Linuksie okno wybiera użytkownik w oknie portalu (D11), więc `windows.list` zwraca pustą listę, a Studio pokazuje przycisk „Wybierz w systemie”.
 
@@ -121,6 +153,8 @@ Zmiany wyłącznie dodające:
 - Komenda `windows.list` i zdarzenie `windows.listed { windows: WindowInfo[] }` (D4).
 - `GET /sources/{sourceId}.mjpeg` (D8).
 - `capabilities.features`: `screen_capture`, `window_capture`, `camera_capture`, `source_preview`.
+- `capabilities.renderer.adapters?: { name, backend, software, selected }[]`: karty, które Bridge widzi (D2).
+- `runtime.stats.sources?: { sourceId, path: 'gpu' | 'cpu', reason?, fps }[]`: ścieżka i klatkaż każdego źródła na żywo. Przyczyny `cpu`: `other_adapter`, `not_dx12`, `share_failed`.
 
 ### D11. Linux na końcu etapu
 
@@ -142,13 +176,16 @@ Portal wymaga zgody użytkownika w oknie systemu przy pierwszym wyborze. Portal 
 - [ ] Odpytywanie co 2 s, `devices.changed` przy zmianie, snapshot po handshake z aktualną listą (D9).
 - [ ] Testy: porównanie list i kolejność bez systemu. Binarka Windows wypisuje listę (`just devices-win`).
 
-### C. Ekran na Windows (1,5 dnia)
+### C. Ekran na Windows (3 dni)
 
-- [ ] `windows-capture` za portem `LiveSource` (D1, D2), sesja na parę (`displayId`, `showCursor`) (D5), `SourceManager` z czasem życia 10 s (D6).
-- [ ] `bridge-render`: tekstura `Bgra8Unorm` na źródło, wgrywana przy nowym `seq`. Fit, crop i zaokrąglenie jak przy obrazie. Rozmiar mediów z ostatniej klatki.
+- [ ] Najpierw rozpoznanie: czy `windows-capture` przyjmie urządzenie D3D11 z wybranej karty i odda surową teksturę klatki. Jeśli nie, sesja WGC przez crate `windows` (D2).
+- [ ] Sesja WGC za portem `LiveSource` (D1), sesja na parę (`displayId`, `showCursor`) (D5), `SourceManager` z czasem życia 10 s (D6), ramka wyłączona na Windows 11.
+- [ ] Ścieżka CPU: mapowanie klatki, `VideoFrame::Cpu`, tekstura `Bgra8Unorm` wgrywana przy nowym `seq`. Fit, crop i zaokrąglenie jak przy obrazie. Rozmiar mediów z ostatniej klatki.
+- [ ] Ścieżka GPU: tekstura współdzielona z uchwytem NT, fence D3D11 ↔ D3D12, dwie tekstury na zmianę, import do wgpu przez `hal` (D2). Wybór ścieżki według LUID karty i backendu, przejście na CPU przy błędzie współdzielenia.
+- [ ] `--gpu` / `MOONBASE_BRIDGE_GPU`, `capabilities.renderer.adapters`, `runtime.stats.sources` (D10). Studio: ścieżka każdego źródła w „Pomiarze” z podpowiedzią przy `cpu`.
 - [ ] `source.error` `device_lost` i `source.recovered` przy odłączeniu i powrocie monitora. Zamiast `unsupported` dla `screen` z `captureTarget: display`.
-- [ ] Testy: atrapa `LiveSource` w `tests/live.rs` (piksele, nowa klatka podmienia teksturę, brak klatki to pusty element). Na Windows binarka testowa przechwytuje główny monitor przez 2 s.
-- [ ] **Mini kamień milowy:** ekran w VLC, `speed` około 1, pomiar kosztu kopii przy 1080p30 i 4K → 1080p.
+- [ ] Testy: atrapa `LiveSource` w `tests/live.rs` (piksele, nowa klatka podmienia teksturę, brak klatki to pusty element). Wybór ścieżki jako czysta funkcja (ta sama karta i DX12, inna karta, Vulkan, błąd współdzielenia). Na Windows binarka testowa przechwytuje główny monitor przez 2 s obiema ścieżkami i porównuje piksel środka (± 2).
+- [ ] **Mini kamień milowy:** ekran w VLC, `speed` około 1, ścieżka `gpu` w „Pomiarze”. Pomiar obu ścieżek (czas CPU Bridge, spóźnione klatki) przy 1080p30 i 4K → 1080p. Wymuszenie ścieżki CPU flagą diagnostyczną `--capture-path cpu` daje ten sam obraz.
 
 ### D. Studio: wybór ekranu i podgląd z Bridge (1,5 dnia)
 
@@ -199,7 +236,7 @@ Portal wymaga zgody użytkownika w oknie systemu przy pierwszym wyborze. Portal 
 Bridge na Windows (`just run-win`), MediaMTX w WSL, Studio w przeglądarce na hoście, VLC na Windows.
 
 1. Opcje Studio pokazują monitory, kamery i urządzenia audio z Bridge. Podłączenie kamery USB dopisuje ją w ciągu 2–3 s.
-2. Scena z ekranem (z kursorem i bez), oknem przeglądarki i kamerą. W edytorze podgląd z Bridge, w VLC to samo.
+2. Scena z ekranem (z kursorem i bez), oknem przeglądarki i kamerą. W edytorze podgląd z Bridge, w VLC to samo. „Pomiar” pokazuje ścieżkę `gpu` dla ekranu i okna. Bridge z `--capture-path cpu` daje ten sam obraz, a „Pomiar” pokazuje `cpu` z przyczyną.
 3. Zmiana rozmiaru przechwytywanego okna i jego zamknięcie: fit dopasowuje się sam, po zamknięciu `device_lost`, po ponownym otwarciu aplikacji okno wraca samo.
 4. Kamera wybrana bez Bridge, potem połączenie: Studio samo podmienia ją na kamerę Bridge o tej samej nazwie.
 5. Przełączenie sceny z kamerą tam i z powrotem w ciągu 10 s: kamera nie otwiera się od nowa (dioda nie gaśnie).
@@ -210,16 +247,18 @@ Bridge na Windows (`just run-win`), MediaMTX w WSL, Studio w przeglądarce na ho
 
 ## Poza etapem
 
-- Przekazywanie klatek bez kopii (D2), chyba że pomiar w C go wymaga.
+- Wybór karty i kreator konfiguracji w Studio (etap 10, D2).
+- DXGI Desktop Duplication jako zapasowy sposób przechwytywania monitora (Windows 10 bez ramki, starsze systemy). Decyzja po pomiarze w C.
+- Ścieżka GPU dla kamer (dekodowanie MJPEG na GPU) i dla Linuksa (DMA-BUF z PipeWire do Vulkana). Kamery USB i tak przesyłają dane przez CPU.
 - Miks programu, mikrofon kamery i dźwięk z ekranu (etap 9).
 - macOS.
 - Przejścia między scenami (etap 10).
 
 ## Otwarte pytania
 
-- **Termin.** Kroki A–M to około 11–12 dni pracy, a do 18 grudnia zostało 9 dni razem z etapem 9. Operator zdecydował 9 grudnia 2026: cały etap 8, łącznie z Linuksem i rzeczami z etapu 7, idzie przed etapem 9. Ryzyko: miks programu (etap 9) nie zdąży przed 18 grudnia. Przegląd postępu przy kamieniu milowym kroku C.
+- **Termin.** Kroki A–M to około 12–13 dni pracy (ścieżka GPU dokłada 1,5 dnia do kroku C), a do 18 grudnia zostało 9 dni razem z etapem 9. Operator zdecydował 9 grudnia 2026: cały etap 8, łącznie z Linuksem i rzeczami z etapu 7, idzie przed etapem 9. Ryzyko: miks programu (etap 9) nie zdąży przed 18 grudnia. Przegląd postępu przy kamieniu milowym kroku C.
 - **Tytuł okna w dokumencie.** `ScreenSource` nie ma pola na tytuł okna, więc przy kilku oknach tej samej aplikacji Bridge bierze pierwsze (D4). Jeśli to przeszkadza, dokument dostaje opcjonalne `settings.windowTitle` (zmiana formatu w Studio).
-- **Koszt kopii przy 4K.** Monitor 4K zmniejszany do 1080p to 33 MB na klatkę przez pamięć CPU. Pomiar w C zdecyduje, czy potrzebna jest ścieżka bez kopii.
+- **Laptop z dwiema kartami.** Ścieżka CPU działa, ale kosztuje: 4K60 to około 2 GB/s w każdą stronę. Jeśli pomiar w C pokaże spóźnione klatki, trzeba zdecydować, czy Bridge ma podpowiadać przełączenie renderera na kartę z monitorem (jak OBS), czy kopiować między kartami na GPU.
 
 ## Zadania w Linearze
 

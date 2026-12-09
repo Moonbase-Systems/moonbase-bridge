@@ -119,6 +119,7 @@ Szczegóły, decyzje i kolejność kroków: [stage-8-devices.md](./stage-8-devic
 
 - [ ] Klatki kamer dla MoonBase AI i komenda rekomendacji ujęcia. Awaria AI nie gasi RTMP.
 - [ ] Przejścia między scenami na programie.
+- [ ] Kreator konfiguracji w Studio, jak w OBS: wykrycie karty, koderów i łącza, propozycja rozdzielczości, klatkażu i kodera. Wybór karty renderera (`--gpu`, `capabilities.renderer.adapters` z etapu 8).
 - [ ] Nagrywanie na maszynie Bridge: katalog, `mkv` / `mov`, koder sprzętowy.
 - [ ] Źródło `browser` (np. nakładki StreamElements) renderowane w Bridge poza ekranem. Do decyzji: CEF offscreen albo WebView2 / WebKitGTK.
 - [ ] Paczki release z CI (`windows-x64`, `windows-arm64`, `linux-x64`, `linux-arm64`). Link „Pobierz Bridge” w Studio przy trybie Standalone.
