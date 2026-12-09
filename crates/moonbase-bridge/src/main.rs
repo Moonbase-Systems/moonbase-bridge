@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bridge_contract::{
-    CONTRACT_VERSION, Capabilities, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_PROGRAM_PREVIEW, FEATURE_SCREEN_CAPTURE,
-    FEATURE_SOURCE_PREVIEW, RendererInfo, ServerFrame,
+    CONTRACT_VERSION, Capabilities, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_CAMERA_CAPTURE, FEATURE_PROGRAM_PREVIEW,
+    FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, RendererInfo, ServerFrame,
 };
 use bridge_encoder::{FfmpegConfig, FfmpegOutput, Input, ShutdownTrigger, Telemetry, shutdown_pair};
 use bridge_platform::{CpuReason, DeviceWatcher, SourceManager};
@@ -374,6 +374,7 @@ fn preview_and_features(render: Option<&Render>, assets: bool) -> (Vec<String>, 
     }
     if render.is_some() && cfg!(windows) {
         features.push(FEATURE_SCREEN_CAPTURE.to_owned());
+        features.push(FEATURE_CAMERA_CAPTURE.to_owned());
     }
     (features, preview)
 }

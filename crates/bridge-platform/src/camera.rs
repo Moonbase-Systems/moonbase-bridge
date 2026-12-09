@@ -134,21 +134,21 @@ fn to_byte(value: f32) -> u8 {
 
 /// YUY2 rows of `stride` bytes as BGRA with tight rows. `None` when `data` is short.
 pub fn yuy2_to_bgra(width: u32, height: u32, stride: usize, color: ColorInfo, data: &[u8]) -> Option<Vec<u8>> {
-    let (w, h) = (width as usize, height as usize);
-    let row_bytes = w.div_ceil(2) * 4;
-    if w == 0 || h == 0 || stride < row_bytes || data.len() < (h - 1) * stride + row_bytes {
+    let (columns, rows) = (width as usize, height as usize);
+    let row_bytes = columns.div_ceil(2) * 4;
+    if columns == 0 || rows == 0 || stride < row_bytes || data.len() < (rows - 1) * stride + row_bytes {
         return None;
     }
-    let mut out = Vec::with_capacity(w * h * 4);
-    for row in 0..h {
+    let mut out = Vec::with_capacity(columns * rows * 4);
+    for row in 0..rows {
         let line = &data[row * stride..row * stride + row_bytes];
         for (pair, group) in line.as_chunks::<4>().0.iter().enumerate() {
-            let [y0, u, y1, v] = *group;
-            let [r, g, b] = color.yuv_to_rgb(y0, u, v);
-            out.extend_from_slice(&[b, g, r, 255]);
-            if pair * 2 + 1 < w {
-                let [r, g, b] = color.yuv_to_rgb(y1, u, v);
-                out.extend_from_slice(&[b, g, r, 255]);
+            let [first, cb, second, cr] = *group;
+            let rgb = color.yuv_to_rgb(first, cb, cr);
+            out.extend_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
+            if pair * 2 + 1 < columns {
+                let rgb = color.yuv_to_rgb(second, cb, cr);
+                out.extend_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
             }
         }
     }
@@ -157,27 +157,29 @@ pub fn yuy2_to_bgra(width: u32, height: u32, stride: usize, color: ColorInfo, da
 
 /// NV12 as BGRA with tight rows. `None` when a plane is short.
 pub fn nv12_to_bgra(width: u32, height: u32, color: ColorInfo, data: &[u8], planes: &[Plane]) -> Option<Vec<u8>> {
-    let (w, h) = (width as usize, height as usize);
+    let (columns, rows) = (width as usize, height as usize);
     let [luma, chroma] = planes else {
         return None;
     };
-    let chroma_rows = h.div_ceil(2);
-    if w == 0
-        || h == 0
-        || luma.stride < w
-        || chroma.stride < w.div_ceil(2) * 2
-        || data.len() < luma.offset + (h - 1) * luma.stride + w
-        || data.len() < chroma.offset + (chroma_rows - 1) * chroma.stride + w.div_ceil(2) * 2
+    let chroma_rows = rows.div_ceil(2);
+    let chroma_bytes = columns.div_ceil(2) * 2;
+    if columns == 0
+        || rows == 0
+        || luma.stride < columns
+        || chroma.stride < chroma_bytes
+        || data.len() < luma.offset + (rows - 1) * luma.stride + columns
+        || data.len() < chroma.offset + (chroma_rows - 1) * chroma.stride + chroma_bytes
     {
         return None;
     }
-    let mut out = Vec::with_capacity(w * h * 4);
-    for row in 0..h {
-        let y_line = &data[luma.offset + row * luma.stride..];
-        let c_line = &data[chroma.offset + (row / 2) * chroma.stride..];
-        for x in 0..w {
-            let [r, g, b] = color.yuv_to_rgb(y_line[x], c_line[(x / 2) * 2], c_line[(x / 2) * 2 + 1]);
-            out.extend_from_slice(&[b, g, r, 255]);
+    let mut out = Vec::with_capacity(columns * rows * 4);
+    for row in 0..rows {
+        let luma_line = &data[luma.offset + row * luma.stride..];
+        let chroma_line = &data[chroma.offset + (row / 2) * chroma.stride..];
+        for (column, &luma_value) in luma_line[..columns].iter().enumerate() {
+            let pair = (column / 2) * 2;
+            let rgb = color.yuv_to_rgb(luma_value, chroma_line[pair], chroma_line[pair + 1]);
+            out.extend_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
         }
     }
     Some(out)

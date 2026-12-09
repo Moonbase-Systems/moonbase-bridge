@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 use bridge_contract::{SourceError, SourceId, SourceRecovered, source_error_code};
 use bridge_platform::LiveSource;
-use bridge_project::{ElementKind, Rate};
+use bridge_project::{ElementKind, Rate, SourceBacked};
 use bridge_session::ProgramView;
 use tokio::sync::{mpsc, watch};
 
@@ -456,19 +456,20 @@ impl Loop {
                     };
                     (&image.source_id, problem)
                 }
-                ElementKind::Screen(screen) => {
-                    let problem = match self.compositor.live_report(&screen.source_id) {
+                ElementKind::Screen(SourceBacked { source_id, .. })
+                | ElementKind::Camera(SourceBacked { source_id, .. }) => {
+                    let problem = match self.compositor.live_report(source_id) {
                         Some(LiveReport::Failed(error)) => Some((error.code, error.message)),
                         Some(LiveReport::Unsupported(reason)) => {
                             Some((source_error_code::UNSUPPORTED, reason.to_owned()))
                         }
                         Some(LiveReport::Drawing) => {
-                            self.reports.drawing(&screen.source_id);
+                            self.reports.drawing(source_id);
                             None
                         }
                         Some(LiveReport::Waiting) | None => None,
                     };
-                    (&screen.source_id, problem)
+                    (source_id, problem)
                 }
                 ElementKind::Browser(source) | ElementKind::Animation(source) => (
                     &source.source_id,

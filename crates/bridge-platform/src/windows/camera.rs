@@ -135,6 +135,7 @@ fn reader_for(source: &IMFMediaSource) -> windows::core::Result<IMFSourceReader>
 }
 
 /// `(high, low)` of a packed `UINT64` attribute such as a frame size or rate.
+#[allow(clippy::cast_possible_truncation, reason = "the low half is what is wanted")]
 const fn unpack(value: u64) -> (u32, u32) {
     ((value >> 32) as u32, value as u32)
 }
@@ -276,11 +277,14 @@ fn video_modes(modes: &[CameraMode]) -> Vec<VideoMode> {
     list
 }
 
+/// What the last read of a camera's formats found, and when.
+type Tried = (Option<Vec<VideoMode>>, Instant);
+
 /// Formats are read once per camera: opening a device lights its LED on some models. A camera
 /// that could not be read is tried again after [`FORMATS_RETRY`].
 #[derive(Debug, Default)]
 pub(super) struct FormatCache {
-    known: Mutex<HashMap<String, (Option<Vec<VideoMode>>, Instant)>>,
+    known: Mutex<HashMap<String, Tried>>,
 }
 
 impl FormatCache {
@@ -491,12 +495,12 @@ fn run(
     if ready.send(Ok(SharedSource(source.0.clone()))).is_err() {
         return;
     }
-    if let Err(error) = read_frames(&running, sink, stop) {
-        if !stop.load(Ordering::Acquire) {
-            tracing::warn!(code = error.code, "{}", error.message);
-            sink.clear_frame();
-            sink.set_status(LiveStatus::Failed(error));
-        }
+    if let Err(error) = read_frames(&running, sink, stop)
+        && !stop.load(Ordering::Acquire)
+    {
+        tracing::warn!(code = error.code, "{}", error.message);
+        sink.clear_frame();
+        sink.set_status(LiveStatus::Failed(error));
     }
     drop(running);
     drop(source);

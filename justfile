@@ -87,6 +87,12 @@ devices-win:
     cargo xwin build --target {{ win_target }} -p bridge-platform --example devices
     ./target/{{ win_target }}/debug/examples/devices.exe
 
+# Open a camera, print its formats and the real frame rate, and save the last frame as camera.png
+[linux]
+camera-win camera="0" seconds="15" width="1920" height="1080" fps="30":
+    cargo xwin build --target {{ win_target }} -p bridge-platform --example camera
+    ./target/{{ win_target }}/debug/examples/camera.exe {{ camera }} {{ seconds }} {{ width }} {{ height }} {{ fps }}
+
 # Capture the main display for a few seconds and save the last frame as capture.png
 [linux]
 capture-win seconds="3":
