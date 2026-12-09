@@ -20,6 +20,7 @@ use tokio::sync::{mpsc, watch};
 use crate::geometry::Size;
 use crate::gpu::{Compositor, Frame};
 use crate::layout::{Background, DrawList, layout};
+use crate::live::LiveReport;
 use crate::textures::TextureStatus;
 
 /// How long the loop waits before looking again when no document is loaded.
@@ -373,6 +374,7 @@ impl Loop {
             }
 
             self.compositor.update_textures(project.revision);
+            self.compositor.update_live(&project.project, view.scene());
             let list = match view.scene() {
                 Some(scene) => layout(&project.project, scene, size, &self.compositor.media_sizes()),
                 None => DrawList {
@@ -445,6 +447,20 @@ impl Loop {
                         },
                     };
                     (&image.source_id, problem)
+                }
+                ElementKind::Screen(screen) => {
+                    let problem = match self.compositor.live_report(&screen.source_id) {
+                        Some(LiveReport::Failed(error)) => Some((error.code, error.message)),
+                        Some(LiveReport::Unsupported(reason)) => {
+                            Some((source_error_code::UNSUPPORTED, reason.to_owned()))
+                        }
+                        Some(LiveReport::Drawing) => {
+                            self.reports.drawing(&screen.source_id);
+                            None
+                        }
+                        Some(LiveReport::Waiting) | None => None,
+                    };
+                    (&screen.source_id, problem)
                 }
                 ElementKind::Browser(source) | ElementKind::Animation(source) => (
                     &source.source_id,

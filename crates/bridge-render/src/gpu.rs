@@ -6,15 +6,17 @@
 use std::num::NonZeroU64;
 use std::sync::{Arc, OnceLock};
 
-use bridge_contract::{AdapterInfo, RendererInfo};
+use bridge_contract::{AdapterInfo, RendererInfo, SourceId};
 use bridge_project::{
-    Asset, AssetId, BlendMode, ElementId, ElementKind, GradientKind, Project, SceneElement, ShapeSettings, ShapeType,
+    Asset, AssetId, BlendMode, ElementId, ElementKind, GradientKind, Project, Scene, SceneElement, ShapeSettings,
+    ShapeType,
 };
 use bytemuck::{Pod, Zeroable};
 
 use crate::color::{self, Rgba};
 use crate::geometry::{Affine, Rect, Size};
 use crate::layout::{Background, DrawItem, DrawList, MediaSizes, MetadataSizes, element_asset};
+use crate::live::{self, LiveReport, LiveTextures};
 use crate::text::TextLayer;
 use crate::textures::{AssetDir, TextureLayout, TextureStatus, Textures};
 
@@ -365,6 +367,11 @@ enum Draw<'a> {
         index: usize,
         element: &'a ElementId,
     },
+    Live {
+        blend: usize,
+        index: usize,
+        source: &'a SourceId,
+    },
 }
 
 /// Draws a [`DrawList`] into an off-screen target and reads it back.
@@ -378,6 +385,7 @@ pub struct Compositor {
     picture_pipelines: [wgpu::RenderPipeline; 4],
     texture_layout: TextureLayout,
     textures: Textures,
+    live: LiveTextures,
     text: TextLayer,
     scale: ScalePipeline,
     /// Preview copy in flight, if a monitor asked for one.
@@ -431,6 +439,7 @@ impl Compositor {
             picture_pipelines,
             texture_layout,
             textures,
+            live: LiveTextures::default(),
             text,
             scale,
             preview: None,
@@ -503,6 +512,24 @@ impl Compositor {
         self.text.begin_frame(revision);
     }
 
+    /// Draws screens from the sessions `manager` shares.
+    pub fn set_sources(&mut self, manager: Arc<bridge_platform::SourceManager>) {
+        self.live.set_manager(manager);
+    }
+
+    /// Follows the live sources of `scene`: subscribes to new ones, releases the ones that left,
+    /// and uploads each one's newest frame. Once per frame, before the layout.
+    pub fn update_live(&mut self, project: &Project, scene: Option<&Scene>) {
+        let wanted = scene.map(|scene| live::wanted(project, scene)).unwrap_or_default();
+        self.live
+            .update(&self.gpu.device, &self.gpu.queue, &self.texture_layout, &wanted);
+    }
+
+    /// What the live source `source` is doing.
+    pub(crate) fn live_report(&self, source: &SourceId) -> Option<LiveReport> {
+        self.live.report(source)
+    }
+
     /// The state of `asset`'s picture. Starts decoding it when it is new.
     pub fn texture_status(&mut self, asset: &Asset) -> TextureStatus {
         self.textures.status(asset)
@@ -520,7 +547,10 @@ impl Compositor {
 
     /// Sizes for [`layout`](crate::layout()): decoded pictures first, then the document's metadata.
     pub fn media_sizes(&self) -> impl MediaSizes + '_ {
-        TextureSizes(&self.textures)
+        TextureSizes {
+            textures: &self.textures,
+            live: &self.live,
+        }
     }
 
     /// Draws `list` and waits for its pixels.
@@ -844,6 +874,9 @@ impl Compositor {
                         logical,
                     ));
                 }
+                ElementKind::Screen(screen) => {
+                    self.plan_screen(item, &screen.source_id, &mut draws, &mut pictures, logical);
+                }
                 ElementKind::Text(text) => {
                     self.text.warn_skipped(&item.element.id, &text.settings);
                     let Some(placed) = self.text.place(
@@ -877,6 +910,35 @@ impl Compositor {
             }
         }
         (draws, shapes, pictures)
+    }
+
+    /// Adds the draw of a screen element, when its source has a frame and its size is known.
+    fn plan_screen<'a>(
+        &self,
+        item: &DrawItem<'a>,
+        source: &'a SourceId,
+        draws: &mut Vec<Draw<'a>>,
+        pictures: &mut Vec<PictureUniform>,
+        logical: Size,
+    ) {
+        let (Some(content), Some(_)) = (item.content, self.live.bind_group(source)) else {
+            return;
+        };
+        draws.push(Draw::Live {
+            blend: blend_index(item.blend),
+            index: pictures.len(),
+            source,
+        });
+        pictures.push(picture_uniform(
+            item.transform,
+            Rect::from_size(item.size),
+            content.rect,
+            content.uv,
+            item.corner_radius,
+            item.opacity,
+            true,
+            logical,
+        ));
     }
 
     fn encode(&mut self, list: &DrawList<'_>, draws: &[Draw<'_>]) -> wgpu::CommandEncoder {
@@ -915,6 +977,14 @@ impl Compositor {
                         pass.set_bind_group(0, &self.pictures.bind_group, &[self.pictures.offset(*index)]);
                         pass.set_bind_group(1, &texture.bind_group, &[]);
                     }
+                    Draw::Live { blend, index, source } => {
+                        let Some(bind_group) = self.live.bind_group(source) else {
+                            continue;
+                        };
+                        pass.set_pipeline(&self.picture_pipelines[*blend]);
+                        pass.set_bind_group(0, &self.pictures.bind_group, &[self.pictures.offset(*index)]);
+                        pass.set_bind_group(1, bind_group, &[]);
+                    }
                     Draw::Text { blend, index, element } => {
                         let Some(texture) = self.text.bind_group(element) else {
                             continue;
@@ -932,18 +1002,27 @@ impl Compositor {
 }
 
 /// Picture sizes from the decoded textures, else from the document.
-struct TextureSizes<'t>(&'t Textures);
+struct TextureSizes<'t> {
+    textures: &'t Textures,
+    live: &'t LiveTextures,
+}
 
 impl MediaSizes for TextureSizes<'_> {
     fn element(&self, project: &Project, element: &SceneElement) -> Option<Size> {
+        if let ElementKind::Screen(screen) = &element.kind {
+            // The size of the newest frame. Until the first one arrives the element is empty.
+            return self.live.size(&screen.source_id);
+        }
         let asset = element_asset(project, element)?;
-        self.0.size(asset).or_else(|| MetadataSizes.asset(project, &asset.id))
+        self.textures
+            .size(asset)
+            .or_else(|| MetadataSizes.asset(project, &asset.id))
     }
 
     fn asset(&self, project: &Project, asset: &AssetId) -> Option<Size> {
         project
             .asset(asset)
-            .and_then(|entry| self.0.size(entry))
+            .and_then(|entry| self.textures.size(entry))
             .or_else(|| MetadataSizes.asset(project, asset))
     }
 }
