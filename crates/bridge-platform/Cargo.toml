@@ -45,6 +45,7 @@ windows = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
 pretty_assertions.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["time", "rt"] }

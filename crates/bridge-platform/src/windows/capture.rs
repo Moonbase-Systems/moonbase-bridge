@@ -4,8 +4,9 @@
 //! staging texture, maps it, and publishes the bytes with the row pitch the driver gave. The GPU
 //! path replaces the map with a copy into a texture shared with the renderer.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
@@ -156,6 +157,57 @@ pub(crate) struct DisplayCapture {
     frame_arrived: i64,
     closed: i64,
     item: GraphicsCaptureItem,
+    /// Tells the watchdog thread to stop.
+    stop: Arc<AtomicBool>,
+}
+
+/// How often the watchdog looks whether the display is still the one that was captured.
+const WATCH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// `GraphicsCaptureItem::Closed` does not always fire when a monitor goes away, and a still screen
+/// delivers no frames either way. So the display itself is checked: when it is gone, or came back
+/// as another monitor handle, the session fails with `device_lost` and the manager reopens it.
+/// Marks the session lost: later frames are dropped and the source fails with `device_lost`, so
+/// the manager closes the session and opens it again.
+fn mark_lost(lost: &AtomicBool, sink: &LiveSink) {
+    lost.store(true, Ordering::Release);
+    sink.clear_frame();
+    sink.set_status(LiveStatus::Failed(failure(
+        bridge_contract::source_error_code::DEVICE_LOST,
+        "the display was disconnected",
+    )));
+}
+
+fn watch_display(id: String, monitor: isize, sink: LiveSink, stop: Arc<AtomicBool>, gone: Arc<AtomicBool>) {
+    let spawned = std::thread::Builder::new()
+        .name("display-watch".to_owned())
+        .spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(WATCH_INTERVAL);
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let found = displays::find_monitor(&id);
+                tracing::trace!(
+                    captured = monitor,
+                    found = ?found.as_ref().map(|found| found.map(|(handle, _)| handle.0 as isize)),
+                    "display check"
+                );
+                let same = match found {
+                    Ok(found) => found.is_some_and(|(handle, _)| handle.0 as isize == monitor),
+                    // Cannot tell: leave the session alone.
+                    Err(_) => true,
+                };
+                if !same {
+                    tracing::info!(display = %id, "the captured display is gone or changed");
+                    mark_lost(&gone, &sink);
+                    break;
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "cannot watch the display for disconnects");
+    }
 }
 
 impl Session for DisplayCapture {}
@@ -216,7 +268,8 @@ impl DisplayCapture {
             tracing::info!("this Windows draws a border around the captured display");
         }
 
-        let mut copier = Copier::new(gpu, sink.clone());
+        let gone = Arc::new(AtomicBool::new(false));
+        let mut copier = Copier::new(gpu, sink.clone(), Arc::clone(&gone));
         let path = if share.is_some() {
             CapturePath::Gpu
         } else {
@@ -240,30 +293,31 @@ impl DisplayCapture {
             ))
             .map_err(|error| lost(&error))?;
         let closed_sink = sink.clone();
+        let closed_gone = Arc::clone(&gone);
         let closed = item
             .Closed(&TypedEventHandler::new(move |_, _| {
-                closed_sink.clear_frame();
-                closed_sink.set_status(LiveStatus::Failed(failure(
-                    bridge_contract::source_error_code::DEVICE_LOST,
-                    "the display was disconnected",
-                )));
+                mark_lost(&closed_gone, &closed_sink);
                 Ok(())
             }))
             .map_err(|error| lost(&error))?;
         session.StartCapture().map_err(|error| lost(&error))?;
         tracing::info!(display = id, cursor, ?path, "screen capture started");
+        let stop = Arc::new(AtomicBool::new(false));
+        watch_display(id.to_owned(), monitor.0 as isize, sink.clone(), Arc::clone(&stop), gone);
         Ok(Self {
             session,
             pool,
             frame_arrived,
             closed,
             item,
+            stop,
         })
     }
 }
 
 impl Drop for DisplayCapture {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
         let _ = self.pool.RemoveFrameArrived(self.frame_arrived);
         let _ = self.item.RemoveClosed(self.closed);
         let _ = self.session.Close();
@@ -281,6 +335,8 @@ struct Copier {
     /// What the renderer shares. Cleared when the GPU path fails.
     share: Option<Arc<GpuShare>>,
     shared: Option<SharedState>,
+    /// Set once the display is gone. Frames still in flight must not mark the source live again.
+    lost: Arc<AtomicBool>,
 }
 
 // SAFETY: a Direct3D 11 device may be used from any thread. The immediate context may not be used
@@ -288,8 +344,9 @@ struct Copier {
 unsafe impl Send for Copier {}
 
 impl Copier {
-    fn new(gpu: Gpu, sink: LiveSink) -> Self {
+    fn new(gpu: Gpu, sink: LiveSink, lost: Arc<AtomicBool>) -> Self {
         Self {
+            lost,
             gpu,
             sink,
             staging: None,
@@ -301,6 +358,11 @@ impl Copier {
     }
 
     fn on_frame(&mut self, pool: &Direct3D11CaptureFramePool) {
+        if self.lost.load(Ordering::Acquire) {
+            // Take the frame so the pool does not hold it, and drop it.
+            let _ = pool.TryGetNextFrame();
+            return;
+        }
         // Take every queued frame and keep the newest: the renderer wants one picture per tick.
         let mut newest = None;
         while let Ok(frame) = pool.TryGetNextFrame() {

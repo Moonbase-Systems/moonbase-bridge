@@ -99,6 +99,12 @@ gpu-share-win seconds="600" size="4k":
     cargo xwin build --target {{ win_target }} -p bridge-render --example gpu-share
     ./target/{{ win_target }}/debug/examples/gpu-share.exe {{ seconds }} {{ size }}
 
+# Watch one display for 3 minutes while you disconnect and reconnect it
+[linux]
+unplug-win display="":
+    cargo xwin build --target {{ win_target }} -p bridge-platform --example watch
+    ./target/{{ win_target }}/debug/examples/watch.exe {{ display }}
+
 # Draw the main display through the renderer on the GPU path and through memory, and compare
 [linux]
 screen-win seconds="5":
