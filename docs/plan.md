@@ -97,6 +97,8 @@ Zamknięty 8 grudnia 2026: kamień milowy na Windows (RX 9070 XT, D3D12, AMF) sp
 
 ## 8. Urządzenia: `bridge-platform` (STU-26, STU-65)
 
+Szczegóły, decyzje i kolejność kroków: [stage-8-devices.md](./stage-8-devices.md).
+
 - [ ] Wideo z pliku przez `ffmpeg` jako dekoder (przeniesione z etapu 7).
 - [ ] Blur, maska alfa, obrys i cień tekstu w `bridge-render` (przeniesione z etapu 7).
 - [ ] Podgląd pojedynczego źródła z Bridge (kamera, ekran) jako tekstura w edytorze Pixi.
