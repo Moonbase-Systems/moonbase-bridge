@@ -6,12 +6,15 @@
 use std::time::{Duration, Instant};
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use bridge_contract::{CapturePath, Measured, RuntimeStats, ServerFrame, SessionState, SourceId, SourceStats};
+use bridge_contract::{
+    CapturePath, Measured, PreviewStats, RuntimeStats, ServerFrame, SessionState, SourceId, SourceStats,
+};
 use bridge_encoder::Telemetry;
 use bridge_platform::{CpuReason, MediaClock};
 use bridge_render::ProgramStats;
-use bridge_server::Publisher;
+use bridge_server::{PreviewMeter, Publisher};
 use bridge_session::Clock;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::sync::watch;
@@ -25,10 +28,11 @@ pub(crate) fn spawn(
     session: watch::Receiver<SessionState>,
     telemetry: watch::Receiver<Telemetry>,
     render: Option<ProgramStats>,
+    previews: Option<Arc<PreviewMeter>>,
     clock: Clock,
 ) {
     tokio::spawn(async move {
-        let mut sampler = Sampler::new(render);
+        let mut sampler = Sampler::new(render, previews);
         let mut interval = tokio::time::interval(PERIOD);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -51,6 +55,30 @@ struct Sampler {
     render: Option<RenderSampler>,
     /// Newest frame number and when it was seen, per source, for frames per second.
     sources: HashMap<SourceId, (Instant, u64)>,
+    previews: Option<PreviewSampler>,
+}
+
+/// Turns the preview counters into the mean encode time of the last second.
+struct PreviewSampler {
+    meter: Arc<PreviewMeter>,
+    last: (u64, u64),
+}
+
+impl PreviewSampler {
+    fn sample(&mut self) -> Option<PreviewStats> {
+        let open = self.meter.open();
+        let (ns, count) = self.meter.encode_totals();
+        let (last_ns, last_count) = std::mem::replace(&mut self.last, (ns, count));
+        let encoded = count.saturating_sub(last_count);
+        #[expect(clippy::cast_precision_loss, reason = "a second of encode time is far below 2^52 ns")]
+        let encode_ms = (encoded > 0).then(|| ns.saturating_sub(last_ns) as f64 / encoded as f64 / 1_000_000.0);
+        // Nothing open and nothing encoded: there is nothing to report.
+        (open > 0 || encoded > 0).then(|| PreviewStats {
+            open,
+            encode_ms: Measured(encode_ms),
+            dropped_frames: self.meter.dropped_frames(),
+        })
+    }
 }
 
 /// Turns the renderer's growing frame counter into frames per second.
@@ -75,7 +103,7 @@ impl RenderSampler {
 }
 
 impl Sampler {
-    fn new(render: Option<ProgramStats>) -> Self {
+    fn new(render: Option<ProgramStats>, previews: Option<Arc<PreviewMeter>>) -> Self {
         #[expect(clippy::cast_precision_loss, reason = "core counts are small")]
         let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get) as f32;
         Self {
@@ -86,6 +114,7 @@ impl Sampler {
             cores,
             render: render.map(|stats| RenderSampler { stats, last: None }),
             sources: HashMap::new(),
+            previews: previews.map(|meter| PreviewSampler { meter, last: (0, 0) }),
         }
     }
 
@@ -120,7 +149,7 @@ impl Sampler {
             render_late_frames: Measured(self.render.as_ref().map(|render| render.stats.late_frames())),
             encoder_skipped_frames: Measured(telemetry.skipped_frames),
             sources: self.source_stats(),
-            previews: Measured(None),
+            previews: Measured(self.previews.as_mut().and_then(PreviewSampler::sample)),
         }
     }
 
@@ -184,8 +213,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn previews_are_null_until_one_is_open_or_encoded() {
+        let meter = Arc::new(PreviewMeter::default());
+        let mut sampler = Sampler::new(None, Some(Arc::clone(&meter)));
+        let stats = sampler.sample(&Telemetry::default(), "2026-12-09T12:00:00Z".to_owned());
+        assert_eq!(stats.previews, Measured(None));
+    }
+
+    #[test]
     fn without_ffmpeg_only_the_process_is_measured() {
-        let stats = Sampler::new(None).sample(&Telemetry::default(), "2026-12-04T12:00:00Z".to_owned());
+        let stats = Sampler::new(None, None).sample(&Telemetry::default(), "2026-12-04T12:00:00Z".to_owned());
         assert_eq!(stats.fps, Measured(None));
         assert_eq!(stats.bitrate_kbps, Measured(None));
         assert!(stats.memory_bytes.0.is_some_and(|bytes| bytes > 0));
@@ -206,7 +243,7 @@ mod tests {
             }),
             skipped_frames: Some(3),
         };
-        let stats = Sampler::new(None).sample(&telemetry, "2026-12-04T12:00:00Z".to_owned());
+        let stats = Sampler::new(None, None).sample(&telemetry, "2026-12-04T12:00:00Z".to_owned());
         assert_eq!(stats.fps, Measured(Some(29.9)));
         assert_eq!(stats.dropped_frames, Measured(Some(0)));
         assert_eq!(stats.encoder_skipped_frames, Measured(Some(3)));
@@ -214,7 +251,7 @@ mod tests {
 
     #[test]
     fn render_counters_need_two_samples_for_fps() {
-        let mut sampler = Sampler::new(Some(ProgramStats::default()));
+        let mut sampler = Sampler::new(Some(ProgramStats::default()), None);
         let first = sampler.sample(&Telemetry::default(), "2026-12-04T12:00:00Z".to_owned());
         assert_eq!(first.render_fps, Measured(None));
         assert_eq!(first.render_late_frames, Measured(Some(0)));

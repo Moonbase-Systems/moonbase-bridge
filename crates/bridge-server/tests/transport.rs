@@ -181,6 +181,7 @@ fn test_config(port: u16) -> Config {
         bridge_version: VERSION.to_owned(),
         assets: None,
         preview: None,
+        source_previews: None,
         capabilities: bridge_contract::Capabilities {
             device_platform: DevicePlatform::None,
             encoders: Vec::new(),
@@ -1000,4 +1001,165 @@ fn jpeg_after_boundary(raw: &[u8]) -> &[u8] {
 async fn program_preview_is_missing_without_a_renderer() {
     let running = start().await;
     assert_eq!(http(running.addr, "GET", "/program.mjpeg", &[]).await.status, 404);
+}
+
+/// Source previews with a limit of `limit` clients and frames that count up.
+struct CountingSources {
+    open: Arc<AtomicUsize>,
+    limit: usize,
+    /// How many times a client asked for a frame.
+    asked: Arc<AtomicUsize>,
+}
+
+struct CountingSourceWatch {
+    open: Arc<AtomicUsize>,
+    asked: Arc<AtomicUsize>,
+}
+
+impl Drop for CountingSourceWatch {
+    fn drop(&mut self) {
+        self.open.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl bridge_server::SourceWatch for CountingSourceWatch {
+    fn latest(&self, width: u32) -> Option<(u64, bridge_server::PreviewPixels)> {
+        let n = self.asked.fetch_add(1, Ordering::SeqCst) as u64;
+        let width = width.min(1280);
+        let height = width * 9 / 16;
+        // Noise does not compress, so every JPEG is large and the socket buffers fill quickly.
+        let mut state = 0x1234_5678_u32;
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for _ in 0..width * height {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let [_, a, b, c] = state.to_le_bytes();
+            rgba.extend_from_slice(&[a, b, c, 255]);
+        }
+        Some((n + 1, bridge_server::PreviewPixels { width, height, rgba }))
+    }
+}
+
+impl bridge_server::SourcePreviews for CountingSources {
+    fn open(&self, source_id: &str) -> Result<Box<dyn bridge_server::SourceWatch>, bridge_server::SourcePreviewError> {
+        if source_id != "known" {
+            return Err(bridge_server::SourcePreviewError::NotFound);
+        }
+        if self.open.load(Ordering::SeqCst) >= self.limit {
+            return Err(bridge_server::SourcePreviewError::Busy);
+        }
+        self.open.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(CountingSourceWatch {
+            open: Arc::clone(&self.open),
+            asked: Arc::clone(&self.asked),
+        }))
+    }
+}
+
+fn source_config(
+    limit: usize,
+) -> (
+    Config,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    Arc<bridge_server::PreviewMeter>,
+) {
+    let open = Arc::new(AtomicUsize::new(0));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let meter = Arc::new(bridge_server::PreviewMeter::default());
+    let mut config = test_config(0);
+    config.source_previews = Some(bridge_server::SourcePreviewSource {
+        source: Arc::new(CountingSources {
+            open: Arc::clone(&open),
+            limit,
+            asked: Arc::clone(&asked),
+        }),
+        meter: Arc::clone(&meter),
+    });
+    (config, open, asked, meter)
+}
+
+async fn open_source_stream(addr: SocketAddr, path: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).await.expect("tcp");
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.expect("write");
+    stream
+}
+
+#[tokio::test]
+async fn a_source_preview_streams_jpegs_and_counts_them() {
+    let (config, open, _, meter) = source_config(8);
+    let running = start_with(config).await;
+    let mut stream = open_source_stream(running.addr, "/sources/known.mjpeg?fps=30&width=160").await;
+    let mut raw = Vec::new();
+    let mut buf = [0; 8192];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && raw.windows(2).filter(|pair| pair == b"\xff\xd8").count() < 2 {
+        let n = timeout(Duration::from_secs(1), stream.read(&mut buf))
+            .await
+            .expect("read")
+            .expect("read");
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n]);
+    }
+    assert!(
+        raw.windows(2).filter(|pair| pair == b"\xff\xd8").count() >= 2,
+        "two jpeg frames"
+    );
+    assert_eq!(meter.open(), 1);
+    assert!(meter.encode_totals().1 >= 2);
+    drop(stream);
+    timeout(Duration::from_secs(2), async {
+        while open.load(Ordering::SeqCst) > 0 || meter.open() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the source is released after the client leaves");
+}
+
+#[tokio::test]
+async fn an_unknown_source_is_404_and_a_ninth_preview_is_503_with_retry_after() {
+    let (config, _open, _, _) = source_config(1);
+    let running = start_with(config).await;
+    assert_eq!(http(running.addr, "GET", "/sources/other.mjpeg", &[]).await.status, 404);
+    assert_eq!(http(running.addr, "GET", "/sources/known", &[]).await.status, 404);
+    let first = open_source_stream(running.addr, "/sources/known.mjpeg").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let busy = http(running.addr, "GET", "/sources/known.mjpeg", &[]).await;
+    assert_eq!(busy.status, 503);
+    assert_eq!(busy.header("retry-after"), Some("1"));
+    drop(first);
+}
+
+#[tokio::test]
+async fn a_source_preview_from_a_foreign_origin_is_refused() {
+    let (config, _, _, _) = source_config(8);
+    let running = start_with(config).await;
+    let response = http(
+        running.addr,
+        "GET",
+        "/sources/known.mjpeg",
+        &[("Origin", "https://evil.example")],
+    )
+    .await;
+    assert_eq!(response.status, 403);
+}
+
+#[tokio::test]
+async fn a_client_that_does_not_read_stops_the_stream_asking_for_frames() {
+    let (config, open, asked, _) = source_config(8);
+    let running = start_with(config).await;
+    // Connects, asks for 30 frames a second, and never reads: the socket fills and the stream
+    // stops pulling frames. The renderer is not involved at all, only this one source.
+    let _silent = open_source_stream(running.addr, "/sources/known.mjpeg?fps=30&width=1280").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let early = asked.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let late = asked.load(Ordering::SeqCst);
+    // A reading client would make Bridge ask 30 times a second without end. Here the socket
+    // buffers fill and the count levels off.
+    assert!(late - early <= 3, "asked {early} then {late}");
+    assert_eq!(open.load(Ordering::SeqCst), 1);
 }

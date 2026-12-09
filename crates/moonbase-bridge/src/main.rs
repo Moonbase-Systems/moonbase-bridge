@@ -7,6 +7,7 @@
 
 mod cli;
 mod logging;
+mod previews;
 mod shutdown;
 mod stats;
 
@@ -17,13 +18,13 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use bridge_contract::{
     CONTRACT_VERSION, Capabilities, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_PROGRAM_PREVIEW, FEATURE_SCREEN_CAPTURE,
-    RendererInfo, ServerFrame,
+    FEATURE_SOURCE_PREVIEW, RendererInfo, ServerFrame,
 };
 use bridge_encoder::{FfmpegConfig, FfmpegOutput, Input, ShutdownTrigger, Telemetry, shutdown_pair};
 use bridge_platform::{CpuReason, DeviceWatcher, SourceManager};
 use bridge_render::{AssetDir, Compositor, FrameBus, Gpu, PreviewSubscription, ProgramRenderer, Size, SourceEvent};
 use bridge_server::{
-    AssetStore, Config, PreviewPixels, PreviewSource, PreviewWatch, ProgramPreview, Publisher, Server,
+    AssetStore, Config, PreviewMeter, PreviewPixels, PreviewSource, PreviewWatch, ProgramPreview, Publisher, Server,
 };
 use bridge_session::{Clock, SessionApp, SimulatedOutput};
 use clap::Parser;
@@ -32,6 +33,7 @@ use time::format_description::well_known::Rfc3339;
 use tokio::sync::{mpsc, watch};
 
 use crate::cli::{CapturePathChoice, Cli};
+use crate::previews::Hub;
 
 /// How long the simulated output takes to go live.
 const SIMULATED_CONNECT: Duration = Duration::from_millis(500);
@@ -65,6 +67,8 @@ enum OutputChoice {
 struct Render {
     compositor: Compositor,
     bus: FrameBus,
+    /// Captures for the editor's source previews. `None` when the manager did not start.
+    sources: Option<Arc<SourceManager>>,
 }
 
 /// Sends the renderer's source reports to every Studio connection.
@@ -97,7 +101,14 @@ enum Session {
 }
 
 impl App {
-    fn new(publisher: Publisher, choice: OutputChoice, render: Option<Render>, devices: Option<DeviceWatcher>) -> Self {
+    fn new(
+        publisher: Publisher,
+        choice: OutputChoice,
+        render: Option<Render>,
+        devices: Option<DeviceWatcher>,
+        previews: Option<&Arc<Hub>>,
+        meter: Option<Arc<PreviewMeter>>,
+    ) -> Self {
         let clock: Clock = Arc::new(rfc3339_now);
         let device_list = devices.as_ref().map(DeviceWatcher::devices);
         let (session, program, telemetry) = match choice {
@@ -130,6 +141,9 @@ impl App {
                 (Session::Ffmpeg(app), program, receiver)
             }
         };
+        if let Some(hub) = previews {
+            hub.set_program(program.clone());
+        }
         let events = forward_source_events(publisher.clone());
         let renderer = render.and_then(|render| {
             ProgramRenderer::spawn_with_events(render.compositor, program, render.bus, Some(events))
@@ -141,7 +155,7 @@ impl App {
             Session::Ffmpeg(app) => app.session_state(),
         };
         let render_stats = renderer.as_ref().map(|renderer| renderer.stats().clone());
-        stats::spawn(publisher, state, telemetry, render_stats, clock);
+        stats::spawn(publisher, state, telemetry, render_stats, meter, clock);
         Self {
             session,
             _renderer: renderer,
@@ -180,13 +194,21 @@ fn open_renderer(capture_path: CapturePathChoice, gpu: Option<&str>) -> Option<(
                 Some(_) => (None, CpuReason::GpuPathDisabled),
                 None => (None, CpuReason::NotDx12),
             };
-            match SourceManager::spawn(bridge_platform::system_sessions(share, no_share)) {
-                Ok(sources) => compositor.set_sources(Arc::new(sources)),
-                Err(error) => tracing::error!(%error, "cannot start the source manager; screens stay empty"),
-            }
+            let sources = match SourceManager::spawn(bridge_platform::system_sessions(share, no_share)) {
+                Ok(sources) => {
+                    let sources = Arc::new(sources);
+                    compositor.set_sources(Arc::clone(&sources));
+                    Some(sources)
+                }
+                Err(error) => {
+                    tracing::error!(%error, "cannot start the source manager; screens stay empty");
+                    None
+                }
+            };
             let render = Render {
                 compositor,
                 bus: FrameBus::new(),
+                sources,
             };
             Some((render, info))
         }
@@ -246,6 +268,9 @@ async fn main() -> Result<()> {
     }
 
     let (mut features, preview) = preview_and_features(render.as_ref(), assets.is_some());
+    let meter = Arc::default();
+    let hub = source_preview_hub(render.as_ref(), cli.max_previews, &mut features);
+    let source_previews = hub.as_ref().map(|hub| Hub::source(hub, &meter));
     let mut encoders = Vec::new();
     let mut trigger: Option<ShutdownTrigger> = None;
     let choice = if simulate {
@@ -284,6 +309,7 @@ async fn main() -> Result<()> {
             bridge_version: env!("CARGO_PKG_VERSION").to_owned(),
             assets: assets.clone(),
             preview,
+            source_previews,
             capabilities: Capabilities {
                 device_platform: bridge_platform::device_platform(),
                 encoders: encoders.clone(),
@@ -292,7 +318,7 @@ async fn main() -> Result<()> {
                 renderer: renderer_info.clone(),
             },
         },
-        move |publisher| App::new(publisher, choice, render, devices),
+        move |publisher| App::new(publisher, choice, render, devices, hub.as_ref(), Some(meter)),
     )
     .await?;
     let addr = server.local_addr();
@@ -326,6 +352,14 @@ async fn main() -> Result<()> {
     }
     tracing::info!("bridge stopped");
     Ok(())
+}
+
+/// Source previews, where sources are captured (Windows with a renderer).
+fn source_preview_hub(render: Option<&Render>, max: usize, features: &mut Vec<String>) -> Option<Arc<Hub>> {
+    let manager = render?.sources.clone()?;
+    let hub = cfg!(windows).then(|| Arc::new(Hub::new(manager, max)))?;
+    features.push(FEATURE_SOURCE_PREVIEW.to_owned());
+    Some(hub)
 }
 
 /// Feature flags and the preview source that follow from a renderer and an asset directory.

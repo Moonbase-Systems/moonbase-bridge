@@ -173,6 +173,57 @@ impl VideoFrame {
         }
     }
 
+    /// A copy of a memory frame scaled down to `width` pixels (never up), as RGBA with rows tight.
+    /// Each output pixel is the mean of the source pixels it covers. `None` for frames that stay
+    /// on the GPU, for formats other than BGRA, and for frames whose bytes are short.
+    pub fn downscaled_rgba(&self, width: u32) -> Option<(u32, u32, Vec<u8>)> {
+        let FramePixels::Cpu {
+            format: PixelFormat::Bgra8,
+            data,
+            planes,
+        } = &self.pixels
+        else {
+            return None;
+        };
+        if !self.is_consistent() || width == 0 {
+            return None;
+        }
+        let stride = planes.first()?.stride;
+        let (source_width, source_height) = (self.width as usize, self.height as usize);
+        let out_width = (width as usize).min(source_width);
+        let out_height = (source_height * out_width / source_width).max(1);
+        let mut out = Vec::with_capacity(out_width * out_height * 4);
+        for y in 0..out_height {
+            let (y0, y1) = (
+                y * source_height / out_height,
+                ((y + 1) * source_height / out_height).max(y * source_height / out_height + 1),
+            );
+            for x in 0..out_width {
+                let (x0, x1) = (
+                    x * source_width / out_width,
+                    ((x + 1) * source_width / out_width).max(x * source_width / out_width + 1),
+                );
+                let (mut blue, mut green, mut red) = (0_u32, 0_u32, 0_u32);
+                for row in y0..y1 {
+                    let line = &data[row * stride + x0 * 4..row * stride + x1 * 4];
+                    for pixel in line.as_chunks::<4>().0 {
+                        blue += u32::from(pixel[0]);
+                        green += u32::from(pixel[1]);
+                        red += u32::from(pixel[2]);
+                    }
+                }
+                let count = u32::try_from((y1 - y0) * (x1 - x0)).ok()?;
+                out.extend_from_slice(&[
+                    u8::try_from(red / count).ok()?,
+                    u8::try_from(green / count).ok()?,
+                    u8::try_from(blue / count).ok()?,
+                    255,
+                ]);
+            }
+        }
+        Some((u32::try_from(out_width).ok()?, u32::try_from(out_height).ok()?, out))
+    }
+
     /// Whether the bytes cover what the size and the planes promise. A driver that hands out a
     /// short buffer would otherwise crash the upload.
     pub fn is_consistent(&self) -> bool {
@@ -208,6 +259,36 @@ impl VideoFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 4x2 frame whose left half is blue and right half red, with 4 bytes of padding per row.
+    fn halves() -> VideoFrame {
+        let mut data = Vec::new();
+        for _ in 0..2 {
+            data.extend_from_slice(&[255, 0, 0, 255, 255, 0, 0, 255]); // blue, blue
+            data.extend_from_slice(&[0, 0, 255, 255, 0, 0, 255, 255]); // red, red
+            data.extend_from_slice(&[9; 4]);
+        }
+        VideoFrame::bgra(1, 0, 4, 2, 20, data)
+    }
+
+    #[test]
+    fn downscaling_averages_blocks_and_swaps_to_rgba() {
+        let (width, height, rgba) = halves().downscaled_rgba(2).expect("scaled");
+        assert_eq!((width, height), (2, 1));
+        assert_eq!(rgba, vec![0, 0, 255, 255, 255, 0, 0, 255]);
+        // A block that mixes colors gives their mean.
+        let (_, _, mixed) = halves().downscaled_rgba(1).expect("scaled");
+        assert_eq!(mixed, vec![127, 0, 127, 255]);
+    }
+
+    #[test]
+    fn downscaling_never_enlarges_and_refuses_what_it_cannot_read() {
+        let (width, height, rgba) = halves().downscaled_rgba(640).expect("kept");
+        assert_eq!((width, height, rgba.len()), (4, 2, 32));
+        assert_eq!(halves().downscaled_rgba(0), None);
+        let short = VideoFrame::bgra(1, 0, 4, 2, 20, vec![0; 10]);
+        assert_eq!(short.downscaled_rgba(2), None);
+    }
 
     #[test]
     fn a_padded_bgra_frame_is_consistent_and_a_short_one_is_not() {
