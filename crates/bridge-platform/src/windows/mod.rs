@@ -4,6 +4,7 @@
 #![allow(unsafe_code)]
 
 mod audio;
+mod camera;
 mod cameras;
 mod capture;
 mod displays;
@@ -42,6 +43,7 @@ pub(crate) struct WindowsDevices {
     displays: Vec<Device>,
     cameras: Vec<Device>,
     audio: Vec<Device>,
+    formats: camera::FormatCache,
 }
 
 impl DeviceBackend for WindowsDevices {
@@ -51,6 +53,7 @@ impl DeviceBackend for WindowsDevices {
         keep("displays", displays::list(), &mut self.displays, &mut failures);
         keep("cameras", cameras::list(), &mut self.cameras, &mut failures);
         keep("audio", audio::list(), &mut self.audio, &mut failures);
+        self.fill_camera_formats();
         let all: Vec<Device> = [&self.displays, &self.cameras, &self.audio]
             .into_iter()
             .flatten()
@@ -64,6 +67,21 @@ impl DeviceBackend for WindowsDevices {
             tracing::debug!(%failure, "one device kind kept its previous list");
         }
         Ok(all)
+    }
+}
+
+impl WindowsDevices {
+    /// Gives each camera the formats it captures, read once per camera (they open the device).
+    fn fill_camera_formats(&mut self) {
+        let ids: Vec<String> = self.cameras.iter().map(|camera| camera.id.to_string()).collect();
+        self.formats
+            .keep_only(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+        for camera in &mut self.cameras {
+            if let Some(formats) = self.formats.formats(&camera.id.to_string()) {
+                camera.video = formats.first().copied();
+                camera.formats = Some(formats);
+            }
+        }
     }
 }
 

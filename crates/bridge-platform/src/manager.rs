@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::camera::CameraRequest;
 use crate::live::{LiveError, LiveSink, LiveSource, LiveStatus};
 
 /// How long an unused session stays open.
@@ -41,10 +42,13 @@ pub enum SessionKey {
         /// Whether the cursor is drawn into the frames.
         cursor: bool,
     },
-    /// A camera. One session whatever the consumers ask for.
+    /// A camera. A device opens once, so [`SourceManager::camera_key`] gives every consumer the
+    /// key of the session that is already open.
     Camera {
         /// The device id.
         id: String,
+        /// The size and rate the session asks the camera for.
+        request: CameraRequest,
     },
 }
 
@@ -136,6 +140,19 @@ impl SourceManager {
     pub fn acquire(&self, key: SessionKey) -> Subscription {
         let source = {
             let mut entries = self.inner.lock();
+            if let SessionKey::Camera { id, .. } = &key {
+                // A camera cannot be opened twice. A session of the same device with another
+                // request that nobody uses any more makes room instead of waiting out the linger.
+                let linger = self.inner.linger;
+                for (other, entry) in entries.iter_mut() {
+                    if other != &key
+                        && entry.refs == 0
+                        && matches!(other, SessionKey::Camera { id: other_id, .. } if other_id == id)
+                    {
+                        entry.idle_since = Instant::now().checked_sub(linger);
+                    }
+                }
+            }
             let entry = entries.entry(key.clone()).or_insert_with(|| {
                 let (sink, source) = LiveSink::new();
                 Entry {
@@ -202,6 +219,24 @@ impl SourceManager {
             id: id.to_owned(),
             cursor,
         })
+    }
+
+    /// The key a consumer of `id` should use: the session that is open for the camera when there
+    /// is one, otherwise a new one asking for `request`. A second consumer joins the first
+    /// instead of opening the device again with other settings.
+    pub fn camera_key(&self, id: &str, request: CameraRequest) -> SessionKey {
+        let entries = self.inner.lock();
+        entries
+            .iter()
+            .filter(|(key, entry)| entry.refs > 0 && matches!(key, SessionKey::Camera { id: open, .. } if open == id))
+            .max_by_key(|(_, entry)| entry.refs)
+            .map_or_else(
+                || SessionKey::Camera {
+                    id: id.to_owned(),
+                    request,
+                },
+                |(key, _)| key.clone(),
+            )
     }
 
     /// Keys and sources of every open or opening session, for `runtime.stats`.
@@ -377,6 +412,54 @@ mod tests {
 
     fn closed(counts: &Counts) -> usize {
         counts.closed.load(Ordering::SeqCst)
+    }
+
+    fn camera(width: u32) -> SessionKey {
+        SessionKey::Camera {
+            id: "cam".to_owned(),
+            request: CameraRequest {
+                width,
+                height: width * 9 / 16,
+                frame_rate: 30,
+            },
+        }
+    }
+
+    #[test]
+    fn a_second_consumer_of_a_camera_joins_the_open_session() {
+        let (manager, counts) = manager();
+        let request = CameraRequest {
+            width: 1920,
+            height: 1080,
+            frame_rate: 30,
+        };
+        let first = manager.acquire(manager.camera_key("cam", request));
+        manager.sweep(Instant::now());
+        // The preview asks for less and still gets the key that is open.
+        let smaller = CameraRequest { width: 640, ..request };
+        let key = manager.camera_key("cam", smaller);
+        assert_eq!(&key, first.key());
+        let _second = manager.acquire(key);
+        manager.sweep(Instant::now());
+        assert_eq!(opened(&counts), 1);
+    }
+
+    #[test]
+    fn a_camera_session_nobody_uses_makes_room_for_one_with_another_request() {
+        let (manager, counts) = manager();
+        let old = manager.acquire(camera(1280));
+        manager.sweep(Instant::now());
+        drop(old);
+        // The operator changed the resolution: the device must be free before it opens again.
+        let _new = manager.acquire(camera(1920));
+        manager.sweep(Instant::now());
+        manager.sweep(Instant::now());
+        assert_eq!(
+            closed(&counts),
+            1,
+            "the old session closed without waiting out the linger time"
+        );
+        assert_eq!(opened(&counts), 2);
     }
 
     #[test]
