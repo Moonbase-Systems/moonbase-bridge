@@ -310,18 +310,26 @@ Zmiany względem planu:
 
 ### C. Ekran na Windows (3,5 dnia)
 
+Zmiany względem planu:
+
+- Próba GPU przeszła na RX 9070 XT: 35 617 klatek, 0 błędnych pikseli, 10 minut z 15 zmianami rozmiaru. Kopia D3D11 do ukończenia fence: mediana 0,56 ms, p99 0,88 ms. Uchwyty 799 → 797, pamięć grafiki 343 → 201 MiB po zakończeniu, więc bez wycieku.
+- Po każdym ticku tekstury wracają do stanu `COMMON` (`transition_resources` do `PRESENT`), a renderer sygnalizuje fence `read_done`. Capture czeka na niego przed nadpisaniem miejsca, a gdy wolnego miejsca nie ma, pomija klatkę.
+- `examples/screen.rs` (`just screen-win`) rysuje główny monitor obiema ścieżkami: GPU mediana 1,9 ms na tick, CPU 2,7 ms, różnica obrazów 0,000 (największa 0). Test z ±2 nie jest potrzebny, obrazy są identyczne.
+- `--gpu` przyjmuje numer z listy adapterów albo część nazwy. `--capture-path cpu` (`MOONBASE_BRIDGE_CAPTURE_PATH`) wymusza pamięć.
+- Wyróżnione, jeszcze nie zrobione: `device_lost` / `source.recovered` przy odłączeniu monitora (sprawdzić na prawdziwym odłączeniu), podpowiedź przy `cpu` w „Pomiarze” w Studio (krok D) i pomiar 4K → 1080p.
+
 Najpierw ścieżka CPU, która sama wystarcza do zamknięcia etapu. Potem próba GPU jako punkt decyzyjny (D2).
 
-- [ ] `VideoFrame` z `captured_ns`, płaszczyznami i `ColorInfo`, `MediaClock` (D1, D1a).
-- [ ] `SourceManager` z subskrypcjami RAII, odliczaniem 10 s i kluczami sesji (D6). Testy na atrapie sesji: dwóch odbiorców, odejście jednego, „Na program” tam i z powrotem, anulowanie odliczania.
-- [ ] Rozpoznanie: czy `windows-capture` przyjmie urządzenie D3D11 z wybranej karty i odda surową teksturę klatki. Jeśli nie, sesja WGC przez crate `windows` (D2).
-- [ ] Sesja WGC za portem `LiveSource`, sesja na parę (`displayId`, `showCursor`) (D5), ramka wyłączona na Windows 11.
-- [ ] Ścieżka CPU: mapowanie klatki, `VideoFrame::Cpu` ze `stride`, tekstura `Bgra8Unorm` wgrywana przy nowym `seq`. Fit, crop i zaokrąglenie jak przy obrazie. Rozmiar mediów z ostatniej klatki. Rekonfiguracja przy zmianie rozmiaru (D2).
-- [ ] **Punkt decyzyjny GPU:** program próbny `examples/gpu-share.rs`, 10 minut, kryterium przejścia z D2. Wynik (przeszło albo co nie zadziałało) w tym dokumencie.
-- [ ] Po przejściu: ścieżka GPU w `shared_texture.rs`. Tekstura współdzielona z uchwytem NT, fence D3D11 ↔ D3D12, dwie tekstury na zmianę, import do wgpu przez `hal`. Wybór ścieżki według LUID karty i backendu, przejście na CPU przy błędzie współdzielenia. wgpu przypięte na `=30.0.2`. Bez przejścia: `gpu_path_disabled`, a ścieżka trafia do „Poza etapem”.
-- [ ] `--gpu` / `MOONBASE_BRIDGE_GPU`, `capabilities.renderer.adapters`, `runtime.stats.sources` (D10). Studio: ścieżka każdego źródła w „Pomiarze” z podpowiedzią przy `cpu`.
+- [x] `VideoFrame` z `captured_ns`, płaszczyznami i `ColorInfo`, `MediaClock` (D1, D1a).
+- [x] `SourceManager` z subskrypcjami RAII, odliczaniem 10 s i kluczami sesji (D6). Testy na atrapie sesji: dwóch odbiorców, odejście jednego, „Na program” tam i z powrotem, anulowanie odliczania.
+- [x] Rozpoznanie: czy `windows-capture` przyjmie urządzenie D3D11 z wybranej karty i odda surową teksturę klatki. Jeśli nie, sesja WGC przez crate `windows` (D2).
+- [x] Sesja WGC za portem `LiveSource`, sesja na parę (`displayId`, `showCursor`) (D5), ramka wyłączona na Windows 11.
+- [x] Ścieżka CPU: mapowanie klatki, `VideoFrame::Cpu` ze `stride`, tekstura `Bgra8Unorm` wgrywana przy nowym `seq`. Fit, crop i zaokrąglenie jak przy obrazie. Rozmiar mediów z ostatniej klatki. Rekonfiguracja przy zmianie rozmiaru (D2).
+- [x] **Punkt decyzyjny GPU:** program próbny `examples/gpu-share.rs`, 10 minut, kryterium przejścia z D2. Wynik (przeszło albo co nie zadziałało) w tym dokumencie.
+- [x] Po przejściu: ścieżka GPU w `shared_texture.rs`. Tekstura współdzielona z uchwytem NT, fence D3D11 ↔ D3D12, dwie tekstury na zmianę, import do wgpu przez `hal`. Wybór ścieżki według LUID karty i backendu, przejście na CPU przy błędzie współdzielenia. wgpu przypięte na `=30.0.2`. Bez przejścia: `gpu_path_disabled`, a ścieżka trafia do „Poza etapem”.
+- [x] `--gpu` / `MOONBASE_BRIDGE_GPU`, `capabilities.renderer.adapters`, `runtime.stats.sources` (D10). Studio: ścieżka każdego źródła w „Pomiarze” z podpowiedzią przy `cpu`.
 - [ ] `source.error` `device_lost` i `source.recovered` przy odłączeniu i powrocie monitora. Zamiast `unsupported` dla `screen` z `captureTarget: display`.
-- [ ] Testy: atrapa `LiveSource` w `tests/live.rs`:
+- [x] Testy: atrapa `LiveSource` w `tests/live.rs`:
   - piksele;
   - nowa klatka podmienia teksturę;
   - brak klatki to pusty element;

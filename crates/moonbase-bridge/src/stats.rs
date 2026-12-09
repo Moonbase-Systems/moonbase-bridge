@@ -5,8 +5,11 @@
 
 use std::time::{Duration, Instant};
 
-use bridge_contract::{Measured, RuntimeStats, ServerFrame, SessionState};
+use std::collections::HashMap;
+
+use bridge_contract::{CapturePath, Measured, RuntimeStats, ServerFrame, SessionState, SourceId, SourceStats};
 use bridge_encoder::Telemetry;
+use bridge_platform::{CpuReason, MediaClock};
 use bridge_render::ProgramStats;
 use bridge_server::Publisher;
 use bridge_session::Clock;
@@ -46,6 +49,8 @@ struct Sampler {
     bridge: Pid,
     cores: f32,
     render: Option<RenderSampler>,
+    /// Newest frame number and when it was seen, per source, for frames per second.
+    sources: HashMap<SourceId, (Instant, u64)>,
 }
 
 /// Turns the renderer's growing frame counter into frames per second.
@@ -80,6 +85,7 @@ impl Sampler {
             bridge: Pid::from_u32(std::process::id()),
             cores,
             render: render.map(|stats| RenderSampler { stats, last: None }),
+            sources: HashMap::new(),
         }
     }
 
@@ -113,10 +119,62 @@ impl Sampler {
             render_fps: Measured(self.render.as_mut().and_then(RenderSampler::fps)),
             render_late_frames: Measured(self.render.as_ref().map(|render| render.stats.late_frames())),
             encoder_skipped_frames: Measured(telemetry.skipped_frames),
-            sources: Vec::new(),
+            sources: self.source_stats(),
             previews: Measured(None),
         }
     }
+
+    /// One entry per live source the Program scene shows.
+    fn source_stats(&mut self) -> Vec<SourceStats> {
+        let Some(render) = &self.render else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        let mut stats = Vec::new();
+        let mut seen = HashMap::new();
+        for (source_id, source) in render.stats.live_sources() {
+            let frame = source.frames.borrow().clone();
+            let seq = frame.as_ref().map(|frame| frame.seq);
+            let fps = match (self.sources.get(&source_id), seq) {
+                (Some(&(at, before)), Some(seq)) => {
+                    let seconds = now.duration_since(at).as_secs_f64();
+                    #[expect(clippy::cast_precision_loss, reason = "frame counts stay far below 2^52")]
+                    let frames = seq.saturating_sub(before) as f64;
+                    (seconds > 0.0).then(|| frames / seconds)
+                }
+                _ => None,
+            };
+            if let Some(seq) = seq {
+                seen.insert(source_id.clone(), (now, seq));
+            }
+            // Capture time on the media clock, so the age is the delay since the device delivered.
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "nanoseconds in a process lifetime fit f64 well enough"
+            )]
+            let age_ms = frame
+                .as_ref()
+                .map(|frame| MediaClock::now_ns().saturating_sub(frame.captured_ns) as f64 / 1_000_000.0);
+            let (path, reason) = match *source.path.borrow() {
+                bridge_platform::CapturePath::Gpu => (CapturePath::Gpu, None),
+                bridge_platform::CapturePath::Cpu(reason) => (CapturePath::Cpu, Some(reason_text(reason))),
+            };
+            stats.push(SourceStats {
+                source_id,
+                path,
+                reason,
+                fps: Measured(fps),
+                age_ms: Measured(age_ms),
+            });
+        }
+        self.sources = seen;
+        stats.sort_by(|a, b| a.source_id.0.cmp(&b.source_id.0));
+        stats
+    }
+}
+
+fn reason_text(reason: CpuReason) -> String {
+    reason.as_str().to_owned()
 }
 
 #[cfg(test)]

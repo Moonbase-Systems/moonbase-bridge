@@ -16,9 +16,12 @@ mod windows;
 use bridge_contract::DevicePlatform;
 
 pub use clock::MediaClock;
-pub use frame::{ColorInfo, ColorMatrix, ColorRange, FramePixels, PixelFormat, Plane, VideoFrame};
+pub use frame::{
+    ColorInfo, ColorMatrix, ColorRange, FramePixels, GpuShare, NtHandle, PixelFormat, Plane, SLOTS, SharedFrame,
+    SlotGuard, VideoFrame,
+};
 pub use list::{DeviceBackend, DeviceError, DeviceWatcher, NoDevices, POLL_INTERVAL, order};
-pub use live::{CapturePath, CpuReason, LiveError, LiveSink, LiveSource, LiveStatus};
+pub use live::{CapturePath, CpuReason, LiveError, LiveSink, LiveSource, LiveStatus, PathChoice, choose_path};
 pub use manager::{LINGER, RETRY, Session, SessionFactory, SessionKey, SourceManager, Subscription};
 
 /// The backend of this operating system.
@@ -43,13 +46,17 @@ pub const fn device_platform() -> DevicePlatform {
 }
 
 /// Opens capture sessions on this operating system.
-pub fn system_sessions() -> Box<dyn SessionFactory> {
+///
+/// `share` is what the renderer gives capture so that frames stay on the GPU. Without it, and
+/// `no_share` says why, every frame goes through memory.
+pub fn system_sessions(share: Option<std::sync::Arc<GpuShare>>, no_share: CpuReason) -> Box<dyn SessionFactory> {
     #[cfg(windows)]
     {
-        Box::new(windows::WindowsSessions)
+        Box::new(windows::WindowsSessions::new(share, no_share))
     }
     #[cfg(not(windows))]
     {
+        let _ = (share, no_share);
         Box::new(NoSessions)
     }
 }

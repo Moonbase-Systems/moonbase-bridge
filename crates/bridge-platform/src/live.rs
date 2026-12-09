@@ -1,6 +1,7 @@
 //! A live source as the renderer sees it: the newest frame, a status, and the path.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bridge_contract::capture_path_reason;
 use tokio::sync::watch;
@@ -44,6 +45,26 @@ pub enum CapturePath {
     Cpu(CpuReason),
 }
 
+/// Where a capture session takes its frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathChoice {
+    /// Keep frames on the GPU.
+    Gpu,
+    /// Copy through memory, for this reason.
+    Cpu(CpuReason),
+}
+
+/// Picks the path for a display (D2). `renderer` is the LUID of the card the renderer draws on,
+/// `None` when it cannot share textures (not Direct3D 12, or the build or a flag says so), and
+/// `no_share` is the reason then. `display` is the LUID of the card the display is wired to.
+pub const fn choose_path(renderer: Option<(u32, i32)>, no_share: CpuReason, display: (u32, i32)) -> PathChoice {
+    match renderer {
+        None => PathChoice::Cpu(no_share),
+        Some((low, high)) if low == display.0 && high == display.1 => PathChoice::Gpu,
+        Some(_) => PathChoice::Cpu(CpuReason::OtherAdapter),
+    }
+}
+
 /// Why a source does not deliver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveError {
@@ -73,6 +94,15 @@ pub struct LiveSource {
     pub status: watch::Receiver<LiveStatus>,
     /// Path of the frames.
     pub path: watch::Receiver<CapturePath>,
+    gpu_failed: Arc<AtomicBool>,
+}
+
+impl LiveSource {
+    /// Tells the session the renderer could not use its GPU frames. The session switches to the
+    /// memory path with the reason `share_failed`.
+    pub fn report_gpu_failure(&self) {
+        self.gpu_failed.store(true, Ordering::Relaxed);
+    }
 }
 
 /// The producer end of a session. A session publishes frames and status here.
@@ -81,6 +111,7 @@ pub struct LiveSink {
     frames: watch::Sender<Option<Arc<VideoFrame>>>,
     status: watch::Sender<LiveStatus>,
     path: watch::Sender<CapturePath>,
+    gpu_failed: Arc<AtomicBool>,
 }
 
 impl LiveSink {
@@ -89,12 +120,19 @@ impl LiveSink {
         let (frames, frames_rx) = watch::channel(None);
         let (status, status_rx) = watch::channel(LiveStatus::Starting);
         let (path, path_rx) = watch::channel(CapturePath::Cpu(CpuReason::GpuPathDisabled));
+        let gpu_failed = Arc::new(AtomicBool::new(false));
         (
-            Self { frames, status, path },
+            Self {
+                frames,
+                status,
+                path,
+                gpu_failed: Arc::clone(&gpu_failed),
+            },
             LiveSource {
                 frames: frames_rx,
                 status: status_rx,
                 path: path_rx,
+                gpu_failed,
             },
         )
     }
@@ -132,8 +170,62 @@ impl LiveSink {
         self.frames.send_replace(None);
     }
 
+    /// Whether the renderer reported that it cannot use GPU frames.
+    pub fn gpu_failed(&self) -> bool {
+        self.gpu_failed.load(Ordering::Relaxed)
+    }
+
     /// The status now.
     pub fn status(&self) -> LiveStatus {
         self.status.borrow().clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CARD_A: (u32, i32) = (0x1234, 0);
+    const CARD_B: (u32, i32) = (0x5678, 0);
+
+    #[test]
+    fn the_same_card_with_sharing_keeps_frames_on_the_gpu() {
+        assert_eq!(choose_path(Some(CARD_A), CpuReason::NotDx12, CARD_A), PathChoice::Gpu);
+    }
+
+    #[test]
+    fn a_display_on_another_card_goes_through_memory() {
+        assert_eq!(
+            choose_path(Some(CARD_A), CpuReason::NotDx12, CARD_B),
+            PathChoice::Cpu(CpuReason::OtherAdapter)
+        );
+        // The high part of the LUID counts too.
+        assert_eq!(
+            choose_path(Some((0x1234, 1)), CpuReason::NotDx12, CARD_A),
+            PathChoice::Cpu(CpuReason::OtherAdapter)
+        );
+    }
+
+    #[test]
+    fn a_renderer_that_cannot_share_says_why() {
+        // Vulkan, or a software adapter.
+        assert_eq!(
+            choose_path(None, CpuReason::NotDx12, CARD_A),
+            PathChoice::Cpu(CpuReason::NotDx12)
+        );
+        // `--capture-path cpu`.
+        assert_eq!(
+            choose_path(None, CpuReason::GpuPathDisabled, CARD_A),
+            PathChoice::Cpu(CpuReason::GpuPathDisabled)
+        );
+    }
+
+    #[test]
+    fn reasons_have_the_contract_strings() {
+        assert_eq!(CpuReason::OtherAdapter.as_str(), "other_adapter");
+        assert_eq!(CpuReason::NotDx12.as_str(), "not_dx12");
+        assert_eq!(CpuReason::ShareFailed.as_str(), "share_failed");
+        assert_eq!(CpuReason::GpuPathDisabled.as_str(), "gpu_path_disabled");
+        assert_eq!(CpuReason::DeviceMemory.as_str(), "device_memory");
     }
 }

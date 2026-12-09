@@ -20,7 +20,7 @@ use bridge_contract::{
     RendererInfo, ServerFrame,
 };
 use bridge_encoder::{FfmpegConfig, FfmpegOutput, Input, ShutdownTrigger, Telemetry, shutdown_pair};
-use bridge_platform::{DeviceWatcher, SourceManager};
+use bridge_platform::{CpuReason, DeviceWatcher, SourceManager};
 use bridge_render::{AssetDir, Compositor, FrameBus, Gpu, PreviewSubscription, ProgramRenderer, Size, SourceEvent};
 use bridge_server::{
     AssetStore, Config, PreviewPixels, PreviewSource, PreviewWatch, ProgramPreview, Publisher, Server,
@@ -31,7 +31,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::sync::{mpsc, watch};
 
-use crate::cli::Cli;
+use crate::cli::{CapturePathChoice, Cli};
 
 /// How long the simulated output takes to go live.
 const SIMULATED_CONNECT: Duration = Duration::from_millis(500);
@@ -167,15 +167,20 @@ impl bridge_server::Application for App {
 }
 
 /// Opens the GPU for Program Output. `None` leaves Bridge without a renderer.
-fn open_renderer() -> Option<(Render, RendererInfo)> {
-    match Gpu::new() {
+fn open_renderer(capture_path: CapturePathChoice, gpu: Option<&str>) -> Option<(Render, RendererInfo)> {
+    match Gpu::open(gpu) {
         Ok(gpu) => {
             let info = gpu.info().clone();
             // The loop resizes to the loaded profile; this is only the first target.
             let mut compositor = Compositor::new(gpu, Size::new(1920.0, 1080.0));
             // The renderer owns the manager through its compositor: screens are captured only
             // while the Program scene shows them, and the sessions close with the renderer.
-            match SourceManager::spawn(bridge_platform::system_sessions()) {
+            let (share, no_share) = match compositor.gpu_share() {
+                Some(share) if capture_path == CapturePathChoice::Auto => (Some(share), CpuReason::GpuPathDisabled),
+                Some(_) => (None, CpuReason::GpuPathDisabled),
+                None => (None, CpuReason::NotDx12),
+            };
+            match SourceManager::spawn(bridge_platform::system_sessions(share, no_share)) {
                 Ok(sources) => compositor.set_sources(Arc::new(sources)),
                 Err(error) => tracing::error!(%error, "cannot start the source manager; screens stay empty"),
             }
@@ -232,7 +237,7 @@ async fn main() -> Result<()> {
         })
         .ok()
         .map(Arc::new);
-    let (mut render, renderer_info) = open_renderer().unzip();
+    let (mut render, renderer_info) = open_renderer(cli.capture_path, cli.gpu.as_deref()).unzip();
     if let (Some(render), Some(assets)) = (&mut render, &assets) {
         render.compositor.set_assets(AssetDir {
             dir: assets.dir().to_owned(),
