@@ -6,15 +6,17 @@
 use std::num::NonZeroU64;
 use std::sync::{Arc, OnceLock};
 
-use bridge_contract::RendererInfo;
+use bridge_contract::{AdapterInfo, RendererInfo, SourceId};
 use bridge_project::{
-    Asset, AssetId, BlendMode, ElementId, ElementKind, GradientKind, Project, SceneElement, ShapeSettings, ShapeType,
+    Asset, AssetId, BlendMode, ElementId, ElementKind, GradientKind, Project, Scene, SceneElement, ShapeSettings,
+    ShapeType,
 };
 use bytemuck::{Pod, Zeroable};
 
 use crate::color::{self, Rgba};
 use crate::geometry::{Affine, Rect, Size};
 use crate::layout::{Background, DrawItem, DrawList, MediaSizes, MetadataSizes, element_asset};
+use crate::live::{self, LiveReport, LiveTextures};
 use crate::text::TextLayer;
 use crate::textures::{AssetDir, TextureLayout, TextureStatus, Textures};
 
@@ -51,31 +53,75 @@ impl Gpu {
     /// Opens the preferred adapter: a hardware one, else the software fallback (WARP on
     /// Windows, lavapipe on Linux). `WGPU_BACKEND` overrides the backend, for tests.
     pub fn new() -> Result<Self, RenderError> {
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = wgpu::Backends::from_env().unwrap_or(default_backends());
-        let instance = wgpu::Instance::new(descriptor);
+        Self::open(None)
+    }
 
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: None,
-            apply_limit_buckets: false,
-        }))
-        .or_else(|_| {
+    /// Like [`Gpu::new`], with `choice` picking the adapter: its index in
+    /// `capabilities.renderer.adapters`, or part of its name (`--gpu`).
+    pub fn open(choice: Option<&str>) -> Result<Self, RenderError> {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        let backends = wgpu::Backends::from_env().unwrap_or(default_backends());
+        descriptor.backends = backends;
+        let instance = wgpu::Instance::new(descriptor);
+        let all = pollster::block_on(instance.enumerate_adapters(backends));
+        let infos: Vec<wgpu::AdapterInfo> = all.iter().map(wgpu::Adapter::get_info).collect();
+
+        let adapter = if let Some(choice) = choice {
+            let names: Vec<(String, String)> = infos
+                .iter()
+                .map(|info| (info.name.clone(), info.backend.to_str().to_owned()))
+                .collect();
+            let index = pick_adapter(&names, choice).map_err(RenderError::NoAdapter)?;
+            all[index].clone()
+        } else {
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter: true,
+                force_fallback_adapter: false,
                 compatible_surface: None,
                 apply_limit_buckets: false,
             }))
-        })
-        .map_err(|error| RenderError::NoAdapter(error.to_string()))?;
+            .or_else(|_| {
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    force_fallback_adapter: true,
+                    compatible_surface: None,
+                    apply_limit_buckets: false,
+                }))
+            })
+            .map_err(|error| RenderError::NoAdapter(error.to_string()))?
+        };
 
         let adapter_info = adapter.get_info();
+        let software = adapter_info.device_type == wgpu::DeviceType::Cpu;
+        let backend = adapter_info.backend.to_str().to_owned();
+        let same = |other: &wgpu::AdapterInfo| {
+            other.name == adapter_info.name
+                && other.backend == adapter_info.backend
+                && other.vendor == adapter_info.vendor
+                && other.device == adapter_info.device
+        };
+        let mut adapters: Vec<AdapterInfo> = infos
+            .iter()
+            .map(|info| AdapterInfo {
+                name: info.name.clone(),
+                backend: info.backend.to_str().to_owned(),
+                software: info.device_type == wgpu::DeviceType::Cpu,
+                selected: same(info),
+            })
+            .collect();
+        if !adapters.iter().any(|adapter| adapter.selected) {
+            adapters.push(AdapterInfo {
+                name: adapter_info.name.clone(),
+                backend: backend.clone(),
+                software,
+                selected: true,
+            });
+        }
         let info = RendererInfo {
             adapter: adapter_info.name.clone(),
-            backend: adapter_info.backend.to_str().to_owned(),
-            software: adapter_info.device_type == wgpu::DeviceType::Cpu,
+            backend,
+            software,
+            adapters,
         };
         if info.software {
             tracing::warn!(adapter = %info.adapter, backend = %info.backend, "software GPU adapter, Program Output may not keep up");
@@ -96,6 +142,32 @@ impl Gpu {
     pub fn info(&self) -> &RendererInfo {
         &self.info
     }
+}
+
+/// The adapter `choice` names: its index in `adapters`, else the first whose name contains it
+/// (ignoring case). An unknown choice lists what is there.
+fn pick_adapter(adapters: &[(String, String)], choice: &str) -> Result<usize, String> {
+    if let Ok(index) = choice.trim().parse::<usize>()
+        && index < adapters.len()
+    {
+        return Ok(index);
+    }
+    let needle = choice.trim().to_lowercase();
+    if let Some(index) = adapters
+        .iter()
+        .position(|(name, _)| name.to_lowercase().contains(&needle))
+    {
+        return Ok(index);
+    }
+    let list: Vec<String> = adapters
+        .iter()
+        .enumerate()
+        .map(|(index, (name, backend))| format!("{index}: {name} ({backend})"))
+        .collect();
+    Err(format!(
+        "no GPU adapter matches \"{choice}\"; available: {}",
+        list.join(", ")
+    ))
 }
 
 fn default_backends() -> wgpu::Backends {
@@ -356,6 +428,11 @@ enum Draw<'a> {
         index: usize,
         element: &'a ElementId,
     },
+    Live {
+        blend: usize,
+        index: usize,
+        source: &'a SourceId,
+    },
 }
 
 /// Draws a [`DrawList`] into an off-screen target and reads it back.
@@ -369,6 +446,7 @@ pub struct Compositor {
     picture_pipelines: [wgpu::RenderPipeline; 4],
     texture_layout: TextureLayout,
     textures: Textures,
+    live: Box<LiveTextures>,
     text: TextLayer,
     scale: ScalePipeline,
     /// Preview copy in flight, if a monitor asked for one.
@@ -422,6 +500,7 @@ impl Compositor {
             picture_pipelines,
             texture_layout,
             textures,
+            live: Box::default(),
             text,
             scale,
             preview: None,
@@ -494,6 +573,35 @@ impl Compositor {
         self.text.begin_frame(revision);
     }
 
+    /// What capture needs to keep frames on the GPU. `None` when this renderer is not on
+    /// Direct3D 12, or the sharing could not be set up.
+    pub fn gpu_share(&mut self) -> Option<Arc<bridge_platform::GpuShare>> {
+        self.live.enable_gpu(&self.gpu.device, &self.gpu.queue)
+    }
+
+    /// Draws screens from the sessions `manager` shares.
+    pub fn set_sources(&mut self, manager: Arc<bridge_platform::SourceManager>) {
+        self.live.set_manager(manager);
+    }
+
+    /// Follows the live sources of `scene`: subscribes to new ones, releases the ones that left,
+    /// and uploads each one's newest frame. Once per frame, before the layout.
+    pub fn update_live(&mut self, project: &Project, scene: Option<&Scene>) {
+        let wanted = scene.map(|scene| live::wanted(project, scene)).unwrap_or_default();
+        self.live
+            .update(&self.gpu.device, &self.gpu.queue, &self.texture_layout, &wanted);
+    }
+
+    /// The live sources the Program scene shows, with their sessions.
+    pub fn live_sources(&self) -> Vec<(SourceId, bridge_platform::LiveSource)> {
+        self.live.live_sources()
+    }
+
+    /// What the live source `source` is doing.
+    pub(crate) fn live_report(&self, source: &SourceId) -> Option<LiveReport> {
+        self.live.report(source)
+    }
+
     /// The state of `asset`'s picture. Starts decoding it when it is new.
     pub fn texture_status(&mut self, asset: &Asset) -> TextureStatus {
         self.textures.status(asset)
@@ -511,7 +619,10 @@ impl Compositor {
 
     /// Sizes for [`layout`](crate::layout()): decoded pictures first, then the document's metadata.
     pub fn media_sizes(&self) -> impl MediaSizes + '_ {
-        TextureSizes(&self.textures)
+        TextureSizes {
+            textures: &self.textures,
+            live: &self.live,
+        }
     }
 
     /// Draws `list` and waits for its pixels.
@@ -560,6 +671,7 @@ impl Compositor {
             },
         );
         let submission = self.gpu.queue.submit([encoder.finish()]);
+        self.live.finish_tick();
         let mapped = Arc::new(OnceLock::new());
         let done = Arc::clone(&mapped);
         self.target.slots[index]
@@ -835,6 +947,9 @@ impl Compositor {
                         logical,
                     ));
                 }
+                ElementKind::Screen(screen) => {
+                    self.plan_screen(item, &screen.source_id, &mut draws, &mut pictures, logical);
+                }
                 ElementKind::Text(text) => {
                     self.text.warn_skipped(&item.element.id, &text.settings);
                     let Some(placed) = self.text.place(
@@ -868,6 +983,35 @@ impl Compositor {
             }
         }
         (draws, shapes, pictures)
+    }
+
+    /// Adds the draw of a screen element, when its source has a frame and its size is known.
+    fn plan_screen<'a>(
+        &self,
+        item: &DrawItem<'a>,
+        source: &'a SourceId,
+        draws: &mut Vec<Draw<'a>>,
+        pictures: &mut Vec<PictureUniform>,
+        logical: Size,
+    ) {
+        let (Some(content), Some(_)) = (item.content, self.live.bind_group(source)) else {
+            return;
+        };
+        draws.push(Draw::Live {
+            blend: blend_index(item.blend),
+            index: pictures.len(),
+            source,
+        });
+        pictures.push(picture_uniform(
+            item.transform,
+            Rect::from_size(item.size),
+            content.rect,
+            content.uv,
+            item.corner_radius,
+            item.opacity,
+            true,
+            logical,
+        ));
     }
 
     fn encode(&mut self, list: &DrawList<'_>, draws: &[Draw<'_>]) -> wgpu::CommandEncoder {
@@ -906,6 +1050,14 @@ impl Compositor {
                         pass.set_bind_group(0, &self.pictures.bind_group, &[self.pictures.offset(*index)]);
                         pass.set_bind_group(1, &texture.bind_group, &[]);
                     }
+                    Draw::Live { blend, index, source } => {
+                        let Some(bind_group) = self.live.bind_group(source) else {
+                            continue;
+                        };
+                        pass.set_pipeline(&self.picture_pipelines[*blend]);
+                        pass.set_bind_group(0, &self.pictures.bind_group, &[self.pictures.offset(*index)]);
+                        pass.set_bind_group(1, bind_group, &[]);
+                    }
                     Draw::Text { blend, index, element } => {
                         let Some(texture) = self.text.bind_group(element) else {
                             continue;
@@ -923,18 +1075,27 @@ impl Compositor {
 }
 
 /// Picture sizes from the decoded textures, else from the document.
-struct TextureSizes<'t>(&'t Textures);
+struct TextureSizes<'t> {
+    textures: &'t Textures,
+    live: &'t LiveTextures,
+}
 
 impl MediaSizes for TextureSizes<'_> {
     fn element(&self, project: &Project, element: &SceneElement) -> Option<Size> {
+        if let ElementKind::Screen(screen) = &element.kind {
+            // The size of the newest frame. Until the first one arrives the element is empty.
+            return self.live.size(&screen.source_id);
+        }
         let asset = element_asset(project, element)?;
-        self.0.size(asset).or_else(|| MetadataSizes.asset(project, &asset.id))
+        self.textures
+            .size(asset)
+            .or_else(|| MetadataSizes.asset(project, &asset.id))
     }
 
     fn asset(&self, project: &Project, asset: &AssetId) -> Option<Size> {
         project
             .asset(asset)
-            .and_then(|entry| self.0.size(entry))
+            .and_then(|entry| self.textures.size(entry))
             .or_else(|| MetadataSizes.asset(project, asset))
     }
 }
@@ -1294,5 +1455,31 @@ mod tests {
     fn uniform_matches_the_wgsl_block() {
         // 8 vec4 + 8 stop colors + 2 offset vec4.
         assert_eq!(size_of::<ShapeUniform>(), 18 * 16);
+    }
+}
+
+#[cfg(test)]
+mod adapter_tests {
+    use super::*;
+
+    fn info(name: &str) -> (String, String) {
+        (name.to_owned(), "dx12".to_owned())
+    }
+
+    #[test]
+    fn an_adapter_is_picked_by_index_or_by_part_of_its_name() {
+        let adapters = [info("NVIDIA GeForce RTX 3060"), info("Intel(R) UHD Graphics 770")];
+        assert_eq!(pick_adapter(&adapters, "1"), Ok(1));
+        assert_eq!(pick_adapter(&adapters, "intel"), Ok(1));
+        assert_eq!(pick_adapter(&adapters, " RTX "), Ok(0));
+    }
+
+    #[test]
+    fn an_unknown_adapter_lists_the_available_ones() {
+        let adapters = [info("NVIDIA GeForce RTX 3060")];
+        let error = pick_adapter(&adapters, "radeon").expect_err("no match");
+        assert!(error.contains("0: NVIDIA GeForce RTX 3060"), "{error}");
+        // An index past the end is not an index: it is looked up as a name.
+        assert!(pick_adapter(&adapters, "7").is_err());
     }
 }

@@ -9,6 +9,7 @@ extend-exclude = [
   "docs/stage-4-5-project-session.md",
   "docs/stage-6-encoder.md",
   "docs/stage-7-render.md",
+  "docs/stage-8-devices.md",
 ]
 ignore-hidden = false
 

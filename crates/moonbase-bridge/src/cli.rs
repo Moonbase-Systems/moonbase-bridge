@@ -49,6 +49,31 @@ pub(crate) struct Cli {
     /// Checks the encoder and the RTMP link on a machine without a usable GPU.
     #[arg(long, env = "MOONBASE_BRIDGE_TEST_PATTERN")]
     pub(crate) test_pattern: bool,
+
+    /// Most source previews (`/sources/{id}.mjpeg`) open at once. Another one gets `503`.
+    #[arg(long, env = "MOONBASE_BRIDGE_MAX_PREVIEWS", default_value_t = crate::previews::DEFAULT_MAX)]
+    pub(crate) max_previews: usize,
+
+    /// GPU that draws Program Output: its index in the adapter list Studio shows, or part of its
+    /// name. Defaults to the high-performance adapter.
+    #[arg(long, env = "MOONBASE_BRIDGE_GPU")]
+    pub(crate) gpu: Option<String>,
+
+    /// How captured screens reach the renderer. `cpu` is for diagnosing the GPU path.
+    ///
+    /// `auto` keeps frames on the GPU when the display is on the renderer's card and the driver
+    /// shares textures, and copies through memory otherwise. `cpu` always copies.
+    #[arg(long, env = "MOONBASE_BRIDGE_CAPTURE_PATH", value_enum, default_value_t = CapturePathChoice::Auto)]
+    pub(crate) capture_path: CapturePathChoice,
+}
+
+/// `--capture-path`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CapturePathChoice {
+    /// The GPU path when it works, memory otherwise.
+    Auto,
+    /// Always through memory.
+    Cpu,
 }
 
 #[cfg(test)]

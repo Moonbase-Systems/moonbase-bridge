@@ -17,13 +17,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bridge_contract::{
-    CONTRACT_VERSION, Capabilities, DevicePlatform, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_PROGRAM_PREVIEW,
-    RendererInfo, ServerFrame,
+    CONTRACT_VERSION, Capabilities, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_PROGRAM_PREVIEW, FEATURE_SCREEN_CAPTURE,
+    FEATURE_SOURCE_PREVIEW, RendererInfo, ServerFrame,
 };
 use bridge_encoder::{FfmpegConfig, FfmpegOutput, Input, ShutdownTrigger, Telemetry, shutdown_pair};
+use bridge_platform::{CpuReason, DeviceWatcher, SourceManager};
 use bridge_render::{AssetDir, Compositor, FrameBus, Gpu, PreviewSubscription, ProgramRenderer, Size, SourceEvent};
 use bridge_server::{
-    AssetStore, Config, PreviewPixels, PreviewSource, PreviewWatch, ProgramPreview, Publisher, Server,
+    AssetStore, Config, PreviewMeter, PreviewPixels, PreviewSource, PreviewWatch, ProgramPreview, Publisher, Server,
 };
 use bridge_session::{Clock, SessionApp, SimulatedOutput};
 use clap::Parser;
@@ -66,6 +67,8 @@ enum OutputChoice {
 struct Render {
     compositor: Compositor,
     bus: FrameBus,
+    /// Captures for the editor's source previews. `None` when the manager did not start.
+    sources: Option<Arc<SourceManager>>,
 }
 
 /// Sends the renderer's source reports to every Studio connection.
@@ -88,6 +91,8 @@ struct App {
     session: Session,
     /// Dropping it stops the render thread.
     _renderer: Option<ProgramRenderer>,
+    /// Dropping it stops the device polling thread.
+    _devices: Option<DeviceWatcher>,
 }
 
 enum Session {
@@ -96,13 +101,25 @@ enum Session {
 }
 
 impl App {
-    fn new(publisher: Publisher, choice: OutputChoice, render: Option<Render>) -> Self {
+    fn new(
+        publisher: Publisher,
+        choice: OutputChoice,
+        render: Option<Render>,
+        devices: Option<DeviceWatcher>,
+        previews: Option<&Arc<Hub>>,
+        meter: Option<Arc<PreviewMeter>>,
+    ) -> Self {
         let clock: Clock = Arc::new(rfc3339_now);
+        let device_list = devices.as_ref().map(DeviceWatcher::devices);
         let (session, program, telemetry) = match choice {
             OutputChoice::Simulated => {
                 let app = SessionApp::new(publisher.clone(), Arc::clone(&clock), |reporter| {
                     SimulatedOutput::new(reporter, SIMULATED_CONNECT)
                 });
+                let app = match device_list {
+                    Some(list) => app.with_devices(list),
+                    None => app,
+                };
                 let program = app.program();
                 let (_, telemetry) = watch::channel(Telemetry::default());
                 (Session::Simulated(app), program, telemetry)
@@ -116,10 +133,17 @@ impl App {
                 let app = SessionApp::new(publisher.clone(), Arc::clone(&clock), |reporter| {
                     FfmpegOutput::new(config, reporter, telemetry, Some(shutdown))
                 });
+                let app = match device_list {
+                    Some(list) => app.with_devices(list),
+                    None => app,
+                };
                 let program = app.program();
                 (Session::Ffmpeg(app), program, receiver)
             }
         };
+        if let Some(hub) = previews {
+            hub.set_program(program.clone());
+        }
         let events = forward_source_events(publisher.clone());
         let renderer = render.and_then(|render| {
             ProgramRenderer::spawn_with_events(render.compositor, program, render.bus, Some(events))
@@ -131,10 +155,11 @@ impl App {
             Session::Ffmpeg(app) => app.session_state(),
         };
         let render_stats = renderer.as_ref().map(|renderer| renderer.stats().clone());
-        stats::spawn(publisher, state, telemetry, render_stats, clock);
+        stats::spawn(publisher, state, telemetry, render_stats, meter, clock);
         Self {
             session,
             _renderer: renderer,
+            _devices: devices,
         }
     }
 }
@@ -156,15 +181,34 @@ impl bridge_server::Application for App {
 }
 
 /// Opens the GPU for Program Output. `None` leaves Bridge without a renderer.
-fn open_renderer() -> Option<(Render, RendererInfo)> {
-    match Gpu::new() {
+fn open_renderer(capture_path: CapturePathChoice, gpu: Option<&str>) -> Option<(Render, RendererInfo)> {
+    match Gpu::open(gpu) {
         Ok(gpu) => {
             let info = gpu.info().clone();
             // The loop resizes to the loaded profile; this is only the first target.
-            let compositor = Compositor::new(gpu, Size::new(1920.0, 1080.0));
+            let mut compositor = Compositor::new(gpu, Size::new(1920.0, 1080.0));
+            // The renderer owns the manager through its compositor: screens are captured only
+            // while the Program scene shows them, and the sessions close with the renderer.
+            let (share, no_share) = match compositor.gpu_share() {
+                Some(share) if capture_path == CapturePathChoice::Auto => (Some(share), CpuReason::GpuPathDisabled),
+                Some(_) => (None, CpuReason::GpuPathDisabled),
+                None => (None, CpuReason::NotDx12),
+            };
+            let sources = match SourceManager::spawn(bridge_platform::system_sessions(share, no_share)) {
+                Ok(sources) => {
+                    let sources = Arc::new(sources);
+                    compositor.set_sources(Arc::clone(&sources));
+                    Some(sources)
+                }
+                Err(error) => {
+                    tracing::error!(%error, "cannot start the source manager; screens stay empty");
+                    None
+                }
+            };
             let render = Render {
                 compositor,
                 bus: FrameBus::new(),
+                sources,
             };
             Some((render, info))
         }
@@ -215,7 +259,7 @@ async fn main() -> Result<()> {
         })
         .ok()
         .map(Arc::new);
-    let (mut render, renderer_info) = open_renderer().unzip();
+    let (mut render, renderer_info) = open_renderer(cli.capture_path, cli.gpu.as_deref()).unzip();
     if let (Some(render), Some(assets)) = (&mut render, &assets) {
         render.compositor.set_assets(AssetDir {
             dir: assets.dir().to_owned(),
@@ -224,6 +268,9 @@ async fn main() -> Result<()> {
     }
 
     let (mut features, preview) = preview_and_features(render.as_ref(), assets.is_some());
+    let meter = Arc::default();
+    let hub = source_preview_hub(render.as_ref(), cli.max_previews, &mut features);
+    let source_previews = hub.as_ref().map(|hub| Hub::source(hub, &meter));
     let mut encoders = Vec::new();
     let mut trigger: Option<ShutdownTrigger> = None;
     let choice = if simulate {
@@ -262,6 +309,7 @@ async fn main() -> Result<()> {
             bridge_version: env!("CARGO_PKG_VERSION").to_owned(),
             assets: assets.clone(),
             preview,
+            source_previews,
             capabilities: Capabilities {
                 device_platform: bridge_platform::device_platform(),
                 encoders: encoders.clone(),
@@ -270,7 +318,7 @@ async fn main() -> Result<()> {
                 renderer: renderer_info.clone(),
             },
         },
-        move |publisher| App::new(publisher, choice, render),
+        move |publisher| App::new(publisher, choice, render, devices, hub.as_ref(), Some(meter)),
     )
     .await?;
     let addr = server.local_addr();
@@ -306,6 +354,14 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Source previews, where sources are captured (Windows with a renderer).
+fn source_preview_hub(render: Option<&Render>, max: usize, features: &mut Vec<String>) -> Option<Arc<Hub>> {
+    let manager = render?.sources.clone()?;
+    let hub = cfg!(windows).then(|| Arc::new(Hub::new(manager, max)))?;
+    features.push(FEATURE_SOURCE_PREVIEW.to_owned());
+    Some(hub)
+}
+
 /// Feature flags and the preview source that follow from a renderer and an asset directory.
 fn preview_and_features(render: Option<&Render>, assets: bool) -> (Vec<String>, Option<PreviewSource>) {
     let mut features = Vec::new();
@@ -315,6 +371,9 @@ fn preview_and_features(render: Option<&Render>, assets: bool) -> (Vec<String>, 
     let preview = render.map(|render| PreviewSource(Arc::new(LivePreview(render.bus.clone()))));
     if preview.is_some() {
         features.push(FEATURE_PROGRAM_PREVIEW.to_owned());
+    }
+    if render.is_some() && cfg!(windows) {
+        features.push(FEATURE_SCREEN_CAPTURE.to_owned());
     }
     (features, preview)
 }
@@ -332,12 +391,8 @@ struct LiveWatch(PreviewSubscription);
 
 impl PreviewWatch for LiveWatch {
     fn latest(&self) -> Option<Arc<PreviewPixels>> {
-        self.0.latest().map(|frame| {
-            Arc::new(PreviewPixels {
-                width: frame.width,
-                height: frame.height,
-                rgba: frame.data.clone(),
-            })
-        })
+        self.0
+            .latest()
+            .map(|frame| Arc::new(PreviewPixels::memory(frame.width, frame.height, frame.data.clone())))
     }
 }

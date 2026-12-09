@@ -125,6 +125,109 @@ pub struct RuntimeStats {
     /// `stream.start`. `null` without a publication. Added in 1.4.
     #[serde(default)]
     pub encoder_skipped_frames: Measured<u64>,
+    /// Live sources Bridge captures now: screens, windows, cameras. Empty when none. Added in 1.5.
+    #[serde(default)]
+    pub sources: Vec<SourceStats>,
+    /// Source previews served over HTTP. `null` while none is open. Added in 1.5.
+    #[serde(default)]
+    pub previews: Measured<PreviewStats>,
+}
+
+/// How frames of a live source reach the renderer. Added in 1.5.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CapturePath {
+    /// The frame stays on the GPU: a texture shared with the renderer.
+    Gpu,
+    /// The frame is copied through memory. `reason` in [`SourceStats`] says why.
+    Cpu,
+}
+
+/// Known reasons for [`CapturePath::Cpu`]. Added in 1.5. Studio shows any other as plain text.
+pub mod capture_path_reason {
+    /// The display is connected to another card than the one that renders.
+    pub const OTHER_ADAPTER: &str = "other_adapter";
+    /// The renderer does not run on Direct3D 12.
+    pub const NOT_DX12: &str = "not_dx12";
+    /// Sharing the texture with the renderer failed on this driver.
+    pub const SHARE_FAILED: &str = "share_failed";
+    /// This build does not use the GPU path.
+    pub const GPU_PATH_DISABLED: &str = "gpu_path_disabled";
+    /// The device delivers frames through memory anyway, for example a USB camera.
+    pub const DEVICE_MEMORY: &str = "device_memory";
+}
+
+/// One live source in `runtime.stats`. Added in 1.5.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceStats {
+    /// Source the numbers are about.
+    pub source_id: SourceId,
+    /// How its frames reach the renderer.
+    pub path: CapturePath,
+    /// Why the path is `cpu`, see [`capture_path_reason`]. Absent for `gpu`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Frames per second the source delivered in the last second. `null` before the first frame.
+    pub fps: Measured<f64>,
+    /// Age of the newest frame when the sample was taken, in milliseconds. `null` before the
+    /// first frame. A growing age means the device stopped delivering.
+    pub age_ms: Measured<f64>,
+}
+
+/// Source previews in `runtime.stats`. Added in 1.5.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewStats {
+    /// Preview streams open now.
+    pub open: u32,
+    /// Mean time to encode one preview JPEG in the last second. `null` when none was encoded.
+    pub encode_ms: Measured<f64>,
+    /// Preview frames dropped because encoding was behind, since Bridge started. Program Output
+    /// never waits for a preview.
+    pub dropped_frames: u64,
+    /// Highest fps an open client asked for. `null` while none is open. Added after 1.5.
+    #[serde(default)]
+    pub requested_fps: Measured<u32>,
+    /// JPEGs sent in the last second. Not a repeated frame: only a new source sequence counts.
+    #[serde(default)]
+    pub actual_fps: Measured<f64>,
+    /// New source sequences the preview noticed per open client, in the last second.
+    #[serde(default)]
+    pub source_fps: Measured<f64>,
+    /// Mean time from noticing a sequence until its JPEG was ready, in the last second.
+    #[serde(default)]
+    pub frame_delivery_ms: Measured<f64>,
+    /// Widest preview asked for, in pixels.
+    #[serde(default)]
+    pub preview_width: Measured<u32>,
+    /// `streaming`, `starved` (no new frame), or `behind` (encodes are dropping frames).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_status: Option<String>,
+    /// Mean GPU resize time in the last second. `null` when preview scaled in memory.
+    #[serde(default)]
+    pub gpu_resize_ms: Measured<f64>,
+    /// Mean time to read the small preview picture back. `null` when nothing was read back.
+    #[serde(default)]
+    pub readback_ms: Measured<f64>,
+    /// Readbacks skipped because the previous one was still on the GPU, since Bridge started.
+    #[serde(default)]
+    pub skipped_readbacks: u64,
+    /// Height of the newest preview picture. `null` until one was encoded.
+    #[serde(default)]
+    pub preview_height: Measured<u32>,
+    /// `gpu` when the picture was scaled on the GPU, `cpu` when it came from memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_path: Option<String>,
+}
+
+/// Body of `windows.listed`. Added in 1.5.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowsListed {
+    /// Visible, titled windows that are not minimized and not Bridge's own. Empty where the
+    /// system picks the window itself (the Linux portal).
+    pub windows: Vec<WindowInfo>,
 }
 
 /// Known `source.error` codes. Added in 1.4. Studio treats any other code as a generic failure.
@@ -137,6 +240,14 @@ pub mod source_error_code {
     pub const UNSUPPORTED: &str = "unsupported";
     /// A device the source uses disappeared.
     pub const DEVICE_LOST: &str = "device_lost";
+    /// Another program holds the camera. Added in 1.5.
+    pub const DEVICE_BUSY: &str = "device_busy";
+    /// The operating system does not let Bridge use the device, for example the Windows camera
+    /// privacy setting. Added in 1.5.
+    pub const PERMISSION_DENIED: &str = "permission_denied";
+    /// Several windows match the saved one and none is certain. Bridge shows nothing and Studio
+    /// asks the operator to pick again. Added in 1.5.
+    pub const WINDOW_AMBIGUOUS: &str = "window_ambiguous";
 }
 
 /// Body of `source.error`.
@@ -198,6 +309,8 @@ mod tests {
             render_fps: Measured(None),
             render_late_frames: Measured(Some(0)),
             encoder_skipped_frames: Measured(None),
+            sources: Vec::new(),
+            previews: Measured(None),
         };
         let value = serde_json::to_value(&stats).expect("serialize stats");
         assert_eq!(
@@ -213,6 +326,8 @@ mod tests {
                 "renderFps": null,
                 "renderLateFrames": 0,
                 "encoderSkippedFrames": null,
+                "sources": [],
+                "previews": null,
             })
         );
     }
@@ -231,6 +346,8 @@ mod tests {
         .expect("1.3 stats");
         assert_eq!(stats.render_fps, Measured(None));
         assert_eq!(stats.encoder_skipped_frames, Measured(None));
+        assert!(stats.sources.is_empty());
+        assert_eq!(stats.previews, Measured(None));
     }
 
     #[test]
