@@ -113,6 +113,8 @@ impl Sampler {
             render_fps: Measured(self.render.as_mut().and_then(RenderSampler::fps)),
             render_late_frames: Measured(self.render.as_ref().map(|render| render.stats.late_frames())),
             encoder_skipped_frames: Measured(telemetry.skipped_frames),
+            sources: Vec::new(),
+            previews: Measured(None),
         }
     }
 }

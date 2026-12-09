@@ -6,7 +6,7 @@
 use std::num::NonZeroU64;
 use std::sync::{Arc, OnceLock};
 
-use bridge_contract::RendererInfo;
+use bridge_contract::{AdapterInfo, RendererInfo};
 use bridge_project::{
     Asset, AssetId, BlendMode, ElementId, ElementKind, GradientKind, Project, SceneElement, ShapeSettings, ShapeType,
 };
@@ -72,10 +72,19 @@ impl Gpu {
         .map_err(|error| RenderError::NoAdapter(error.to_string()))?;
 
         let adapter_info = adapter.get_info();
+        let software = adapter_info.device_type == wgpu::DeviceType::Cpu;
+        let backend = adapter_info.backend.to_str().to_owned();
         let info = RendererInfo {
             adapter: adapter_info.name.clone(),
-            backend: adapter_info.backend.to_str().to_owned(),
-            software: adapter_info.device_type == wgpu::DeviceType::Cpu,
+            backend: backend.clone(),
+            software,
+            // Step C of stage 8 lists every adapter and adds `--gpu`.
+            adapters: vec![AdapterInfo {
+                name: adapter_info.name.clone(),
+                backend,
+                software,
+                selected: true,
+            }],
         };
         if info.software {
             tracing::warn!(adapter = %info.adapter, backend = %info.backend, "software GPU adapter, Program Output may not keep up");

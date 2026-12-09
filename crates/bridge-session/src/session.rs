@@ -45,7 +45,9 @@ impl Command {
             ClientFrame::StreamStop { .. } => Self::Stop,
             ClientFrame::StreamPause { .. } => Self::Pause,
             ClientFrame::StreamResume { .. } => Self::Resume,
-            ClientFrame::Hello { .. } | ClientFrame::DevicesList { .. } => return None,
+            ClientFrame::Hello { .. } | ClientFrame::DevicesList { .. } | ClientFrame::WindowsList { .. } => {
+                return None;
+            }
         })
     }
 

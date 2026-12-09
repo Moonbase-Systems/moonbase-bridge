@@ -22,16 +22,20 @@ mod state;
 mod version;
 
 pub use command::{DevicesList, ProgramSetScene, ProjectBlob, ProjectUpdate, SessionLoad};
-pub use device::{Device, DeviceKind};
+pub use device::{Device, DeviceKind, VideoMode, WindowInfo};
 pub use error::{ErrorCode, ErrorPayload};
-pub use event::{AssetList, DevicesChanged, Measured, RuntimeStats, SourceError, SourceRecovered, source_error_code};
+pub use event::{
+    AssetList, CapturePath, DevicesChanged, Measured, PreviewStats, RuntimeStats, SourceError, SourceRecovered,
+    SourceStats, WindowsListed, capture_path_reason, source_error_code,
+};
 pub use frame::{
     CLIENT_COMMANDS, CLOSE_CONTRACT_MISMATCH, ClientFrame, ClientFrameError, Empty, MAX_FRAME_BYTES, RawFrame,
     ServerFrame, parse_client_frame,
 };
 pub use hello::{
-    BridgeHello, Capabilities, ClientHello, ClientInfo, DevicePlatform, EncoderInfo, FEATURE_ASSET_UPLOAD,
-    FEATURE_PROGRAM_PREVIEW, HealthResponse, RendererInfo,
+    AdapterInfo, BridgeHello, Capabilities, ClientHello, ClientInfo, DevicePlatform, EncoderInfo, FEATURE_ASSET_UPLOAD,
+    FEATURE_CAMERA_CAPTURE, FEATURE_PROGRAM_PREVIEW, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW,
+    FEATURE_WINDOW_CAPTURE, HealthResponse, RendererInfo,
 };
 pub use ids::{DeviceId, RequestId, SceneId, SourceId};
 pub use state::{RtmpState, RtmpStatePayload, SessionState, SessionStatePayload};

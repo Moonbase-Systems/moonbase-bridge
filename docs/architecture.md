@@ -46,7 +46,7 @@ Planned as the work in Linear progresses:
 | Crate | Platform | Purpose |
 | --- | --- | --- |
 | `bridge-audio` | any | Program mix and the DSP chain |
-| `bridge-platform` | per OS | Device backends behind `CameraBackend`, `ScreenBackend`, `AudioBackend` |
+| `bridge-platform` | per OS | Device list, screen, window, and camera capture behind `LiveSource`, and the `SourceManager` that shares capture sessions (stage 8) |
 
 ## Platform boundary
 
@@ -62,6 +62,20 @@ bridge-platform
 - Each backend reports devices with a platform-specific `deviceId`: the Media Foundation symbolic link on Windows, `/dev/v4l/by-id/...` on Linux. Studio stores the id on a camera position.
 - On Wayland the first screen capture shows the portal consent dialog. Bridge keeps the portal restore token, so later sessions skip it.
 - `unsafe` is allowed only in platform code, and every block needs a `// SAFETY:` comment.
+
+`bridge-render` does not know the operating system. A live source reaches it as a `LiveSource`: a `watch` with the newest `VideoFrame` and no queue. A frame carries its capture time on the shared media clock, its color matrix and range, and its pixels either in memory (with the stride of each plane) or as a texture shared with the renderer on the same card. Bridge picks the GPU path when it can and falls back to memory on its own, and `runtime.stats.sources` says which path each source takes and why.
+
+```
+SourceManager (bridge-platform)
+ ├── camera session (deviceId) ─── one per device; a camera cannot be opened twice
+ ├── display session (displayId, cursor)
+ └── window session (windowId, cursor)
+        │  each session: consumers held as RAII subscriptions,
+        │  closed 10 s after the last one leaves
+        ▼
+ LiveSource ──► ProgramRenderer (consumer while it draws the source's scene)
+            └─► GET /sources/{id}.mjpeg (consumer while the preview is open, never blocks Program)
+```
 
 ## Session
 
@@ -95,7 +109,9 @@ Commands and output reports change the session under one mutex and publish their
 | Failure | Effect |
 | --- | --- |
 | Studio disconnects | The program keeps running and RTMP keeps publishing |
-| One source disappears | A source error is reported. The rest of the program keeps drawing |
+| One source disappears | A source error is reported. The rest of the program keeps drawing. The capture session reopens when the device returns |
+| GPU device lost (driver reset) | The renderer and the capture sessions are recreated. The frame writer repeats the last frame meanwhile, so RTMP stays up |
+| Source preview is slow | Preview frames are dropped. Program Output never waits for a preview |
 | Microphone lost | The picture continues |
 | `ffmpeg` exits | RTMP state becomes `error`. Bridge and the program stay up |
 | AI stops | Manual switching and RTMP continue |

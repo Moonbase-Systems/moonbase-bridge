@@ -281,9 +281,18 @@ Test: `ID3D12Device5::RemoveDevice` w binarce testowej Windows usuwa urządzenie
 
 ### A. Kontrakt 1.5 i dokumenty (0,5 dnia)
 
-- [ ] `contract.md` i typy według D10, `CONTRACT_VERSION` 1.5, `just schema`. Nowe przykłady: `devices-changed.json` z monitorem i kamerą, `windows-listed.json`, `source-error-device-busy.json`, `source-error-window-ambiguous.json`, `runtime-stats-sources.json`. Studio: `pnpm bridge:types`.
-- [ ] `bridge-project` i schemat Zod w Studio: opcjonalne `ScreenSource.settings.windowTitle` (D4).
-- [ ] `architecture.md`: `bridge-platform` i przepływ klatki źródła.
+- [x] `contract.md` i typy według D10, `CONTRACT_VERSION` 1.5, `just schema`. Nowe przykłady: `devices-changed.json` z monitorem i kamerą, `windows-listed.json`, `source-error-device-busy.json`, `source-error-window-ambiguous.json`, `runtime-stats-sources.json`. Studio: `pnpm bridge:types`.
+- [x] `bridge-project` i schemat Zod w Studio: opcjonalne `ScreenSource.settings.windowTitle` (D4).
+- [x] `architecture.md`: `bridge-platform` i przepływ klatki źródła.
+
+Zmiany względem planu:
+
+- `windows.list` ma pusty payload (`{}`), a do kroku I Bridge odpowiada pustą listą `windows.listed`, tak jak dziś `devices.list` pustym `devices.changed`.
+- Doszła przyczyna ścieżki `cpu`: `device_memory`. Kamery USB i tak dostarczają klatki przez pamięć, więc „Pomiar” nie powinien pokazywać tego jak usterki.
+- `runtime.stats.sources` zawsze jest w próbce (pusta lista bez źródeł), a `previews` to `null`, dopóki żaden podgląd nie jest otwarty. To ta sama zasada co przy reszcie pomiarów: pole zawsze jest, brak pomiaru to `null`.
+- `Measured<T>` dla struktury (`PreviewStats`) generował schemat bez `null`. Generator dokleja teraz `anyOf` z `null` przy `$ref`.
+- `capabilities.renderer.adapters` na razie zawiera tylko wybraną kartę. Pełną listę i `--gpu` dokłada krok C.
+- Fixtura `sources-all.json` ze Studio ma źródło okna z `windowTitle`, a `bridge-project` ma test, że tytuł dochodzi.
 
 ### B. `bridge-platform`: lista urządzeń na Windows (1 dzień)
 
