@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 bridge-contract.workspace = true
+bridge-platform.workspace = true
 bridge-project.workspace = true
 bridge-session.workspace = true
 bytemuck.workspace = true

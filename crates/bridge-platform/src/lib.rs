@@ -5,13 +5,21 @@
 //! Windows lists displays (`QueryDisplayConfig`), cameras (Media Foundation), and audio
 //! endpoints (`MMDevice`). Other systems get [`NoDevices`] until their backend lands.
 
+mod clock;
+mod frame;
 mod list;
+mod live;
+mod manager;
 #[cfg(windows)]
 mod windows;
 
 use bridge_contract::DevicePlatform;
 
+pub use clock::MediaClock;
+pub use frame::{ColorInfo, ColorMatrix, ColorRange, FramePixels, PixelFormat, Plane, VideoFrame};
 pub use list::{DeviceBackend, DeviceError, DeviceWatcher, NoDevices, POLL_INTERVAL, order};
+pub use live::{CapturePath, CpuReason, LiveError, LiveSink, LiveSource, LiveStatus};
+pub use manager::{LINGER, RETRY, Session, SessionFactory, SessionKey, SourceManager, Subscription};
 
 /// The backend of this operating system.
 pub fn system_backend() -> Box<dyn DeviceBackend> {

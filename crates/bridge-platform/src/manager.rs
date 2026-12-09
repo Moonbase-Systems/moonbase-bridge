@@ -1,0 +1,426 @@
+//! Capture sessions shared between consumers (D6).
+//!
+//! A camera cannot be opened twice, and two elements showing the same display should not capture
+//! it twice. [`SourceManager`] keeps one session per [`SessionKey`] and hands every consumer a
+//! [`Subscription`]. A session stays open for [`LINGER`] after its last subscription is gone, so
+//! switching Program to a scene without the source and back does not reopen the device.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::live::{LiveError, LiveSink, LiveSource, LiveStatus};
+
+/// How long an unused session stays open.
+pub const LINGER: Duration = Duration::from_secs(10);
+
+/// How long to wait before opening a failed session again.
+pub const RETRY: Duration = Duration::from_secs(2);
+
+/// What a session captures. Two consumers with equal keys share one session.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SessionKey {
+    /// A display, with or without the cursor (D5).
+    Display {
+        /// The monitor device path.
+        id: String,
+        /// Whether the cursor is drawn into the frames.
+        cursor: bool,
+    },
+    /// A window, found by its id and title (D4).
+    Window {
+        /// `window:{exe}:{class}:{hwnd}`.
+        id: String,
+        /// The title the operator picked.
+        title: Option<String>,
+        /// Whether the cursor is drawn into the frames.
+        cursor: bool,
+    },
+    /// A camera. One session whatever the consumers ask for.
+    Camera {
+        /// The device id.
+        id: String,
+    },
+}
+
+/// An open capture. Dropping it closes the device.
+pub trait Session: Send {}
+
+/// Opens sessions. Runs on the manager thread, never on the caller of `acquire`.
+pub trait SessionFactory: Send + Sync {
+    /// Opens `key` and publishes into `sink`. An error becomes the source's `Failed` status and
+    /// the manager tries again after [`RETRY`].
+    fn open(&self, key: &SessionKey, sink: LiveSink) -> Result<Box<dyn Session>, LiveError>;
+}
+
+struct Entry {
+    refs: usize,
+    idle_since: Option<Instant>,
+    sink: LiveSink,
+    source: LiveSource,
+    session: Option<Box<dyn Session>>,
+    /// When to open, `None` while open or while a try is running.
+    next_open: Option<Instant>,
+    opening: bool,
+}
+
+struct Inner {
+    entries: Mutex<HashMap<SessionKey, Entry>>,
+    factory: Box<dyn SessionFactory>,
+    linger: Duration,
+    retry: Duration,
+    wake: Condvar,
+    stop: AtomicBool,
+}
+
+impl Inner {
+    fn lock(&self) -> MutexGuard<'_, HashMap<SessionKey, Entry>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One shared capture session per key.
+pub struct SourceManager {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for SourceManager {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("SourceManager").finish_non_exhaustive()
+    }
+}
+
+impl SourceManager {
+    /// A manager with its own thread that opens, retries, and closes sessions.
+    pub fn spawn(factory: Box<dyn SessionFactory>) -> std::io::Result<Self> {
+        let manager = Self::manual(factory, LINGER, RETRY);
+        let inner = Arc::clone(&manager.inner);
+        thread::Builder::new().name("sources".to_owned()).spawn(move || {
+            while !inner.stop.load(Ordering::Relaxed) {
+                let entries = inner.lock();
+                let (entries, _) = inner
+                    .wake
+                    .wait_timeout(entries, Duration::from_millis(250))
+                    .unwrap_or_else(PoisonError::into_inner);
+                drop(entries);
+                if inner.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                sweep(&inner, Instant::now());
+            }
+        })?;
+        Ok(manager)
+    }
+
+    /// A manager without a thread. Tests call [`SourceManager::sweep`] with the time they choose.
+    pub fn manual(factory: Box<dyn SessionFactory>, linger: Duration, retry: Duration) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                entries: Mutex::new(HashMap::new()),
+                factory,
+                linger,
+                retry,
+                wake: Condvar::new(),
+                stop: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// Takes part in the session for `key`, opening it when nobody has. Never blocks on the
+    /// device: until the session is open the source has no frame and the status is `Starting`.
+    pub fn acquire(&self, key: SessionKey) -> Subscription {
+        let source = {
+            let mut entries = self.inner.lock();
+            let entry = entries.entry(key.clone()).or_insert_with(|| {
+                let (sink, source) = LiveSink::new();
+                Entry {
+                    refs: 0,
+                    idle_since: None,
+                    sink,
+                    source,
+                    session: None,
+                    next_open: Some(Instant::now()),
+                    opening: false,
+                }
+            });
+            entry.refs += 1;
+            entry.idle_since = None;
+            entry.source.clone()
+        };
+        self.inner.wake.notify_all();
+        Subscription {
+            inner: Arc::clone(&self.inner),
+            key,
+            source,
+        }
+    }
+
+    /// One pass of the manager thread at time `now`: closes sessions unused for the linger
+    /// time, opens the ones that are due, and reopens the ones that failed.
+    pub fn sweep(&self, now: Instant) {
+        sweep(&self.inner, now);
+    }
+
+    /// Keys and sources of every open or opening session, for `runtime.stats`.
+    pub fn sessions(&self) -> Vec<(SessionKey, LiveSource)> {
+        self.inner
+            .lock()
+            .iter()
+            .map(|(key, entry)| (key.clone(), entry.source.clone()))
+            .collect()
+    }
+}
+
+impl Drop for SourceManager {
+    fn drop(&mut self) {
+        self.inner.stop.store(true, Ordering::Relaxed);
+        self.inner.wake.notify_all();
+        // Sessions close when `Inner` drops, after the thread and the subscriptions let go.
+        self.inner.lock().clear();
+    }
+}
+
+fn sweep(inner: &Inner, now: Instant) {
+    let mut closing: Vec<Box<dyn Session>> = Vec::new();
+    let mut opening: Vec<(SessionKey, LiveSink)> = Vec::new();
+    {
+        let mut entries = inner.lock();
+        entries.retain(|_, entry| {
+            let idle_too_long = entry.refs == 0
+                && !entry.opening
+                && entry
+                    .idle_since
+                    .is_some_and(|since| now.saturating_duration_since(since) >= inner.linger);
+            if idle_too_long {
+                closing.extend(entry.session.take());
+            }
+            !idle_too_long
+        });
+        for (key, entry) in entries.iter_mut() {
+            if entry.refs == 0 || entry.opening {
+                continue;
+            }
+            // A session that reported a failure is closed and opened again after the delay.
+            if entry.session.is_some() && matches!(entry.sink.status(), LiveStatus::Failed(_)) {
+                closing.extend(entry.session.take());
+                entry.next_open = Some(now + inner.retry);
+            }
+            if entry.session.is_none() && entry.next_open.is_some_and(|at| at <= now) {
+                entry.opening = true;
+                entry.next_open = None;
+                opening.push((key.clone(), entry.sink.clone()));
+            }
+        }
+    }
+    drop(closing);
+    for (key, sink) in opening {
+        let result = inner.factory.open(&key, sink.clone());
+        let mut entries = inner.lock();
+        let Some(entry) = entries.get_mut(&key) else {
+            continue;
+        };
+        entry.opening = false;
+        match result {
+            Ok(session) => entry.session = Some(session),
+            Err(error) => {
+                tracing::warn!(?key, code = error.code, "{}", error.message);
+                sink.clear_frame();
+                sink.set_status(LiveStatus::Failed(error));
+                entry.next_open = Some(now + inner.retry);
+            }
+        }
+    }
+}
+
+/// A consumer's hold on a session. Dropping it starts the linger countdown when it was the last.
+#[derive(Debug)]
+pub struct Subscription {
+    inner: Arc<Inner>,
+    key: SessionKey,
+    source: LiveSource,
+}
+
+impl Subscription {
+    /// Where the frames come from.
+    pub fn source(&self) -> &LiveSource {
+        &self.source
+    }
+
+    /// What the subscription captures.
+    pub fn key(&self) -> &SessionKey {
+        &self.key
+    }
+}
+
+impl std::fmt::Debug for Inner {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Inner").finish_non_exhaustive()
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        let mut entries = self.inner.lock();
+        if let Some(entry) = entries.get_mut(&self.key) {
+            entry.refs = entry.refs.saturating_sub(1);
+            if entry.refs == 0 {
+                entry.idle_since = Some(Instant::now());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+    use crate::frame::VideoFrame;
+
+    #[derive(Default)]
+    struct Counts {
+        opened: AtomicUsize,
+        closed: AtomicUsize,
+        fail: AtomicBool,
+        sinks: Mutex<Vec<LiveSink>>,
+    }
+
+    struct Mock(Arc<Counts>);
+
+    struct MockSession(Arc<Counts>);
+
+    impl Session for MockSession {}
+
+    impl Drop for MockSession {
+        fn drop(&mut self) {
+            self.0.closed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl SessionFactory for Mock {
+        fn open(&self, _: &SessionKey, sink: LiveSink) -> Result<Box<dyn Session>, LiveError> {
+            if self.0.fail.load(Ordering::SeqCst) {
+                return Err(LiveError {
+                    code: "device_lost",
+                    message: "gone".to_owned(),
+                });
+            }
+            self.0.opened.fetch_add(1, Ordering::SeqCst);
+            self.0.sinks.lock().expect("sinks").push(sink);
+            Ok(Box::new(MockSession(Arc::clone(&self.0))))
+        }
+    }
+
+    fn display() -> SessionKey {
+        SessionKey::Display {
+            id: "display-1".to_owned(),
+            cursor: true,
+        }
+    }
+
+    fn manager() -> (SourceManager, Arc<Counts>) {
+        let counts = Arc::new(Counts::default());
+        let manager = SourceManager::manual(
+            Box::new(Mock(Arc::clone(&counts))),
+            Duration::from_secs(10),
+            Duration::from_secs(2),
+        );
+        (manager, counts)
+    }
+
+    fn opened(counts: &Counts) -> usize {
+        counts.opened.load(Ordering::SeqCst)
+    }
+
+    fn closed(counts: &Counts) -> usize {
+        counts.closed.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn two_consumers_share_one_session() {
+        let (manager, counts) = manager();
+        let first = manager.acquire(display());
+        let second = manager.acquire(display());
+        manager.sweep(Instant::now());
+        assert_eq!(opened(&counts), 1);
+        // Both see the frames the one session publishes.
+        counts.sinks.lock().expect("sinks")[0].publish(VideoFrame::bgra(1, 0, 1, 1, 4, vec![0; 4]));
+        assert_eq!(first.source().frames.borrow().as_ref().map(|frame| frame.seq), Some(1));
+        assert_eq!(second.source().frames.borrow().as_ref().map(|frame| frame.seq), Some(1));
+    }
+
+    #[test]
+    fn the_session_stays_until_the_last_consumer_has_been_gone_for_the_linger_time() {
+        let (manager, counts) = manager();
+        let first = manager.acquire(display());
+        let second = manager.acquire(display());
+        manager.sweep(Instant::now());
+        drop(first);
+        manager.sweep(Instant::now() + Duration::from_secs(60));
+        assert_eq!(closed(&counts), 0, "one consumer is still here");
+        drop(second);
+        manager.sweep(Instant::now() + Duration::from_secs(9));
+        assert_eq!(closed(&counts), 0, "inside the linger time");
+        manager.sweep(Instant::now() + Duration::from_secs(11));
+        assert_eq!(closed(&counts), 1);
+        assert_eq!(opened(&counts), 1);
+    }
+
+    #[test]
+    fn going_to_program_and_back_within_the_linger_time_reuses_the_session() {
+        let (manager, counts) = manager();
+        drop(manager.acquire(display()));
+        manager.sweep(Instant::now());
+        let again = manager.acquire(display());
+        manager.sweep(Instant::now() + Duration::from_secs(30));
+        assert_eq!(opened(&counts), 1, "no second open");
+        assert_eq!(closed(&counts), 0, "a new consumer cancelled the countdown");
+        drop(again);
+    }
+
+    #[test]
+    fn different_cursor_settings_are_different_sessions() {
+        let (manager, counts) = manager();
+        let _with = manager.acquire(display());
+        let _without = manager.acquire(SessionKey::Display {
+            id: "display-1".to_owned(),
+            cursor: false,
+        });
+        manager.sweep(Instant::now());
+        assert_eq!(opened(&counts), 2);
+    }
+
+    #[test]
+    fn a_failed_open_is_reported_and_tried_again_later() {
+        let (manager, counts) = manager();
+        counts.fail.store(true, Ordering::SeqCst);
+        let subscription = manager.acquire(display());
+        manager.sweep(Instant::now());
+        match &*subscription.source().status.borrow() {
+            LiveStatus::Failed(error) => assert_eq!(error.code, "device_lost"),
+            other => panic!("expected a failure, got {other:?}"),
+        }
+        counts.fail.store(false, Ordering::SeqCst);
+        manager.sweep(Instant::now());
+        assert_eq!(opened(&counts), 0, "the retry delay has not passed");
+        manager.sweep(Instant::now() + Duration::from_secs(3));
+        assert_eq!(opened(&counts), 1);
+    }
+
+    #[test]
+    fn a_session_that_reports_a_failure_is_closed_and_reopened() {
+        let (manager, counts) = manager();
+        let _subscription = manager.acquire(display());
+        manager.sweep(Instant::now());
+        counts.sinks.lock().expect("sinks")[0].set_status(LiveStatus::Failed(LiveError {
+            code: "device_lost",
+            message: "unplugged".to_owned(),
+        }));
+        manager.sweep(Instant::now());
+        assert_eq!(closed(&counts), 1);
+        manager.sweep(Instant::now() + Duration::from_secs(3));
+        assert_eq!(opened(&counts), 2);
+    }
+}
