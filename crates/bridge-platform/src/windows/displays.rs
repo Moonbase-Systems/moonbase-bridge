@@ -1,0 +1,112 @@
+//! Displays the desktop uses now. The id is the monitor device path (D3): `HMONITOR` changes
+//! after a restart, the path does not.
+
+use std::mem::size_of;
+
+use bridge_contract::{Device, DeviceKind, VideoMode};
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
+    QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, WIN32_ERROR};
+
+use super::{device, wide};
+
+fn check(code: WIN32_ERROR) -> windows::core::Result<()> {
+    if code == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(windows::core::Error::from(code))
+    }
+}
+
+/// Reads the active display paths. The configuration can change between the size query and the
+/// read, which is `ERROR_INSUFFICIENT_BUFFER`, so it retries a few times.
+fn query() -> windows::core::Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
+    let mut last = windows::core::Error::empty();
+    for _ in 0..4 {
+        let (mut paths, mut modes) = (0_u32, 0_u32);
+        // SAFETY: both counters are valid for writes.
+        check(unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &raw mut paths, &raw mut modes) })?;
+        let mut path_buffer = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
+        let mut mode_buffer = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+        // SAFETY: the buffers hold the number of elements passed beside them, and the counters
+        // are valid for reads and writes.
+        let code = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &raw mut paths,
+                path_buffer.as_mut_ptr(),
+                &raw mut modes,
+                mode_buffer.as_mut_ptr(),
+                None,
+            )
+        };
+        if code == ERROR_INSUFFICIENT_BUFFER {
+            last = windows::core::Error::from(code);
+            continue;
+        }
+        check(code)?;
+        path_buffer.truncate(paths as usize);
+        mode_buffer.truncate(modes as usize);
+        return Ok((path_buffer, mode_buffer));
+    }
+    Err(last)
+}
+
+pub(super) fn list() -> windows::core::Result<Vec<Device>> {
+    let (paths, modes) = query()?;
+    let mut devices = Vec::new();
+    for path in &paths {
+        // SAFETY: a path from `QueryDisplayConfig` has its source mode index in this union member
+        // unless the virtual-mode flag is set, which `QDC_ONLY_ACTIVE_PATHS` does not request.
+        let source_index = unsafe { path.sourceInfo.Anonymous.modeInfoIdx } as usize;
+        let Some(mode) = modes.get(source_index).filter(|mode| {
+            mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+                && mode.id == path.sourceInfo.id
+                && mode.adapterId.LowPart == path.sourceInfo.adapterId.LowPart
+                && mode.adapterId.HighPart == path.sourceInfo.adapterId.HighPart
+        }) else {
+            continue;
+        };
+        // SAFETY: `infoType` says this union member is the source mode.
+        let source = unsafe { mode.Anonymous.sourceMode };
+        let mut name = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+        name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        name.header.size = u32::try_from(size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>()).unwrap_or(u32::MAX);
+        name.header.adapterId = path.targetInfo.adapterId;
+        name.header.id = path.targetInfo.id;
+        // SAFETY: `name` is a full request packet whose header says its size and kind.
+        let code = unsafe { DisplayConfigGetDeviceInfo(&raw mut name.header) };
+        if code != 0 {
+            continue;
+        }
+        let device_path = wide(&name.monitorDevicePath);
+        if device_path.is_empty() {
+            continue;
+        }
+        let friendly = wide(&name.monitorFriendlyDeviceName);
+        let friendly = if friendly.is_empty() {
+            format!("Display {}", devices.len() + 1)
+        } else {
+            friendly
+        };
+        let rate = path.targetInfo.refreshRate;
+        let frame_rate = (rate.Denominator != 0).then(|| f64::from(rate.Numerator) / f64::from(rate.Denominator));
+        let mut display = device(
+            DeviceKind::Display,
+            device_path,
+            format!("{friendly} ({}×{})", source.width, source.height),
+            // The primary display sits at the origin of the desktop.
+            source.position.x == 0 && source.position.y == 0,
+        );
+        display.video = Some(VideoMode {
+            width: source.width,
+            height: source.height,
+            frame_rate,
+        });
+        devices.push(display);
+    }
+    Ok(devices)
+}

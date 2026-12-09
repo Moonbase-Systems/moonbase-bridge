@@ -5,11 +5,11 @@
 //! released, so events leave in the order the state changed.
 
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use bridge_contract::{
-    ClientFrame, DevicesChanged, ErrorCode, ErrorPayload, SceneId, ServerFrame, SessionState, WindowsListed,
+    ClientFrame, Device, DevicesChanged, ErrorCode, ErrorPayload, SceneId, ServerFrame, SessionState, WindowsListed,
 };
 use bridge_project::Scene;
 use bridge_server::{Application, Publisher, Snapshot};
@@ -162,6 +162,8 @@ struct Shared<O> {
     program: watch::Sender<ProgramView>,
     state: watch::Sender<SessionState>,
     clock: Clock,
+    /// Devices the platform backend lists. Empty until [`SessionApp::with_devices`].
+    devices: OnceLock<watch::Receiver<Vec<Device>>>,
 }
 
 /// The [`Application`] Bridge gives the server.
@@ -196,6 +198,7 @@ impl<O: Output> SessionApp<O> {
             program,
             state,
             clock,
+            devices: OnceLock::new(),
         });
 
         let weak = Arc::downgrade(&shared);
@@ -208,6 +211,32 @@ impl<O: Output> SessionApp<O> {
             }
         });
         Self { shared }
+    }
+
+    /// Serves `devices` to Studio: in the snapshot after the handshake, as the answer to
+    /// `devices.list`, and as a `devices.changed` event whenever the list changes (D9).
+    ///
+    /// Call it once, right after [`SessionApp::new`], inside a Tokio runtime.
+    #[must_use]
+    pub fn with_devices(self, devices: watch::Receiver<Vec<Device>>) -> Self {
+        if self.shared.devices.set(devices.clone()).is_ok() {
+            let weak = Arc::downgrade(&self.shared);
+            let mut devices = devices;
+            tokio::spawn(async move {
+                // The value present now is in every snapshot; only changes become events.
+                devices.mark_unchanged();
+                while devices.changed().await.is_ok() {
+                    let Some(shared) = weak.upgrade() else {
+                        break;
+                    };
+                    let list = devices.borrow_and_update().clone();
+                    shared.publisher.publish(&ServerFrame::DevicesChanged {
+                        payload: DevicesChanged { devices: list },
+                    });
+                }
+            });
+        }
+        self
     }
 
     /// The loaded document. Render and mix subscribe to this from later stages.
@@ -227,11 +256,21 @@ impl<O: Output> SessionApp<O> {
 }
 
 impl<O: Output> Shared<O> {
+    fn devices_now(&self) -> Vec<Device> {
+        self.devices
+            .get()
+            .map(|devices| devices.borrow().clone())
+            .unwrap_or_default()
+    }
+
     fn handle(&self, frame: ClientFrame) -> Result<(), ErrorPayload> {
-        if let ClientFrame::DevicesList { .. } = frame {
-            // No device backend yet: the list is empty, and Studio still gets its event.
+        if let ClientFrame::DevicesList { payload, .. } = &frame {
+            let mut devices = self.devices_now();
+            if let Some(kinds) = &payload.kinds {
+                devices.retain(|device| kinds.contains(&device.kind));
+            }
             self.publisher.publish(&ServerFrame::DevicesChanged {
-                payload: DevicesChanged { devices: Vec::new() },
+                payload: DevicesChanged { devices },
             });
             return Ok(());
         }
@@ -338,7 +377,9 @@ impl<O: Output> Application for SessionApp<O> {
         std::future::ready(Snapshot {
             session: core.session.session_payload(),
             rtmp: core.session.rtmp_payload(),
-            devices: DevicesChanged { devices: Vec::new() },
+            devices: DevicesChanged {
+                devices: self.shared.devices_now(),
+            },
         })
     }
 
