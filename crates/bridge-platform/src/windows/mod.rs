@@ -5,6 +5,7 @@
 
 mod audio;
 mod cameras;
+mod capture;
 mod displays;
 
 use bridge_contract::{Device, DeviceKind};
@@ -88,3 +89,5 @@ fn wide(buffer: &[u16]) -> String {
     let end = buffer.iter().position(|&unit| unit == 0).unwrap_or(buffer.len());
     String::from_utf16_lossy(&buffer[..end])
 }
+
+pub(crate) use capture::WindowsSessions;
