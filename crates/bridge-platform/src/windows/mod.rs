@@ -7,6 +7,7 @@ mod audio;
 mod cameras;
 mod capture;
 mod displays;
+mod preview_gpu;
 
 use bridge_contract::{Device, DeviceKind};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};

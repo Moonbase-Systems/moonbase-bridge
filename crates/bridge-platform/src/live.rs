@@ -7,6 +7,7 @@ use bridge_contract::capture_path_reason;
 use tokio::sync::watch;
 
 use crate::frame::VideoFrame;
+use crate::preview::{PreviewDemand, PreviewLease, PreviewPicture, PreviewShared};
 
 /// Why a frame goes through memory instead of staying on the GPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +96,8 @@ pub struct LiveSource {
     /// Path of the frames.
     pub path: watch::Receiver<CapturePath>,
     gpu_failed: Arc<AtomicBool>,
+    preview: Arc<PreviewShared>,
+    pictures: watch::Receiver<Option<Arc<PreviewPicture>>>,
 }
 
 impl LiveSource {
@@ -102,6 +105,21 @@ impl LiveSource {
     /// memory path with the reason `share_failed`.
     pub fn report_gpu_failure(&self) {
         self.gpu_failed.store(true, Ordering::Relaxed);
+    }
+
+    /// Asks the session for downscaled pictures until the lease is dropped.
+    pub fn lease_preview(&self, width: u32, fps: u32) -> PreviewLease {
+        self.preview.lease(width, fps)
+    }
+
+    /// The newest downscaled picture. A later one has already replaced any older picture.
+    pub fn latest_preview(&self) -> Option<Arc<PreviewPicture>> {
+        self.pictures.borrow().clone()
+    }
+
+    /// Readbacks the session skipped because the previous one was still on the GPU.
+    pub fn skipped_readbacks(&self) -> u64 {
+        self.preview.skipped()
     }
 }
 
@@ -112,6 +130,7 @@ pub struct LiveSink {
     status: watch::Sender<LiveStatus>,
     path: watch::Sender<CapturePath>,
     gpu_failed: Arc<AtomicBool>,
+    preview: Arc<PreviewShared>,
 }
 
 impl LiveSink {
@@ -120,19 +139,24 @@ impl LiveSink {
         let (frames, frames_rx) = watch::channel(None);
         let (status, status_rx) = watch::channel(LiveStatus::Starting);
         let (path, path_rx) = watch::channel(CapturePath::Cpu(CpuReason::GpuPathDisabled));
+        let (pictures, pictures_rx) = watch::channel(None);
         let gpu_failed = Arc::new(AtomicBool::new(false));
+        let preview = PreviewShared::new(pictures);
         (
             Self {
                 frames,
                 status,
                 path,
                 gpu_failed: Arc::clone(&gpu_failed),
+                preview: Arc::clone(&preview),
             },
             LiveSource {
                 frames: frames_rx,
                 status: status_rx,
                 path: path_rx,
                 gpu_failed,
+                preview,
+                pictures: pictures_rx,
             },
         )
     }
@@ -178,6 +202,21 @@ impl LiveSink {
     /// The status now.
     pub fn status(&self) -> LiveStatus {
         self.status.borrow().clone()
+    }
+
+    /// What preview clients want now. `None` when none is watching, so the session skips the resize.
+    pub fn preview_demand(&self) -> Option<PreviewDemand> {
+        self.preview.demand()
+    }
+
+    /// Publishes the small preview picture. The previous one is dropped.
+    pub fn publish_preview(&self, picture: PreviewPicture) {
+        self.preview.publish(picture);
+    }
+
+    /// A preview readback was skipped so capture would not wait.
+    pub fn note_skipped_readback(&self) {
+        self.preview.note_skipped();
     }
 }
 

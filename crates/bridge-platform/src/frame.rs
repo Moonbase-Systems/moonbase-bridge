@@ -224,6 +224,49 @@ impl VideoFrame {
         Some((u32::try_from(out_width).ok()?, u32::try_from(out_height).ok()?, out))
     }
 
+    /// Scales tight RGBA down to `width` pixels (never up). `None` when `rgba` is short.
+    pub fn scale_rgba(width: u32, height: u32, rgba: &[u8], target_width: u32) -> Option<(u32, u32, Vec<u8>)> {
+        if width == 0 || height == 0 || target_width == 0 || rgba.len() < (width as usize) * (height as usize) * 4 {
+            return None;
+        }
+        let (source_width, source_height) = (width as usize, height as usize);
+        let out_width = (target_width as usize).min(source_width);
+        let out_height = (source_height * out_width / source_width).max(1);
+        if out_width == source_width && out_height == source_height {
+            return Some((width, height, rgba.to_vec()));
+        }
+        let mut out = Vec::with_capacity(out_width * out_height * 4);
+        for y in 0..out_height {
+            let (y0, y1) = (
+                y * source_height / out_height,
+                ((y + 1) * source_height / out_height).max(y * source_height / out_height + 1),
+            );
+            for x in 0..out_width {
+                let (x0, x1) = (
+                    x * source_width / out_width,
+                    ((x + 1) * source_width / out_width).max(x * source_width / out_width + 1),
+                );
+                let (mut red, mut green, mut blue) = (0_u32, 0_u32, 0_u32);
+                for row in y0..y1 {
+                    let line = &rgba[row * source_width * 4 + x0 * 4..row * source_width * 4 + x1 * 4];
+                    for pixel in line.as_chunks::<4>().0 {
+                        red += u32::from(pixel[0]);
+                        green += u32::from(pixel[1]);
+                        blue += u32::from(pixel[2]);
+                    }
+                }
+                let count = u32::try_from((y1 - y0) * (x1 - x0)).ok()?;
+                out.extend_from_slice(&[
+                    u8::try_from(red / count).ok()?,
+                    u8::try_from(green / count).ok()?,
+                    u8::try_from(blue / count).ok()?,
+                    255,
+                ]);
+            }
+        }
+        Some((u32::try_from(out_width).ok()?, u32::try_from(out_height).ok()?, out))
+    }
+
     /// Whether the bytes cover what the size and the planes promise. A driver that hands out a
     /// short buffer would otherwise crash the upload.
     pub fn is_consistent(&self) -> bool {

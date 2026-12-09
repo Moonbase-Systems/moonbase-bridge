@@ -74,7 +74,7 @@ SourceManager (bridge-platform)
         │  closed 10 s after the last one leaves
         ▼
  LiveSource ──► ProgramRenderer (consumer while it draws the source's scene)
-            └─► GET /sources/{id}.mjpeg (consumer while the preview is open, never blocks Program)
+            └─► preview lease (small GPU resize, then GET /sources/{id}.rgba or .mjpeg; never holds a capture slot)
 ```
 
 ## Session

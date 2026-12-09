@@ -129,6 +129,10 @@ async fn forward<A: Application>(
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a runtime stats frame carries the preview measurements"
+)]
 enum Wake {
     Shutdown,
     Lagged,

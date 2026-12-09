@@ -186,6 +186,39 @@ pub struct PreviewStats {
     /// Preview frames dropped because encoding was behind, since Bridge started. Program Output
     /// never waits for a preview.
     pub dropped_frames: u64,
+    /// Highest fps an open client asked for. `null` while none is open. Added after 1.5.
+    #[serde(default)]
+    pub requested_fps: Measured<u32>,
+    /// JPEGs sent in the last second. Not a repeated frame: only a new source sequence counts.
+    #[serde(default)]
+    pub actual_fps: Measured<f64>,
+    /// New source sequences the preview noticed per open client, in the last second.
+    #[serde(default)]
+    pub source_fps: Measured<f64>,
+    /// Mean time from noticing a sequence until its JPEG was ready, in the last second.
+    #[serde(default)]
+    pub frame_delivery_ms: Measured<f64>,
+    /// Widest preview asked for, in pixels.
+    #[serde(default)]
+    pub preview_width: Measured<u32>,
+    /// `streaming`, `starved` (no new frame), or `behind` (encodes are dropping frames).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_status: Option<String>,
+    /// Mean GPU resize time in the last second. `null` when preview scaled in memory.
+    #[serde(default)]
+    pub gpu_resize_ms: Measured<f64>,
+    /// Mean time to read the small preview picture back. `null` when nothing was read back.
+    #[serde(default)]
+    pub readback_ms: Measured<f64>,
+    /// Readbacks skipped because the previous one was still on the GPU, since Bridge started.
+    #[serde(default)]
+    pub skipped_readbacks: u64,
+    /// Height of the newest preview picture. `null` until one was encoded.
+    #[serde(default)]
+    pub preview_height: Measured<u32>,
+    /// `gpu` when the picture was scaled on the GPU, `cpu` when it came from memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_path: Option<String>,
 }
 
 /// Body of `windows.listed`. Added in 1.5.
