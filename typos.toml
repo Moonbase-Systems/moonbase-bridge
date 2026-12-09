@@ -14,3 +14,6 @@ extend-exclude = [
 ignore-hidden = false
 
 [default.extend-words]
+# Level of detail, in the Direct3D sampler fields (MipLODBias, MinLOD, MaxLOD).
+LOD = "LOD"
+lod = "lod"

@@ -129,12 +129,12 @@ impl PreviewGpu {
             AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
             AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
             AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-            MipLOADBias: 0.0,
+            MipLODBias: 0.0,
             MaxAnisotropy: 1,
             ComparisonFunc: D3D11_COMPARISON_NEVER,
             BorderColor: [0.0; 4],
-            MinLOAD: 0.0,
-            MaxLOAD: f32::MAX,
+            MinLOD: 0.0,
+            MaxLOD: f32::MAX,
         };
         let mut sampler = None;
         // SAFETY: `sampler_desc` is a full description and `sampler` is valid for writes.
