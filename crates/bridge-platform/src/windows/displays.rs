@@ -135,10 +135,11 @@ unsafe extern "system" fn visit(monitor: HMONITOR, _: HDC, _: *mut RECT, data: L
 
 /// The `HMONITOR` of the display whose monitor device path is `id` (D3). `None` when that
 /// monitor is not connected. The handle is only good until the next display change, so it is
-/// looked up whenever a session opens.
-pub(super) fn find_monitor(id: &str) -> windows::core::Result<Option<HMONITOR>> {
+/// looked up whenever a session opens. Also the LUID of the adapter the display is connected to.
+pub(super) fn find_monitor(id: &str) -> windows::core::Result<Option<(HMONITOR, (u32, i32))>> {
     let (paths, _) = query()?;
     let mut gdi_name = None;
+    let mut luid = (0, 0);
     for path in &paths {
         let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
         target.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
@@ -157,6 +158,7 @@ pub(super) fn find_monitor(id: &str) -> windows::core::Result<Option<HMONITOR>> 
         // SAFETY: as above.
         if unsafe { DisplayConfigGetDeviceInfo(&raw mut source.header) } == 0 {
             gdi_name = Some(wide(&source.viewGdiDeviceName));
+            luid = (path.sourceInfo.adapterId.LowPart, path.sourceInfo.adapterId.HighPart);
         }
         break;
     }
@@ -167,5 +169,5 @@ pub(super) fn find_monitor(id: &str) -> windows::core::Result<Option<HMONITOR>> 
     let mut search = Search { gdi_name, found: None };
     // SAFETY: the callback only touches `search`, which outlives the call.
     let _ = unsafe { EnumDisplayMonitors(None, None, Some(visit), LPARAM((&raw mut search) as isize)) };
-    Ok(search.found)
+    Ok(search.found.map(|monitor| (monitor, luid)))
 }

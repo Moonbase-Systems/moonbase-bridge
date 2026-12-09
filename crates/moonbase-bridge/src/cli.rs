@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 
 /// TCP port on `127.0.0.1`.
 pub(crate) const DEFAULT_PORT: u16 = 9473;
@@ -49,6 +49,27 @@ pub(crate) struct Cli {
     /// Checks the encoder and the RTMP link on a machine without a usable GPU.
     #[arg(long, env = "MOONBASE_BRIDGE_TEST_PATTERN")]
     pub(crate) test_pattern: bool,
+
+    /// GPU that draws Program Output: its index in the adapter list Studio shows, or part of its
+    /// name. Defaults to the high-performance adapter.
+    #[arg(long, env = "MOONBASE_BRIDGE_GPU")]
+    pub(crate) gpu: Option<String>,
+
+    /// How captured screens reach the renderer. `cpu` is for diagnosing the GPU path.
+    ///
+    /// `auto` keeps frames on the GPU when the display is on the renderer's card and the driver
+    /// shares textures, and copies through memory otherwise. `cpu` always copies.
+    #[arg(long, env = "MOONBASE_BRIDGE_CAPTURE_PATH", value_enum, default_value_t = CapturePathChoice::Auto)]
+    pub(crate) capture_path: CapturePathChoice,
+}
+
+/// `--capture-path`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CapturePathChoice {
+    /// The GPU path when it works, memory otherwise.
+    Auto,
+    /// Always through memory.
+    Cpu,
 }
 
 #[cfg(test)]
@@ -69,6 +90,7 @@ mod tests {
         assert_eq!(cli.log_filter, "info");
         assert_eq!(cli.port, DEFAULT_PORT);
         assert!(!cli.simulate_output);
+        assert_eq!(cli.capture_path, CapturePathChoice::Auto);
         assert_eq!(cli.ffmpeg, None);
         assert_eq!(
             cli.origins,

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use bridge_contract::DeviceKind;
 use bridge_platform::{
-    FramePixels, LiveStatus, MediaClock, SessionKey, SourceManager, system_backend, system_sessions,
+    CpuReason, FramePixels, LiveStatus, MediaClock, SessionKey, SourceManager, system_backend, system_sessions,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("no display")?;
     println!("capturing {} ({})", display.name, display.id);
 
-    let manager = SourceManager::spawn(system_sessions())?;
+    let manager = SourceManager::spawn(system_sessions(None, CpuReason::NotDx12))?;
     let subscription = manager.acquire(SessionKey::Display {
         id: display.id.0.clone(),
         cursor: true,
@@ -72,7 +72,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(max) = ages.iter().max() {
         println!("age of a frame when seen: at most {max} ms");
     }
-    let FramePixels::Cpu { data, planes, .. } = &frame.pixels;
+    let FramePixels::Cpu { data, planes, .. } = &frame.pixels else {
+        println!("the frame stayed on the GPU");
+        return Ok(());
+    };
     let stride = planes[0].stride;
     let (width, height) = (frame.width as usize, frame.height as usize);
     // Nearest-neighbor to 960 wide, enough to look at.

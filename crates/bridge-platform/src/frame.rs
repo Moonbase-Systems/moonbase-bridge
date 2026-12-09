@@ -1,5 +1,68 @@
 //! One picture from a live source (D1).
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+
+/// Shared textures a session cycles through: one being read, one being written, one spare.
+pub const SLOTS: usize = 3;
+
+/// A Windows NT handle to a shared texture or fence, closed when the last owner drops it.
+#[derive(Debug)]
+pub struct NtHandle(pub isize);
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+impl Drop for NtHandle {
+    fn drop(&mut self) {
+        // SAFETY: the handle was created for this owner and is closed once.
+        let _ =
+            unsafe { windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(self.0 as *mut _)) };
+    }
+}
+
+/// Who may touch each shared texture of a session. Capture writes a slot only when the renderer
+/// is not reading it and, on the GPU, after the renderer's last read of it has finished.
+#[derive(Debug, Default)]
+pub struct SlotGuard {
+    /// The renderer holds the slot: it is drawing it or about to.
+    pub in_use: [AtomicBool; SLOTS],
+    /// Value of the renderer's `read_done` fence after the last draw that read the slot.
+    pub release: [AtomicU64; SLOTS],
+}
+
+/// A frame that stays on the GPU: a texture shared between Direct3D 11 (capture) and
+/// Direct3D 12 (the renderer), and the fence that says when capture finished writing it.
+#[derive(Debug, Clone)]
+pub struct SharedFrame {
+    /// Identifies the texture, so the renderer imports each one once.
+    pub texture_id: u64,
+    /// NT handle of the texture.
+    pub texture: Arc<NtHandle>,
+    /// Identifies the fence.
+    pub fence_id: u64,
+    /// NT handle of the fence capture signals.
+    pub fence: Arc<NtHandle>,
+    /// The renderer waits for the fence to reach this before it reads the texture.
+    pub fence_value: u64,
+    /// Which of the session's [`SLOTS`] textures this is.
+    pub slot: usize,
+    /// Shared with the session.
+    pub guard: Arc<SlotGuard>,
+}
+
+/// What the renderer gives capture so that frames can stay on the GPU.
+#[derive(Debug)]
+pub struct GpuShare {
+    /// Low part of the LUID of the adapter the renderer runs on.
+    pub luid_low: u32,
+    /// High part of the LUID.
+    pub luid_high: i32,
+    /// NT handle of the fence the renderer signals after each draw that read a shared texture.
+    pub read_done: Arc<NtHandle>,
+    /// Values handed out for `read_done`.
+    pub counter: AtomicU64,
+}
+
 /// How the bytes of a frame are laid out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
@@ -61,7 +124,7 @@ impl ColorInfo {
 }
 
 /// The bytes of a frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum FramePixels {
     /// In memory: the fallback path, USB cameras, and systems without GPU sharing.
     Cpu {
@@ -72,10 +135,12 @@ pub enum FramePixels {
         /// One for BGRA and YUY2, two for NV12.
         planes: Vec<Plane>,
     },
+    /// On the GPU, shared with the renderer.
+    Gpu(SharedFrame),
 }
 
 /// One frame of a live source.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct VideoFrame {
     /// Counts frames of one source. The renderer uploads when it sees a new one.
     pub seq: u64,
@@ -114,7 +179,9 @@ impl VideoFrame {
         if self.width == 0 || self.height == 0 {
             return false;
         }
-        let FramePixels::Cpu { format, data, planes } = &self.pixels;
+        let FramePixels::Cpu { format, data, planes } = &self.pixels else {
+            return true;
+        };
         let (width, height) = (self.width as usize, self.height as usize);
         let (expected, row_bytes): (usize, [usize; 2]) = match format {
             PixelFormat::Bgra8 => (1, [width * 4, 0]),

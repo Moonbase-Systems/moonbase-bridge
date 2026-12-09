@@ -4,6 +4,7 @@
 //! staging texture, maps it, and publishes the bytes with the row pitch the driver gave. The GPU
 //! path replaces the map with a copy into a texture shared with the renderer.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use windows::Foundation::TypedEventHandler;
@@ -11,14 +12,18 @@ use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Foundation::{GENERIC_ALL, HANDLE, HMODULE, LUID};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-    ID3D11Texture2D,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_FENCE_FLAG_SHARED,
+    D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
+    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
+    ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIAdapter, IDXGIDevice,
+    IDXGIFactory4, IDXGIResource1,
+};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
@@ -27,20 +32,31 @@ use windows::core::{IInspectable, Interface};
 
 use super::displays;
 use crate::clock::MediaClock;
-use crate::frame::VideoFrame;
-use crate::live::{CapturePath, CpuReason, LiveError, LiveSink, LiveStatus};
+use crate::frame::{FramePixels, GpuShare, NtHandle, SLOTS, SharedFrame, SlotGuard, VideoFrame};
+use crate::live::{CapturePath, CpuReason, LiveError, LiveSink, LiveStatus, PathChoice, choose_path};
 use crate::manager::{Session, SessionFactory, SessionKey};
 
 /// Opens WGC sessions.
-#[derive(Debug, Default)]
-pub(crate) struct WindowsSessions;
+#[derive(Debug)]
+pub(crate) struct WindowsSessions {
+    /// What the renderer shares. `None` keeps every frame on the memory path.
+    share: Option<Arc<GpuShare>>,
+    /// Why there is no share, for the log and `runtime.stats`.
+    reason: CpuReason,
+}
+
+impl WindowsSessions {
+    pub(crate) fn new(share: Option<Arc<GpuShare>>, reason: CpuReason) -> Self {
+        Self { share, reason }
+    }
+}
 
 impl SessionFactory for WindowsSessions {
     fn open(&self, key: &SessionKey, sink: LiveSink) -> Result<Box<dyn Session>, LiveError> {
         init_winrt();
         match key {
             SessionKey::Display { id, cursor } => {
-                let session = DisplayCapture::open(id, *cursor, &sink)?;
+                let session = DisplayCapture::open(id, *cursor, &sink, self.share.as_ref(), self.reason)?;
                 Ok(Box::new(session))
             }
             SessionKey::Window { .. } | SessionKey::Camera { .. } => Err(LiveError {
@@ -83,15 +99,33 @@ struct Gpu {
     winrt: IDirect3DDevice,
 }
 
-fn create_gpu() -> windows::core::Result<Gpu> {
+fn create_gpu(luid: Option<(u32, i32)>) -> windows::core::Result<Gpu> {
     let mut device = None;
     let mut context = None;
-    // SAFETY: both out parameters are valid for writes. The default adapter keeps the first
-    // version simple; the GPU path creates the device on the renderer's adapter.
+    let adapter: Option<IDXGIAdapter> = match luid {
+        Some((low, high)) => {
+            // SAFETY: plain factory calls.
+            let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }?;
+            // SAFETY: as above, with a LUID the renderer reported.
+            Some(unsafe {
+                factory.EnumAdapterByLuid(LUID {
+                    LowPart: low,
+                    HighPart: high,
+                })
+            }?)
+        }
+        None => None,
+    };
+    // SAFETY: both out parameters are valid for writes. The GPU path needs the device on the
+    // renderer's adapter; the memory path takes the default one.
     unsafe {
         D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
+            adapter.as_ref(),
+            if adapter.is_some() {
+                D3D_DRIVER_TYPE_UNKNOWN
+            } else {
+                D3D_DRIVER_TYPE_HARDWARE
+            },
             HMODULE::default(),
             D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             None,
@@ -127,8 +161,14 @@ pub(crate) struct DisplayCapture {
 impl Session for DisplayCapture {}
 
 impl DisplayCapture {
-    fn open(id: &str, cursor: bool, sink: &LiveSink) -> Result<Self, LiveError> {
-        let monitor = displays::find_monitor(id)
+    fn open(
+        id: &str,
+        cursor: bool,
+        sink: &LiveSink,
+        share: Option<&Arc<GpuShare>>,
+        no_share: CpuReason,
+    ) -> Result<Self, LiveError> {
+        let (monitor, display_luid) = displays::find_monitor(id)
             .map_err(|error| lost(&error))?
             .ok_or_else(|| {
                 failure(
@@ -136,7 +176,30 @@ impl DisplayCapture {
                     "the display is not connected",
                 )
             })?;
-        let gpu = create_gpu().map_err(|error| lost(&error))?;
+        // The GPU path needs the renderer on Direct3D 12 and the display on the renderer's card.
+        let (mut share, mut reason) = match choose_path(
+            share.map(|share| (share.luid_low, share.luid_high)),
+            no_share,
+            display_luid,
+        ) {
+            PathChoice::Gpu => (share.cloned(), CpuReason::ShareFailed),
+            PathChoice::Cpu(reason) => (None, reason),
+        };
+        let mut gpu = None;
+        if let Some(shared) = &share {
+            match create_gpu(Some((shared.luid_low, shared.luid_high))) {
+                Ok(device) => gpu = Some(device),
+                Err(error) => {
+                    tracing::warn!(%error, "no Direct3D 11 device on the renderer's adapter; using the memory path");
+                    share = None;
+                    reason = CpuReason::ShareFailed;
+                }
+            }
+        }
+        let gpu = match gpu {
+            Some(gpu) => gpu,
+            None => create_gpu(None).map_err(|error| lost(&error))?,
+        };
         let winrt = gpu.winrt.clone();
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .map_err(|error| lost(&error))?;
@@ -153,8 +216,15 @@ impl DisplayCapture {
             tracing::info!("this Windows draws a border around the captured display");
         }
 
-        sink.set_path(CapturePath::Cpu(CpuReason::GpuPathDisabled));
-        let state = Arc::new(Mutex::new(Copier::new(gpu, sink.clone())));
+        let mut copier = Copier::new(gpu, sink.clone());
+        let path = if share.is_some() {
+            CapturePath::Gpu
+        } else {
+            CapturePath::Cpu(reason)
+        };
+        copier.share = share;
+        sink.set_path(path);
+        let state = Arc::new(Mutex::new(copier));
         let handler_state = Arc::clone(&state);
         let frame_arrived = pool
             .FrameArrived(&TypedEventHandler::new(
@@ -181,7 +251,7 @@ impl DisplayCapture {
             }))
             .map_err(|error| lost(&error))?;
         session.StartCapture().map_err(|error| lost(&error))?;
-        tracing::info!(display = id, cursor, "screen capture started (CPU path)");
+        tracing::info!(display = id, cursor, ?path, "screen capture started");
         Ok(Self {
             session,
             pool,
@@ -208,6 +278,9 @@ struct Copier {
     staging: Option<(ID3D11Texture2D, u32, u32)>,
     seq: u64,
     pool_size: SizeInt32,
+    /// What the renderer shares. Cleared when the GPU path fails.
+    share: Option<Arc<GpuShare>>,
+    shared: Option<SharedState>,
 }
 
 // SAFETY: a Direct3D 11 device may be used from any thread. The immediate context may not be used
@@ -222,6 +295,8 @@ impl Copier {
             staging: None,
             seq: 0,
             pool_size: SizeInt32::default(),
+            share: None,
+            shared: None,
         }
     }
 
@@ -250,6 +325,9 @@ impl Copier {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             // SAFETY: `desc` is valid for writes.
             unsafe { texture.GetDesc(&raw mut desc) };
+            if self.try_gpu(&texture, &desc, captured_ns) {
+                return Ok(());
+            }
             let staging = self.staging_for(&desc)?;
             // SAFETY: both textures are on this device and have the same size and format. The
             // context is used under the lock of the `Mutex` around this `Copier` only.
@@ -282,6 +360,90 @@ impl Copier {
             tracing::warn!(%error, "a captured frame could not be read");
             self.sink.set_status(LiveStatus::Failed(lost(&error)));
         }
+    }
+
+    /// Copies the frame into a texture shared with the renderer. `false` sends the frame down the
+    /// memory path, either for good (the share failed) or for this frame (every slot is in use).
+    fn try_gpu(&mut self, texture: &ID3D11Texture2D, desc: &D3D11_TEXTURE2D_DESC, captured_ns: u64) -> bool {
+        let Some(share) = self.share.clone() else {
+            return false;
+        };
+        if self.sink.gpu_failed() {
+            self.fall_back("the renderer could not use the shared texture");
+            return false;
+        }
+        match self.share_frame(&share, texture, desc, captured_ns) {
+            Ok(()) => true,
+            Err(error) => {
+                self.fall_back(&error.to_string());
+                false
+            }
+        }
+    }
+
+    fn fall_back(&mut self, why: &str) {
+        tracing::warn!(why, "screen capture leaves the GPU path");
+        self.share = None;
+        self.shared = None;
+        self.sink.set_path(CapturePath::Cpu(CpuReason::ShareFailed));
+    }
+
+    fn share_frame(
+        &mut self,
+        share: &GpuShare,
+        texture: &ID3D11Texture2D,
+        desc: &D3D11_TEXTURE2D_DESC,
+        captured_ns: u64,
+    ) -> windows::core::Result<()> {
+        if self
+            .shared
+            .as_ref()
+            .is_none_or(|shared| shared.width != desc.Width || shared.height != desc.Height)
+        {
+            // A new size is a new set of textures. The old ones live on while the renderer or
+            // its queue still holds them.
+            self.shared = Some(SharedState::new(&self.gpu, share, desc)?);
+        }
+        let Some(shared) = self.shared.as_mut() else {
+            return Err(windows::core::Error::empty());
+        };
+        let Some(slot) = shared.free_slot() else {
+            // The renderer holds every slot: skip this frame rather than overwrite a picture it reads.
+            return Ok(());
+        };
+        let release = shared.guard.release[slot].load(Ordering::Acquire);
+        // SAFETY: the context is used only under the lock around this `Copier`; the textures and
+        // fences are on this device.
+        unsafe {
+            if release > 0 {
+                // The renderer's last read of this slot must finish before capture writes it.
+                shared.context.Wait(&shared.read_done, release)?;
+            }
+            self.gpu.context.CopyResource(&shared.textures[slot].0, texture);
+            shared.value += 1;
+            shared.context.Signal(&shared.write_fence, shared.value)?;
+            // Without it the commands may sit in the driver and the fence would never signal.
+            self.gpu.context.Flush();
+        }
+        self.seq += 1;
+        let frame = SharedFrame {
+            texture_id: shared.textures[slot].2,
+            texture: Arc::clone(&shared.textures[slot].1),
+            fence_id: shared.fence_id,
+            fence: Arc::clone(&shared.write_fence_handle),
+            fence_value: shared.value,
+            slot,
+            guard: Arc::clone(&shared.guard),
+        };
+        self.sink.publish(VideoFrame {
+            seq: self.seq,
+            captured_ns,
+            width: desc.Width,
+            height: desc.Height,
+            color: crate::frame::ColorInfo::RGB,
+            pixels: FramePixels::Gpu(frame),
+        });
+        Ok(())
     }
 
     fn staging_for(&mut self, desc: &D3D11_TEXTURE2D_DESC) -> windows::core::Result<ID3D11Texture2D> {
@@ -325,4 +487,92 @@ fn capture_time(system_relative_100ns: i64) -> u64 {
     let frame_ns = i128::from(system_relative_100ns) * 100;
     let age_ns = u64::try_from((now_ns - frame_ns).max(0)).unwrap_or(0);
     MediaClock::now_ns().saturating_sub(age_ns)
+}
+
+/// Ids for shared textures and fences. Unique in the process, so the renderer can tell a new
+/// texture from one it already imported.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The shared textures and fences of one session at one frame size.
+struct SharedState {
+    width: u32,
+    height: u32,
+    textures: Vec<(ID3D11Texture2D, Arc<NtHandle>, u64)>,
+    write_fence: ID3D11Fence,
+    write_fence_handle: Arc<NtHandle>,
+    fence_id: u64,
+    value: u64,
+    /// The renderer's fence, opened on this device.
+    read_done: ID3D11Fence,
+    context: ID3D11DeviceContext4,
+    guard: Arc<SlotGuard>,
+    next_slot: usize,
+}
+
+impl SharedState {
+    fn new(gpu: &Gpu, share: &GpuShare, desc: &D3D11_TEXTURE2D_DESC) -> windows::core::Result<Self> {
+        let device: ID3D11Device5 = gpu.device.cast()?;
+        let context: ID3D11DeviceContext4 = gpu.context.cast()?;
+        let wanted = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0) as u32,
+            ..*desc
+        };
+        let mut textures = Vec::with_capacity(SLOTS);
+        for _ in 0..SLOTS {
+            let mut texture = None;
+            // SAFETY: `wanted` is a full description and `texture` is valid for writes.
+            unsafe { device.CreateTexture2D(&raw const wanted, None, Some(&raw mut texture)) }?;
+            let texture: ID3D11Texture2D = texture.ok_or_else(windows::core::Error::empty)?;
+            let resource: IDXGIResource1 = texture.cast()?;
+            // SAFETY: plain call on a shared texture.
+            let handle = unsafe {
+                resource.CreateSharedHandle(None, DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0, None)
+            }?;
+            textures.push((
+                texture,
+                Arc::new(NtHandle(handle.0 as isize)),
+                NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            ));
+        }
+        let mut fence: Option<ID3D11Fence> = None;
+        // SAFETY: `fence` is valid for writes.
+        unsafe { device.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &raw mut fence) }?;
+        let write_fence = fence.ok_or_else(windows::core::Error::empty)?;
+        // SAFETY: plain call on a shared fence.
+        let handle = unsafe { write_fence.CreateSharedHandle(None, GENERIC_ALL.0, None) }?;
+        // SAFETY: `read_done` is the NT handle of the renderer's shared fence, alive as long as
+        // the `GpuShare`.
+        let mut opened: Option<ID3D11Fence> = None;
+        // SAFETY: the handle is the NT handle of the renderer's shared fence, alive with the `GpuShare`.
+        unsafe { device.OpenSharedFence(HANDLE(share.read_done.0 as *mut _), &raw mut opened) }?;
+        let read_done = opened.ok_or_else(windows::core::Error::empty)?;
+        Ok(Self {
+            width: desc.Width,
+            height: desc.Height,
+            textures,
+            write_fence,
+            write_fence_handle: Arc::new(NtHandle(handle.0 as isize)),
+            fence_id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            value: 0,
+            read_done,
+            context,
+            guard: Arc::new(SlotGuard::default()),
+            next_slot: 0,
+        })
+    }
+
+    /// The next slot the renderer is not reading, round robin.
+    fn free_slot(&mut self) -> Option<usize> {
+        for offset in 0..SLOTS {
+            let slot = (self.next_slot + offset) % SLOTS;
+            if !self.guard.in_use[slot].load(Ordering::Acquire) {
+                self.next_slot = (slot + 1) % SLOTS;
+                return Some(slot);
+            }
+        }
+        None
+    }
 }
