@@ -202,7 +202,7 @@ Nowy odbiorca w czasie odliczania anuluje zamknięcie. Dzięki temu „Na progra
 
 `SourceManager` jest testowany bez systemu, na atrapie sesji: kolejność odbiorców, odliczanie, anulowanie, wybór formatu kamery.
 
-### D7. Kamery na Windows: `nokhwa` z Media Foundation
+### D7. Kamery na Windows: Media Foundation (`IMFSourceReader`; `nokhwa` odpadło)
 
 - `deviceId` to symbolic link Media Foundation, stały dla tego samego portu USB.
 - Format wybierany jest tak, żeby był najbliżej `settings` źródła (rozdzielczość, potem klatkaż). Rozdzielczość bez `settings` jest najbliżej `outputProfile`. Klatkaż bez `settings.frameRate` jest najbliżej `settings.capture.frameRate` (15, 30 albo 60, domyślnie 30), nie klatkażu programu.
@@ -367,14 +367,26 @@ Zmiany względem planu (strona Bridge):
 
 ### E. Kamery na Windows (1,5 dnia)
 
-- [ ] `nokhwa` z Media Foundation za `LiveSource`, wybór formatu (D7).
-- [ ] NV12 w shaderze (dwie tekstury), macierz i zakres z `ColorInfo` (D1). YUY2 i MJPEG na CPU. Jedna sesja na `deviceId`, wybór formatu dla największego żądania (D6).
-- [ ] `device_busy`, `permission_denied`, `device_lost`.
+- [x] Media Foundation `IMFSourceReader` za `LiveSource` zamiast `nokhwa` (patrz uwaga niżej), wybór formatu (D7) jako czysta funkcja `pick_mode`.
+- [x] NV12 w shaderze (dwie tekstury), macierz i zakres z `ColorInfo` (D1). YUY2 na CPU w wątku kamery. MJPEG dekoduje Media Foundation do NV12. Jedna sesja na `deviceId`, wybór formatu dla największego żądania (D6).
+- [x] `device_busy`, `permission_denied`, `device_lost` (mapowane z HRESULT, do sprawdzenia na prawdziwej kamerze).
 - [ ] Studio: wybór kamery i formatu z listy Bridge w trybie połączonym. Podgląd z `/sources/{id}.mjpeg`.
 - [ ] Studio: dopasowanie kamery wybranej w trybie Standalone po nazwie (D8), testy w `application/`.
-- [ ] Testy:
+- [x] Testy:
   - konwersja NV12 na planszy kolorów dla BT.601 i BT.709, pełny i ograniczony zakres (± 2);
   - wybór formatu dla kilku źródeł z jedną kamerą jako czysta funkcja.
+
+**Uwaga: `IMFSourceReader` zamiast `nokhwa`.** D7 dopuszcza ten zamiennik. `nokhwa` wiąże starszy crate `windows` niż reszta Bridge, a czytnik źródła oddaje NV12 tak, jak wysłał go sterownik, i dekoduje MJPEG systemowym dekoderem. Czytnik jest po `windows` 0.62, który już mamy.
+
+**Jak to działa.**
+
+- `Device.formats` i `video` kamer wypełnia lista urządzeń. Formaty czyta się raz na kamerę (otwarcie urządzenia zapala diodę w niektórych modelach), a kamera, której nie dało się odczytać, dostaje następną próbę po 30 s.
+- Klucz sesji to `Camera { id, request }`. Renderer łączy żądania źródeł jednej kamery w największe, a `SourceManager::camera_key` dołącza nowego odbiorcę do sesji, która już jest otwarta. Sesja nieużywana, ale z innym żądaniem, ustępuje miejsca od razu, bez czekania 10 s, bo kamery nie da się otworzyć dwa razy.
+- Podgląd kamery w edytorze idzie z `/sources/{id}.mjpeg` jak ekran. Obraz NV12 jest zamieniany na RGBA po stronie CPU.
+- `just camera-win` otwiera kamerę, wypisuje formaty, rzeczywisty klatkaż i zapisuje ostatnią klatkę w `camera.png`.
+
+Nie sprawdzone na prawdziwej kamerze: otwarcie, klatkaż, `device_busy`, `permission_denied`, odłączenie. Testy automatyczne obejmują wybór formatu, konwersję kolorów (CPU i shader, ± 2), lustro i wspólną sesję.
+
 
 ### I. Okno na Windows (1 dzień, po E)
 

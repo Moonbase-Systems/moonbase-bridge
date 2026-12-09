@@ -238,3 +238,182 @@ fn leaving_the_scene_releases_the_session_after_the_linger_time() {
     bench.manager.sweep(Instant::now() + std::time::Duration::from_secs(11));
     assert_eq!(bench.manager.sessions().len(), 0);
 }
+
+// ---- Cameras: NV12 on the GPU, the mirror, and one session per device ----
+
+const CAMERA_SOURCE: &str = "00000000-0000-4000-8000-000000000005";
+
+fn camera_element(id: u32, [x, y, width, height]: [f64; 4], mirror: bool) -> Value {
+    json!({
+        "id": format!("00000000-0000-4000-8000-{id:012}"),
+        "name": "Camera",
+        "parentGroupId": null,
+        "transform": transform(x, y, width, height),
+        "crop": { "left": 0, "right": 0, "top": 0, "bottom": 0 },
+        "appearance": { "opacity": 1 },
+        "effects": [],
+        "visibility": true,
+        "locked": false,
+        "type": "camera",
+        "sourceId": CAMERA_SOURCE,
+        "settings": { "fitMode": "fill", "cornerRadius": 0, "maskSourceId": null, "mirror": mirror, "preferredAspectRatio": null }
+    })
+}
+
+fn project_with_cameras(elements: Vec<Value>) -> Project {
+    parse(document_with(vec![scene(
+        2,
+        json!({ "kind": "color", "color": "#000000" }),
+        elements,
+        &[],
+    )]))
+}
+
+impl Bench {
+    /// The sink of the camera session, whatever request it was opened with.
+    fn camera_sink(&self) -> LiveSink {
+        self.sinks
+            .0
+            .lock()
+            .expect("sinks")
+            .iter()
+            .find(|(key, _)| matches!(key, SessionKey::Camera { .. }))
+            .expect("a camera session is open")
+            .1
+            .clone()
+    }
+
+    fn camera_keys(&self) -> Vec<SessionKey> {
+        self.sinks
+            .0
+            .lock()
+            .expect("sinks")
+            .keys()
+            .filter(|key| matches!(key, SessionKey::Camera { .. }))
+            .cloned()
+            .collect()
+    }
+}
+
+/// Four pixels by two: red on the left half and blue on the right, NV12, BT.709, limited range.
+fn colour_bars(seq: u64) -> VideoFrame {
+    let color = bridge_platform::ColorInfo {
+        matrix: bridge_platform::ColorMatrix::Bt709,
+        range: bridge_platform::ColorRange::Limited,
+    };
+    // Luma of red then blue, twice; one chroma row: Cb and Cr of red, then of blue.
+    let data = vec![63, 63, 32, 32, 63, 63, 32, 32, 102, 240, 240, 118];
+    VideoFrame::nv12(seq, 0, (4, 2), color, 4, 8, data)
+}
+
+#[test]
+fn an_nv12_camera_frame_draws_with_the_right_colors() {
+    let Some(mut bench) = bench() else { return };
+    let project = project_with_cameras(vec![camera_element(10, [0.0, 0.0, 200.0, 100.0], false)]);
+    bench.settle(&project);
+    bench.camera_sink().publish(colour_bars(1));
+    let frame = bench.render(&project);
+    assert_pixel(&frame, 20, 50, [255, 0, 0, 255]);
+    assert_pixel(&frame, 180, 50, [0, 0, 255, 255]);
+}
+
+#[test]
+fn a_mirrored_camera_swaps_left_and_right() {
+    let Some(mut bench) = bench() else { return };
+    let project = project_with_cameras(vec![camera_element(10, [0.0, 0.0, 200.0, 100.0], true)]);
+    bench.settle(&project);
+    bench.camera_sink().publish(colour_bars(1));
+    let frame = bench.render(&project);
+    assert_pixel(&frame, 20, 50, [0, 0, 255, 255]);
+    assert_pixel(&frame, 180, 50, [255, 0, 0, 255]);
+}
+
+#[test]
+fn a_new_nv12_frame_replaces_the_picture_and_a_new_size_makes_new_textures() {
+    let Some(mut bench) = bench() else { return };
+    let project = project_with_cameras(vec![camera_element(10, [0.0, 0.0, 200.0, 100.0], false)]);
+    bench.settle(&project);
+    bench.camera_sink().publish(colour_bars(1));
+    assert_pixel(&bench.render(&project), 20, 50, [255, 0, 0, 255]);
+    // Black and white over the same size: the converter writes again.
+    let color = bridge_platform::ColorInfo {
+        matrix: bridge_platform::ColorMatrix::Bt709,
+        range: bridge_platform::ColorRange::Full,
+    };
+    bench.camera_sink().publish(VideoFrame::nv12(
+        2,
+        0,
+        (4, 2),
+        color,
+        4,
+        8,
+        vec![255; 8].into_iter().chain([128; 4]).collect(),
+    ));
+    assert_pixel(&bench.render(&project), 20, 50, [255, 255, 255, 255]);
+    // Another size: two pixels by two.
+    bench
+        .camera_sink()
+        .publish(VideoFrame::nv12(3, 0, (2, 2), color, 2, 4, vec![0, 0, 0, 0, 128, 128]));
+    assert_pixel(&bench.render(&project), 100, 50, [0, 0, 0, 255]);
+}
+
+#[test]
+fn two_cameras_elements_of_one_device_share_one_session_with_the_largest_request() {
+    let Some(mut bench) = bench() else { return };
+    let project = project_with_cameras(vec![
+        camera_element(10, [0.0, 0.0, 100.0, 100.0], false),
+        camera_element(11, [100.0, 0.0, 100.0, 100.0], false),
+    ]);
+    bench.settle(&project);
+    assert_eq!(bench.camera_keys().len(), 1);
+}
+
+#[test]
+fn a_camera_without_a_frame_is_empty() {
+    let Some(mut bench) = bench() else { return };
+    let project = project_with_cameras(vec![camera_element(10, [0.0, 0.0, 200.0, 100.0], false)]);
+    bench.settle(&project);
+    assert_pixel(&bench.render(&project), 100, 50, [0, 0, 0, 255]);
+}
+
+#[test]
+fn the_shader_matches_the_cpu_conversion_for_both_matrices_and_ranges() {
+    let Some(mut bench) = bench() else { return };
+    // Eight bars of two pixels, as Y, Cb, Cr. Limited black and white, saturated colors, and
+    // values that only the full range or the other matrix map differently.
+    let bars: [(u8, u8, u8); 8] = [
+        (16, 128, 128),
+        (235, 128, 128),
+        (81, 90, 240),
+        (145, 54, 34),
+        (41, 240, 110),
+        (170, 166, 16),
+        (106, 16, 166),
+        (128, 100, 150),
+    ];
+    let project = project_with_cameras(vec![camera_element(10, [0.0, 0.0, 160.0, 100.0], false)]);
+    bench.settle(&project);
+    for matrix in [bridge_platform::ColorMatrix::Bt601, bridge_platform::ColorMatrix::Bt709] {
+        for range in [bridge_platform::ColorRange::Limited, bridge_platform::ColorRange::Full] {
+            let color = bridge_platform::ColorInfo { matrix, range };
+            let mut data: Vec<u8> = bars.iter().flat_map(|(y, ..)| [*y, *y]).collect();
+            data.extend(vec![0; 16]); // The second luma row.
+            for index in 0..16 {
+                data[16 + index] = data[index];
+            }
+            for (_, cb, cr) in bars {
+                data.extend([cb, cr]);
+            }
+            let seq = 100 + matrix as u64 * 2 + range as u64;
+            bench
+                .camera_sink()
+                .publish(VideoFrame::nv12(seq, 0, (16, 2), color, 16, 32, data));
+            let frame = bench.render(&project);
+            for (index, (y, cb, cr)) in bars.into_iter().enumerate() {
+                let [r, g, b] = color.yuv_to_rgb(y, cb, cr);
+                let x = u32::try_from(index).expect("bar") * 20 + 10;
+                assert_pixel(&frame, x, 50, [r, g, b, 255]);
+            }
+        }
+    }
+}

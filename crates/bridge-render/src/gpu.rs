@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use bridge_contract::{AdapterInfo, RendererInfo, SourceId};
 use bridge_project::{
     Asset, AssetId, BlendMode, ElementId, ElementKind, GradientKind, Project, Scene, SceneElement, ShapeSettings,
-    ShapeType,
+    ShapeType, SourceBacked,
 };
 use bytemuck::{Pod, Zeroable};
 
@@ -883,6 +883,7 @@ impl Compositor {
     }
 
     /// The draws of `list` in order, with their uniform blocks. Pictures not ready are skipped.
+    #[allow(clippy::too_many_lines, reason = "one arm per kind of element")]
     fn plan<'a>(&mut self, list: &DrawList<'a>) -> (Vec<Draw<'a>>, Vec<ShapeUniform>, Vec<PictureUniform>) {
         let logical = self.target.logical;
         let mut shapes = Vec::new();
@@ -948,7 +949,17 @@ impl Compositor {
                     ));
                 }
                 ElementKind::Screen(screen) => {
-                    self.plan_screen(item, &screen.source_id, &mut draws, &mut pictures, logical);
+                    self.plan_screen(item, &screen.source_id, false, &mut draws, &mut pictures, logical);
+                }
+                ElementKind::Camera(camera) => {
+                    self.plan_screen(
+                        item,
+                        &camera.source_id,
+                        camera.settings.mirror,
+                        &mut draws,
+                        &mut pictures,
+                        logical,
+                    );
                 }
                 ElementKind::Text(text) => {
                     self.text.warn_skipped(&item.element.id, &text.settings);
@@ -990,6 +1001,7 @@ impl Compositor {
         &self,
         item: &DrawItem<'a>,
         source: &'a SourceId,
+        mirror: bool,
         draws: &mut Vec<Draw<'a>>,
         pictures: &mut Vec<PictureUniform>,
         logical: Size,
@@ -1006,7 +1018,17 @@ impl Compositor {
             item.transform,
             Rect::from_size(item.size),
             content.rect,
-            content.uv,
+            // A mirrored picture reads its columns from right to left.
+            if mirror {
+                Rect::new(
+                    content.uv.x + content.uv.width,
+                    content.uv.y,
+                    -content.uv.width,
+                    content.uv.height,
+                )
+            } else {
+                content.uv
+            },
             item.corner_radius,
             item.opacity,
             true,
@@ -1082,9 +1104,11 @@ struct TextureSizes<'t> {
 
 impl MediaSizes for TextureSizes<'_> {
     fn element(&self, project: &Project, element: &SceneElement) -> Option<Size> {
-        if let ElementKind::Screen(screen) = &element.kind {
+        if let ElementKind::Screen(SourceBacked { source_id, .. })
+        | ElementKind::Camera(SourceBacked { source_id, .. }) = &element.kind
+        {
             // The size of the newest frame. Until the first one arrives the element is empty.
-            return self.live.size(&screen.source_id);
+            return self.live.size(source_id);
         }
         let asset = element_asset(project, element)?;
         self.textures

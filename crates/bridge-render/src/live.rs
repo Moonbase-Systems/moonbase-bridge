@@ -9,14 +9,15 @@ use std::sync::atomic::Ordering;
 
 use bridge_contract::SourceId;
 use bridge_platform::{
-    FramePixels, GpuShare, LiveError, LiveSource, LiveStatus, PixelFormat, SessionKey, SlotGuard, SourceManager,
-    Subscription,
+    CameraRequest, FramePixels, GpuShare, LiveError, LiveSource, LiveStatus, PixelFormat, Plane, SessionKey, SlotGuard,
+    SourceManager, Subscription,
 };
-use bridge_project::{CaptureTarget, ElementKind, Project, Scene, SourceKind};
+use bridge_project::{CameraSource, CaptureTarget, ElementKind, Project, Scene, SourceKind};
 
 use crate::geometry::Size;
 use crate::shared_texture::SharedTextures;
 use crate::textures::TextureLayout;
+use crate::yuv::{Nv12Converter, Nv12Planes};
 
 /// What the renderer asks the source manager for, for one source of the Program scene.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,35 +28,103 @@ pub(crate) enum Wanted {
     Unsupported(&'static str),
 }
 
+/// The size and rate a camera source asks for: its own settings, else the output size and the
+/// capture rate of the project (D7).
+pub fn camera_request(project: &Project, camera: &CameraSource) -> CameraRequest {
+    let settings = camera.settings.as_ref();
+    let whole = |value: Option<f64>, fallback: f64| -> u32 {
+        let value = value
+            .filter(|value| value.is_finite() && *value >= 1.0)
+            .unwrap_or(fallback);
+        // A frame size or rate is far below `u32::MAX`; the clamp keeps the cast exact.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let whole = value.round().clamp(1.0, f64::from(u32::MAX)) as u32;
+        whole
+    };
+    CameraRequest {
+        width: whole(
+            settings.and_then(|settings| settings.width),
+            project.settings.output_profile.width,
+        ),
+        height: whole(
+            settings.and_then(|settings| settings.height),
+            project.settings.output_profile.height,
+        ),
+        frame_rate: whole(
+            settings.and_then(|settings| settings.frame_rate),
+            project.settings.capture.frame_rate,
+        ),
+    }
+}
+
 /// The live sources the visible elements of `scene` show.
 pub(crate) fn wanted(project: &Project, scene: &Scene) -> Vec<(SourceId, Wanted)> {
     let mut wanted: Vec<(SourceId, Wanted)> = Vec::new();
+    // Camera sources, with the device they open and what they ask of it.
+    let mut cameras: Vec<(SourceId, String, CameraRequest)> = Vec::new();
     for element in scene.elements.iter().filter(|element| element.visibility) {
-        let ElementKind::Screen(screen) = &element.kind else {
-            continue;
+        let source_id = match &element.kind {
+            ElementKind::Screen(screen) => &screen.source_id,
+            ElementKind::Camera(camera) => &camera.source_id,
+            _ => continue,
         };
-        if wanted.iter().any(|(id, _)| id == &screen.source_id) {
+        if wanted.iter().any(|(id, _)| id == source_id) || cameras.iter().any(|(id, ..)| id == source_id) {
             continue;
         }
-        let Some(source) = project.source(&screen.source_id) else {
+        let Some(source) = project.source(source_id) else {
             continue;
         };
-        let SourceKind::Screen(source) = &source.kind else {
-            continue;
-        };
-        let Some(display_id) = source.display_id.clone().filter(|id| !id.is_empty()) else {
-            // Not assigned in Studio yet: nothing to capture and nothing to report.
-            continue;
-        };
-        let target = source.settings.as_ref().and_then(|settings| settings.capture_target);
-        let entry = match target {
-            Some(CaptureTarget::Window) => Wanted::Unsupported("window capture is not available in this build yet"),
-            _ => Wanted::Session(SessionKey::Display {
-                id: display_id,
-                cursor: screen.settings.show_cursor,
+        match &source.kind {
+            SourceKind::Screen(source) => {
+                let ElementKind::Screen(screen) = &element.kind else {
+                    continue;
+                };
+                let Some(display_id) = source.display_id.clone().filter(|id| !id.is_empty()) else {
+                    // Not assigned in Studio yet: nothing to capture and nothing to report.
+                    continue;
+                };
+                let target = source.settings.as_ref().and_then(|settings| settings.capture_target);
+                let entry = match target {
+                    Some(CaptureTarget::Window) => {
+                        Wanted::Unsupported("window capture is not available in this build yet")
+                    }
+                    _ => Wanted::Session(SessionKey::Display {
+                        id: display_id,
+                        cursor: screen.settings.show_cursor,
+                    }),
+                };
+                wanted.push((screen.source_id.clone(), entry));
+            }
+            SourceKind::Camera(camera) => {
+                let Some(device) = camera
+                    .device_id
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .filter(|id| !id.is_empty())
+                else {
+                    // Not assigned in Studio yet.
+                    continue;
+                };
+                cameras.push((source_id.clone(), device, camera_request(project, camera)));
+            }
+            _ => {}
+        }
+    }
+    // A camera opens once (D6): the sources that show it share the largest of their requests.
+    for (source_id, device, _) in &cameras {
+        let request = cameras
+            .iter()
+            .filter(|(_, other, _)| other == device)
+            .map(|(_, _, request)| *request)
+            .reduce(CameraRequest::max)
+            .expect("the source itself is in the list");
+        wanted.push((
+            source_id.clone(),
+            Wanted::Session(SessionKey::Camera {
+                id: device.clone(),
+                request,
             }),
-        };
-        wanted.push((screen.source_id.clone(), entry));
+        ));
     }
     wanted
 }
@@ -85,6 +154,11 @@ struct Uploaded {
 
 struct Live {
     subscription: Option<Subscription>,
+    /// The key the scene asked for last. A camera can hold another key: the session that was
+    /// already open when this source arrived.
+    asked: Option<SessionKey>,
+    /// The planes of a camera, converted into `uploaded`.
+    yuv: Option<Nv12Planes>,
     unsupported: Option<&'static str>,
     uploaded: Option<Uploaded>,
     /// The shared texture slot the renderer holds. Capture does not write it.
@@ -103,6 +177,8 @@ pub(crate) struct LiveTextures {
     releasing: Vec<(Arc<SlotGuard>, usize)>,
     /// Shared textures this tick draws.
     used: Vec<wgpu::Texture>,
+    /// Converts camera frames. Built when the first one arrives.
+    converter: Option<Nv12Converter>,
 }
 
 /// What the upload of a GPU frame needs besides the device.
@@ -110,6 +186,7 @@ struct SharedContext<'a> {
     shared: &'a mut Option<SharedTextures>,
     releasing: &'a mut Vec<(Arc<SlotGuard>, usize)>,
     used: &'a mut Vec<wgpu::Texture>,
+    converter: &'a mut Option<Nv12Converter>,
 }
 
 impl std::fmt::Debug for LiveTextures {
@@ -165,6 +242,8 @@ impl LiveTextures {
         for (id, request) in wanted {
             let live = self.sources.entry(id.clone()).or_insert_with(|| Live {
                 subscription: None,
+                asked: None,
+                yuv: None,
                 unsupported: None,
                 uploaded: None,
                 held: None,
@@ -174,16 +253,24 @@ impl LiveTextures {
                 Wanted::Unsupported(reason) => live.unsupported = Some(reason),
                 Wanted::Session(key) => {
                     live.unsupported = None;
-                    // A key that changed (another display, the cursor toggled) is another session.
-                    if live.subscription.as_ref().is_some_and(|held| held.key() != key) {
+                    // A key that changed (another display, the cursor toggled, another camera mode)
+                    // is another session.
+                    if live.asked.as_ref().is_some_and(|asked| asked != key) {
                         live.subscription = None;
                         live.uploaded = None;
+                        live.yuv = None;
                         self.releasing.extend(live.held.take());
                     }
                     if live.subscription.is_none()
                         && let Some(manager) = &self.manager
                     {
-                        live.subscription = Some(manager.acquire(key.clone()));
+                        // Another consumer may have the camera open already: join its session.
+                        let joined = match key {
+                            SessionKey::Camera { id, request } => manager.camera_key(id, *request),
+                            other => other.clone(),
+                        };
+                        live.subscription = Some(manager.acquire(joined));
+                        live.asked = Some(key.clone());
                     }
                 }
             }
@@ -191,6 +278,7 @@ impl LiveTextures {
                 shared: &mut self.shared,
                 releasing: &mut self.releasing,
                 used: &mut self.used,
+                converter: &mut self.converter,
             };
             live.upload(device, queue, layout, &mut shared);
         }
@@ -274,10 +362,16 @@ impl Live {
         let FramePixels::Cpu { format, data, planes } = &frame.pixels else {
             return;
         };
-        if *format != PixelFormat::Bgra8 {
-            // Camera formats come with the camera step.
-            return;
+        match format {
+            PixelFormat::Bgra8 => {}
+            PixelFormat::Nv12 => {
+                self.upload_nv12(device, queue, layout, shared.converter, &frame, data, planes);
+                return;
+            }
+            // The camera session converts YUY2 before it publishes.
+            PixelFormat::Yuy2 => return,
         }
+        self.yuv = None;
         let stride = planes[0].stride;
         let extent = wgpu::Extent3d {
             width: frame.width,
@@ -333,6 +427,43 @@ impl Live {
 }
 
 impl Live {
+    /// Uploads an NV12 camera frame and converts it into the texture the source is drawn from.
+    #[allow(clippy::too_many_arguments, reason = "the pieces of one upload")]
+    fn upload_nv12(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &TextureLayout,
+        converter: &mut Option<Nv12Converter>,
+        frame: &bridge_platform::VideoFrame,
+        data: &[u8],
+        planes: &[Plane],
+    ) {
+        let converter = converter.get_or_insert_with(|| Nv12Converter::new(device));
+        let same_size = self
+            .yuv
+            .as_ref()
+            .is_some_and(|yuv| yuv.size() == (frame.width, frame.height));
+        if !same_size || self.uploaded.is_none() {
+            // A new size is new textures (the camera mode changed).
+            let yuv = Nv12Planes::new(device, converter, frame.width, frame.height);
+            let view = yuv.output.create_view(&wgpu::TextureViewDescriptor::default());
+            self.uploaded = Some(Uploaded {
+                shared: false,
+                texture: yuv.output.clone(),
+                bind_group: layout.bind(device, &view, "camera"),
+                width: frame.width,
+                height: frame.height,
+                seq: frame.seq,
+            });
+            self.yuv = Some(yuv);
+        }
+        if let (Some(yuv), Some(uploaded)) = (&self.yuv, &mut self.uploaded) {
+            yuv.convert(device, queue, converter, data, planes, frame.color);
+            uploaded.seq = frame.seq;
+        }
+    }
+
     /// Draws a frame that stays on the GPU. On failure it tells capture to use memory.
     fn upload_shared(
         &mut self,

@@ -77,7 +77,7 @@ impl WindowsDevices {
         self.formats
             .keep_only(&ids.iter().map(String::as_str).collect::<Vec<_>>());
         for camera in &mut self.cameras {
-            if let Some(formats) = self.formats.formats(&camera.id.to_string()) {
+            if let Some(formats) = self.formats.formats(camera.id.as_ref()) {
                 camera.video = formats.first().copied();
                 camera.formats = Some(formats);
             }

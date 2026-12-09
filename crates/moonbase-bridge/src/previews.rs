@@ -53,7 +53,7 @@ impl Hub {
     }
 
     /// What previewing `source_id` captures, `None` when the loaded project has no such source or
-    /// it is not a whole display. An existing Program session for that display is joined.
+    /// it is neither a whole display nor a camera. An existing Program session for that display is joined.
     fn key(&self, source_id: &str) -> Option<SessionKey> {
         display_key(self.program.get(), &self.manager, source_id)
     }
@@ -67,19 +67,29 @@ fn display_key(
     let program = program?.borrow().clone();
     let loaded = program.project.as_ref()?;
     let source = loaded.project.source(&source_id.into())?;
-    let SourceKind::Screen(screen) = &source.kind else {
-        return None;
-    };
-    let window = screen
-        .settings
-        .as_ref()
-        .and_then(|settings| settings.capture_target)
-        .is_some_and(|target| target == CaptureTarget::Window);
-    if window {
-        return None;
+    match &source.kind {
+        SourceKind::Screen(screen) => {
+            let window = screen
+                .settings
+                .as_ref()
+                .and_then(|settings| settings.capture_target)
+                .is_some_and(|target| target == CaptureTarget::Window);
+            if window {
+                return None;
+            }
+            let id = screen.display_id.clone()?;
+            Some(manager.display_key(&id, cursor_on_program(&program, source_id)))
+        }
+        SourceKind::Camera(camera) => {
+            let id = camera.device_id.as_ref()?.to_string();
+            if id.is_empty() {
+                return None;
+            }
+            // A camera that Program shows already is joined; otherwise it opens as the source asks.
+            Some(manager.camera_key(&id, bridge_render::camera_request(&loaded.project, camera)))
+        }
+        _ => None,
     }
-    let id = screen.display_id.clone()?;
-    Some(manager.display_key(&id, cursor_on_program(&program, source_id)))
 }
 
 /// Cursor of the Program element that shows `source_id`. Preview follows it so both share the
