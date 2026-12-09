@@ -16,10 +16,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bridge_contract::{
-    CONTRACT_VERSION, Capabilities, DevicePlatform, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_PROGRAM_PREVIEW,
-    RendererInfo, ServerFrame,
+    CONTRACT_VERSION, Capabilities, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_PROGRAM_PREVIEW, RendererInfo,
+    ServerFrame,
 };
 use bridge_encoder::{FfmpegConfig, FfmpegOutput, Input, ShutdownTrigger, Telemetry, shutdown_pair};
+use bridge_platform::DeviceWatcher;
 use bridge_render::{AssetDir, Compositor, FrameBus, Gpu, PreviewSubscription, ProgramRenderer, Size, SourceEvent};
 use bridge_server::{
     AssetStore, Config, PreviewPixels, PreviewSource, PreviewWatch, ProgramPreview, Publisher, Server,
@@ -86,6 +87,8 @@ struct App {
     session: Session,
     /// Dropping it stops the render thread.
     _renderer: Option<ProgramRenderer>,
+    /// Dropping it stops the device polling thread.
+    _devices: Option<DeviceWatcher>,
 }
 
 enum Session {
@@ -94,13 +97,18 @@ enum Session {
 }
 
 impl App {
-    fn new(publisher: Publisher, choice: OutputChoice, render: Option<Render>) -> Self {
+    fn new(publisher: Publisher, choice: OutputChoice, render: Option<Render>, devices: Option<DeviceWatcher>) -> Self {
         let clock: Clock = Arc::new(rfc3339_now);
+        let device_list = devices.as_ref().map(DeviceWatcher::devices);
         let (session, program, telemetry) = match choice {
             OutputChoice::Simulated => {
                 let app = SessionApp::new(publisher.clone(), Arc::clone(&clock), |reporter| {
                     SimulatedOutput::new(reporter, SIMULATED_CONNECT)
                 });
+                let app = match device_list {
+                    Some(list) => app.with_devices(list),
+                    None => app,
+                };
                 let program = app.program();
                 let (_, telemetry) = watch::channel(Telemetry::default());
                 (Session::Simulated(app), program, telemetry)
@@ -114,6 +122,10 @@ impl App {
                 let app = SessionApp::new(publisher.clone(), Arc::clone(&clock), |reporter| {
                     FfmpegOutput::new(config, reporter, telemetry, Some(shutdown))
                 });
+                let app = match device_list {
+                    Some(list) => app.with_devices(list),
+                    None => app,
+                };
                 let program = app.program();
                 (Session::Ffmpeg(app), program, receiver)
             }
@@ -133,6 +145,7 @@ impl App {
         Self {
             session,
             _renderer: renderer,
+            _devices: devices,
         }
     }
 }
@@ -249,6 +262,10 @@ async fn main() -> Result<()> {
         }
     };
 
+    let devices = DeviceWatcher::spawn(bridge_platform::system_backend(), bridge_platform::POLL_INTERVAL)
+        .inspect_err(|error| tracing::error!(%error, "cannot start the device list; Studio sees no devices"))
+        .ok();
+
     let (server, _publisher) = Server::bind(
         Config {
             port: cli.port,
@@ -257,14 +274,14 @@ async fn main() -> Result<()> {
             assets: assets.clone(),
             preview,
             capabilities: Capabilities {
-                device_platform: DevicePlatform::None,
+                device_platform: bridge_platform::device_platform(),
                 encoders: encoders.clone(),
                 features,
                 project_format_versions: bridge_project::SUPPORTED_FORMAT_VERSIONS.to_vec(),
                 renderer: renderer_info.clone(),
             },
         },
-        move |publisher| App::new(publisher, choice, render),
+        move |publisher| App::new(publisher, choice, render, devices),
     )
     .await?;
     let addr = server.local_addr();

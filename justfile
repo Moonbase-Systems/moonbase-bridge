@@ -81,6 +81,12 @@ run-win *args: stop-win build-win win-ffmpeg-beside
 watch-win *args:
     watchexec --restart --watch crates --watch Cargo.toml --exts rs,toml -- just run-win {{ args }}
 
+# Print the displays, cameras and audio devices Windows reports, and every change (plug a camera in)
+[linux]
+devices-win:
+    cargo xwin build --target {{ win_target }} -p bridge-platform --example devices
+    ./target/{{ win_target }}/debug/examples/devices.exe
+
 # Run the tests as Windows binaries
 [linux]
 test-win:

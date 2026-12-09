@@ -296,9 +296,17 @@ Zmiany względem planu:
 
 ### B. `bridge-platform`: lista urządzeń na Windows (1 dzień)
 
-- [ ] Monitory z `QueryDisplayConfig` (D3), kamery z Media Foundation, audio z `cpal`.
-- [ ] Odpytywanie co 2 s, `devices.changed` przy zmianie, snapshot po handshake z aktualną listą (D9).
-- [ ] Testy: porównanie list i kolejność bez systemu. Binarka Windows wypisuje listę (`just devices-win`).
+- [x] Monitory z `QueryDisplayConfig` (D3), kamery z Media Foundation, audio z MMDevice.
+- [x] Odpytywanie co 2 s, `devices.changed` przy zmianie, snapshot po handshake z aktualną listą (D9).
+- [x] Testy: porównanie list i kolejność bez systemu. Binarka Windows wypisuje listę (`just devices-win`).
+
+Zmiany względem planu:
+
+- Audio idzie przez `IMMDeviceEnumerator` z crate'a `windows`, nie przez `cpal`. Zależność już jest w drzewie (wgpu), `cpal` dokładałby crate i niczego nie dawał do samej listy, a identyfikator punktu końcowego MMDevice jest stały między restartami. Miks w etapie 9 wybierze własny sposób odczytu.
+- Formaty kamery (`Device.formats`) nie są czytane w kroku B. Odczyt typów nośnika otwiera urządzenie: zapala diodę kamery i potrafi się nie udać, gdy trzyma ją inny program. Backend kamery czyta formaty w kroku E, gdy operator wybierze kamerę.
+- Lista czyta każdy rodzaj osobno. Rodzaj, którego nie udało się odczytać, zachowuje poprzednie wpisy. Błąd jest zgłaszany do logu raz na rodzaj błędu, a nie co 2 s.
+- Windows nie ma „domyślnej kamery”: `isDefault` dostaje pierwsza, którą wymienia Media Foundation.
+- Na Windows sprawdzone ręcznie: 2 monitory (144 Hz i 59,94 Hz), 2 kamery, 3 wejścia i 7 wyjść audio.
 
 ### C. Ekran na Windows (3,5 dnia)
 
