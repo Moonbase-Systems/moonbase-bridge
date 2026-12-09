@@ -29,6 +29,13 @@ pub enum SessionKey {
         /// Whether the cursor is drawn into the frames.
         cursor: bool,
     },
+    /// A display for an editor preview (D8). Always copied through memory, so the frames can be
+    /// scaled and encoded on the CPU, and a separate session so it never touches the GPU path
+    /// Program Output uses.
+    DisplayPreview {
+        /// The monitor device path.
+        id: String,
+    },
     /// A window, found by its id and title (D4).
     Window {
         /// `window:{exe}:{class}:{hwnd}`.

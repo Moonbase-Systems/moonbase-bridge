@@ -50,6 +50,10 @@ pub(crate) struct Cli {
     #[arg(long, env = "MOONBASE_BRIDGE_TEST_PATTERN")]
     pub(crate) test_pattern: bool,
 
+    /// Most source previews (`/sources/{id}.mjpeg`) open at once. Another one gets `503`.
+    #[arg(long, env = "MOONBASE_BRIDGE_MAX_PREVIEWS", default_value_t = crate::previews::DEFAULT_MAX)]
+    pub(crate) max_previews: usize,
+
     /// GPU that draws Program Output: its index in the adapter list Studio shows, or part of its
     /// name. Defaults to the high-performance adapter.
     #[arg(long, env = "MOONBASE_BRIDGE_GPU")]

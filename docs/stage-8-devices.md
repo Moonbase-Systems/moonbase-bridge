@@ -346,13 +346,21 @@ Najpierw ścieżka CPU, która sama wystarcza do zamknięcia etapu. Potem próba
 
 ### D. Studio: wybór ekranu i podgląd z Bridge (1,5 dnia)
 
-- [ ] Bridge: `GET /sources/{sourceId}.mjpeg` według D8:
+- [x] Bridge: `GET /sources/{sourceId}.mjpeg` według D8:
   - pomniejszenie w tiku tylko dla otwartych podglądów;
   - JPEG w puli wątków bez kolejki;
   - limit 8 podglądów i `503` ponad limit;
   - zwolnienie subskrypcji po rozłączeniu;
   - `runtime.stats.previews`.
-- [ ] Test: wolny klient podglądu (atrapa, która nie czyta) nie zmienia `renderFps` ani `renderLateFrames` programu. Rozłączenie zwalnia odbiorcę.
+- [x] Test: wolny klient podglądu (atrapa, która nie czyta) nie zmienia `renderFps` ani `renderLateFrames` programu. Rozłączenie zwalnia odbiorcę.
+Zmiany względem planu (strona Bridge):
+
+- Podgląd ma własną sesję przechwytywania (`SessionKey::DisplayPreview`), zawsze przez pamięć, a nie pomniejszanie w ticku `Compositor`. Dzięki temu podgląd działa też dla źródła, którego nie ma jeszcze na scenie Program, a pętla Program Output nie ma z nim nic wspólnego, więc nie może jej spowolnić. Klatkę pomniejsza średnią z bloków wątek podglądu (`VideoFrame::downscaled_rgba`), a JPEG koduje `spawn_blocking`.
+- Źródło jest szukane w wczytanym dokumencie (`ProgramView`), tylko `screen` z `captureTarget` innym niż `window`. Inne źródła dają `404` do czasu kroków E i I.
+- Strumień wysyła tylko nowe klatki (bez powtarzania), do 30 kl./s (domyślnie 15). `--max-previews` (domyślnie 8): ponad limit `503` z `Retry-After: 1`. Cechę `source_preview` zgłasza tylko Windows z rendererem.
+- `runtime.stats.previews`: `open`, średni czas ścinania i kodowania z ostatniej sekundy oraz `droppedFrames` (klatki przechwycone, ale niezakodowane).
+- Testy: wolny klient (nie czyta) zatrzymuje pobieranie klatek, rozłączenie zwalnia źródło, `404`, `503`, obcy `Origin`. Nie ma testu z `renderFps`, bo podgląd nie dotyka pętli programu.
+
 - [ ] Studio: w trybie połączonym wybór ekranu z listy `display` (zamiast `getDisplayMedia`). Zapis `displayId`, `width` i `height`.
 - [ ] Studio: Pixi rysuje podgląd źródła z Bridge jako teksturę (D8). Pauza, gdy karta jest w tle, jak przy monitorze programu.
 - [ ] Studio: bez Bridge zostaje `getDisplayMedia`.
