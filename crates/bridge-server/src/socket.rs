@@ -408,7 +408,8 @@ fn request_id(frame: &ClientFrame) -> &RequestId {
         | ClientFrame::StreamStop { id, .. }
         | ClientFrame::StreamPause { id, .. }
         | ClientFrame::StreamResume { id, .. }
-        | ClientFrame::DevicesList { id, .. } => id,
+        | ClientFrame::DevicesList { id, .. }
+        | ClientFrame::WindowsList { id, .. } => id,
     }
 }
 
@@ -423,6 +424,7 @@ fn command_name(frame: &ClientFrame) -> &'static str {
         ClientFrame::StreamPause { .. } => "stream.pause",
         ClientFrame::StreamResume { .. } => "stream.resume",
         ClientFrame::DevicesList { .. } => "devices.list",
+        ClientFrame::WindowsList { .. } => "windows.list",
     }
 }
 

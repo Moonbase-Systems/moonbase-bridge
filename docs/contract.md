@@ -2,7 +2,7 @@
 
 The types live in `bridge-contract`. `schema/` is generated from them (`just schema`) and is what Studio turns into TypeScript. This document is the conversation those types describe. The decisions are in [ADR-006](./decisions.md).
 
-`CONTRACT_VERSION` is `1.4`. The rules below are binding from `1.0` on. `1.1` added `capabilities.projectFormatVersions` and `session.state.programSceneId`. `1.2` added the error codes `stream_not_configured` and `output_failed` and fills `capabilities.encoders`. A new error code is a minor change: Studio treats a code it does not know as a generic failure. `1.3` added `session.state.projectId` and `projectName`. `1.4` added `capabilities.renderer`, the features `program_preview` and `asset_upload`, `source.error.assetId`, the `runtime.stats` fields `renderFps`, `renderLateFrames`, and `encoderSkippedFrames`, and the HTTP endpoints `/assets` and `/program.mjpeg`.
+`CONTRACT_VERSION` is `1.5`. The rules below are binding from `1.0` on. `1.1` added `capabilities.projectFormatVersions` and `session.state.programSceneId`. `1.2` added the error codes `stream_not_configured` and `output_failed` and fills `capabilities.encoders`. A new error code is a minor change: Studio treats a code it does not know as a generic failure. `1.3` added `session.state.projectId` and `projectName`. `1.4` added `capabilities.renderer`, the features `program_preview` and `asset_upload`, `source.error.assetId`, the `runtime.stats` fields `renderFps`, `renderLateFrames`, and `encoderSkippedFrames`, and the HTTP endpoints `/assets` and `/program.mjpeg`. `1.5` added `Device.video` and `Device.formats`, the command `windows.list` with the event `windows.listed`, the `source.error` codes `device_busy`, `permission_denied`, and `window_ambiguous`, `capabilities.renderer.adapters`, the features `screen_capture`, `window_capture`, `camera_capture`, and `source_preview`, the `runtime.stats` fields `sources` and `previews`, and the HTTP endpoint `/sources/{sourceId}.mjpeg`.
 
 ## Frame
 
@@ -72,7 +72,7 @@ sequenceDiagram
 
 Bridge does not accept any other command before `hello`. The answer is `error` with `handshake_required` and the command's `id`.
 
-`os` and `arch` are the strings from `std::env::consts` (`windows`, `linux`, `x86_64`, `aarch64`). `capabilities.devicePlatform` is `media_foundation`, `v4l2`, or `none`. `encoders` lists the H.264 encoders that passed a test encode on this machine, most preferred first. It is empty when `ffmpeg` is missing. `features` lists flags added in a minor version: `program_preview` (`GET /program.mjpeg` works) and `asset_upload` (`/assets` works). Studio uses an endpoint only when its flag is present. `simulated_output` means Bridge runs with `--simulate-output`: `stream.start` goes through every RTMP state, but nothing is published. `projectFormatVersions` lists the project `formatVersion` values Bridge reads, for example `[4]`. A 1.0 Bridge omits it. `renderer` is `{ adapter, backend, software }` for the GPU adapter that draws the Program Output, or `null` when Bridge has none. `software: true` means WARP or lavapipe, which may not keep up with the frame rate. A 1.3 Bridge omits it.
+`os` and `arch` are the strings from `std::env::consts` (`windows`, `linux`, `x86_64`, `aarch64`). `capabilities.devicePlatform` is `media_foundation`, `v4l2`, or `none`. `encoders` lists the H.264 encoders that passed a test encode on this machine, most preferred first. It is empty when `ffmpeg` is missing. `features` lists flags added in a minor version: `program_preview` (`GET /program.mjpeg` works), `asset_upload` (`/assets` works), `screen_capture` (a `screen` source with `captureTarget: display` draws), `window_capture` (`windows.list` answers and a `screen` source with `captureTarget: window` draws), `camera_capture` (a `camera` source draws), and `source_preview` (`GET /sources/{sourceId}.mjpeg` works). Studio uses an endpoint only when its flag is present. `simulated_output` means Bridge runs with `--simulate-output`: `stream.start` goes through every RTMP state, but nothing is published. `projectFormatVersions` lists the project `formatVersion` values Bridge reads, for example `[4]`. A 1.0 Bridge omits it. `renderer` is `{ adapter, backend, software }` for the GPU adapter that draws the Program Output, or `null` when Bridge has none. `software: true` means WARP or lavapipe, which may not keep up with the frame rate. A 1.3 Bridge omits it. `renderer.adapters` lists every adapter Bridge sees as `{ name, backend, software, selected }`; the one drawing the Program Output has `selected: true`. The `--gpu` flag picks another. A 1.4 Bridge omits it, which reads as an empty list.
 
 `GET /health` returns `contract`, `bridgeVersion`, `os`, and `arch` (the `HealthResponse` type). It does not open a session.
 
@@ -99,6 +99,7 @@ Studio to Bridge. Each row is one `type`. The payload is the object inside `payl
 | `stream.pause` | `{}` | Disconnect RTMP. The process and the project stay. Studio does not send it: a disconnected RTMP ends the broadcast for viewers. Kept for compatibility. |
 | `stream.resume` | `{}` | Publish again after pause, or retry after an RTMP error, with the settings frozen at `stream.start`. |
 | `devices.list` | `{ kinds? }` | `ack`, then a `devices.changed` event. Omitted `kinds` means every kind. |
+| `windows.list` | `{}` | `ack`, then a `windows.listed` event. Studio sends it when the operator opens the window picker. Windows change too often for `devices.changed`. |
 
 ## Answers
 
@@ -134,9 +135,10 @@ Bridge to Studio. No `id`.
 | `session.state` | `{ state, revision?, programSceneId?, projectId?, projectName?, error? }` |
 | `rtmp.state` | `{ state, since, error? }` |
 | `devices.changed` | `{ devices }` |
-| `runtime.stats` | `{ at, fps, bitrateKbps, speed, droppedFrames, cpuPercent, memoryBytes, renderFps, renderLateFrames, encoderSkippedFrames }` |
+| `runtime.stats` | `{ at, fps, bitrateKbps, speed, droppedFrames, cpuPercent, memoryBytes, renderFps, renderLateFrames, encoderSkippedFrames, sources, previews }` |
 | `source.error` | `{ sourceId, elementId?, assetId?, code, message }` |
 | `source.recovered` | `{ sourceId }` |
+| `windows.listed` | `{ windows }` |
 
 `since` and `at` are RFC 3339 strings.
 
@@ -152,11 +154,19 @@ Bridge to Studio. No `id`.
 
 `runtime.stats` is sent once a second while the session is `running` or `stopping`. It is not part of the snapshot. `cpuPercent` and `memoryBytes` cover Bridge and `ffmpeg` together; `cpuPercent` is a share of the whole machine (0–100). While paused or after an RTMP error the `ffmpeg` fields are `null`. `renderFps` is the rate the Program Output drew in the last second, `renderLateFrames` counts render ticks the GPU missed since the renderer started, and `encoderSkippedFrames` counts frames `ffmpeg` did not take in time since `stream.start`. A 1.3 Bridge omits the three fields, which Studio reads as `null`.
 
+`sources` lists the live sources Bridge captures now, one `{ sourceId, path, reason?, fps, ageMs }` each, and is empty when there are none. `path` is `gpu` when the frame stays on the GPU in a texture shared with the renderer, or `cpu` when it is copied through memory. `reason` says why it is `cpu`: `other_adapter` (the display is on another card than the renderer), `not_dx12`, `share_failed`, `gpu_path_disabled`, or `device_memory` (the device delivers through memory anyway, as USB cameras do). A newer Bridge may add reasons. `fps` is what the source delivered in the last second. `ageMs` is the age of its newest frame, so a growing value means the device stopped. `previews` is `{ open, encodeMs, droppedFrames }` for the source previews, or `null` while none is open. Program Output never waits for a preview: a slow encoder drops preview frames, counted in `droppedFrames`. A 1.4 Bridge omits both fields, which Studio reads as an empty list and `null`.
+
 `projectId` and `projectName` name the loaded project. A tab with another project open does not send it while the session is `running` or `stopping`: it waits for the stream to stop, so a reload or a second tab never replaces a program on air.
 
 `programSceneId` is the scene on Program. It is present whenever the loaded project has a scene. Studio marks Program from this field, not from its own `program.setScene`.
 
-`Device` is `{ id, kind, name, isDefault }`. `kind` is `camera`, `audio_input`, `audio_output`, or `display`. `devices.changed` replaces the previous list.
+`Device` is `{ id, kind, name, isDefault, video?, formats? }`. `kind` is `camera`, `audio_input`, `audio_output`, or `display`. `devices.changed` replaces the previous list. Bridge sends it when the list changes, at most every 2 seconds.
+
+- A display `id` is the monitor device path, stable across restarts. `name` is the monitor name with its size. `video` is `{ width, height, frameRate }`, the native mode and refresh rate. Studio writes the size to `ScreenSource.width` and `height` when the operator picks the display.
+- A camera `id` is the Media Foundation symbolic link on Windows and the `/dev/v4l/by-id/` path on Linux. A browser device id is not one of them: Studio matches a camera picked without Bridge by name once it connects. `formats` lists `{ width, height, frameRate }` the camera captures, largest first, and `video` is the first of them.
+- Audio devices have neither field.
+
+`windows.listed` carries `{ id, title, app, width, height }` for each visible, titled window that is not minimized and not Bridge's own. `id` is `window:{exe}:{class}:{hwnd}`. Studio stores it in `ScreenSource.displayId` with `captureTarget: window`, and the title in `ScreenSource.settings.windowTitle`. The handle does not survive a restart of the application, so Bridge finds the window again by `exe`, class, and title. When several windows match and none has the saved title, Bridge shows nothing and reports `window_ambiguous`: a guess could put the wrong window on air. On Linux the system portal picks the window, and the list is empty.
 
 `runtime.stats` is one sample. Every measurement is present. A missing sample is `null`, not `0` and not an omitted field. `source.error` does not stop the rest of the program. The element stays empty on Program. Its `code` is a short string, not an `ErrorCode`:
 
@@ -165,7 +175,10 @@ Bridge to Studio. No `id`.
 | `asset_missing` | The file of `assetId` is not in the Bridge cache. Studio sends it with `PUT /assets/{sha256}`. |
 | `decode_failed` | The file is there, but Bridge cannot decode it. |
 | `unsupported` | This Bridge does not draw the source or element type yet. |
-| `device_lost` | A device the source uses disappeared. |
+| `device_lost` | A device the source uses disappeared: a display, camera, or window. The element stays empty until it returns. |
+| `device_busy` | Another program holds the camera. |
+| `permission_denied` | The operating system does not let Bridge use the device, for example the Windows camera privacy setting. |
+| `window_ambiguous` | Several windows match the saved one and none is certain. Studio asks the operator to pick again. |
 
 A newer Bridge may add codes. Studio shows an unknown code as a generic source failure. Bridge sends `source.error` once per source and cause, not every frame. `source.recovered` follows when the source draws again, for example after the missing file arrives.
 
@@ -216,10 +229,13 @@ All endpoints listen on the same address as `/ws` and accept the same `Origin` l
 | `POST /assets/missing` | `asset_upload` | `AssetList`: SHA-256 of every file the document uses | `AssetList`: the ones Bridge does not have |
 | `PUT /assets/{sha256}` | `asset_upload` | the file, at most 1 GiB | `204`. `400` when the body does not hash to `{sha256}`, `413` when it is too large |
 | `GET /program.mjpeg?fps=&width=` | `program_preview` | — | `multipart/x-mixed-replace` JPEG frames of the Program Output |
+| `GET /sources/{sourceId}.mjpeg?fps=&width=` | `source_preview` | — | `multipart/x-mixed-replace` JPEG frames of one live source. `404` for a source that is not in the loaded project or not live, `503` with `Retry-After` above the preview limit |
 
 Files are addressed by content. Studio keeps the digest in `asset.metadata.sha256`, and Bridge looks the file up by that digest. The same file used by two projects is stored once. Studio sends files on import while Bridge is connected, and after `session.load` and `project.update` for the digests `POST /assets/missing` returns. An error body is `ErrorPayload`.
 
 `/program.mjpeg` takes `fps` from 1 to 15 (default 5) and `width` from 160 to 1280 (default 640). Values out of range are clamped. The height follows the output frame. The stream runs while the client reads it. An `<img>` does not send `Origin`, so another page can show the picture but cannot read its pixels.
+
+`/sources/{sourceId}.mjpeg` takes the same `fps` and `width`, with defaults 15 and 640. In Connected mode the Studio editor draws screens, windows, and cameras from it, because the browser cannot open a device by Bridge's id. Opening it keeps the source captured; closing it lets Bridge close the device 10 seconds after its last user. Bridge serves at most 8 previews at once.
 
 ## States
 
@@ -252,6 +268,7 @@ Valid commands per session state:
 | `stream.stop` | `running` |
 | `stream.pause`, `stream.resume` | `running` |
 | `devices.list` | every state |
+| `windows.list` | every state |
 
 Anything else is `invalid_state`. `stream.pause`, `stream.resume`, and `program.setScene` do not change the session.
 

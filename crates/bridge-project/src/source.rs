@@ -152,6 +152,11 @@ pub struct ScreenSource {
 pub struct ScreenSourceSettings {
     /// What is captured.
     pub capture_target: Option<CaptureTarget>,
+    /// Title of the window when the operator picked it, for `captureTarget: window`.
+    ///
+    /// Bridge uses it to find the window again after its application restarted. Absent from
+    /// documents written before contract 1.5.
+    pub window_title: Option<String>,
 }
 
 /// `screen.settings.captureTarget`.

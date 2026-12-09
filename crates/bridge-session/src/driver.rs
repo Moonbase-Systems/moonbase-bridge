@@ -8,7 +8,9 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use bridge_contract::{ClientFrame, DevicesChanged, ErrorCode, ErrorPayload, SceneId, ServerFrame, SessionState};
+use bridge_contract::{
+    ClientFrame, DevicesChanged, ErrorCode, ErrorPayload, SceneId, ServerFrame, SessionState, WindowsListed,
+};
 use bridge_project::Scene;
 use bridge_server::{Application, Publisher, Snapshot};
 use tokio::sync::{mpsc, watch};
@@ -230,6 +232,13 @@ impl<O: Output> Shared<O> {
             // No device backend yet: the list is empty, and Studio still gets its event.
             self.publisher.publish(&ServerFrame::DevicesChanged {
                 payload: DevicesChanged { devices: Vec::new() },
+            });
+            return Ok(());
+        }
+        if let ClientFrame::WindowsList { .. } = frame {
+            // No window capture yet: the list is empty, and Studio still gets its event.
+            self.publisher.publish(&ServerFrame::WindowsListed {
+                payload: WindowsListed { windows: Vec::new() },
             });
             return Ok(());
         }

@@ -11,7 +11,7 @@ use thiserror::Error;
 use crate::command::ProgramSetScene;
 use crate::command::{DevicesList, ProjectUpdate, SessionLoad};
 use crate::error::{ErrorCode, ErrorPayload};
-use crate::event::{DevicesChanged, RuntimeStats, SourceError, SourceRecovered};
+use crate::event::{DevicesChanged, RuntimeStats, SourceError, SourceRecovered, WindowsListed};
 use crate::hello::{BridgeHello, ClientHello};
 use crate::ids::RequestId;
 use crate::state::{RtmpStatePayload, SessionStatePayload};
@@ -39,6 +39,7 @@ pub const CLIENT_COMMANDS: &[&str] = &[
     "stream.pause",
     "stream.resume",
     "devices.list",
+    "windows.list",
 ];
 
 /// Payload of a command that takes no parameters.
@@ -97,6 +98,9 @@ pub enum ClientFrame {
     /// Ask for a device list. The list arrives as `devices.changed`.
     #[serde(rename = "devices.list")]
     DevicesList { id: RequestId, payload: DevicesList },
+    /// Ask for the windows that can be captured. The list arrives as `windows.listed`. Added in 1.5.
+    #[serde(rename = "windows.list")]
+    WindowsList { id: RequestId, payload: Empty },
 }
 
 /// A frame Bridge sends.
@@ -138,6 +142,9 @@ pub enum ServerFrame {
     /// A source that had failed is producing frames again.
     #[serde(rename = "source.recovered")]
     SourceRecovered { payload: SourceRecovered },
+    /// Windows that can be captured, after `windows.list`. Added in 1.5.
+    #[serde(rename = "windows.listed")]
+    WindowsListed { payload: WindowsListed },
 }
 
 /// Failure of [`parse_client_frame`].

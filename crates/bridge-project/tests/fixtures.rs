@@ -10,8 +10,8 @@ use std::time::Instant;
 
 use bridge_contract::{ErrorCode, ErrorPayload, ProjectBlob, SourceId};
 use bridge_project::{
-    AUTO_ENCODER, AudioEffectKind, DEFAULT_AUDIO_BITRATE_KBPS, EffectKind, ElementKind, FitMode, IdKind, MissingRef,
-    ParseError, SceneBackground, SourceKind, StreamService, StreamVideoSettings, TransitionKind, parse,
+    AUTO_ENCODER, AudioEffectKind, CaptureTarget, DEFAULT_AUDIO_BITRATE_KBPS, EffectKind, ElementKind, FitMode, IdKind,
+    MissingRef, ParseError, SceneBackground, SourceKind, StreamService, StreamVideoSettings, TransitionKind, parse,
 };
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
@@ -444,4 +444,27 @@ fn reads_the_stream_settings_studio_writes() {
     assert_eq!(output.video.encoder, "h264_nvenc");
     assert!((output.video.bitrate_kbps - 6000.0).abs() < f64::EPSILON);
     assert!((output.audio.bitrate_kbps - 128.0).abs() < f64::EPSILON);
+}
+
+#[test]
+fn a_window_source_keeps_its_title() {
+    let project = parse(&blob(load("sources-all.json"))).expect("sources-all").project;
+    let window = project
+        .sources
+        .iter()
+        .find(|source| source.name == "Window")
+        .expect("window source");
+    let SourceKind::Screen(screen) = &window.kind else {
+        panic!("not a screen source: {:?}", window.kind);
+    };
+    let settings = screen.settings.as_ref().expect("settings");
+    assert_eq!(settings.capture_target, Some(CaptureTarget::Window));
+    assert_eq!(
+        settings.window_title.as_deref(),
+        Some("Moonbase Studio - Google Chrome")
+    );
+    assert_eq!(
+        screen.display_id.as_deref(),
+        Some("window:chrome.exe:Chrome_WidgetWin_1:0x1A2B3C")
+    );
 }

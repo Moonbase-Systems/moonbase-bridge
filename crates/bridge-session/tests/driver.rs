@@ -285,6 +285,15 @@ async fn load_update_and_reject_over_the_socket() {
         .await;
     studio.expect_ack(&id).await;
     assert!(matches!(studio.frame().await, ServerFrame::DevicesChanged { .. }));
+
+    let id = studio
+        .send(|id| ClientFrame::WindowsList { id, payload: Empty {} })
+        .await;
+    studio.expect_ack(&id).await;
+    match studio.frame().await {
+        ServerFrame::WindowsListed { payload } => assert!(payload.windows.is_empty()),
+        other => panic!("expected windows.listed, got {other:?}"),
+    }
 }
 
 #[tokio::test]

@@ -68,22 +68,32 @@
       },
       {
         "id": "00000000-0000-4000-8000-000000000006",
+        "name": "Window",
+        "type": "screen",
+        "displayId": "window:chrome.exe:Chrome_WidgetWin_1:0x1A2B3C",
+        "settings": {
+          "captureTarget": "window",
+          "windowTitle": "Moonbase Studio - Google Chrome"
+        }
+      },
+      {
+        "id": "00000000-0000-4000-8000-000000000007",
         "name": "Screen not assigned",
         "type": "screen"
       },
       {
-        "id": "00000000-0000-4000-8000-000000000007",
+        "id": "00000000-0000-4000-8000-000000000008",
         "name": "Microphone",
         "type": "audio",
         "deviceId": "mic-1"
       },
       {
-        "id": "00000000-0000-4000-8000-000000000008",
+        "id": "00000000-0000-4000-8000-000000000009",
         "name": "Audio not assigned",
         "type": "audio"
       },
       {
-        "id": "00000000-0000-4000-8000-000000000009",
+        "id": "00000000-0000-4000-8000-000000000010",
         "name": "Clip",
         "type": "animation",
         "mediaKind": "video",
