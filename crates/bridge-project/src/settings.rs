@@ -1,6 +1,7 @@
 //! `project.settings`.
 
 use serde::Deserialize;
+use serde::Deserializer;
 
 /// `project.settings`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -16,6 +17,57 @@ pub struct ProjectSettings {
     /// Where and how the program is published.
     #[serde(default)]
     pub output: OutputSettings,
+    /// How fast sources are captured. Independent of [`OutputProfile::frame_rate`].
+    #[serde(default)]
+    pub capture: CaptureSettings,
+    /// Editor preview preference. The MJPEG request carries the rate; Program Output ignores this.
+    #[serde(default)]
+    pub preview: PreviewPreference,
+}
+
+/// `settings.preview`. Absent means automatic (Studio asks for at most 30).
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PreviewPreference {
+    /// 15, 30, or 60 when the operator chose. `None` follows the program inside that cap.
+    pub frame_rate: Option<f64>,
+}
+
+/// `settings.capture`. 15, 30 or 60. Missing means 30.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CaptureSettings {
+    /// Frames per second the devices are asked for.
+    #[serde(
+        deserialize_with = "deserialize_capture_frame_rate",
+        default = "default_capture_frame_rate"
+    )]
+    pub frame_rate: f64,
+}
+
+fn default_capture_frame_rate() -> f64 {
+    30.0
+}
+
+impl Default for CaptureSettings {
+    fn default() -> Self {
+        Self {
+            frame_rate: default_capture_frame_rate(),
+        }
+    }
+}
+
+fn deserialize_capture_frame_rate<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = f64::deserialize(deserializer)?;
+    let allowed = [15.0, 30.0, 60.0].into_iter().any(|rate| (value - rate).abs() < 1e-6);
+    if allowed {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom("capture frame rate must be 15, 30 or 60"))
+    }
 }
 
 /// `settings.video`.

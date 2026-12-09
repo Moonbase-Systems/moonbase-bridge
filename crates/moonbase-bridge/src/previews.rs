@@ -1,13 +1,17 @@
 //! `GET /sources/{sourceId}.mjpeg`: a source as the editor sees it (D8).
 //!
-//! A preview captures through its own session, always through memory, so Program Output and its
-//! GPU path never wait for it. Frames are scaled down on the CPU when the server asks for them.
+//! Preview joins the display session Program Output uses. It never opens a second capture, and it
+//! never holds a GPU slot: the session publishes a small picture, and a slow client reads the
+//! latest one.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use bridge_platform::{SessionKey, SourceManager, Subscription};
-use bridge_project::{CaptureTarget, SourceKind};
+use bridge_platform::{
+    FramePixels, MediaClock, PreviewLease, PreviewPath, PreviewPicture, SessionKey, SourceManager, Subscription,
+    VideoFrame,
+};
+use bridge_project::{CaptureTarget, ElementKind, SourceKind};
 use bridge_server::{
     PreviewMeter, PreviewPixels, SourcePreviewError, SourcePreviewSource, SourcePreviews, SourceWatch,
 };
@@ -49,26 +53,51 @@ impl Hub {
     }
 
     /// What previewing `source_id` captures, `None` when the loaded project has no such source or
-    /// it is not a whole display.
+    /// it is not a whole display. An existing Program session for that display is joined.
     fn key(&self, source_id: &str) -> Option<SessionKey> {
-        let program = self.program.get()?.borrow().clone();
-        let loaded = program.project?;
-        let source = loaded.project.source(&source_id.into())?;
-        let SourceKind::Screen(screen) = &source.kind else {
-            return None;
-        };
-        let window = screen
-            .settings
-            .as_ref()
-            .and_then(|settings| settings.capture_target)
-            .is_some_and(|target| target == CaptureTarget::Window);
-        if window {
-            return None;
-        }
-        Some(SessionKey::DisplayPreview {
-            id: screen.display_id.clone()?,
-        })
+        display_key(self.program.get(), &self.manager, source_id)
     }
+}
+
+fn display_key(
+    program: Option<&watch::Receiver<ProgramView>>,
+    manager: &SourceManager,
+    source_id: &str,
+) -> Option<SessionKey> {
+    let program = program?.borrow().clone();
+    let loaded = program.project.as_ref()?;
+    let source = loaded.project.source(&source_id.into())?;
+    let SourceKind::Screen(screen) = &source.kind else {
+        return None;
+    };
+    let window = screen
+        .settings
+        .as_ref()
+        .and_then(|settings| settings.capture_target)
+        .is_some_and(|target| target == CaptureTarget::Window);
+    if window {
+        return None;
+    }
+    let id = screen.display_id.clone()?;
+    Some(manager.display_key(&id, cursor_on_program(&program, source_id)))
+}
+
+/// Cursor of the Program element that shows `source_id`. Preview follows it so both share the
+/// session Windows Graphics Capture opened. Without that element the cursor is captured.
+fn cursor_on_program(program: &ProgramView, source_id: &str) -> bool {
+    let Some(scene) = program.scene() else {
+        return true;
+    };
+    scene
+        .elements
+        .iter()
+        .find_map(|element| {
+            let ElementKind::Screen(screen) = &element.kind else {
+                return None;
+            };
+            (screen.source_id.as_ref() == source_id).then_some(screen.settings.show_cursor)
+        })
+        .unwrap_or(true)
 }
 
 impl SourcePreviews for Hub {
@@ -79,8 +108,16 @@ impl SourcePreviews for Hub {
             self.open.fetch_sub(1, Ordering::AcqRel);
             return Err(SourcePreviewError::Busy);
         }
+        let subscription = self.manager.acquire(key);
+        let lease = subscription.source().lease_preview(960, 30);
         Ok(Box::new(Watch {
-            subscription: self.manager.acquire(key),
+            manager: Arc::clone(&self.manager),
+            program: self.program.get().cloned(),
+            source_id: source_id.to_owned(),
+            subscription: Mutex::new(subscription),
+            lease: Mutex::new(lease),
+            width: AtomicU32::new(960),
+            fps: AtomicU32::new(30),
             place: Place(Arc::clone(&self.open)),
         }))
     }
@@ -96,24 +133,175 @@ impl Drop for Place {
 }
 
 struct Watch {
-    subscription: Subscription,
+    manager: Arc<SourceManager>,
+    program: Option<watch::Receiver<ProgramView>>,
+    source_id: String,
+    subscription: Mutex<Subscription>,
+    lease: Mutex<PreviewLease>,
+    width: AtomicU32,
+    fps: AtomicU32,
     place: Place,
 }
 
-impl SourceWatch for Watch {
-    fn newest(&self) -> Option<u64> {
-        self.subscription
+impl Watch {
+    /// Follows Program onto the session it opened, so a cursor change does not leave Preview on
+    /// its own capture.
+    fn subscription(&self) -> std::sync::MutexGuard<'_, Subscription> {
+        let mut subscription = self.subscription.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(key) = display_key(self.program.as_ref(), &self.manager, &self.source_id) else {
+            return subscription;
+        };
+        if subscription.key() == &key {
+            return subscription;
+        }
+        let next = self.manager.acquire(key);
+        let mut lease = self.lease.lock().unwrap_or_else(PoisonError::into_inner);
+        *lease = next
             .source()
-            .frames
-            .borrow()
-            .as_ref()
-            .map(|frame| frame.seq)
+            .lease_preview(self.width.load(Ordering::Relaxed), self.fps.load(Ordering::Relaxed));
+        *subscription = next;
+        subscription
+    }
+}
+
+impl SourceWatch for Watch {
+    fn configure(&self, width: u32, fps: u32) {
+        self.width.store(width, Ordering::Relaxed);
+        self.fps.store(fps, Ordering::Relaxed);
+        self.lease
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set(width, fps);
+    }
+
+    fn newest(&self) -> Option<u64> {
+        let subscription = self.subscription();
+        let source = subscription.source();
+        let frame = source.frames.borrow().clone();
+        let picture = source.latest_preview();
+        match pick(frame.as_deref(), picture.as_deref())? {
+            Pick::Picture(picture) => Some(picture.seq),
+            Pick::Frame(frame) => Some(frame.seq),
+        }
     }
 
     fn latest(&self, width: u32) -> Option<(u64, PreviewPixels)> {
         let _ = &self.place;
-        let frame = self.subscription.source().frames.borrow().clone()?;
-        let (width, height, rgba) = frame.downscaled_rgba(width)?;
-        Some((frame.seq, PreviewPixels { width, height, rgba }))
+        self.configure(width, self.fps.load(Ordering::Relaxed));
+        let subscription = self.subscription();
+        let source = subscription.source();
+        let frame = source.frames.borrow().clone();
+        let picture = source.latest_preview();
+        match pick(frame.as_deref(), picture.as_deref())? {
+            Pick::Picture(picture) => {
+                let (out_width, out_height, rgba) = if picture.width <= width {
+                    (picture.width, picture.height, picture.rgba.clone())
+                } else {
+                    VideoFrame::scale_rgba(picture.width, picture.height, &picture.rgba, width)?
+                };
+                Some((
+                    picture.seq,
+                    PreviewPixels::prepared(
+                        out_width,
+                        out_height,
+                        rgba,
+                        picture.captured_ns,
+                        picture.ready_ns,
+                        picture.gpu_resize_ns,
+                        picture.readback_ns,
+                        picture.path.as_str(),
+                    ),
+                ))
+            }
+            Pick::Frame(frame) => {
+                let (out_width, out_height, rgba) = frame.downscaled_rgba(width)?;
+                Some((
+                    frame.seq,
+                    PreviewPixels::prepared(
+                        out_width,
+                        out_height,
+                        rgba,
+                        frame.captured_ns,
+                        MediaClock::now_ns(),
+                        0,
+                        0,
+                        PreviewPath::Cpu.as_str(),
+                    ),
+                ))
+            }
+        }
+    }
+
+    fn skipped_readbacks(&self) -> u64 {
+        self.subscription().source().skipped_readbacks()
+    }
+}
+
+/// Where the next preview picture comes from.
+enum Pick<'a> {
+    /// The small picture the session scaled.
+    Picture(&'a PreviewPicture),
+    /// A full frame in memory, scaled here on a blocking thread.
+    Frame(&'a VideoFrame),
+}
+
+/// `newest` and `latest` must agree, or the stream keeps waking for a sequence it cannot send.
+///
+/// A GPU frame can only be shown through the session's small picture. A memory frame is used
+/// unless the session already published a picture of it or of a later frame (the full-frame
+/// fallback does that). An old picture is never shown in place of newer memory frames, so a
+/// session that left the GPU path does not freeze on the last picture it scaled there.
+fn pick<'a>(frame: Option<&'a VideoFrame>, picture: Option<&'a PreviewPicture>) -> Option<Pick<'a>> {
+    match (frame, picture) {
+        (Some(frame), Some(picture)) if matches!(frame.pixels, FramePixels::Gpu(_)) || picture.seq >= frame.seq => {
+            Some(Pick::Picture(picture))
+        }
+        (Some(frame), _) if !matches!(frame.pixels, FramePixels::Gpu(_)) => Some(Pick::Frame(frame)),
+        (None, Some(picture)) => Some(Pick::Picture(picture)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bridge_platform::{PreviewPath, PreviewPicture, VideoFrame};
+
+    use super::{Pick, pick};
+
+    fn frame(seq: u64) -> VideoFrame {
+        VideoFrame::bgra(seq, 0, 2, 2, 8, vec![0; 16])
+    }
+
+    fn picture(seq: u64) -> PreviewPicture {
+        PreviewPicture {
+            seq,
+            captured_ns: 0,
+            ready_ns: 0,
+            width: 1,
+            height: 1,
+            rgba: vec![0, 0, 0, 255],
+            gpu_resize_ns: 0,
+            readback_ns: 0,
+            path: PreviewPath::Gpu,
+        }
+    }
+
+    #[test]
+    fn newer_memory_frames_win_over_an_old_picture() {
+        let frame = frame(10);
+        let old = picture(4);
+        assert!(matches!(pick(Some(&frame), Some(&old)), Some(Pick::Frame(f)) if f.seq == 10));
+    }
+
+    #[test]
+    fn a_picture_of_the_newest_frame_is_used() {
+        let frame = frame(10);
+        let current = picture(10);
+        assert!(matches!(pick(Some(&frame), Some(&current)), Some(Pick::Picture(p)) if p.seq == 10));
+    }
+
+    #[test]
+    fn nothing_to_show_before_the_first_frame() {
+        assert!(pick(None, None).is_none());
     }
 }

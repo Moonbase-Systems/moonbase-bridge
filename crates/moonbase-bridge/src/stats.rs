@@ -61,22 +61,85 @@ struct Sampler {
 /// Turns the preview counters into the mean encode time of the last second.
 struct PreviewSampler {
     meter: Arc<PreviewMeter>,
-    last: (u64, u64),
+    last_encode: (u64, u64),
+    last_delivery: (u64, u64, u64),
+    last_dropped: u64,
+    /// Raw RGBA parts sent at the last sample. They count toward the real rate, not the encode time.
+    last_raw: u64,
+    last_prepare: (u64, u64, u64, u64),
 }
 
 impl PreviewSampler {
     fn sample(&mut self) -> Option<PreviewStats> {
         let open = self.meter.open();
         let (ns, count) = self.meter.encode_totals();
-        let (last_ns, last_count) = std::mem::replace(&mut self.last, (ns, count));
+        let (last_ns, last_count) = std::mem::replace(&mut self.last_encode, (ns, count));
         let encoded = count.saturating_sub(last_count);
+        let raw = self.meter.raw_totals();
+        let sent = encoded + raw.saturating_sub(std::mem::replace(&mut self.last_raw, raw));
         #[expect(clippy::cast_precision_loss, reason = "a second of encode time is far below 2^52 ns")]
         let encode_ms = (encoded > 0).then(|| ns.saturating_sub(last_ns) as f64 / encoded as f64 / 1_000_000.0);
+        let (noticed, delivery_ns, deliveries) = self.meter.delivery_totals();
+        let (last_noticed, last_delivery_ns, last_deliveries) =
+            std::mem::replace(&mut self.last_delivery, (noticed, delivery_ns, deliveries));
+        let noticed_delta = noticed.saturating_sub(last_noticed);
+        let delivered = deliveries.saturating_sub(last_deliveries);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a second of preview time is far below 2^52 ns"
+        )]
+        let frame_delivery_ms = (delivered > 0)
+            .then(|| delivery_ns.saturating_sub(last_delivery_ns) as f64 / delivered as f64 / 1_000_000.0);
+        let dropped = self.meter.dropped_frames();
+        let dropped_delta = dropped.saturating_sub(self.last_dropped);
+        self.last_dropped = dropped;
+        let (requested, width) = self.meter.request();
+        let (resize_ns, resizes, readback_ns, readbacks, skipped, height, path) = self.meter.prepare_totals();
+        let (last_resize_ns, last_resizes, last_readback_ns, last_readbacks) =
+            std::mem::replace(&mut self.last_prepare, (resize_ns, resizes, readback_ns, readbacks));
+        let resize_count = resizes.saturating_sub(last_resizes);
+        let read_count = readbacks.saturating_sub(last_readbacks);
+        #[expect(clippy::cast_precision_loss, reason = "a second of GPU time is far below 2^52 ns")]
+        let gpu_resize_ms = (resize_count > 0)
+            .then(|| resize_ns.saturating_sub(last_resize_ns) as f64 / resize_count as f64 / 1_000_000.0);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a second of readback time is far below 2^52 ns"
+        )]
+        let mean_readback_ms = (read_count > 0)
+            .then(|| readback_ns.saturating_sub(last_readback_ns) as f64 / read_count as f64 / 1_000_000.0);
+        #[expect(clippy::cast_precision_loss, reason = "frame counts stay far below 2^52")]
+        let source_fps = (open > 0 && noticed_delta > 0).then(|| {
+            let noticed = noticed_delta as f64;
+            noticed / f64::from(open)
+        });
+        #[expect(clippy::cast_precision_loss, reason = "a second of frames stays far below 2^52")]
+        let actual_fps = (sent > 0).then_some(sent as f64);
+        let preview_status = (open > 0 || sent > 0).then(|| {
+            if dropped_delta > 0 {
+                "behind".to_owned()
+            } else if sent == 0 {
+                "starved".to_owned()
+            } else {
+                "streaming".to_owned()
+            }
+        });
         // Nothing open and nothing encoded: there is nothing to report.
-        (open > 0 || encoded > 0).then(|| PreviewStats {
+        (open > 0 || sent > 0).then(|| PreviewStats {
             open,
             encode_ms: Measured(encode_ms),
-            dropped_frames: self.meter.dropped_frames(),
+            dropped_frames: dropped,
+            requested_fps: Measured((requested > 0).then_some(requested)),
+            actual_fps: Measured(actual_fps),
+            source_fps: Measured(source_fps),
+            frame_delivery_ms: Measured(frame_delivery_ms),
+            preview_width: Measured((width > 0).then_some(width)),
+            preview_status,
+            gpu_resize_ms: Measured(gpu_resize_ms),
+            readback_ms: Measured(mean_readback_ms),
+            skipped_readbacks: skipped,
+            preview_height: Measured((height > 0).then_some(height)),
+            capture_path: path,
         })
     }
 }
@@ -114,7 +177,14 @@ impl Sampler {
             cores,
             render: render.map(|stats| RenderSampler { stats, last: None }),
             sources: HashMap::new(),
-            previews: previews.map(|meter| PreviewSampler { meter, last: (0, 0) }),
+            previews: previews.map(|meter| PreviewSampler {
+                meter,
+                last_encode: (0, 0),
+                last_delivery: (0, 0, 0),
+                last_dropped: 0,
+                last_raw: 0,
+                last_prepare: (0, 0, 0, 0),
+            }),
         }
     }
 

@@ -383,6 +383,26 @@ fn a_large_project_parses() {
 }
 
 #[test]
+fn capture_frame_rate_defaults_to_30_and_reads_15_and_60() {
+    let parsed = parse(&blob(load("empty.json"))).expect("parse");
+    assert!((parsed.project.settings.capture.frame_rate - 30.0).abs() < f64::EPSILON);
+
+    let mut at_60 = load("empty.json");
+    at_60["project"]["settings"]["capture"] = json!({ "frameRate": 60 });
+    let parsed = parse(&blob(at_60)).expect("parse");
+    assert!((parsed.project.settings.capture.frame_rate - 60.0).abs() < f64::EPSILON);
+
+    let mut at_15 = load("empty.json");
+    at_15["project"]["settings"]["capture"] = json!({ "frameRate": 15 });
+    let parsed = parse(&blob(at_15)).expect("parse");
+    assert!((parsed.project.settings.capture.frame_rate - 15.0).abs() < f64::EPSILON);
+
+    let mut rejected = load("empty.json");
+    rejected["project"]["settings"]["capture"] = json!({ "frameRate": 24 });
+    assert!(parse(&blob(rejected)).is_err());
+}
+
+#[test]
 fn output_settings_default_when_studio_omits_them() {
     let parsed = parse(&blob(load("empty.json"))).expect("parse");
     let output = &parsed.project.settings.output;

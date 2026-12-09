@@ -938,11 +938,11 @@ impl bridge_server::ProgramPreview for CountingPreview {
 async fn program_preview_sends_two_jpegs_and_releases_the_renderer() {
     let open = Arc::new(AtomicUsize::new(0));
     let preview = Arc::new(CountingPreview {
-        frame: Arc::new(bridge_server::PreviewPixels {
-            width: 64,
-            height: 32,
-            rgba: [255, 0, 0, 255].repeat(64 * 32),
-        }),
+        frame: Arc::new(bridge_server::PreviewPixels::memory(
+            64,
+            32,
+            [255, 0, 0, 255].repeat(64 * 32),
+        )),
         open: Arc::clone(&open),
     });
     let mut config = test_config(0);
@@ -1040,7 +1040,7 @@ impl bridge_server::SourceWatch for CountingSourceWatch {
             let [_, a, b, c] = state.to_le_bytes();
             rgba.extend_from_slice(&[a, b, c, 255]);
         }
-        Some((n + 1, bridge_server::PreviewPixels { width, height, rgba }))
+        Some((n + 1, bridge_server::PreviewPixels::memory(width, height, rgba)))
     }
 }
 
@@ -1122,6 +1122,36 @@ async fn a_source_preview_streams_jpegs_and_counts_them() {
     })
     .await
     .expect("the source is released after the client leaves");
+}
+
+#[tokio::test]
+async fn a_source_preview_streams_raw_rgba_without_encoding() {
+    let (config, _open, _, meter) = source_config(8);
+    let running = start_with(config).await;
+    let mut stream = open_source_stream(running.addr, "/sources/known.rgba?fps=30&width=160").await;
+    let mut raw = Vec::new();
+    let mut buf = [0; 8192];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let marker = b"Content-Type: application/x-moonbase-rgba";
+    let parts = |raw: &[u8]| raw.windows(marker.len()).filter(|window| *window == marker).count();
+    while tokio::time::Instant::now() < deadline && parts(&raw) < 2 {
+        let n = timeout(Duration::from_secs(1), stream.read(&mut buf))
+            .await
+            .expect("read")
+            .expect("read");
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n]);
+    }
+    assert!(parts(&raw) >= 2, "two raw parts");
+    let text = String::from_utf8_lossy(&raw);
+    // 160 x 90 RGBA.
+    assert!(text.contains("Content-Length: 57600\r\n"), "tight rgba body");
+    assert!(text.contains("X-Moonbase-Width: 160\r\n"));
+    assert!(text.contains("X-Moonbase-Height: 90\r\n"));
+    assert_eq!(meter.encode_totals().1, 0, "raw parts are not encoded");
+    assert!(meter.raw_totals() >= 2);
 }
 
 #[tokio::test]

@@ -10,6 +10,7 @@ mod frame;
 mod list;
 mod live;
 mod manager;
+mod preview;
 #[cfg(windows)]
 mod windows;
 
@@ -23,6 +24,7 @@ pub use frame::{
 pub use list::{DeviceBackend, DeviceError, DeviceWatcher, NoDevices, POLL_INTERVAL, order};
 pub use live::{CapturePath, CpuReason, LiveError, LiveSink, LiveSource, LiveStatus, PathChoice, choose_path};
 pub use manager::{LINGER, RETRY, Session, SessionFactory, SessionKey, SourceManager, Subscription};
+pub use preview::{PreviewDemand, PreviewLease, PreviewPace, PreviewPath, PreviewPicture, preview_size};
 
 /// The backend of this operating system.
 pub fn system_backend() -> Box<dyn DeviceBackend> {

@@ -205,7 +205,7 @@ Nowy odbiorca w czasie odliczania anuluje zamknięcie. Dzięki temu „Na progra
 ### D7. Kamery na Windows: `nokhwa` z Media Foundation
 
 - `deviceId` to symbolic link Media Foundation, stały dla tego samego portu USB.
-- Format wybierany jest tak, żeby był najbliżej `settings` (rozdzielczość, potem klatkaż), a bez `settings` najbliżej `outputProfile`.
+- Format wybierany jest tak, żeby był najbliżej `settings` źródła (rozdzielczość, potem klatkaż). Rozdzielczość bez `settings` jest najbliżej `outputProfile`. Klatkaż bez `settings.frameRate` jest najbliżej `settings.capture.frameRate` (15, 30 albo 60, domyślnie 30), nie klatkażu programu.
 - Preferowane formaty: NV12, potem YUY2, potem MJPEG.
 - NV12 idzie na GPU jako dwie płaszczyzny i jest konwertowane w shaderze (BT.709, zakres ograniczony). YUY2 i MJPEG są konwertowane na CPU do BGRA w wątku kamery.
 - Kamera zajęta przez inny program daje `source.error` `device_busy`. Zablokowana w ustawieniach prywatności Windows daje `permission_denied`.
@@ -355,7 +355,7 @@ Najpierw ścieżka CPU, która sama wystarcza do zamknięcia etapu. Potem próba
 - [x] Test: wolny klient podglądu (atrapa, która nie czyta) nie zmienia `renderFps` ani `renderLateFrames` programu. Rozłączenie zwalnia odbiorcę.
 Zmiany względem planu (strona Bridge):
 
-- Podgląd ma własną sesję przechwytywania (`SessionKey::DisplayPreview`), zawsze przez pamięć, a nie pomniejszanie w ticku `Compositor`. Dzięki temu podgląd działa też dla źródła, którego nie ma jeszcze na scenie Program, a pętla Program Output nie ma z nim nic wspólnego, więc nie może jej spowolnić. Klatkę pomniejsza średnią z bloków wątek podglądu (`VideoFrame::downscaled_rgba`), a JPEG koduje `spawn_blocking`.
+- Podgląd dołącza do sesji ekranu Program Output (`SessionKey::Display`), a nie otwiera drugiej. Na ścieżce GPU klatkę pomniejsza shader na karcie i do pamięci wraca tylko mały obraz. Gdy współdzielenie tekstury nie działa, podgląd schodzi na pełny odczyt w swoim klatkażu, a Program zostaje przy swojej ścieżce. JPEG koduje `spawn_blocking`. Szczegóły: `docs/preview-pipeline.md`.
 - Źródło jest szukane w wczytanym dokumencie (`ProgramView`), tylko `screen` z `captureTarget` innym niż `window`. Inne źródła dają `404` do czasu kroków E i I.
 - Strumień wysyła tylko nowe klatki (bez powtarzania), do 30 kl./s (domyślnie 15). `--max-previews` (domyślnie 8): ponad limit `503` z `Retry-After: 1`. Cechę `source_preview` zgłasza tylko Windows z rendererem.
 - `runtime.stats.previews`: `open`, średni czas ścinania i kodowania z ostatniej sekundy oraz `droppedFrames` (klatki przechwycone, ale niezakodowane).

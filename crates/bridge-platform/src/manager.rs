@@ -23,18 +23,14 @@ pub const RETRY: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SessionKey {
     /// A display, with or without the cursor (D5).
+    ///
+    /// Program Output and Studio Preview share this key. Preview used to open a second session;
+    /// it joins this one instead, so a monitor is captured once.
     Display {
         /// The monitor device path.
         id: String,
         /// Whether the cursor is drawn into the frames.
         cursor: bool,
-    },
-    /// A display for an editor preview (D8). Always copied through memory, so the frames can be
-    /// scaled and encoded on the CPU, and a separate session so it never touches the GPU path
-    /// Program Output uses.
-    DisplayPreview {
-        /// The monitor device path.
-        id: String,
     },
     /// A window, found by its id and title (D4).
     Window {
@@ -168,6 +164,44 @@ impl SourceManager {
     /// time, opens the ones that are due, and reopens the ones that failed.
     pub fn sweep(&self, now: Instant) {
         sweep(&self.inner, now);
+    }
+
+    /// The display session Preview should join.
+    ///
+    /// An open session for `id` wins, and one whose cursor matches `cursor` wins over the other,
+    /// so Preview follows Program when Program is already capturing. Otherwise the key is a new
+    /// session with `cursor`. Two cursor settings still open two sessions: Windows Graphics
+    /// Capture bakes the cursor into the frame.
+    pub fn display_key(&self, id: &str, cursor: bool) -> SessionKey {
+        let entries = self.inner.lock();
+        let mut chosen: Option<SessionKey> = None;
+        let mut chosen_refs = 0_usize;
+        let mut chosen_matches = false;
+        for (key, entry) in entries.iter() {
+            let SessionKey::Display {
+                id: existing,
+                cursor: key_cursor,
+            } = key
+            else {
+                continue;
+            };
+            if existing != id {
+                continue;
+            }
+            let matches = *key_cursor == cursor;
+            let better = chosen.is_none()
+                || (matches && !chosen_matches)
+                || (matches == chosen_matches && entry.refs > chosen_refs);
+            if better {
+                chosen = Some(key.clone());
+                chosen_refs = entry.refs;
+                chosen_matches = matches;
+            }
+        }
+        chosen.unwrap_or_else(|| SessionKey::Display {
+            id: id.to_owned(),
+            cursor,
+        })
     }
 
     /// Keys and sources of every open or opening session, for `runtime.stats`.
@@ -385,6 +419,35 @@ mod tests {
         assert_eq!(opened(&counts), 1, "no second open");
         assert_eq!(closed(&counts), 0, "a new consumer cancelled the countdown");
         drop(again);
+    }
+
+    #[test]
+    fn a_preview_joins_the_display_session_program_already_opened() {
+        let (manager, counts) = manager();
+        let program = manager.acquire(SessionKey::Display {
+            id: "display-1".to_owned(),
+            cursor: false,
+        });
+        manager.sweep(Instant::now());
+        let preview = manager.acquire(manager.display_key("display-1", true));
+        manager.sweep(Instant::now());
+        assert_eq!(opened(&counts), 1, "preview must not open a second capture");
+        assert_eq!(preview.key(), program.key());
+    }
+
+    #[test]
+    fn a_preview_opens_one_display_session_when_program_is_absent() {
+        let (manager, counts) = manager();
+        let preview = manager.acquire(manager.display_key("display-1", true));
+        manager.sweep(Instant::now());
+        assert_eq!(opened(&counts), 1);
+        assert_eq!(
+            preview.key(),
+            &SessionKey::Display {
+                id: "display-1".to_owned(),
+                cursor: true,
+            }
+        );
     }
 
     #[test]

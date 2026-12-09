@@ -253,6 +253,7 @@ pub struct LoadedProject {
 
 /// Something the driver has to do.
 #[derive(Debug, Clone, PartialEq)]
+#[expect(clippy::large_enum_variant, reason = "Publish carries the event as it is sent")]
 pub enum Effect {
     /// Send this event to every socket.
     Publish(ServerFrame),

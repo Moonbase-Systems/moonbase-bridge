@@ -32,10 +32,12 @@ use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::core::{IInspectable, Interface};
 
 use super::displays;
+use super::preview_gpu::{PreviewGpu, PreviewJob};
 use crate::clock::MediaClock;
 use crate::frame::{FramePixels, GpuShare, NtHandle, SLOTS, SharedFrame, SlotGuard, VideoFrame};
 use crate::live::{CapturePath, CpuReason, LiveError, LiveSink, LiveStatus, PathChoice, choose_path};
 use crate::manager::{Session, SessionFactory, SessionKey};
+use crate::preview::{PreviewPace, PreviewPath, PreviewPicture};
 
 /// Opens WGC sessions.
 #[derive(Debug)]
@@ -58,11 +60,6 @@ impl SessionFactory for WindowsSessions {
         match key {
             SessionKey::Display { id, cursor } => {
                 let session = DisplayCapture::open(id, *cursor, &sink, self.share.as_ref(), self.reason)?;
-                Ok(Box::new(session))
-            }
-            SessionKey::DisplayPreview { id } => {
-                // No sharing: the preview reads the frames on the CPU.
-                let session = DisplayCapture::open(id, true, &sink, None, CpuReason::GpuPathDisabled)?;
                 Ok(Box::new(session))
             }
             SessionKey::Window { .. } | SessionKey::Camera { .. } => Err(LiveError {
@@ -164,6 +161,30 @@ pub(crate) struct DisplayCapture {
     item: GraphicsCaptureItem,
     /// Tells the watchdog thread to stop.
     stop: Arc<AtomicBool>,
+}
+
+/// How often a finished preview resize is looked for between frames.
+const PREVIEW_FLUSH_INTERVAL: Duration = Duration::from_millis(4);
+
+/// Collects preview resizes that finished after the last frame. Ends with the session.
+fn flush_previews(state: std::sync::Weak<Mutex<Copier>>, stop: Arc<AtomicBool>) {
+    let spawned = std::thread::Builder::new()
+        .name("preview-flush".to_owned())
+        .spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(PREVIEW_FLUSH_INTERVAL);
+                let Some(state) = state.upgrade() else {
+                    return;
+                };
+                // A frame being copied holds the lock; it collects the picture itself.
+                if let Ok(mut copier) = state.try_lock() {
+                    copier.flush_preview();
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "preview flush thread did not start; pictures wait for the next frame");
+    }
 }
 
 /// How often the watchdog looks whether the display is still the one that was captured.
@@ -308,6 +329,7 @@ impl DisplayCapture {
         session.StartCapture().map_err(|error| lost(&error))?;
         tracing::info!(display = id, cursor, ?path, "screen capture started");
         let stop = Arc::new(AtomicBool::new(false));
+        flush_previews(Arc::downgrade(&state), Arc::clone(&stop));
         watch_display(id.to_owned(), monitor.0 as isize, sink.clone(), Arc::clone(&stop), gone);
         Ok(Self {
             session,
@@ -340,6 +362,13 @@ struct Copier {
     /// What the renderer shares. Cleared when the GPU path fails.
     share: Option<Arc<GpuShare>>,
     shared: Option<SharedState>,
+    /// Scales a preview on the GPU. `None` until a client asks, or after the resizer fails.
+    preview: Option<PreviewGpu>,
+    /// The GPU resizer failed. Preview then reads a full frame at its own rate, and Program stays
+    /// on the shared texture.
+    preview_broken: bool,
+    /// Pace of the full-frame fallback, when the GPU resizer cannot run.
+    cpu_pace: PreviewPace,
     /// Set once the display is gone. Frames still in flight must not mark the source live again.
     lost: Arc<AtomicBool>,
 }
@@ -359,6 +388,9 @@ impl Copier {
             pool_size: SizeInt32::default(),
             share: None,
             shared: None,
+            preview: None,
+            preview_broken: false,
+            cpu_pace: PreviewPace::new(),
         }
     }
 
@@ -413,6 +445,8 @@ impl Copier {
             // SAFETY: pairs the `Map` above.
             unsafe { self.gpu.context.Unmap(&staging, 0) };
             self.seq += 1;
+            // Memory frames are scaled for Preview by the HTTP side on a blocking thread, not here:
+            // scaling a 4K frame on the capture thread would hold up Program.
             self.sink.publish(VideoFrame::bgra(
                 self.seq,
                 captured_ns,
@@ -471,22 +505,46 @@ impl Copier {
             // its queue still holds them.
             self.shared = Some(SharedState::new(&self.gpu, share, desc)?);
         }
-        let Some(shared) = self.shared.as_mut() else {
-            return Err(windows::core::Error::empty());
+        let (preview_texture, release, slot) = {
+            let Some(shared) = self.shared.as_mut() else {
+                return Err(windows::core::Error::empty());
+            };
+            let Some(slot) = shared.free_slot() else {
+                // The renderer holds every slot: skip this frame rather than overwrite a picture it reads.
+                return Ok(());
+            };
+            (
+                shared.textures[slot].0.clone(),
+                shared.guard.release[slot].load(Ordering::Acquire),
+                slot,
+            )
         };
-        let Some(slot) = shared.free_slot() else {
-            // The renderer holds every slot: skip this frame rather than overwrite a picture it reads.
-            return Ok(());
-        };
-        let release = shared.guard.release[slot].load(Ordering::Acquire);
         // SAFETY: the context is used only under the lock around this `Copier`; the textures and
         // fences are on this device.
         unsafe {
             if release > 0 {
+                let Some(shared) = self.shared.as_ref() else {
+                    return Err(windows::core::Error::empty());
+                };
                 // The renderer's last read of this slot must finish before capture writes it.
                 shared.context.Wait(&shared.read_done, release)?;
             }
-            self.gpu.context.CopyResource(&shared.textures[slot].0, texture);
+            self.gpu.context.CopyResource(&preview_texture, texture);
+        }
+        // Resize for Preview before the program fence, so the renderer cannot sample this
+        // slot until the resize has been recorded. The readback of the small picture does
+        // not wait here: a busy slot skips the frame.
+        let preview_seq = self.seq + 1;
+        if let Err(error) = self.scale_preview(&preview_texture, desc, captured_ns, preview_seq) {
+            tracing::warn!(%error, "preview left the GPU resizer and reads through memory");
+            self.preview = None;
+            self.preview_broken = true;
+        }
+        let Some(shared) = self.shared.as_mut() else {
+            return Err(windows::core::Error::empty());
+        };
+        // SAFETY: as above. The signal is recorded after the preview draw.
+        unsafe {
             shared.value += 1;
             shared.context.Signal(&shared.write_fence, shared.value)?;
             // Without it the commands may sit in the driver and the fence would never signal.
@@ -511,6 +569,123 @@ impl Copier {
             pixels: FramePixels::Gpu(frame),
         });
         Ok(())
+    }
+
+    /// Records a GPU resize when a preview client is watching. Failures are the caller's to handle.
+    fn scale_preview(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        desc: &D3D11_TEXTURE2D_DESC,
+        captured_ns: u64,
+        seq: u64,
+    ) -> windows::core::Result<()> {
+        let demand = self.sink.preview_demand();
+        if self.preview.is_none() && !self.preview_broken && demand.is_some() {
+            match PreviewGpu::new(&self.gpu.device, &self.gpu.context) {
+                Ok(preview) => self.preview = Some(preview),
+                Err(error) => {
+                    tracing::warn!(%error, "preview cannot scale on the GPU");
+                    self.preview_broken = true;
+                }
+            }
+        }
+        if self.preview_broken {
+            return self.cpu_preview_from_texture(texture, desc, captured_ns, seq);
+        }
+        let Some(preview) = self.preview.as_mut() else {
+            return Ok(());
+        };
+        let Some(demand) = demand else {
+            // A client left while a readback was in flight. Finish it so the slot is free.
+            let _ = preview.take_ready()?;
+            return Ok(());
+        };
+        let outcome = preview.pump(&PreviewJob {
+            source: texture,
+            source_width: desc.Width,
+            source_height: desc.Height,
+            max_width: demand.width,
+            fps: demand.fps,
+            seq,
+            captured_ns,
+            now: std::time::Instant::now(),
+        })?;
+        if let Some(picture) = outcome.picture {
+            self.sink.publish_preview(picture);
+        }
+        if outcome.skipped {
+            self.sink.note_skipped_readback();
+        }
+        Ok(())
+    }
+
+    /// Full-frame readback used only when the GPU resizer cannot run. It is limited to the
+    /// preview rate, and it does not change the path Program Output uses.
+    fn cpu_preview_from_texture(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        desc: &D3D11_TEXTURE2D_DESC,
+        captured_ns: u64,
+        seq: u64,
+    ) -> windows::core::Result<()> {
+        let Some(demand) = self.sink.preview_demand() else {
+            return Ok(());
+        };
+        if !self.cpu_pace.take(std::time::Instant::now(), demand.fps) {
+            return Ok(());
+        }
+        let staging = self.staging_for(desc)?;
+        // SAFETY: both textures are on this device. The context is used under the capture lock.
+        unsafe { self.gpu.context.CopyResource(&staging, texture) };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: `staging` has CPU read access; `mapped` is valid for writes.
+        unsafe {
+            self.gpu
+                .context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped))
+        }?;
+        let stride = mapped.RowPitch as usize;
+        let height = desc.Height as usize;
+        // SAFETY: a mapped staging texture has `RowPitch * Height` readable bytes.
+        let data = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), stride * height) }.to_vec();
+        // SAFETY: pairs the `Map` above.
+        unsafe { self.gpu.context.Unmap(&staging, 0) };
+        let frame = VideoFrame::bgra(seq, captured_ns, desc.Width, desc.Height, stride, data);
+        let Some((width, height, rgba)) = frame.downscaled_rgba(demand.width) else {
+            return Ok(());
+        };
+        self.sink.publish_preview(PreviewPicture {
+            seq: frame.seq,
+            captured_ns: frame.captured_ns,
+            ready_ns: MediaClock::now_ns(),
+            width,
+            height,
+            rgba,
+            gpu_resize_ns: 0,
+            readback_ns: 0,
+            path: PreviewPath::Cpu,
+        });
+        Ok(())
+    }
+
+    /// Publishes a GPU resize that finished after its frame was handled. A still screen delivers
+    /// no further frames, and without this its last picture would wait for the next change.
+    fn flush_preview(&mut self) {
+        if self.lost.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(preview) = self.preview.as_mut() else {
+            return;
+        };
+        match preview.take_ready() {
+            Ok(Some(picture)) => self.sink.publish_preview(picture),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "preview left the GPU resizer and reads through memory");
+                self.preview = None;
+                self.preview_broken = true;
+            }
+        }
     }
 
     fn staging_for(&mut self, desc: &D3D11_TEXTURE2D_DESC) -> windows::core::Result<ID3D11Texture2D> {

@@ -391,12 +391,8 @@ struct LiveWatch(PreviewSubscription);
 
 impl PreviewWatch for LiveWatch {
     fn latest(&self) -> Option<Arc<PreviewPixels>> {
-        self.0.latest().map(|frame| {
-            Arc::new(PreviewPixels {
-                width: frame.width,
-                height: frame.height,
-                rgba: frame.data.clone(),
-            })
-        })
+        self.0
+            .latest()
+            .map(|frame| Arc::new(PreviewPixels::memory(frame.width, frame.height, frame.data.clone())))
     }
 }
