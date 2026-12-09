@@ -170,6 +170,8 @@ fn preview_height(source_width: u32, source_height: u32, width: u32) -> u32 {
 /// Defaults of `GET /sources/{sourceId}.mjpeg`.
 const SOURCE_FPS_DEFAULT: u32 = 15;
 const SOURCE_FPS_MAX: u32 = 30;
+/// How often the stream looks for a new frame. A frame waits at most this long to be encoded.
+const SOURCE_POLL: Duration = Duration::from_millis(5);
 
 /// Why a source preview cannot open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +184,9 @@ pub enum SourcePreviewError {
 
 /// One source preview client. Dropping it releases the capture.
 pub trait SourceWatch: Send + Sync {
+    /// Number of the newest frame, `None` until there is one. Cheap: the stream asks often.
+    fn newest(&self) -> Option<u64>;
+
     /// The newest frame, scaled to at most `width` pixels, with the number the capture gave it.
     /// `None` until the source has delivered one. Runs on a blocking thread.
     fn latest(&self, width: u32) -> Option<(u64, PreviewPixels)>;
@@ -307,46 +312,57 @@ fn source_chunks(
     shutdown: watch::Receiver<bool>,
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send {
     let period = Duration::from_secs(1) / fps;
-    let state = (watch, guard, meter, None::<u64>, shutdown);
-    futures_util::stream::unfold(state, move |(watch, guard, meter, mut last, mut shutdown)| async move {
-        loop {
-            if *shutdown.borrow() {
-                return None;
-            }
-            tokio::select! {
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        return None;
-                    }
-                }
-                () = tokio::time::sleep(period) => {}
-            }
-            let seen = last;
-            let worker = Arc::clone(&watch);
-            let work = tokio::task::spawn_blocking(move || {
-                let begin = Instant::now();
-                let (seq, frame) = worker.latest(width)?;
-                if seen == Some(seq) {
+    let state = (watch, guard, meter, None::<u64>, None::<Instant>, shutdown);
+    futures_util::stream::unfold(
+        state,
+        move |(watch, guard, meter, mut last, mut sent_at, mut shutdown)| async move {
+            loop {
+                if *shutdown.borrow() {
                     return None;
                 }
-                let jpeg = encode_jpeg(&frame, frame.width).ok()?;
-                Some((seq, jpeg, begin.elapsed()))
-            })
-            .await;
-            let Ok(Some((seq, jpeg, took))) = work else {
-                continue;
-            };
-            if let Some(before) = last {
+                // Never faster than `fps`, but as soon as a new frame is there after that, so the
+                // preview lags the capture by one encode, not by a whole period.
+                let earliest = sent_at.map_or_else(Instant::now, |at| at + period);
+                let wait = earliest.saturating_duration_since(Instant::now()).max(SOURCE_POLL);
+                tokio::select! {
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            return None;
+                        }
+                    }
+                    () = tokio::time::sleep(wait) => {}
+                }
+                if watch.newest().is_none() || watch.newest() == last {
+                    continue;
+                }
+                let seen = last;
+                let worker = Arc::clone(&watch);
+                let work = tokio::task::spawn_blocking(move || {
+                    let begin = Instant::now();
+                    let (seq, frame) = worker.latest(width)?;
+                    if seen == Some(seq) {
+                        return None;
+                    }
+                    let jpeg = encode_jpeg(&frame, frame.width).ok()?;
+                    Some((seq, jpeg, begin.elapsed()))
+                })
+                .await;
+                let Ok(Some((seq, jpeg, took))) = work else {
+                    continue;
+                };
+                if let Some(before) = last {
+                    meter
+                        .dropped
+                        .fetch_add(seq.saturating_sub(before).saturating_sub(1), Ordering::Relaxed);
+                }
+                last = Some(seq);
                 meter
-                    .dropped
-                    .fetch_add(seq.saturating_sub(before).saturating_sub(1), Ordering::Relaxed);
+                    .encode_ns
+                    .fetch_add(u64::try_from(took.as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
+                meter.encoded.fetch_add(1, Ordering::Relaxed);
+                sent_at = Some(Instant::now());
+                return Some((Ok(multipart(&jpeg)), (watch, guard, meter, last, sent_at, shutdown)));
             }
-            last = Some(seq);
-            meter
-                .encode_ns
-                .fetch_add(u64::try_from(took.as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
-            meter.encoded.fetch_add(1, Ordering::Relaxed);
-            return Some((Ok(multipart(&jpeg)), (watch, guard, meter, last, shutdown)));
-        }
-    })
+        },
+    )
 }

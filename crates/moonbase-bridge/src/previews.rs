@@ -101,6 +101,15 @@ struct Watch {
 }
 
 impl SourceWatch for Watch {
+    fn newest(&self) -> Option<u64> {
+        self.subscription
+            .source()
+            .frames
+            .borrow()
+            .as_ref()
+            .map(|frame| frame.seq)
+    }
+
     fn latest(&self, width: u32) -> Option<(u64, PreviewPixels)> {
         let _ = &self.place;
         let frame = self.subscription.source().frames.borrow().clone()?;
