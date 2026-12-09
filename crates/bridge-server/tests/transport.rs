@@ -1023,6 +1023,11 @@ impl Drop for CountingSourceWatch {
 }
 
 impl bridge_server::SourceWatch for CountingSourceWatch {
+    fn newest(&self) -> Option<u64> {
+        // Every look finds a new frame, like a screen that always changes.
+        Some(self.asked.load(Ordering::SeqCst) as u64 + 1)
+    }
+
     fn latest(&self, width: u32) -> Option<(u64, bridge_server::PreviewPixels)> {
         let n = self.asked.fetch_add(1, Ordering::SeqCst) as u64;
         let width = width.min(1280);

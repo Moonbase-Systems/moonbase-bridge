@@ -75,8 +75,15 @@ unwrap_used = "warn"
 [profile.dev]
 debug = "line-tables-only"
 
+# Dependencies are built optimized even in dev: the JPEG encoder of the previews and the
+# renderer's crates are 10x slower without it, which made previews in `just run-win` stutter.
 [profile.dev.package."*"]
 debug = false
+opt-level = 2
+
+# Per-pixel loops of the capture path (scaling previews, converting frames).
+[profile.dev.package.bridge-platform]
+opt-level = 2
 
 [profile.release]
 codegen-units = 1
