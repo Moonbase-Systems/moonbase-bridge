@@ -10,7 +10,7 @@ use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::header::{CONTENT_LENGTH, ORIGIN};
+use axum::http::header::{CONTENT_LENGTH, ORIGIN, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -241,6 +241,8 @@ fn cors_layer(origins: &[HeaderValue]) -> CorsLayer {
         .allow_origin(AllowOrigin::list(origins.to_vec()))
         .allow_methods([Method::GET, Method::POST, Method::PUT])
         .allow_headers(AllowHeaders::mirror_request())
+        // Studio waits as long as a busy preview asks, so it must be able to read the header.
+        .expose_headers([RETRY_AFTER])
         .allow_private_network(AllowPrivateNetwork::predicate(move |origin, _parts| {
             allowed.iter().any(|candidate| candidate == origin)
         }))

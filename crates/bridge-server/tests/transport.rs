@@ -481,6 +481,8 @@ async fn health_reflects_only_an_allowed_origin() {
         allowed.header("access-control-allow-origin"),
         Some("http://localhost:3000")
     );
+    let exposed = allowed.header("access-control-expose-headers").unwrap_or("");
+    assert!(exposed.contains("retry-after"), "{exposed}");
 
     let foreign = http(running.addr, "GET", "/health", &[("Origin", "http://evil.example")]).await;
     assert_eq!(foreign.status, 200);
