@@ -9,6 +9,7 @@ use std::time::Duration;
 use bridge_contract::{
     CONTRACT_VERSION, Capabilities, ClientFrame, ClientHello, ClientInfo, DevicePlatform, DevicesList, Empty,
     ErrorCode, ProgramSetScene, ProjectBlob, ProjectUpdate, RtmpState, SceneId, ServerFrame, SessionLoad, SessionState,
+    WindowInfo,
 };
 use bridge_server::{Config, Server};
 use bridge_session::{Clock, NoOutput, ProgramView, SessionApp, SimulatedOutput};
@@ -477,5 +478,45 @@ async fn the_device_list_reaches_the_snapshot_the_answer_and_the_events() {
     match studio.frame().await {
         ServerFrame::DevicesChanged { payload } => assert_eq!(payload.devices.len(), 2),
         other => panic!("expected devices.changed after the change, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn windows_list_answers_with_what_the_lister_finds() {
+    let chrome = WindowInfo {
+        id: "window:chrome.exe:Chrome_WidgetWin_1:0x10".to_owned(),
+        title: "Docs".to_owned(),
+        app: "chrome.exe".to_owned(),
+        width: 1280,
+        height: 720,
+    };
+    let listed = vec![chrome.clone()];
+    let (server, _) = Server::bind(config(), move |publisher| {
+        SessionApp::new(publisher, test_clock(), |_| NoOutput).with_windows(Arc::new(move || listed.clone()))
+    })
+    .await
+    .expect("bind");
+    let addr = server.local_addr();
+    let (stop, stopped) = oneshot::channel();
+    tokio::spawn(async move {
+        let _ = server
+            .serve(async move {
+                let _ = stopped.await;
+            })
+            .await;
+    });
+    let running = Running {
+        addr,
+        stop: Some(stop),
+        program: None,
+    };
+    let (mut studio, _) = Client::open(&running).await;
+    let id = studio
+        .send(|id| ClientFrame::WindowsList { id, payload: Empty {} })
+        .await;
+    studio.expect_ack(&id).await;
+    match studio.frame().await {
+        ServerFrame::WindowsListed { payload } => assert_eq!(payload.windows, vec![chrome]),
+        other => panic!("expected windows.listed, got {other:?}"),
     }
 }

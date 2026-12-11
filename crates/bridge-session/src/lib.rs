@@ -10,6 +10,6 @@
 mod driver;
 mod session;
 
-pub use driver::{Clock, NoOutput, Output, ProgramView, Reporter, SessionApp, SimulatedOutput};
+pub use driver::{Clock, NoOutput, Output, ProgramView, Reporter, SessionApp, SimulatedOutput, WindowLister};
 
 pub use session::{Command, Effect, LoadedProject, OutputCommand, OutputEvent, ProgramChange, Session, StreamSettings};

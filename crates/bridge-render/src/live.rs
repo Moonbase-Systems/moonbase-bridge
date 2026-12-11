@@ -24,8 +24,6 @@ use crate::yuv::{Nv12Converter, Nv12Planes};
 pub(crate) enum Wanted {
     /// A session to subscribe to.
     Session(SessionKey),
-    /// The source cannot be captured by this build.
-    Unsupported(&'static str),
 }
 
 /// The size and rate a camera source asks for: its own settings, else the output size and the
@@ -83,11 +81,14 @@ pub(crate) fn wanted(project: &Project, scene: &Scene) -> Vec<(SourceId, Wanted)
                     // Not assigned in Studio yet: nothing to capture and nothing to report.
                     continue;
                 };
-                let target = source.settings.as_ref().and_then(|settings| settings.capture_target);
-                let entry = match target {
-                    Some(CaptureTarget::Window) => {
-                        Wanted::Unsupported("window capture is not available in this build yet")
-                    }
+                let settings = source.settings.as_ref();
+                let entry = match settings.and_then(|settings| settings.capture_target) {
+                    // A window is found again by its id and title (D4).
+                    Some(CaptureTarget::Window) => Wanted::Session(SessionKey::Window {
+                        id: display_id,
+                        title: settings.and_then(|settings| settings.window_title.clone()),
+                        cursor: screen.settings.show_cursor,
+                    }),
                     _ => Wanted::Session(SessionKey::Display {
                         id: display_id,
                         cursor: screen.settings.show_cursor,
@@ -138,8 +139,6 @@ pub(crate) enum LiveReport {
     Waiting,
     /// Not delivering.
     Failed(LiveError),
-    /// This build cannot capture it.
-    Unsupported(&'static str),
 }
 
 struct Uploaded {
@@ -159,7 +158,6 @@ struct Live {
     asked: Option<SessionKey>,
     /// The planes of a camera, converted into `uploaded`.
     yuv: Option<Nv12Planes>,
-    unsupported: Option<&'static str>,
     uploaded: Option<Uploaded>,
     /// The shared texture slot the renderer holds. Capture does not write it.
     held: Option<(Arc<SlotGuard>, usize)>,
@@ -244,15 +242,12 @@ impl LiveTextures {
                 subscription: None,
                 asked: None,
                 yuv: None,
-                unsupported: None,
                 uploaded: None,
                 held: None,
                 bad_frame_logged: false,
             });
             match request {
-                Wanted::Unsupported(reason) => live.unsupported = Some(reason),
                 Wanted::Session(key) => {
-                    live.unsupported = None;
                     // A key that changed (another display, the cursor toggled, another camera mode)
                     // is another session.
                     if live.asked.as_ref().is_some_and(|asked| asked != key) {
@@ -303,9 +298,6 @@ impl LiveTextures {
 
     pub(crate) fn report(&self, source: &SourceId) -> Option<LiveReport> {
         let live = self.sources.get(source)?;
-        if let Some(reason) = live.unsupported {
-            return Some(LiveReport::Unsupported(reason));
-        }
         if live.uploaded.is_some() {
             return Some(LiveReport::Drawing);
         }

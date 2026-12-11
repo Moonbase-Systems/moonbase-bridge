@@ -460,9 +460,6 @@ impl Loop {
                 | ElementKind::Camera(SourceBacked { source_id, .. }) => {
                     let problem = match self.compositor.live_report(source_id) {
                         Some(LiveReport::Failed(error)) => Some((error.code, error.message)),
-                        Some(LiveReport::Unsupported(reason)) => {
-                            Some((source_error_code::UNSUPPORTED, reason.to_owned()))
-                        }
                         Some(LiveReport::Drawing) => {
                             self.reports.drawing(source_id);
                             None
