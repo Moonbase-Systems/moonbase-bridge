@@ -44,6 +44,8 @@ windows = { workspace = true, features = [
   "Win32_System_Variant",
   "Win32_UI_Shell_PropertiesSystem",
 ] }
+# `#[implement]` expands to paths in `windows_core`.
+windows-core.workspace = true
 
 [dev-dependencies]
 tracing-subscriber.workspace = true

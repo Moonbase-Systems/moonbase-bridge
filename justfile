@@ -74,7 +74,22 @@ build-win-release:
 # Run Bridge on Windows with debug logs (stops a leftover instance first)
 [linux]
 run-win *args: stop-win build-win win-ffmpeg-beside
-    ./{{ win_exe }} --log-filter debug {{ args }}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dir="$(just _win-dir)"
+    cp {{ win_exe }} target/{{ win_target }}/debug/ffmpeg.exe "$dir/"
+    cd "$dir" && ./moonbase-bridge.exe --log-filter debug {{ args }}
+
+# A folder on the Windows drive to run .exe files from. Windows refuses cameras to a program
+# started from \\wsl.localhost, because camera consent is kept per program path.
+[linux]
+_win-dir:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    local_app_data="$(cd /mnt/c && cmd.exe /c 'echo %LOCALAPPDATA%' | tr -d '\r')"
+    dir="$(wslpath "$local_app_data")/MoonBase/Bridge/dev"
+    mkdir -p "$dir"
+    echo "$dir"
 
 # Rebuild and restart Bridge on Windows on every change in crates/
 [linux]
@@ -84,14 +99,23 @@ watch-win *args:
 # Print the displays, cameras and audio devices Windows reports, and every change (plug a camera in)
 [linux]
 devices-win:
+    #!/usr/bin/env bash
+    set -euo pipefail
     cargo xwin build --target {{ win_target }} -p bridge-platform --example devices
-    ./target/{{ win_target }}/debug/examples/devices.exe
+    dir="$(just _win-dir)"
+    cp target/{{ win_target }}/debug/examples/devices.exe "$dir/"
+    cd "$dir" && ./devices.exe
 
 # Open a camera, print its formats and the real frame rate, and save the last frame as camera.png
 [linux]
 camera-win camera="0" seconds="15" width="1920" height="1080" fps="30":
+    #!/usr/bin/env bash
+    set -euo pipefail
     cargo xwin build --target {{ win_target }} -p bridge-platform --example camera
-    ./target/{{ win_target }}/debug/examples/camera.exe {{ camera }} {{ seconds }} {{ width }} {{ height }} {{ fps }}
+    dir="$(just _win-dir)"
+    cp target/{{ win_target }}/debug/examples/camera.exe "$dir/"
+    (cd "$dir" && ./camera.exe {{ camera }} {{ seconds }} {{ width }} {{ height }} {{ fps }})
+    if [ -f "$dir/camera.png" ]; then mv "$dir/camera.png" camera.png; fi
 
 # Capture the main display for a few seconds and save the last frame as capture.png
 [linux]

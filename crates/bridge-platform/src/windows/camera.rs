@@ -5,29 +5,31 @@
 //! as the driver sent it and decodes MJPEG with the system decoder, which the renderer wants.
 //!
 //! One thread per session opens the device, picks a mode (`camera::pick_mode`), and reads frames
-//! until it is told to stop. A device that is busy, blocked by Windows, or gone becomes a
+//! until it is told to stop. The reader runs asynchronously: a blocking `ReadSample` does not
+//! return for some cameras when the source shuts down, so the thread waits on a channel that the
+//! reader's callback and `Drop` both write to. A device that is busy, blocked by Windows, or gone becomes a
 //! [`LiveError`] with the matching `source.error` code.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bridge_contract::{VideoMode, source_error_code};
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMFAttributes, IMFMediaSource, IMFMediaType, IMFSample, IMFSourceReader,
+    IMF2DBuffer, IMFAttributes, IMFMediaSource, IMFMediaType, IMFSample, IMFSourceReader, IMFSourceReaderCallback,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_E_HW_MFT_FAILED_START_STREAMING, MF_E_NO_MORE_TYPES,
     MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
-    MF_SOURCE_READERF_ERROR, MF_VERSION, MFCreateAttributes, MFCreateDeviceSource, MFCreateMediaType,
-    MFCreateSourceReaderFromMediaSource, MFMediaType_Video, MFSTARTUP_FULL, MFShutdown, MFStartup, MFVideoFormat_MJPG,
-    MFVideoFormat_NV12, MFVideoFormat_YUY2,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SOURCE_READER_ASYNC_CALLBACK,
+    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_VERSION,
+    MFCreateAttributes, MFCreateDeviceSource, MFCreateMediaType, MFCreateSourceReaderFromMediaSource,
+    MFMediaType_Video, MFSTARTUP_FULL, MFShutdown, MFStartup, MFVideoFormat_MJPG, MFVideoFormat_NV12,
+    MFVideoFormat_YUY2,
 };
-use windows::core::{GUID, HSTRING, Interface};
+use windows::core::{GUID, HRESULT, HSTRING, Interface};
 
 use crate::camera::{CameraFormat, CameraMode, CameraRequest, pick_mode, yuy2_to_bgra};
 use crate::clock::MediaClock;
@@ -94,15 +96,90 @@ impl Drop for Platform {
     }
 }
 
-/// A media source that can be shut down from another thread: it is free-threaded.
-struct SharedSource(IMFMediaSource);
+/// What the camera thread waits for: a sample the reader read, or the order to stop.
+enum Event {
+    Read {
+        status: HRESULT,
+        flags: u32,
+        sample: Option<SendSample>,
+    },
+    Stop,
+}
 
-// SAFETY: Media Foundation media sources are free-threaded objects; `Shutdown` may be called
-// from any thread and is how a blocked `ReadSample` is released.
+/// A sample on its way from the reader's callback to the camera thread.
+struct SendSample(IMFSample);
+
+// SAFETY: Media Foundation samples are free-threaded; the callback hands one over and keeps no
+// reference to it.
 #[allow(unsafe_code)]
-unsafe impl Send for SharedSource {}
+unsafe impl Send for SendSample {}
+
+/// The reader's callback, apart so the lints its generated code trips stay local.
+mod callback {
+    #![allow(
+        clippy::ref_as_ptr,
+        clippy::inline_always,
+        reason = "code the `implement` macro generates"
+    )]
+
+    use std::sync::mpsc;
+
+    use windows::Win32::Media::MediaFoundation::{
+        IMFMediaEvent, IMFSample, IMFSourceReaderCallback, IMFSourceReaderCallback_Impl,
+    };
+    use windows::core::{HRESULT, Ref, implement};
+
+    use super::{Event, SendSample};
+
+    /// Receives the asynchronous reader's results and passes them to the camera thread.
+    #[allow(
+        clippy::ref_as_ptr,
+        clippy::inline_always,
+        reason = "code the `implement` macro generates"
+    )]
+    #[implement(IMFSourceReaderCallback)]
+    pub(super) struct ReadCallback(pub(super) mpsc::Sender<Event>);
+
+    impl IMFSourceReaderCallback_Impl for ReadCallback_Impl {
+        fn OnReadSample(
+            &self,
+            status: HRESULT,
+            _stream: u32,
+            flags: u32,
+            _timestamp: i64,
+            sample: Ref<IMFSample>,
+        ) -> windows::core::Result<()> {
+            // The thread is gone when the session closed; the sample is then simply dropped.
+            let _ = self.0.send(Event::Read {
+                status,
+                flags,
+                sample: sample.cloned().map(SendSample),
+            });
+            Ok(())
+        }
+
+        fn OnFlush(&self, _stream: u32) -> windows::core::Result<()> {
+            Ok(())
+        }
+
+        fn OnEvent(&self, _stream: u32, _event: Ref<IMFMediaEvent>) -> windows::core::Result<()> {
+            Ok(())
+        }
+    }
+}
+
+use callback::ReadCallback;
 
 fn open_source(id: &str) -> windows::core::Result<IMFMediaSource> {
+    // The device as Media Foundation lists it. Creating a source from the symbolic link alone
+    // answers "element not found" for some cameras, virtual ones among them.
+    let found = super::cameras::activates()?
+        .into_iter()
+        .find(|(link, _)| link.eq_ignore_ascii_case(id));
+    if let Some((_, activate)) = found {
+        // SAFETY: the activation object came from the enumeration and creates the source.
+        return unsafe { activate.ActivateObject::<IMFMediaSource>() };
+    }
     let mut attributes: Option<IMFAttributes> = None;
     // SAFETY: `attributes` is valid for writes.
     unsafe { MFCreateAttributes(&raw mut attributes, 2) }?;
@@ -122,14 +199,22 @@ fn open_source(id: &str) -> windows::core::Result<IMFMediaSource> {
     unsafe { MFCreateDeviceSource(&attributes) }
 }
 
-fn reader_for(source: &IMFMediaSource) -> windows::core::Result<IMFSourceReader> {
+/// A reader for `source`. With `callback` it reads asynchronously and reports there.
+fn reader_for(
+    source: &IMFMediaSource,
+    callback: Option<&IMFSourceReaderCallback>,
+) -> windows::core::Result<IMFSourceReader> {
     let mut attributes: Option<IMFAttributes> = None;
     // SAFETY: `attributes` is valid for writes.
-    unsafe { MFCreateAttributes(&raw mut attributes, 1) }?;
+    unsafe { MFCreateAttributes(&raw mut attributes, 2) }?;
     let attributes = attributes.ok_or_else(windows::core::Error::empty)?;
     // Lets the reader decode MJPEG and convert colors when the type asked for differs.
     // SAFETY: plain attribute write on an object we own.
     unsafe { attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1) }?;
+    if let Some(callback) = callback {
+        // SAFETY: as above; the reader keeps its own reference to the callback.
+        unsafe { attributes.SetUnknown(&MF_SOURCE_READER_ASYNC_CALLBACK, callback) }?;
+    }
     // SAFETY: `source` is a live media source.
     unsafe { MFCreateSourceReaderFromMediaSource(source, &attributes) }
 }
@@ -241,8 +326,12 @@ fn native_modes(reader: &IMFSourceReader) -> Vec<Native> {
 pub(super) fn formats_of(id: &str) -> Option<Vec<VideoMode>> {
     let _com = super::Com::init();
     let _platform = Platform::start().ok()?;
-    let source = open_source(id).ok()?;
-    let reader = reader_for(&source).ok()?;
+    let source = open_source(id)
+        .inspect_err(|error| tracing::debug!(%error, id, "camera formats: the camera could not be opened"))
+        .ok()?;
+    let reader = reader_for(&source, None)
+        .inspect_err(|error| tracing::debug!(%error, id, "camera formats: the camera could not be read"))
+        .ok()?;
     let modes: Vec<CameraMode> = native_modes(&reader).into_iter().map(|native| native.mode).collect();
     // SAFETY: the source is ours and not used again.
     let _ = unsafe { source.Shutdown() };
@@ -316,8 +405,7 @@ impl FormatCache {
 
 /// An open camera. Dropping it stops the thread and releases the device.
 pub(crate) struct CameraCapture {
-    stop: Arc<AtomicBool>,
-    source: SharedSource,
+    events: mpsc::Sender<Event>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -334,19 +422,18 @@ impl CameraCapture {
     /// or has failed, so the manager can report the reason.
     pub(crate) fn open(id: &str, request: CameraRequest, sink: &LiveSink) -> Result<Self, LiveError> {
         sink.set_path(CapturePath::Cpu(CpuReason::DeviceMemory));
-        let stop = Arc::new(AtomicBool::new(false));
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<SharedSource, LiveError>>();
+        let (events, received) = mpsc::channel::<Event>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), LiveError>>();
         let thread = std::thread::Builder::new()
             .name("camera".to_owned())
             .spawn({
-                let (id, sink, stop) = (id.to_owned(), sink.clone(), Arc::clone(&stop));
-                move || run(&id, request, &sink, &stop, &ready_tx)
+                let (id, sink, events) = (id.to_owned(), sink.clone(), events.clone());
+                move || run(&id, request, &sink, events, &received, &ready_tx)
             })
             .map_err(|error| failure(source_error_code::DEVICE_LOST, format!("camera thread: {error}")))?;
         match ready_rx.recv() {
-            Ok(Ok(source)) => Ok(Self {
-                stop,
-                source,
+            Ok(Ok(())) => Ok(Self {
+                events,
                 thread: Some(thread),
             }),
             Ok(Err(error)) => {
@@ -366,10 +453,7 @@ impl CameraCapture {
 
 impl Drop for CameraCapture {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        // Releases a `ReadSample` that waits for a frame the camera does not send.
-        // SAFETY: shutting a free-threaded source down from another thread is what the call is for.
-        let _ = unsafe { self.source.0.Shutdown() };
+        let _ = self.events.send(Event::Stop);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -423,6 +507,8 @@ fn set_output(reader: &IMFSourceReader, native: &Native) -> windows::core::Resul
     // SAFETY: the type came from this reader's `GetNativeMediaType`.
     unsafe { reader.SetCurrentMediaType(FIRST_VIDEO, None, &native.media_type) }?;
     if native.mode.format != CameraFormat::Mjpeg {
+        // NV12 goes to the GPU as it is. YUY2 is converted on the CPU: plain video processing has
+        // no YUY2 to NV12 transform (MF_E_TRANSFORM_NOT_FOUND on Windows 11).
         return Ok(());
     }
     // A camera that sends JPEG is asked for NV12: the system decoder runs between the two.
@@ -438,9 +524,14 @@ fn set_output(reader: &IMFSourceReader, native: &Native) -> windows::core::Resul
     unsafe { reader.SetCurrentMediaType(FIRST_VIDEO, None, &wanted) }
 }
 
-fn setup(id: &str, request: CameraRequest) -> Result<(SharedSource, Running), LiveError> {
+fn setup(
+    id: &str,
+    request: CameraRequest,
+    callback: &IMFSourceReaderCallback,
+) -> Result<(IMFMediaSource, Running), LiveError> {
     let source = open_source(id).map_err(|error| classify("the camera could not be opened", &error))?;
-    let reader = reader_for(&source).map_err(|error| classify("the camera could not be read", &error))?;
+    let reader =
+        reader_for(&source, Some(callback)).map_err(|error| classify("the camera could not be read", &error))?;
     let natives = native_modes(&reader);
     let modes: Vec<CameraMode> = natives.iter().map(|native| native.mode).collect();
     let chosen = pick_mode(&modes, request)
@@ -467,15 +558,16 @@ fn setup(id: &str, request: CameraRequest) -> Result<(SharedSource, Running), Li
         color: ColorInfo::camera_default(chosen.mode.height),
     };
     let stream = current_stream(&reader, &guess);
-    Ok((SharedSource(source), Running { reader, stream }))
+    Ok((source, Running { reader, stream }))
 }
 
 fn run(
     id: &str,
     request: CameraRequest,
     sink: &LiveSink,
-    stop: &AtomicBool,
-    ready: &mpsc::Sender<Result<SharedSource, LiveError>>,
+    events: mpsc::Sender<Event>,
+    received: &mpsc::Receiver<Event>,
+    ready: &mpsc::Sender<Result<(), LiveError>>,
 ) {
     let _com = super::Com::init();
     let platform = match Platform::start() {
@@ -485,43 +577,47 @@ fn run(
             return;
         }
     };
-    let (source, running) = match setup(id, request) {
+    let callback: IMFSourceReaderCallback = ReadCallback(events).into();
+    let (source, running) = match setup(id, request, &callback) {
         Ok(opened) => opened,
         Err(error) => {
             let _ = ready.send(Err(error));
             return;
         }
     };
-    if ready.send(Ok(SharedSource(source.0.clone()))).is_err() {
-        return;
-    }
-    if let Err(error) = read_frames(&running, sink, stop)
-        && !stop.load(Ordering::Acquire)
+    if ready.send(Ok(())).is_ok()
+        && let Err(error) = read_frames(&running, sink, received)
     {
         tracing::warn!(code = error.code, "{}", error.message);
         sink.clear_frame();
         sink.set_status(LiveStatus::Failed(error));
     }
+    // A read may still be pending; shutting the source down ends it, and its result goes nowhere.
+    // SAFETY: the source is ours and is not used after this.
+    let _ = unsafe { source.Shutdown() };
     drop(running);
     drop(source);
     drop(platform);
 }
 
-fn read_frames(running: &Running, sink: &LiveSink, stop: &AtomicBool) -> Result<(), LiveError> {
+fn read_frames(running: &Running, sink: &LiveSink, received: &mpsc::Receiver<Event>) -> Result<(), LiveError> {
+    let request_next = || {
+        // SAFETY: in asynchronous mode every out parameter is `None`; the result arrives in
+        // `ReadCallback`.
+        unsafe { running.reader.ReadSample(FIRST_VIDEO, 0, None, None, None, None) }
+            .map_err(|error| classify("the camera stopped delivering", &error))
+    };
     let mut stream = Stream { ..running.stream };
     let mut seq = 0_u64;
     let mut pace = PreviewPace::new();
     let mut bad_logged = false;
-    while !stop.load(Ordering::Acquire) {
-        let mut flags = 0_u32;
-        let mut sample: Option<IMFSample> = None;
-        // SAFETY: the out parameters are valid for writes; the call blocks until a sample or an event.
-        let read = unsafe {
-            running
-                .reader
-                .ReadSample(FIRST_VIDEO, 0, None, Some(&raw mut flags), None, Some(&raw mut sample))
+    request_next()?;
+    loop {
+        let (status, flags, sample) = match received.recv() {
+            Ok(Event::Read { status, flags, sample }) => (status, flags, sample),
+            Ok(Event::Stop) | Err(_) => return Ok(()),
         };
-        if let Err(error) = read {
+        if let Err(error) = status.ok() {
             return Err(classify("the camera stopped delivering", &error));
         }
         #[allow(clippy::cast_sign_loss)]
@@ -535,7 +631,10 @@ fn read_frames(running: &Running, sink: &LiveSink, stop: &AtomicBool) -> Result<
         if flag(MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0) {
             stream = current_stream(&running.reader, &stream);
         }
-        let Some(sample) = sample else {
+        // The next frame is asked for before this one is converted, so the camera is not kept
+        // waiting.
+        request_next()?;
+        let Some(SendSample(sample)) = sample else {
             continue;
         };
         let captured_ns = MediaClock::now_ns();
@@ -565,7 +664,6 @@ fn read_frames(running: &Running, sink: &LiveSink, stop: &AtomicBool) -> Result<
         }
         sink.publish(frame);
     }
-    Ok(())
 }
 
 /// The bytes of a sample as a frame. NV12 stays as it is for the GPU; YUY2 becomes BGRA here.

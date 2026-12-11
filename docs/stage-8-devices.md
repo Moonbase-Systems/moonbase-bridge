@@ -385,7 +385,11 @@ Zmiany względem planu (strona Bridge):
 - Podgląd kamery w edytorze idzie z `/sources/{id}.mjpeg` jak ekran. Obraz NV12 jest zamieniany na RGBA po stronie CPU.
 - `just camera-win` otwiera kamerę, wypisuje formaty, rzeczywisty klatkaż i zapisuje ostatnią klatkę w `camera.png`.
 
-Nie sprawdzone na prawdziwej kamerze: otwarcie, klatkaż, `device_busy`, `permission_denied`, odłączenie. Testy automatyczne obejmują wybór formatu, konwersję kolorów (CPU i shader, ± 2), lustro i wspólną sesję.
+- Czytnik działa asynchronicznie (callback). Synchroniczne `ReadSample` nie wracało dla części kamer po `Shutdown()` źródła i zamknięcie sesji wisiało.
+- YUY2 jest konwertowane na CPU w wątku kamery. Zwykłe video processing nie ma przekształcenia YUY2 → NV12 (`0xC00D5212`).
+- **Windows nie da kamery programowi uruchomionemu ze ścieżki `\\wsl.localhost\…`** (`0x80070490`, zgoda na kamerę jest przypisana do ścieżki programu). `just run-win`, `camera-win` i `devices-win` kopiują więc `.exe` do `%LOCALAPPDATA%\MoonBase\Bridge\dev` i stamtąd go uruchamiają.
+
+Sprawdzone 11 grudnia na kamerach wirtualnych (Smart Connect z telefonem: YUY2 1280×720, 30 kl/s, poprawne kolory; DroidCam: YUY2 1920×1080, 21–22 kl/s, limit źródła, bo build release daje tyle samo) i na 6 kolejnych zamknięciach sesji. Nie sprawdzone: kamera USB z NV12 lub MJPEG, `device_busy`, `permission_denied`, odłączenie. Testy automatyczne obejmują wybór formatu, konwersję kolorów (CPU i shader, ± 2), lustro i wspólną sesję.
 
 
 ### I. Okno na Windows (1 dzień, po E)

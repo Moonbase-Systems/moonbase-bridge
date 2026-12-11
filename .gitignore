@@ -20,3 +20,7 @@ logs
 
 # Local MediaMTX binary (rtmp-up-native)
 .rtmp-dev
+
+# Frames the Windows examples save
+/camera.png
+/capture.png
