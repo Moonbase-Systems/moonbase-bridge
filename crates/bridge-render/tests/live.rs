@@ -417,3 +417,39 @@ fn the_shader_matches_the_cpu_conversion_for_both_matrices_and_ranges() {
         }
     }
 }
+
+/// The screen source pointed at a window, as Studio saves a window pick.
+fn project_with_window(title: Option<&str>) -> Project {
+    let mut document = document_with(vec![scene(
+        2,
+        json!({ "kind": "color", "color": "#000000" }),
+        vec![screen(10, [0.0, 0.0, 200.0, 100.0], "fill")],
+        &[],
+    )]);
+    let sources = document["project"]["sources"].as_array_mut().expect("sources");
+    let source = sources
+        .iter_mut()
+        .find(|source| source["id"] == SCREEN_SOURCE)
+        .expect("screen source");
+    source["displayId"] = json!("window:chrome.exe:Chrome_WidgetWin_1:0x1A2B3C");
+    source["settings"] = match title {
+        Some(title) => json!({ "captureTarget": "window", "windowTitle": title }),
+        None => json!({ "captureTarget": "window" }),
+    };
+    parse(document)
+}
+
+#[test]
+fn a_window_source_asks_for_a_window_session_with_its_title() {
+    let Some(mut bench) = bench() else { return };
+    bench.settle(&project_with_window(Some("Docs")));
+    let keys: Vec<SessionKey> = bench.sinks.0.lock().expect("sinks").keys().cloned().collect();
+    assert_eq!(
+        keys,
+        vec![SessionKey::Window {
+            id: "window:chrome.exe:Chrome_WidgetWin_1:0x1A2B3C".to_owned(),
+            title: Some("Docs".to_owned()),
+            cursor: true,
+        }]
+    );
+}

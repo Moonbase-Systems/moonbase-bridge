@@ -17,8 +17,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bridge_contract::{
-    CONTRACT_VERSION, Capabilities, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_CAMERA_CAPTURE, FEATURE_PROGRAM_PREVIEW,
-    FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, RendererInfo, ServerFrame,
+    CONTRACT_VERSION, Capabilities, Device, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_CAMERA_CAPTURE,
+    FEATURE_PROGRAM_PREVIEW, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_WINDOW_CAPTURE, RendererInfo,
+    ServerFrame,
 };
 use bridge_encoder::{FfmpegConfig, FfmpegOutput, Input, ShutdownTrigger, Telemetry, shutdown_pair};
 use bridge_platform::{CpuReason, DeviceWatcher, SourceManager};
@@ -26,7 +27,7 @@ use bridge_render::{AssetDir, Compositor, FrameBus, Gpu, PreviewSubscription, Pr
 use bridge_server::{
     AssetStore, Config, PreviewMeter, PreviewPixels, PreviewSource, PreviewWatch, ProgramPreview, Publisher, Server,
 };
-use bridge_session::{Clock, SessionApp, SimulatedOutput};
+use bridge_session::{Clock, Output, SessionApp, SimulatedOutput};
 use clap::Parser;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -116,10 +117,7 @@ impl App {
                 let app = SessionApp::new(publisher.clone(), Arc::clone(&clock), |reporter| {
                     SimulatedOutput::new(reporter, SIMULATED_CONNECT)
                 });
-                let app = match device_list {
-                    Some(list) => app.with_devices(list),
-                    None => app,
-                };
+                let app = wire(app, device_list);
                 let program = app.program();
                 let (_, telemetry) = watch::channel(Telemetry::default());
                 (Session::Simulated(app), program, telemetry)
@@ -133,10 +131,7 @@ impl App {
                 let app = SessionApp::new(publisher.clone(), Arc::clone(&clock), |reporter| {
                     FfmpegOutput::new(config, reporter, telemetry, Some(shutdown))
                 });
-                let app = match device_list {
-                    Some(list) => app.with_devices(list),
-                    None => app,
-                };
+                let app = wire(app, device_list);
                 let program = app.program();
                 (Session::Ffmpeg(app), program, receiver)
             }
@@ -354,6 +349,19 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Serves the platform's devices and, where windows are captured, its window list to Studio.
+fn wire<O: Output>(app: SessionApp<O>, devices: Option<watch::Receiver<Vec<Device>>>) -> SessionApp<O> {
+    let app = match devices {
+        Some(list) => app.with_devices(list),
+        None => app,
+    };
+    if cfg!(windows) {
+        app.with_windows(Arc::new(bridge_platform::list_windows))
+    } else {
+        app
+    }
+}
+
 /// Source previews, where sources are captured (Windows with a renderer).
 fn source_preview_hub(render: Option<&Render>, max: usize, features: &mut Vec<String>) -> Option<Arc<Hub>> {
     let manager = render?.sources.clone()?;
@@ -374,6 +382,7 @@ fn preview_and_features(render: Option<&Render>, assets: bool) -> (Vec<String>, 
     }
     if render.is_some() && cfg!(windows) {
         features.push(FEATURE_SCREEN_CAPTURE.to_owned());
+        features.push(FEATURE_WINDOW_CAPTURE.to_owned());
         features.push(FEATURE_CAMERA_CAPTURE.to_owned());
     }
     (features, preview)

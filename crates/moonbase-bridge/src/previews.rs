@@ -1,6 +1,6 @@
 //! `GET /sources/{sourceId}.mjpeg`: a source as the editor sees it (D8).
 //!
-//! Preview joins the display session Program Output uses. It never opens a second capture, and it
+//! Preview joins the display or window session Program Output uses. It never opens a second capture, and it
 //! never holds a GPU slot: the session publishes a small picture, and a slow client reads the
 //! latest one.
 
@@ -53,13 +53,13 @@ impl Hub {
     }
 
     /// What previewing `source_id` captures, `None` when the loaded project has no such source or
-    /// it is neither a whole display nor a camera. An existing Program session for that display is joined.
+    /// it is not a display, a window, or a camera. An existing Program session is joined.
     fn key(&self, source_id: &str) -> Option<SessionKey> {
-        display_key(self.program.get(), &self.manager, source_id)
+        session_key(self.program.get(), &self.manager, source_id)
     }
 }
 
-fn display_key(
+fn session_key(
     program: Option<&watch::Receiver<ProgramView>>,
     manager: &SourceManager,
     source_id: &str,
@@ -69,16 +69,17 @@ fn display_key(
     let source = loaded.project.source(&source_id.into())?;
     match &source.kind {
         SourceKind::Screen(screen) => {
-            let window = screen
-                .settings
-                .as_ref()
+            let id = screen.display_id.clone().filter(|id| !id.is_empty())?;
+            let cursor = cursor_on_program(&program, source_id);
+            let settings = screen.settings.as_ref();
+            if settings
                 .and_then(|settings| settings.capture_target)
-                .is_some_and(|target| target == CaptureTarget::Window);
-            if window {
-                return None;
+                .is_some_and(|target| target == CaptureTarget::Window)
+            {
+                let title = settings.and_then(|settings| settings.window_title.as_deref());
+                return Some(manager.window_key(&id, title, cursor));
             }
-            let id = screen.display_id.clone()?;
-            Some(manager.display_key(&id, cursor_on_program(&program, source_id)))
+            Some(manager.display_key(&id, cursor))
         }
         SourceKind::Camera(camera) => {
             let id = camera.device_id.as_ref()?.to_string();
@@ -158,7 +159,7 @@ impl Watch {
     /// its own capture.
     fn subscription(&self) -> std::sync::MutexGuard<'_, Subscription> {
         let mut subscription = self.subscription.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(key) = display_key(self.program.as_ref(), &self.manager, &self.source_id) else {
+        let Some(key) = session_key(self.program.as_ref(), &self.manager, &self.source_id) else {
             return subscription;
         };
         if subscription.key() == &key {

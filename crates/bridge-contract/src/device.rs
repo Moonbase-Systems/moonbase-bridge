@@ -68,8 +68,8 @@ pub struct WindowInfo {
     pub title: String,
     /// Executable that owns the window, for example `chrome.exe`.
     pub app: String,
-    /// Client area width in pixels.
+    /// Width of the whole window in physical pixels, as captured (the frame without its shadow).
     pub width: u32,
-    /// Client area height in pixels.
+    /// Height of the whole window in physical pixels, as captured.
     pub height: u32,
 }

@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use bridge_contract::{
-    ClientFrame, Device, DevicesChanged, ErrorCode, ErrorPayload, SceneId, ServerFrame, SessionState, WindowsListed,
+    ClientFrame, Device, DevicesChanged, ErrorCode, ErrorPayload, SceneId, ServerFrame, SessionState, WindowInfo,
+    WindowsListed,
 };
 use bridge_project::Scene;
 use bridge_server::{Application, Publisher, Snapshot};
@@ -164,7 +165,13 @@ struct Shared<O> {
     clock: Clock,
     /// Devices the platform backend lists. Empty until [`SessionApp::with_devices`].
     devices: OnceLock<watch::Receiver<Vec<Device>>>,
+    /// Lists windows for `windows.list`. Without it the list is empty.
+    windows: OnceLock<WindowLister>,
 }
+
+/// Lists the windows Studio can pick (D4). Blocks for a few milliseconds, so it runs on a
+/// blocking thread.
+pub type WindowLister = Arc<dyn Fn() -> Vec<WindowInfo> + Send + Sync>;
 
 /// The [`Application`] Bridge gives the server.
 pub struct SessionApp<O> {
@@ -199,6 +206,7 @@ impl<O: Output> SessionApp<O> {
             state,
             clock,
             devices: OnceLock::new(),
+            windows: OnceLock::new(),
         });
 
         let weak = Arc::downgrade(&shared);
@@ -239,6 +247,14 @@ impl<O: Output> SessionApp<O> {
         self
     }
 
+    /// Answers `windows.list` with what `list` returns (D4). Call it once, right after
+    /// [`SessionApp::new`].
+    #[must_use]
+    pub fn with_windows(self, list: WindowLister) -> Self {
+        let _ = self.shared.windows.set(list);
+        self
+    }
+
     /// The loaded document. Render and mix subscribe to this from later stages.
     pub fn project(&self) -> watch::Receiver<Option<Arc<LoadedProject>>> {
         self.shared.project.subscribe()
@@ -275,9 +291,21 @@ impl<O: Output> Shared<O> {
             return Ok(());
         }
         if let ClientFrame::WindowsList { .. } = frame {
-            // No window capture yet: the list is empty, and Studio still gets its event.
-            self.publisher.publish(&ServerFrame::WindowsListed {
-                payload: WindowsListed { windows: Vec::new() },
+            let Some(list) = self.windows.get().cloned() else {
+                // No window capture here: the list is empty, and Studio still gets its event.
+                self.publisher.publish(&ServerFrame::WindowsListed {
+                    payload: WindowsListed { windows: Vec::new() },
+                });
+                return Ok(());
+            };
+            // Listing opens every window's process, so it leaves the socket's task. The ack goes
+            // out first and `windows.listed` follows.
+            let publisher = self.publisher.clone();
+            tokio::task::spawn_blocking(move || {
+                let windows = list();
+                publisher.publish(&ServerFrame::WindowsListed {
+                    payload: WindowsListed { windows },
+                });
             });
             return Ok(());
         }
