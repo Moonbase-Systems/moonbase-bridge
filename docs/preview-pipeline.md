@@ -43,7 +43,7 @@ Studio liczy wiek klatki jako `(ready − captured)` plus czas od otrzymania baj
 
 ### Surowe RGBA
 
-`GET /sources/{sourceId}.rgba` to ten sam strumień, ale część to mały obraz prosto z odczytu GPU: `application/x-moonbase-rgba`, ciasne wiersze RGBA, rozmiar w `X-Moonbase-Width/Height`. Bridge nic nie koduje (piksele przechodzą do części bez kopii), Studio nic nie dekoduje: bufor trafia do `BufferImageSource` PixiJS (`rgba8unorm`) i jest wgrywany na GPU przy rysowaniu. 960×540 to ok. 2 MB na klatkę, przy 60 FPS ok. 125 MB/s, co na loopbacku nie jest problemem, ale przez sieć już take.
+`GET /sources/{sourceId}.rgba` to ten sam strumień, ale część to mały obraz prosto z odczytu GPU: `application/x-moonbase-rgba`, ciasne wiersze RGBA, rozmiar w `X-Moonbase-Width/Height`. Bridge nic nie koduje (piksele przechodzą do części bez kopii), Studio nic nie dekoduje: bufor trafia do `BufferImageSource` PixiJS (`rgba8unorm`) i jest wgrywany na GPU przy rysowaniu. 960×540 to ok. 2 MB na klatkę, przy 60 FPS ok. 125 MB/s, co na loopbacku nie jest problemem, ale przez sieć już tak.
 
 W Studio ustawienie **Transport podglądu** (na tym komputerze, w `localStorage`): Auto (surowe dla Bridge pod `localhost`/`127.x`/`::1`, inaczej JPEG), Surowe RGBA albo JPEG. Starszy Bridge odpowiada na `.rgba` kodem 404 i odbiornik od razu przechodzi na `.mjpeg`; odczyt w ustawieniach to pokazuje. Odbiornik składa części przyrostowo (`MultipartReader`): treść części jest zapisywana raz do bufora o długości `Content-Length`, bez sklejania całego bufora przy każdym kawałku.
 
