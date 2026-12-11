@@ -51,6 +51,19 @@ W Studio ustawienie **Transport podglądu** (na tym komputerze, w `localStorage`
 
 Dekoder czyta strumień przez `fetch`, składa części i woła `createImageBitmap`. W kolejce czeka co najwyżej jedna część: nowsza zastępuje starszą. Tekstura Pixi jest aktualizowana w miejscu, gdy rozmiar się nie zmienia. `requestAnimationFrame` tylko rysuje gotową klatkę. Odbiór i dekodowanie od niego nie zależą.
 
+Każde źródło, które Bridge umie pokazać, ma swój podgląd, ale strumień czytają tylko te, których element widać na kanwie aktywnej sceny. Naraz najwyżej 8 (`--max-previews`), od największej widocznej powierzchni. Element w grupie liczy się zawsze. Wybór jest czystą funkcją w `application/bridge-preview-demand.ts`.
+
+Gdy karta jest w tle albo układ monitora chowa edytor, podglądy pauzują. Lokalne nagrywanie je podtrzymuje. Pauza przerywa `fetch`, więc Bridge zwalnia miejsce przy następnym zapisie. Ostatnia klatka i tekstura Pixi zostają, więc po powrocie nie ma mrugnięcia.
+
+Ponowienia liczy `application/bridge-preview-retry.ts`:
+
+- strumień, który pokazał obraz i się skończył: po 0,5 s;
+- `503`: tyle, ile mówi `Retry-After` (sekundy albo data, najwyżej 30 s), bez nagłówka 1 s, plus do 0,5 s losowo;
+- `404` i strumień bez obrazu: 1, 2, 5, potem co 10 s;
+- inna odmowa, np. `403`: 10 s.
+
+`404` na `.rgba` daje od razu próbę `.mjpeg`. Dopiero obraz z `.mjpeg` znaczy starszy Bridge bez surowego strumienia. `404` na obu to brak źródła, a następna próba znów prosi o `.rgba`. Dopóki nie ma obrazu, element na kanwie mówi, na co czeka.
+
 Bez Bridge ekran dalej idzie przez `getDisplayMedia` i element `<video>`. Podłączenie Bridge nie zatrzymuje tego strumienia. Odłączenie zamyka tylko podgląd z Bridge.
 
 ## Tempo
