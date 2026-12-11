@@ -9,6 +9,8 @@ mod cameras;
 mod capture;
 mod displays;
 mod preview_gpu;
+mod window_capture;
+mod window_list;
 
 use bridge_contract::{Device, DeviceKind};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -110,3 +112,4 @@ fn wide(buffer: &[u16]) -> String {
 }
 
 pub(crate) use capture::WindowsSessions;
+pub(crate) use window_list::list as list_windows;

@@ -190,22 +190,56 @@ impl SourceManager {
     /// session with `cursor`. Two cursor settings still open two sessions: Windows Graphics
     /// Capture bakes the cursor into the frame.
     pub fn display_key(&self, id: &str, cursor: bool) -> SessionKey {
+        self.joinable(
+            |key| match key {
+                SessionKey::Display {
+                    id: existing,
+                    cursor: key_cursor,
+                } if existing == id => Some(*key_cursor == cursor),
+                _ => None,
+            },
+            || SessionKey::Display {
+                id: id.to_owned(),
+                cursor,
+            },
+        )
+    }
+
+    /// The window session Preview should join, chosen like [`SourceManager::display_key`]. Program
+    /// and Preview build the key from the same document fields, so the title is part of it.
+    pub fn window_key(&self, id: &str, title: Option<&str>, cursor: bool) -> SessionKey {
+        self.joinable(
+            |key| match key {
+                SessionKey::Window {
+                    id: existing,
+                    title: key_title,
+                    cursor: key_cursor,
+                } if existing == id && key_title.as_deref() == title => Some(*key_cursor == cursor),
+                _ => None,
+            },
+            || SessionKey::Window {
+                id: id.to_owned(),
+                title: title.map(ToOwned::to_owned),
+                cursor,
+            },
+        )
+    }
+
+    /// An open session `candidate` accepts, preferring one whose cursor matches (`Some(true)`),
+    /// then the one with more consumers. `fresh` when there is none.
+    fn joinable(
+        &self,
+        candidate: impl Fn(&SessionKey) -> Option<bool>,
+        fresh: impl FnOnce() -> SessionKey,
+    ) -> SessionKey {
         let entries = self.inner.lock();
         let mut chosen: Option<SessionKey> = None;
         let mut chosen_refs = 0_usize;
         let mut chosen_matches = false;
         for (key, entry) in entries.iter() {
-            let SessionKey::Display {
-                id: existing,
-                cursor: key_cursor,
-            } = key
-            else {
+            let Some(matches) = candidate(key) else {
                 continue;
             };
-            if existing != id {
-                continue;
-            }
-            let matches = *key_cursor == cursor;
             let better = chosen.is_none()
                 || (matches && !chosen_matches)
                 || (matches == chosen_matches && entry.refs > chosen_refs);
@@ -215,10 +249,7 @@ impl SourceManager {
                 chosen_matches = matches;
             }
         }
-        chosen.unwrap_or_else(|| SessionKey::Display {
-            id: id.to_owned(),
-            cursor,
-        })
+        chosen.unwrap_or_else(fresh)
     }
 
     /// The key a consumer of `id` should use: the session that is open for the camera when there
@@ -530,6 +561,47 @@ mod tests {
                 id: "display-1".to_owned(),
                 cursor: true,
             }
+        );
+    }
+
+    fn window(title: &str, cursor: bool) -> SessionKey {
+        SessionKey::Window {
+            id: "window:chrome.exe:Chrome_WidgetWin_1:0x10".to_owned(),
+            title: Some(title.to_owned()),
+            cursor,
+        }
+    }
+
+    #[test]
+    fn a_preview_joins_the_window_session_program_already_opened() {
+        let (manager, counts) = manager();
+        let program = manager.acquire(window("Docs", false));
+        manager.sweep(Instant::now());
+        let preview =
+            manager.acquire(manager.window_key("window:chrome.exe:Chrome_WidgetWin_1:0x10", Some("Docs"), true));
+        manager.sweep(Instant::now());
+        assert_eq!(opened(&counts), 1, "preview must not open a second capture");
+        assert_eq!(preview.key(), program.key());
+    }
+
+    #[test]
+    fn a_preview_opens_one_window_session_when_program_is_absent() {
+        let (manager, counts) = manager();
+        let preview =
+            manager.acquire(manager.window_key("window:chrome.exe:Chrome_WidgetWin_1:0x10", Some("Docs"), true));
+        manager.sweep(Instant::now());
+        assert_eq!(opened(&counts), 1);
+        assert_eq!(preview.key(), &window("Docs", true));
+    }
+
+    #[test]
+    fn another_window_title_is_another_session() {
+        let (manager, _) = manager();
+        let _program = manager.acquire(window("Docs", true));
+        manager.sweep(Instant::now());
+        assert_eq!(
+            manager.window_key("window:chrome.exe:Chrome_WidgetWin_1:0x10", Some("Mail"), true),
+            window("Mail", true)
         );
     }
 

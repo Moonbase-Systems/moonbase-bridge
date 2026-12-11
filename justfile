@@ -123,6 +123,12 @@ capture-win seconds="3":
     cargo xwin build --target {{ win_target }} -p bridge-platform --example capture
     ./target/{{ win_target }}/debug/examples/capture.exe {{ seconds }} capture.png
 
+# List windows, capture one (by its number in the list) and print status and size changes; saves window.png
+[linux]
+window-win window="0" seconds="30":
+    cargo xwin build --target {{ win_target }} -p bridge-platform --example window
+    ./target/{{ win_target }}/debug/examples/window.exe {{ window }} {{ seconds }}
+
 # GPU capture proof of concept: share a D3D11 texture with wgpu (D2). Pass criteria in docs/stage-8-devices.md
 [linux]
 gpu-share-win seconds="600" size="4k":

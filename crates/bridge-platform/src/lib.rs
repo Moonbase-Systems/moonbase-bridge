@@ -12,6 +12,7 @@ mod list;
 mod live;
 mod manager;
 mod preview;
+mod window;
 #[cfg(windows)]
 mod windows;
 
@@ -27,6 +28,7 @@ pub use list::{DeviceBackend, DeviceError, DeviceWatcher, NoDevices, POLL_INTERV
 pub use live::{CapturePath, CpuReason, LiveError, LiveSink, LiveSource, LiveStatus, PathChoice, choose_path};
 pub use manager::{LINGER, RETRY, Session, SessionFactory, SessionKey, SourceManager, Subscription};
 pub use preview::{PreviewDemand, PreviewLease, PreviewPace, PreviewPath, PreviewPicture, preview_size};
+pub use window::{SystemWindow, WINDOW_ID_PREFIX, WindowId, WindowMatch, match_window, picker_list};
 
 /// The backend of this operating system.
 pub fn system_backend() -> Box<dyn DeviceBackend> {
@@ -37,6 +39,19 @@ pub fn system_backend() -> Box<dyn DeviceBackend> {
     #[cfg(not(windows))]
     {
         Box::new(NoDevices)
+    }
+}
+
+/// Windows Studio can pick for capture (D4), front to back. Asked for on demand, not polled: the
+/// list changes all the time. Empty where the system picks windows itself (the Linux portal, D11).
+pub fn list_windows() -> Vec<bridge_contract::WindowInfo> {
+    #[cfg(windows)]
+    {
+        windows::list_windows()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
     }
 }
 
