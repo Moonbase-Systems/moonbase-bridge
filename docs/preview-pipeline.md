@@ -64,7 +64,7 @@ Ponowienia liczy `application/bridge-preview-retry.ts`:
 
 `404` na `.rgba` daje od razu próbę `.mjpeg`. Dopiero obraz z `.mjpeg` znaczy starszy Bridge bez surowego strumienia. `404` na obu to brak źródła, a następna próba znów prosi o `.rgba`. Dopóki nie ma obrazu, element na kanwie mówi, na co czeka.
 
-Bez Bridge ekran dalej idzie przez `getDisplayMedia` i element `<video>`. Podłączenie Bridge nie zatrzymuje tego strumienia. Odłączenie zamyka tylko podgląd z Bridge.
+Kamera w trybie połączonym ma ten sam podgląd. Studio nie otwiera jej wtedy w przeglądarce. Lustro elementu robi Pixi. Bez Bridge ekran dalej idzie przez `getDisplayMedia` i element `<video>`. Podłączenie Bridge nie zatrzymuje tego strumienia. Odłączenie zamyka tylko podgląd z Bridge.
 
 ## Tempo
 

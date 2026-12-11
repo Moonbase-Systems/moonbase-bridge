@@ -382,8 +382,8 @@ Zmiany względem planu (strona Studio):
 - [x] Media Foundation `IMFSourceReader` za `LiveSource` zamiast `nokhwa` (patrz uwaga niżej), wybór formatu (D7) jako czysta funkcja `pick_mode`.
 - [x] NV12 w shaderze (dwie tekstury), macierz i zakres z `ColorInfo` (D1). YUY2 na CPU w wątku kamery. MJPEG dekoduje Media Foundation do NV12. Jedna sesja na `deviceId`, wybór formatu dla największego żądania (D6).
 - [x] `device_busy`, `permission_denied`, `device_lost` (mapowane z HRESULT, do sprawdzenia na prawdziwej kamerze).
-- [ ] Studio: wybór kamery i formatu z listy Bridge w trybie połączonym. Podgląd z `/sources/{id}.mjpeg`.
-- [ ] Studio: dopasowanie kamery wybranej w trybie Standalone po nazwie (D8), testy w `application/`.
+- [x] Studio: wybór kamery i formatu z listy Bridge w trybie połączonym. Podgląd z `/sources/{id}.mjpeg`.
+- [x] Studio: dopasowanie kamery wybranej w trybie Standalone po nazwie (D8), testy w `application/`.
 - [x] Testy:
   - konwersja NV12 na planszy kolorów dla BT.601 i BT.709, pełny i ograniczony zakres (± 2);
   - wybór formatu dla kilku źródeł z jedną kamerą jako czysta funkcja.
@@ -402,6 +402,19 @@ Zmiany względem planu (strona Studio):
 - **Windows nie da kamery programowi uruchomionemu ze ścieżki `\\wsl.localhost\…`** (`0x80070490`, zgoda na kamerę jest przypisana do ścieżki programu). `just run-win`, `camera-win` i `devices-win` kopiują więc `.exe` do `%LOCALAPPDATA%\MoonBase\Bridge\dev` i stamtąd go uruchamiają.
 
 Sprawdzone 11 grudnia na kamerach wirtualnych (Smart Connect z telefonem: YUY2 1280×720, 30 kl/s, poprawne kolory; DroidCam: YUY2 1920×1080, 21–22 kl/s, limit źródła, bo build release daje tyle samo) i na 6 kolejnych zamknięciach sesji. Nie sprawdzone: kamera USB z NV12 lub MJPEG, `device_busy`, `permission_denied`, odłączenie. Testy automatyczne obejmują wybór formatu, konwersję kolorów (CPU i shader, ± 2), lustro i wspólną sesję.
+
+Zmiany względem planu (strona Studio):
+
+- Studio nie miało wyboru kamery ani kamery w panelu dodawania. Doszły oba. W trybie połączonym lista i formaty idą z Bridge. Bez Bridge lista idzie z `enumerateDevices`, z prośbą o dostęp, gdy przeglądarka nie podaje nazw.
+- Wybór kamery i formatu to jeden krok historii (`assignCameraDevice`). Kamera zmienia źródło na miejscu, więc wszystkie elementy z tym źródłem idą za nią. Format „Automatycznie” usuwa `width`, `height` i `frameRate`, a Bridge wybiera według D7.
+- Inna kamera zachowuje format tylko wtedy, gdy go ma. W przeciwnym razie format wraca na „Automatycznie”.
+- Wybór bez Bridge zapisuje nazwę z `MediaDeviceInfo.label` jako nazwę źródła. Dopasowanie bierze nazwę z `enumerateDevices` dla tego `deviceId`, a gdy przeglądarka jej nie poda, nazwę źródła.
+- Dopasowanie (D8) działa raz na parę: źródło i identyfikator przeglądarki. Cofnięcie go nie uruchamia ponownie. Gdy nie ma pasującej kamery albo jest ich kilka, Studio próbuje znowu po zmianie listy kamer Bridge. Kilka źródeł zmienia się w jednym kroku historii.
+- Identyfikator Bridge (`\\?\…`, `/dev/…`) nigdy nie jest podmieniany po nazwie. Bez Bridge Studio go nie otwiera i prosi o połączenie.
+- W trybie połączonym Studio nie otwiera kamery w przeglądarce i zamyka otwarte strumienie, bo kamery nie da się otworzyć dwa razy. Podgląd idzie z `/sources/{id}.mjpeg` jak ekran.
+- Lustro robi Studio przy rysowaniu, po przycięciu, tak jak renderer Bridge. Podgląd z Bridge nie jest odbity.
+- `device_busy`, `permission_denied`, `device_lost` i kamera, której Bridge nie widzi, mają własny napis na kanwie i w inspektorze.
+- Do sprawdzenia na Windows: wybór i format, zajęta kamera, blokada w ustawieniach prywatności, odłączenie z otwartym podglądem, dopasowanie po połączeniu.
 
 
 ### I. Okno na Windows (1 dzień, po E)
