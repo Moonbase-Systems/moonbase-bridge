@@ -419,15 +419,34 @@ Zmiany względem planu (strona Studio):
 
 ### I. Okno na Windows (1 dzień, po E)
 
-- [ ] `windows.list` / `windows.listed` (D4), enumeracja `EnumWindows` z filtrem widocznych okien z tytułem, `exe` z procesu.
-- [ ] Odszukanie okna według D4: bez zgadywania, `window_ambiguous` przy kilku kandydatach, `device_lost` i ponowna próba co 2 s, zmiana rozmiaru okna bez zrywania.
-- [ ] Studio: przełącznik „Ekran / Okno” w wyborze źródła, lista okien odświeżana przy otwarciu, zapis `windowTitle`. Przy `window_ambiguous` prośba o ponowny wybór przy elemencie.
-- [ ] Testy: dopasowanie okna jako czysta funkcja:
+- [x] `windows.list` / `windows.listed` (D4), enumeracja `EnumWindows` z filtrem widocznych okien z tytułem, `exe` z procesu.
+- [x] Odszukanie okna według D4: bez zgadywania, `window_ambiguous` przy kilku kandydatach, `device_lost` i ponowna próba co 2 s, zmiana rozmiaru okna bez zrywania.
+- [x] Studio: przełącznik „Ekran / Okno” w wyborze źródła, lista okien odświeżana przy otwarciu, zapis `windowTitle`. Przy `window_ambiguous` prośba o ponowny wybór przy elemencie.
+- [x] Testy: dopasowanie okna jako czysta funkcja:
   - ten sam `hwnd` ze zmienionym tytułem;
   - inny `hwnd` i jeden kandydat;
   - trzy okna Chrome, jedno z równym tytułem;
   - trzy okna Chrome bez równego tytułu (`window_ambiguous`);
   - brak okna.
+
+Zmiany względem planu:
+
+- Dopasowanie okna to czysta funkcja `match_window` w `bridge-platform/src/window.rs`. Kandydaci to okna widoczne, z tytułem, nie ukryte (`DWMWA_CLOAKED`) i nie narzędziowe. Okno zminimalizowane jest kandydatem, ale nie ma go na liście dla Studio.
+- `exe` i klasa są porównywane bez wielkości liter. W identyfikatorze `exe` jest małymi literami. Klasa może zawierać `:`, więc `hwnd` to część po ostatnim dwukropku.
+- Okno znalezione po klasie i tytule Bridge zapamiętuje tylko w pamięci. Przy kolejnym otwarciu sesji sprawdza je zaraz po zapisanym `hwnd`.
+- Strażnik sesji co sekundę sprawdza, czy pod `hwnd` jest ten sam proces. Zamknięcie okna albo `hwnd` zajęty przez inny program daje `device_lost`. Ponowną próbę co 2 s robi menedżer sesji, tak jak przy ekranie. `window_ambiguous` też jest ponawiane co 2 s, więc zamknięcie nadmiarowych okien samo przywraca obraz.
+- `width` i `height` w `windows.listed` to rozmiar całego okna w pikselach fizycznych (`DWMWA_EXTENDED_FRAME_BOUNDS`), a nie obszar klienta. Tyle daje WGC, niezależnie od DPI. Kontrakt i schemat mówią to teraz wprost.
+- Po zmianie rozmiaru okna jedna klatka ma jeszcze stary rozmiar puli. Bridge kopiuje z niej tylko widoczną część (`CopySubresourceRegion`), dla ekranu to cała tekstura.
+- Sesja WGC ekranu i okna ma wspólny początek (`capture::start`) i wspólne sprzątanie (`Running`). Ekran ma swojego strażnika monitora, okno swojego strażnika `hwnd`.
+- `windows.list` czyta listę w wątku blokującym. `windows.listed` przychodzi po `ack`.
+- Odmowa dostępu przy `CreateForWindow` (`E_ACCESSDENIED`, np. okno administratora) daje `permission_denied`. Okna programu, którego `exe` nie da się odczytać, nie ma na liście.
+- Ścieżka jest wybierana przy otwarciu, według karty monitora, na którym jest okno. Przeniesienie okna na inny monitor nie zrywa sesji.
+- Element okna był wcześniej zgłaszany jako `unsupported`. Ten kod zniknął z renderera, bo żadne źródło ekranu go już nie zgłasza.
+- `source.error` zgłasza tylko Program. Okno tylko w scenie edytora czeka na obraz bez komunikatu `window_ambiguous`, tak jak dziś ekran.
+- Aplikacje UWP mają ten sam `exe` i klasę (`ApplicationFrameHost.exe`, `ApplicationFrameWindow`). Po restarcie rozróżnia je tylko tytuł.
+- Studio: przełącznik „Ekran / Okno” pokazuje się przy cesze `window_capture`. Klucz podglądu okna to sam `displayId` (`window:…`), bez sprawdzania listy urządzeń. Wybór okna to jeden krok historii, a powrót do ekranu usuwa `windowTitle`. Przy `window_ambiguous` inspektor pokazuje prośbę i przycisk „Wybierz okno”, a kanwa napis zamiast „Czekam na podgląd”.
+- `just window-win [numer] [sekundy]` wypisuje okna, przechwytuje jedno, wypisuje zmiany statusu i rozmiaru i zapisuje `window.png`. Sprawdzone 11 grudnia: 5 okien na liście (Spotify, Claude, Cursor, Opera, Smart Connect), okno Spotify 1979×1108 przechwycone ścieżką pamięci, rozmiar klatki równy rozmiarowi z listy.
+- Do sprawdzenia na Windows: zmiana rozmiaru przeciąganiem, minimalizacja, zamknięcie i ponowne otwarcie programu, trzy okna Chrome ze zmienionymi tytułami, okno uruchomione jako administrator, monitor 150% DPI, okno na monitorze innej karty, Windows 10.
 
 ### J. Odporność (1 dzień, po C)
 

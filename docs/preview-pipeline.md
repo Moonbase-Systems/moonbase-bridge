@@ -4,9 +4,9 @@ Program Output i podgląd edytora oglądają ten sam monitor przez jedną sesję
 
 ## Konsumenci
 
-`SessionKey::Display { id, cursor }` jest kluczem sesji. Kursor jest wtopiony w klatkę, więc dwa różne ustawienia kursora nadal oznaczają dwie sesje. Podgląd woła `SourceManager::display_key` i dołącza do sesji, którą Program już otworzył dla tego monitora. Gdy Programu nie ma, otwiera jedną sesję z kursorem elementu na scenie programu albo z kursorem włączonym.
+`SessionKey::Display { id, cursor }` jest kluczem sesji. Kursor jest wtopiony w klatkę, więc dwa różne ustawienia kursora nadal oznaczają dwie sesje. Podgląd woła `SourceManager::display_key` i dołącza do sesji, którą Program już otworzył dla tego monitora. Gdy Programu nie ma, otwiera jedną sesję z kursorem elementu na scenie programu albo z kursorem włączonym. Okno działa tak samo: klucz to `SessionKey::Window { id, title, cursor }`, a podgląd dołącza do sesji Programu przez `SourceManager::window_key`.
 
-Subskrypcja jest uchwytem RAII. Ostatni konsument uruchamia odliczanie 10 s, take jak dotychczas. Nowy konsument w tym czasie anuluje zamknięcie.
+Subskrypcja jest uchwytem RAII. Ostatni konsument uruchamia odliczanie 10 s, tak jak dotychczas. Nowy konsument w tym czasie anuluje zamknięcie.
 
 Każdy klient HTTP trzyma `PreviewLease`. Sesja bierze najszerszą szerokość i najwyższy FPS spośród lease. Pusty zbiór lease oznacza, że sesja nie przygotowuje obrazu podglądu. Program o tym nie wie.
 
