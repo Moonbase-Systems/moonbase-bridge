@@ -43,8 +43,9 @@ fn string(activate: &IMFActivate, key: &GUID) -> Option<String> {
     Some(text)
 }
 
-pub(super) fn list() -> windows::core::Result<Vec<Device>> {
-    let _mf = MediaFoundation::start()?;
+/// Every video capture device Media Foundation sees, with its symbolic link. Media Foundation
+/// must be started.
+pub(super) fn activates() -> windows::core::Result<Vec<(String, IMFActivate)>> {
     let mut attributes: Option<IMFAttributes> = None;
     // SAFETY: `attributes` is valid for writes.
     unsafe { MFCreateAttributes(&raw mut attributes, 1) }?;
@@ -71,12 +72,22 @@ pub(super) fn list() -> windows::core::Result<Vec<Device>> {
     // SAFETY: the array itself is freed with `CoTaskMemFree`; the elements moved into `activates`
     // and are released when it drops.
     unsafe { CoTaskMemFree(Some(array.cast_const().cast())) };
+    Ok(activates
+        .into_iter()
+        .flatten()
+        .filter_map(|activate| {
+            Some((
+                string(&activate, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK)?,
+                activate,
+            ))
+        })
+        .collect())
+}
 
+pub(super) fn list() -> windows::core::Result<Vec<Device>> {
+    let _mf = MediaFoundation::start()?;
     let mut devices = Vec::new();
-    for activate in activates.into_iter().flatten() {
-        let Some(link) = string(&activate, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK) else {
-            continue;
-        };
+    for (link, activate) in activates()? {
         let name = string(&activate, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME).unwrap_or_else(|| "Camera".to_owned());
         // Windows has no default camera. The first one Media Foundation lists is the one apps pick.
         let is_default = devices.is_empty();
