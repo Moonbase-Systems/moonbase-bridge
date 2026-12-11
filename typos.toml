@@ -5,6 +5,7 @@ extend-exclude = [
   "Cargo.lock",
   "target/",
   "docs/plan.md",
+  "docs/preview-pipeline.md",
   "docs/rtmp-dev.md",
   "docs/stage-4-5-project-session.md",
   "docs/stage-6-encoder.md",
