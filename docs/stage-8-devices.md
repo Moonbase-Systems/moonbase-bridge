@@ -361,9 +361,21 @@ Zmiany względem planu (strona Bridge):
 - `runtime.stats.previews`: `open`, średni czas ścinania i kodowania z ostatniej sekundy oraz `droppedFrames` (klatki przechwycone, ale niezakodowane).
 - Testy: wolny klient (nie czyta) zatrzymuje pobieranie klatek, rozłączenie zwalnia źródło, `404`, `503`, obcy `Origin`. Nie ma testu z `renderFps`, bo podgląd nie dotyka pętli programu.
 
-- [ ] Studio: w trybie połączonym wybór ekranu z listy `display` (zamiast `getDisplayMedia`). Zapis `displayId`, `width` i `height`.
-- [ ] Studio: Pixi rysuje podgląd źródła z Bridge jako teksturę (D8). Pauza, gdy karta jest w tle, jak przy monitorze programu.
-- [ ] Studio: bez Bridge zostaje `getDisplayMedia`.
+- [x] Studio: w trybie połączonym wybór ekranu z listy `display` (zamiast `getDisplayMedia`). Zapis `displayId`, `width` i `height`.
+- [x] Studio: Pixi rysuje podgląd źródła z Bridge jako teksturę (D8). Pauza, gdy karta jest w tle, jak przy monitorze programu.
+- [x] Studio: bez Bridge zostaje `getDisplayMedia`.
+
+Zmiany względem planu (strona Studio):
+
+- Podgląd dostają tylko źródła elementów widocznych na kanwie aktywnej sceny. Element ukryty, całkiem przezroczysty albo poza kadrem go nie dostaje. Element w grupie dostaje go zawsze, bo grupa może go przesunąć.
+- Naraz najwyżej 8 podglądów, tyle co `--max-previews`. Wygrywa większa widoczna powierzchnia, a przy remisie element wyżej na stosie.
+- Podgląd pauzuje, gdy karta jest w tle albo układ monitora chowa edytor (sam Program). Nie pauzuje, gdy Studio nagrywa lokalnie, bo nagranie rysuje kanwę edytora. Pauza zamyka strumień i zwalnia miejsce w Bridge, ale zostawia ostatnią klatkę.
+- `503`: Studio czeka tyle, ile mówi `Retry-After`, albo 1 s, plus do 0,5 s losowo. `404`: kolejne próby po 1, 2, 5 i 10 s. Inna odmowa (np. `403`): 10 s.
+- `404` na `.rgba` i na `.mjpeg` znaczy, że źródła jeszcze nie ma (np. dokument nie doszedł do Bridge). Studio nie przechodzi wtedy na stałe na JPEG. Robi to dopiero, gdy `.mjpeg` pokaże obraz.
+- Wybór ekranu idzie za cechą `screen_capture`, nie `source_preview`. Pusta lista daje komunikat zamiast `getDisplayMedia`. Ekran, którego Bridge nie widzi, ma w inspektorze i na kanwie własny napis.
+- Wybór ekranu to jeden krok historii (`assignScreenDisplay`), nawet gdy dodaje nowe źródło. Przejście z okna na ekran usuwa `windowTitle`.
+- Bridge: CORS udostępnia nagłówek `Retry-After` (`expose_headers`). Bez tego przeglądarka nie pokaże go Studio.
+- Do sprawdzenia na Windows: dziewiąty widoczny ekran, pauza w tle, odłączenie monitora z otwartym podglądem.
 
 ### E. Kamery na Windows (1,5 dnia)
 
