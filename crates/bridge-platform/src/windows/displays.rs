@@ -171,3 +171,33 @@ pub(super) fn find_monitor(id: &str) -> windows::core::Result<Option<(HMONITOR, 
     let _ = unsafe { EnumDisplayMonitors(None, None, Some(visit), LPARAM((&raw mut search) as isize)) };
     Ok(search.found.map(|monitor| (monitor, luid)))
 }
+
+/// The LUID of the adapter that drives `monitor`, matched by GDI device name. `None` when the
+/// monitor is not among the active display paths.
+pub(super) fn adapter_of_monitor(monitor: HMONITOR) -> windows::core::Result<Option<(u32, i32)>> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = u32::try_from(size_of::<MONITORINFOEXW>()).unwrap_or(u32::MAX);
+    // SAFETY: `info` has the size its `cbSize` says; `MONITORINFOEXW` extends `MONITORINFO`.
+    if !unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast()) }.as_bool() {
+        return Ok(None);
+    }
+    let gdi_name = wide(&info.szDevice);
+    let (paths, _) = query()?;
+    for path in &paths {
+        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+        source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        source.header.size = u32::try_from(size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>()).unwrap_or(u32::MAX);
+        source.header.adapterId = path.sourceInfo.adapterId;
+        source.header.id = path.sourceInfo.id;
+        // SAFETY: `source` is a full request packet whose header says its size and kind.
+        if unsafe { DisplayConfigGetDeviceInfo(&raw mut source.header) } == 0
+            && wide(&source.viewGdiDeviceName) == gdi_name
+        {
+            return Ok(Some((
+                path.sourceInfo.adapterId.LowPart,
+                path.sourceInfo.adapterId.HighPart,
+            )));
+        }
+    }
+    Ok(None)
+}

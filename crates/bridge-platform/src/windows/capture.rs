@@ -4,6 +4,7 @@
 //! staging texture, maps it, and publishes the bytes with the row pitch the driver gave. The GPU
 //! path replaces the map with a copy into a texture shared with the renderer.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -16,10 +17,11 @@ use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{GENERIC_ALL, HANDLE, HMODULE, LUID};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_FENCE_FLAG_SHARED,
-    D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
-    ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence, ID3D11Texture2D,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_FENCE_FLAG_SHARED, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_SHARED,
+    D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4,
+    ID3D11Fence, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIAdapter, IDXGIDevice,
@@ -46,11 +48,18 @@ pub(crate) struct WindowsSessions {
     share: Option<Arc<GpuShare>>,
     /// Why there is no share, for the log and `runtime.stats`.
     reason: CpuReason,
+    /// Windows found by program and class after their saved handle went away (D4), by window id.
+    /// Only in memory: the document changes when the operator picks again.
+    remembered: Mutex<HashMap<String, usize>>,
 }
 
 impl WindowsSessions {
     pub(crate) fn new(share: Option<Arc<GpuShare>>, reason: CpuReason) -> Self {
-        Self { share, reason }
+        Self {
+            share,
+            reason,
+            remembered: Mutex::new(HashMap::new()),
+        }
     }
 }
 
@@ -66,10 +75,18 @@ impl SessionFactory for WindowsSessions {
                 let session = super::camera::CameraCapture::open(id, *request, &sink)?;
                 Ok(Box::new(session))
             }
-            SessionKey::Window { .. } => Err(LiveError {
-                code: bridge_contract::source_error_code::UNSUPPORTED,
-                message: "this kind of source is not available in this build yet".to_owned(),
-            }),
+            SessionKey::Window { id, title, cursor } => {
+                let session = super::window_capture::open(
+                    id,
+                    title.as_deref(),
+                    *cursor,
+                    &sink,
+                    self.share.as_ref(),
+                    self.reason,
+                    &self.remembered,
+                )?;
+                Ok(Box::new(session))
+            }
         }
     }
 }
@@ -85,14 +102,14 @@ fn init_winrt() {
     INIT.with(|()| {});
 }
 
-fn failure(code: &'static str, message: impl Into<String>) -> LiveError {
+pub(super) fn failure(code: &'static str, message: impl Into<String>) -> LiveError {
     LiveError {
         code,
         message: message.into(),
     }
 }
 
-fn lost(error: &windows::core::Error) -> LiveError {
+pub(super) fn lost(error: &windows::core::Error) -> LiveError {
     failure(
         bridge_contract::source_error_code::DEVICE_LOST,
         format!("screen capture failed: {error}"),
@@ -156,15 +173,23 @@ fn create_gpu(luid: Option<(u32, i32)>) -> windows::core::Result<Gpu> {
     })
 }
 
-/// A display captured through memory. Dropping it stops the capture.
-pub(crate) struct DisplayCapture {
+/// A running WGC capture of a display or a window. Dropping it stops the capture and the threads
+/// that serve it.
+pub(super) struct Running {
     session: GraphicsCaptureSession,
     pool: Direct3D11CaptureFramePool,
     frame_arrived: i64,
     closed: i64,
     item: GraphicsCaptureItem,
-    /// Tells the watchdog thread to stop.
-    stop: Arc<AtomicBool>,
+    /// Tells the helper threads to stop.
+    pub(super) stop: Arc<AtomicBool>,
+    /// Set once the captured thing is gone. Frames still in flight are dropped then.
+    pub(super) gone: Arc<AtomicBool>,
+}
+
+/// A display captured through WGC.
+pub(crate) struct DisplayCapture {
+    _running: Running,
 }
 
 /// How often a finished preview resize is looked for between frames.
@@ -191,23 +216,23 @@ fn flush_previews(state: std::sync::Weak<Mutex<Copier>>, stop: Arc<AtomicBool>) 
     }
 }
 
-/// How often the watchdog looks whether the display is still the one that was captured.
-const WATCH_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the watchdog looks whether the captured display or window is still there.
+pub(super) const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 
-/// `GraphicsCaptureItem::Closed` does not always fire when a monitor goes away, and a still screen
-/// delivers no frames either way. So the display itself is checked: when it is gone, or came back
-/// as another monitor handle, the session fails with `device_lost` and the manager reopens it.
 /// Marks the session lost: later frames are dropped and the source fails with `device_lost`, so
 /// the manager closes the session and opens it again.
-fn mark_lost(lost: &AtomicBool, sink: &LiveSink) {
+pub(super) fn mark_lost(lost: &AtomicBool, sink: &LiveSink, why: &str) {
     lost.store(true, Ordering::Release);
     sink.clear_frame();
     sink.set_status(LiveStatus::Failed(failure(
         bridge_contract::source_error_code::DEVICE_LOST,
-        "the display was disconnected",
+        why,
     )));
 }
 
+/// `GraphicsCaptureItem::Closed` does not always fire when a monitor goes away, and a still screen
+/// delivers no frames either way. So the display itself is checked: when it is gone, or came back
+/// as another monitor handle, the session fails with `device_lost` and the manager reopens it.
 fn watch_display(id: String, monitor: isize, sink: LiveSink, stop: Arc<AtomicBool>, gone: Arc<AtomicBool>) {
     let spawned = std::thread::Builder::new()
         .name("display-watch".to_owned())
@@ -230,7 +255,7 @@ fn watch_display(id: String, monitor: isize, sink: LiveSink, stop: Arc<AtomicBoo
                 };
                 if !same {
                     tracing::info!(display = %id, "the captured display is gone or changed");
-                    mark_lost(&gone, &sink);
+                    mark_lost(&gone, &sink, "the display was disconnected");
                     break;
                 }
             }
@@ -258,95 +283,124 @@ impl DisplayCapture {
                     "the display is not connected",
                 )
             })?;
-        // The GPU path needs the renderer on Direct3D 12 and the display on the renderer's card.
-        let (mut share, mut reason) = match choose_path(
-            share.map(|share| (share.luid_low, share.luid_high)),
-            no_share,
-            display_luid,
-        ) {
-            PathChoice::Gpu => (share.cloned(), CpuReason::ShareFailed),
-            PathChoice::Cpu(reason) => (None, reason),
-        };
-        let mut gpu = None;
-        if let Some(shared) = &share {
-            match create_gpu(Some((shared.luid_low, shared.luid_high))) {
-                Ok(device) => gpu = Some(device),
-                Err(error) => {
-                    tracing::warn!(%error, "no Direct3D 11 device on the renderer's adapter; using the memory path");
-                    share = None;
-                    reason = CpuReason::ShareFailed;
-                }
-            }
-        }
-        let gpu = match gpu {
-            Some(gpu) => gpu,
-            None => create_gpu(None).map_err(|error| lost(&error))?,
-        };
-        let winrt = gpu.winrt.clone();
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .map_err(|error| lost(&error))?;
         // SAFETY: `monitor` is a handle the enumeration just returned.
         let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor) }.map_err(|error| lost(&error))?;
-        let size = item.Size().map_err(|error| lost(&error))?;
-        let pool =
-            Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)
-                .map_err(|error| lost(&error))?;
-        let session = pool.CreateCaptureSession(&item).map_err(|error| lost(&error))?;
-        let _ = session.SetIsCursorCaptureEnabled(cursor);
-        // Windows 11 can drop the yellow frame. Windows 10 cannot, and keeps drawing it.
-        if session.SetIsBorderRequired(false).is_err() {
-            tracing::info!("this Windows draws a border around the captured display");
-        }
-
-        let gone = Arc::new(AtomicBool::new(false));
-        let mut copier = Copier::new(gpu, sink.clone(), Arc::clone(&gone));
-        let path = if share.is_some() {
-            CapturePath::Gpu
-        } else {
-            CapturePath::Cpu(reason)
-        };
-        copier.share = share;
-        sink.set_path(path);
-        let state = Arc::new(Mutex::new(copier));
-        let handler_state = Arc::clone(&state);
-        let frame_arrived = pool
-            .FrameArrived(&TypedEventHandler::new(
-                move |pool: windows::core::Ref<'_, Direct3D11CaptureFramePool>, _| {
-                    if let Some(pool) = pool.as_ref() {
-                        handler_state
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .on_frame(pool);
-                    }
-                    Ok(())
-                },
-            ))
-            .map_err(|error| lost(&error))?;
-        let closed_sink = sink.clone();
-        let closed_gone = Arc::clone(&gone);
-        let closed = item
-            .Closed(&TypedEventHandler::new(move |_, _| {
-                mark_lost(&closed_gone, &closed_sink);
-                Ok(())
-            }))
-            .map_err(|error| lost(&error))?;
-        session.StartCapture().map_err(|error| lost(&error))?;
-        tracing::info!(display = id, cursor, ?path, "screen capture started");
-        let stop = Arc::new(AtomicBool::new(false));
-        flush_previews(Arc::downgrade(&state), Arc::clone(&stop));
-        watch_display(id.to_owned(), monitor.0 as isize, sink.clone(), Arc::clone(&stop), gone);
-        Ok(Self {
-            session,
-            pool,
-            frame_arrived,
-            closed,
-            item,
-            stop,
-        })
+        let running = start(
+            &item,
+            display_luid,
+            cursor,
+            sink,
+            share,
+            no_share,
+            "the display was disconnected",
+        )?;
+        tracing::info!(display = id, cursor, "screen capture started");
+        watch_display(
+            id.to_owned(),
+            monitor.0 as isize,
+            sink.clone(),
+            Arc::clone(&running.stop),
+            Arc::clone(&running.gone),
+        );
+        Ok(Self { _running: running })
     }
 }
 
-impl Drop for DisplayCapture {
+/// Starts capturing `item` (D2): picks the path for the card `luid` is wired to, opens the
+/// Direct3D 11 device, the frame pool and the session, and starts the preview flush thread.
+/// `closed_why` is the `device_lost` message when the system closes the item.
+pub(super) fn start(
+    item: &GraphicsCaptureItem,
+    luid: (u32, i32),
+    cursor: bool,
+    sink: &LiveSink,
+    share: Option<&Arc<GpuShare>>,
+    no_share: CpuReason,
+    closed_why: &'static str,
+) -> Result<Running, LiveError> {
+    // The GPU path needs the renderer on Direct3D 12 and the source on the renderer's card.
+    let (mut share, mut reason) =
+        match choose_path(share.map(|share| (share.luid_low, share.luid_high)), no_share, luid) {
+            PathChoice::Gpu => (share.cloned(), CpuReason::ShareFailed),
+            PathChoice::Cpu(reason) => (None, reason),
+        };
+    let mut gpu = None;
+    if let Some(shared) = &share {
+        match create_gpu(Some((shared.luid_low, shared.luid_high))) {
+            Ok(device) => gpu = Some(device),
+            Err(error) => {
+                tracing::warn!(%error, "no Direct3D 11 device on the renderer's adapter; using the memory path");
+                share = None;
+                reason = CpuReason::ShareFailed;
+            }
+        }
+    }
+    let gpu = match gpu {
+        Some(gpu) => gpu,
+        None => create_gpu(None).map_err(|error| lost(&error))?,
+    };
+    let winrt = gpu.winrt.clone();
+    let size = item.Size().map_err(|error| lost(&error))?;
+    let pool =
+        Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)
+            .map_err(|error| lost(&error))?;
+    let session = pool.CreateCaptureSession(item).map_err(|error| lost(&error))?;
+    let _ = session.SetIsCursorCaptureEnabled(cursor);
+    // Windows 11 can drop the yellow frame. Windows 10 cannot, and keeps drawing it.
+    if session.SetIsBorderRequired(false).is_err() {
+        tracing::info!("this Windows draws a border around the captured source");
+    }
+
+    let gone = Arc::new(AtomicBool::new(false));
+    let mut copier = Copier::new(gpu, sink.clone(), Arc::clone(&gone));
+    let path = if share.is_some() {
+        CapturePath::Gpu
+    } else {
+        CapturePath::Cpu(reason)
+    };
+    copier.share = share;
+    sink.set_path(path);
+    let state = Arc::new(Mutex::new(copier));
+    let handler_state = Arc::clone(&state);
+    let frame_arrived = pool
+        .FrameArrived(&TypedEventHandler::new(
+            move |pool: windows::core::Ref<'_, Direct3D11CaptureFramePool>, _| {
+                if let Some(pool) = pool.as_ref() {
+                    handler_state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .on_frame(pool);
+                }
+                Ok(())
+            },
+        ))
+        .map_err(|error| lost(&error))?;
+    let closed_sink = sink.clone();
+    let closed_gone = Arc::clone(&gone);
+    let closed = item
+        .Closed(&TypedEventHandler::new(move |_, _| {
+            mark_lost(&closed_gone, &closed_sink, closed_why);
+            Ok(())
+        }))
+        .map_err(|error| lost(&error))?;
+    session.StartCapture().map_err(|error| lost(&error))?;
+    tracing::debug!(?path, "capture path");
+    let stop = Arc::new(AtomicBool::new(false));
+    flush_previews(Arc::downgrade(&state), Arc::clone(&stop));
+    Ok(Running {
+        session,
+        pool,
+        frame_arrived,
+        closed,
+        item: item.clone(),
+        stop,
+        gone,
+    })
+}
+
+impl Drop for Running {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.pool.RemoveFrameArrived(self.frame_arrived);
@@ -354,6 +408,28 @@ impl Drop for DisplayCapture {
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
+}
+
+/// Copies the top-left `width` × `height` of `source` into `target`. A window's pool texture keeps
+/// its old size for one frame after a resize, so only the part that holds the window is copied.
+fn copy_visible(
+    context: &ID3D11DeviceContext,
+    target: &ID3D11Texture2D,
+    source: &ID3D11Texture2D,
+    width: u32,
+    height: u32,
+) {
+    let region = D3D11_BOX {
+        left: 0,
+        top: 0,
+        front: 0,
+        right: width,
+        bottom: height,
+        back: 1,
+    };
+    // SAFETY: both textures are on this device, `target` is at least `width` × `height`, and the
+    // box lies inside `source`. The context is used under the capture lock only.
+    unsafe { context.CopySubresourceRegion(target, 0, 0, 0, 0, source, 0, Some(&raw const region)) };
 }
 
 /// Copies arriving frames into memory.
@@ -425,16 +501,24 @@ impl Copier {
             let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
             // SAFETY: the surface of a WGC frame is a Direct3D 11 texture.
             let texture: ID3D11Texture2D = unsafe { access.GetInterface() }?;
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            // SAFETY: `desc` is valid for writes.
-            unsafe { texture.GetDesc(&raw mut desc) };
+            let mut pooled = D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: `pooled` is valid for writes.
+            unsafe { texture.GetDesc(&raw mut pooled) };
+            // Right after a window resize the pool texture still has the old size: only the part
+            // that holds the window is a picture. A display always fills its texture.
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: pooled.Width.min(u32::try_from(content.Width).unwrap_or(0)),
+                Height: pooled.Height.min(u32::try_from(content.Height).unwrap_or(0)),
+                ..pooled
+            };
+            if desc.Width == 0 || desc.Height == 0 {
+                return Ok(());
+            }
             if self.try_gpu(&texture, &desc, captured_ns) {
                 return Ok(());
             }
             let staging = self.staging_for(&desc)?;
-            // SAFETY: both textures are on this device and have the same size and format. The
-            // context is used under the lock of the `Mutex` around this `Copier` only.
-            unsafe { self.gpu.context.CopyResource(&staging, &texture) };
+            copy_visible(&self.gpu.context, &staging, &texture, desc.Width, desc.Height);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             // SAFETY: `staging` has CPU read access; `mapped` is valid for writes.
             unsafe {
@@ -523,8 +607,8 @@ impl Copier {
                 slot,
             )
         };
-        // SAFETY: the context is used only under the lock around this `Copier`; the textures and
-        // fences are on this device.
+        // SAFETY: the fence context is used only under the lock around this `Copier`, and the
+        // fence is on this device.
         unsafe {
             if release > 0 {
                 let Some(shared) = self.shared.as_ref() else {
@@ -533,8 +617,8 @@ impl Copier {
                 // The renderer's last read of this slot must finish before capture writes it.
                 shared.context.Wait(&shared.read_done, release)?;
             }
-            self.gpu.context.CopyResource(&preview_texture, texture);
         }
+        copy_visible(&self.gpu.context, &preview_texture, texture, desc.Width, desc.Height);
         // Resize for Preview before the program fence, so the renderer cannot sample this
         // slot until the resize has been recorded. The readback of the small picture does
         // not wait here: a busy slot skips the frame.
@@ -639,8 +723,7 @@ impl Copier {
             return Ok(());
         }
         let staging = self.staging_for(desc)?;
-        // SAFETY: both textures are on this device. The context is used under the capture lock.
-        unsafe { self.gpu.context.CopyResource(&staging, texture) };
+        copy_visible(&self.gpu.context, &staging, texture, desc.Width, desc.Height);
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: `staging` has CPU read access; `mapped` is valid for writes.
         unsafe {
