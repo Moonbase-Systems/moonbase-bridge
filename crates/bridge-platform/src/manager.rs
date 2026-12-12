@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::camera::CameraRequest;
 use crate::live::{LiveError, LiveSink, LiveSource, LiveStatus};
+use crate::video::VideoKey;
 
 /// How long an unused session stays open.
 pub const LINGER: Duration = Duration::from_secs(10);
@@ -59,18 +60,27 @@ pub enum SessionKey {
         /// The size and rate the session asks the camera for.
         request: CameraRequest,
     },
+    /// A video file of the project, decoded once for every element with the same settings.
+    Video(VideoKey),
 }
 
 impl SessionKey {
     /// Whether the session draws through the renderer's GPU share, and so must reopen when the
-    /// renderer is rebuilt on a new device. Displays and windows do; cameras go through memory.
+    /// renderer is rebuilt on a new device. Displays and windows do; cameras and video files go
+    /// through memory.
     pub fn shares_with_renderer(&self) -> bool {
         matches!(self, Self::Display { .. } | Self::Window { .. })
     }
 }
 
 /// An open capture. Dropping it closes the device.
-pub trait Session: Send {}
+pub trait Session: Send {
+    /// The number of consumers changed, or the session was just opened. A video file pauses
+    /// while nobody shows it; devices keep capturing.
+    ///
+    /// Called with the manager locked: it must not block and must not call the manager.
+    fn consumers_changed(&self, _count: usize) {}
+}
 
 /// Opens sessions. Runs on the manager thread, never on the caller of `acquire`.
 pub trait SessionFactory: Send + Sync {
@@ -99,6 +109,13 @@ struct Entry {
 }
 
 impl Entry {
+    /// Tells the open session how many consumers it has.
+    fn consumers_changed(&self) {
+        if let Some(session) = &self.session {
+            session.consumers_changed(self.refs);
+        }
+    }
+
     /// When to try again after a failure at `now`.
     fn retry_at(&mut self, now: Instant, retry: Duration) -> Instant {
         if !self.recovering {
@@ -210,6 +227,7 @@ impl SourceManager {
             });
             entry.refs += 1;
             entry.idle_since = None;
+            entry.consumers_changed();
             entry.source.clone()
         };
         self.inner.wake.notify_all();
@@ -417,7 +435,11 @@ fn sweep(inner: &Inner, now: Instant) {
             entry.opening = false;
             if entry.generation == generation {
                 match result {
-                    Ok(session) => entry.session = Some(session),
+                    Ok(session) => {
+                        entry.session = Some(session);
+                        // The consumers may have left while it was opening.
+                        entry.consumers_changed();
+                    }
                     Err(error) => {
                         tracing::warn!(?key, code = error.code, "{}", error.message);
                         sink.clear_frame();
@@ -472,6 +494,7 @@ impl Drop for Subscription {
             if entry.refs == 0 {
                 entry.idle_since = Some(Instant::now());
             }
+            entry.consumers_changed();
         }
     }
 }

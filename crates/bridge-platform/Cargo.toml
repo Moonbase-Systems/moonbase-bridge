@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 bridge-contract.workspace = true
+bridge-project.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tracing.workspace = true

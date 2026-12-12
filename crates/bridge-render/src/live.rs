@@ -1,4 +1,5 @@
-//! Live sources on the GPU: the newest frame of every screen in the Program scene.
+//! Live sources on the GPU: the newest frame of every screen, camera, and video in the Program
+//! scene.
 //!
 //! The renderer never waits for a source. Each tick it takes the newest frame the session
 //! published and uploads it when it is new. A source with no frame draws nothing.
@@ -7,12 +8,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use bridge_contract::SourceId;
+use bridge_contract::{SourceId, source_error_code};
 use bridge_platform::{
     CameraRequest, FramePixels, GpuShare, LiveError, LiveSource, LiveStatus, PixelFormat, Plane, SessionKey, SlotGuard,
-    SourceManager, Subscription,
+    SourceManager, Subscription, VideoKey,
 };
-use bridge_project::{CameraSource, CaptureTarget, ElementKind, Project, Scene, SourceKind};
+use bridge_project::{
+    AssetLocation, CameraSource, CaptureTarget, ElementKind, Project, Rate, Scene, SourceKind, VideoSettings,
+    VideoSource,
+};
 
 use crate::geometry::Size;
 use crate::shared_texture::SharedTextures;
@@ -24,6 +28,54 @@ use crate::yuv::{Nv12Converter, Nv12Planes};
 pub(crate) enum Wanted {
     /// A session to subscribe to.
     Session(SessionKey),
+    /// The source cannot have a session; it says why.
+    Unavailable(LiveError),
+}
+
+/// What a video element plays, or why it cannot. The settings of the element count, as in Studio,
+/// not the `loop` of the source.
+fn video(project: &Project, source: &VideoSource, settings: &VideoSettings) -> Wanted {
+    let unavailable = |code, message: String| Wanted::Unavailable(LiveError { code, message });
+    let Some(asset) = project.asset(&source.asset_id) else {
+        return unavailable(
+            source_error_code::ASSET_MISSING,
+            "the video source has no file".to_owned(),
+        );
+    };
+    if !matches!(asset.location, AssetLocation::StorageKey(_)) {
+        return unavailable(
+            source_error_code::UNSUPPORTED,
+            format!("asset {} is not a stored file", asset.id),
+        );
+    }
+    let Some(sha256) = asset.sha256() else {
+        return unavailable(
+            source_error_code::ASSET_MISSING,
+            format!("asset {} has no digest yet", asset.id),
+        );
+    };
+    // A day is far beyond any clip and keeps the cast exact.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let millis = |seconds: f64| (seconds.clamp(0.0, 86_400.0) * 1000.0).round() as u64;
+    let start_ms = millis(settings.start_time);
+    let rate = if settings.playback_rate.is_finite() && settings.playback_rate > 0.0 {
+        settings.playback_rate.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let rate_milli = (rate * 1000.0).round() as u32;
+    Wanted::Session(SessionKey::Video(VideoKey {
+        sha256: sha256.to_owned(),
+        start_ms,
+        // An end before the start is no end.
+        end_ms: settings.end_time.map(millis).filter(|end| *end > start_ms),
+        looping: settings.looping,
+        rate_milli,
+        fps: Rate::from_fps(project.settings.output_profile.frame_rate),
+        restart_on_activate: settings.restart_on_scene_activate,
+        autoplay: settings.autoplay,
+    }))
 }
 
 /// The size and rate a camera source asks for: its own settings, else the output size and the
@@ -64,6 +116,7 @@ pub(crate) fn wanted(project: &Project, scene: &Scene) -> Vec<(SourceId, Wanted)
         let source_id = match &element.kind {
             ElementKind::Screen(screen) => &screen.source_id,
             ElementKind::Camera(camera) => &camera.source_id,
+            ElementKind::Video(video) => &video.source_id,
             _ => continue,
         };
         if wanted.iter().any(|(id, _)| id == source_id) || cameras.iter().any(|(id, ..)| id == source_id) {
@@ -107,6 +160,11 @@ pub(crate) fn wanted(project: &Project, scene: &Scene) -> Vec<(SourceId, Wanted)
                     continue;
                 };
                 cameras.push((source_id.clone(), device, camera_request(project, camera)));
+            }
+            SourceKind::Video(source) => {
+                if let ElementKind::Video(element) = &element.kind {
+                    wanted.push((source_id.clone(), video(project, source, &element.settings)));
+                }
             }
             _ => {}
         }
@@ -156,6 +214,8 @@ struct Live {
     /// The key the scene asked for last. A camera can hold another key: the session that was
     /// already open when this source arrived.
     asked: Option<SessionKey>,
+    /// Why there is no session.
+    unavailable: Option<LiveError>,
     /// The planes of a camera, converted into `uploaded`.
     yuv: Option<Nv12Planes>,
     uploaded: Option<Uploaded>,
@@ -241,12 +301,22 @@ impl LiveTextures {
             let live = self.sources.entry(id.clone()).or_insert_with(|| Live {
                 subscription: None,
                 asked: None,
+                unavailable: None,
                 yuv: None,
                 uploaded: None,
                 held: None,
                 bad_frame_logged: false,
             });
+            live.unavailable = None;
             match request {
+                Wanted::Unavailable(error) => {
+                    live.subscription = None;
+                    live.asked = None;
+                    live.uploaded = None;
+                    live.yuv = None;
+                    self.releasing.extend(live.held.take());
+                    live.unavailable = Some(error.clone());
+                }
                 Wanted::Session(key) => {
                     // A key that changed (another display, the cursor toggled, another camera mode)
                     // is another session.
@@ -319,6 +389,9 @@ impl LiveTextures {
         let live = self.sources.get(source)?;
         if live.uploaded.is_some() {
             return Some(LiveReport::Drawing);
+        }
+        if let Some(error) = &live.unavailable {
+            return Some(LiveReport::Failed(error.clone()));
         }
         let status = live.subscription.as_ref()?.source().status.borrow().clone();
         Some(match status {

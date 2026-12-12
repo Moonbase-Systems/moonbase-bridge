@@ -20,6 +20,7 @@ doc = false
 
 [dependencies]
 bridge-contract.workspace = true
+bridge-platform.workspace = true
 bridge-project.workspace = true
 bridge-render.workspace = true
 bridge-session.workspace = true
@@ -40,12 +41,12 @@ windows-sys = { workspace = true, features = [
 
 [dev-dependencies]
 bridge-contract.workspace = true
-bridge-platform.workspace = true
 bridge-project.workspace = true
 bridge-render.workspace = true
 bridge-server.workspace = true
 futures-util.workspace = true
 pretty_assertions.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tokio-tungstenite.workspace = true

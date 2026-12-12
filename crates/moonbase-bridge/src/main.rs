@@ -13,6 +13,7 @@ mod stats;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -21,7 +22,7 @@ use bridge_contract::{
     FEATURE_PROGRAM_PREVIEW, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_WINDOW_CAPTURE, RendererInfo,
     ServerFrame,
 };
-use bridge_encoder::{FfmpegConfig, FfmpegOutput, Input, ShutdownTrigger, Telemetry, shutdown_pair};
+use bridge_encoder::{FfmpegConfig, FfmpegOutput, Input, ShutdownTrigger, Telemetry, VideoSessions, shutdown_pair};
 use bridge_platform::{DeviceWatcher, GpuShareSlot, SourceManager};
 use bridge_render::{
     AssetDir, Compositor, FrameBus, PreviewSubscription, ProgramHooks, ProgramRenderer, RendererSetup, Size,
@@ -193,9 +194,21 @@ fn open_renderer(
     capture_path: CapturePathChoice,
     gpu: Option<&str>,
     assets: Option<AssetDir>,
+    ffmpeg: Option<PathBuf>,
 ) -> Option<(Render, RendererInfo)> {
     let slot = GpuShareSlot::resetting();
-    let sources = match SourceManager::spawn(bridge_platform::system_sessions_with(slot.clone())) {
+    let tick_hint = Arc::new(AtomicU64::new(0));
+    let mut sessions = bridge_platform::system_sessions_with(slot.clone());
+    if let Some(assets) = &assets {
+        // Video files are sources like the devices, decoded by `ffmpeg`.
+        sessions = Box::new(VideoSessions::new(
+            ffmpeg,
+            assets.dir.clone(),
+            sessions,
+            Arc::clone(&tick_hint),
+        ));
+    }
+    let sources = match SourceManager::spawn(sessions) {
         Ok(sources) => Some(Arc::new(sources)),
         Err(error) => {
             tracing::error!(%error, "cannot start the source manager; screens stay empty");
@@ -206,6 +219,7 @@ fn open_renderer(
     setup.assets = assets;
     setup.sources.clone_from(&sources);
     setup.share = Some(slot);
+    setup.tick_hint = Some(tick_hint);
     // The loop resizes to the loaded profile; this is only the first target.
     match setup.open(Size::new(1920.0, 1080.0), SoftwareAdapter::Allow) {
         Ok(compositor) => {
@@ -269,7 +283,10 @@ async fn main() -> Result<()> {
         dir: assets.dir().to_owned(),
         arrivals: assets.arrivals(),
     });
-    let (render, renderer_info) = open_renderer(cli.capture_path, cli.gpu.as_deref(), asset_dir_for_render).unzip();
+    // Video files need it even when nothing is streamed. `discover_ffmpeg` says when it is missing.
+    let decoder = bridge_encoder::locate(cli.ffmpeg.as_deref());
+    let (render, renderer_info) =
+        open_renderer(cli.capture_path, cli.gpu.as_deref(), asset_dir_for_render, decoder).unzip();
 
     let (mut features, preview) = preview_and_features(render.as_ref(), assets.is_some());
     let meter = Arc::default();

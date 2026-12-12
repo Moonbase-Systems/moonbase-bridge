@@ -13,6 +13,7 @@ mod live;
 mod manager;
 mod preview;
 mod share;
+mod video;
 mod window;
 #[cfg(windows)]
 mod windows;
@@ -30,6 +31,7 @@ pub use live::{CapturePath, CpuReason, LiveError, LiveSink, LiveSource, LiveStat
 pub use manager::{LINGER, RECOVERY_DELAYS, RETRY, Session, SessionFactory, SessionKey, SourceManager, Subscription};
 pub use preview::{PreviewDemand, PreviewLease, PreviewPace, PreviewPath, PreviewPicture, preview_size};
 pub use share::{GpuShareSlot, is_device_removed};
+pub use video::VideoKey;
 pub use window::{SystemWindow, WINDOW_ID_PREFIX, WindowId, WindowMatch, match_window, picker_list};
 
 /// The backend of this operating system.

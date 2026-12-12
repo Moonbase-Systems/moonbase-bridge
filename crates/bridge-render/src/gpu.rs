@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use bridge_contract::{AdapterInfo, RendererInfo, SourceId};
+use bridge_platform::MediaClock;
 use bridge_project::{
     Asset, AssetId, BlendMode, ElementId, ElementKind, GradientKind, Project, Scene, SceneElement, ShapeSettings,
     ShapeType, SourceBacked,
@@ -652,6 +653,8 @@ pub struct Compositor {
     texture_layout: TextureLayout,
     textures: Textures,
     live: Box<LiveTextures>,
+    /// Where the video decoders read the time of the newest tick.
+    tick_hint: Option<Arc<AtomicU64>>,
     text: TextLayer,
     effects: Box<EffectLayers>,
     scale: ScalePipeline,
@@ -708,6 +711,7 @@ impl Compositor {
             texture_layout,
             textures,
             live: Box::default(),
+            tick_hint: None,
             text,
             effects,
             scale,
@@ -825,6 +829,15 @@ impl Compositor {
         let wanted = scene.map(|scene| live::wanted(project, scene)).unwrap_or_default();
         self.live
             .update(&self.gpu.device, &self.gpu.queue, &self.texture_layout, &wanted);
+        if let Some(hint) = &self.tick_hint {
+            hint.store(MediaClock::now_ns(), Ordering::Relaxed);
+        }
+    }
+
+    /// Writes the media clock time of every tick into `hint`, so video decoders publish their
+    /// frames between two ticks.
+    pub fn set_tick_hint(&mut self, hint: Arc<AtomicU64>) {
+        self.tick_hint = Some(hint);
     }
 
     /// The live sources the Program scene shows, with their sessions.
@@ -1264,6 +1277,7 @@ impl Compositor {
             }
             ElementKind::Screen(screen) => self.live_content(&screen.source_id, false, fitted()?),
             ElementKind::Camera(camera) => self.live_content(&camera.source_id, camera.settings.mirror, fitted()?),
+            ElementKind::Video(video) => self.live_content(&video.source_id, false, fitted()?),
             ElementKind::Text(text) => {
                 let placed = self.text.place(
                     &self.gpu.device,
@@ -1467,7 +1481,8 @@ struct TextureSizes<'t> {
 impl MediaSizes for TextureSizes<'_> {
     fn element(&self, project: &Project, element: &SceneElement) -> Option<Size> {
         if let ElementKind::Screen(SourceBacked { source_id, .. })
-        | ElementKind::Camera(SourceBacked { source_id, .. }) = &element.kind
+        | ElementKind::Camera(SourceBacked { source_id, .. })
+        | ElementKind::Video(SourceBacked { source_id, .. }) = &element.kind
         {
             // The size of the newest frame. Until the first one arrives the element is empty.
             return self.live.size(source_id);

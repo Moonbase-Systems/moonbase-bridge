@@ -3,10 +3,14 @@
 //! The pure parts (command line, `-progress` parser, failure classification, encoder choice)
 //! are tested without a process. [`FfmpegOutput`] runs them behind the session's `Output` port.
 //! Stage 6 publishes a test pattern. Stage 7 replaces it with raw frames on stdin.
+//!
+//! The same child process decodes video files for Program Output: [`VideoSessions`] adds them to
+//! the source manager's sessions.
 
 mod args;
 mod child_guard;
 mod classify;
+mod decode;
 mod encoders;
 mod locate;
 mod output;
@@ -18,6 +22,9 @@ mod target;
 pub use args::{EncoderJob, Input, build_args, redacted_args};
 pub use bridge_project::Rate;
 pub use classify::{FailureReason, classify};
+pub use decode::{
+    OutputStream, PlayClock, ProbedInput, VideoSessions, align, decode_args, parse_input, parse_output_stream,
+};
 pub use encoders::{EncoderSpec, LIBX264, Pick, candidates, candidates_for, info, pick, spec};
 pub use locate::{EXE_NAME, locate};
 pub use output::{

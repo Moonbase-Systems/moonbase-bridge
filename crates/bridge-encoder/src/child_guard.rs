@@ -6,10 +6,17 @@
 
 use tokio::process::{Child, Command};
 
-/// Prepares the command before spawn. On Linux the child gets `SIGKILL` when Bridge dies.
+/// Prepares the command before spawn.
+pub(crate) fn prepare(command: &mut Command) {
+    prepare_std(command.as_std_mut());
+}
+
+/// [`prepare`] for a child that a thread runs without tokio. On Linux the child gets `SIGKILL` when Bridge dies.
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-pub(crate) fn prepare(command: &mut Command) {
+pub(crate) fn prepare_std(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt as _;
+
     // SAFETY: the closure runs in the forked child before `exec`. It calls only `prctl`, which is
     // async-signal-safe, and allocates nothing.
     unsafe {
@@ -24,21 +31,36 @@ pub(crate) fn prepare(command: &mut Command) {
 
 /// Prepares the command before spawn. On Windows the child gets no console window.
 #[cfg(windows)]
-pub(crate) fn prepare(command: &mut Command) {
+pub(crate) fn prepare_std(command: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt as _;
+
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     command.creation_flags(CREATE_NO_WINDOW);
 }
 
 /// Prepares the command before spawn.
 #[cfg(not(any(windows, target_os = "linux")))]
-pub(crate) fn prepare(_command: &mut Command) {}
+pub(crate) fn prepare_std(_command: &mut std::process::Command) {}
 
 /// Ties a spawned child to Bridge. On Windows it joins a job that is killed when Bridge exits.
 #[cfg(windows)]
 pub(crate) fn attach(child: &Child) {
-    if let Some(handle) = child.raw_handle()
-        && let Err(error) = windows::assign(handle)
-    {
+    if let Some(handle) = child.raw_handle() {
+        assign(handle);
+    }
+}
+
+/// [`attach`] for a child that a thread runs without tokio.
+#[cfg(windows)]
+pub(crate) fn attach_std(child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle as _;
+
+    assign(child.as_raw_handle());
+}
+
+#[cfg(windows)]
+fn assign(process: std::os::windows::io::RawHandle) {
+    if let Err(error) = windows::assign(process) {
         tracing::warn!(%error, "ffmpeg is not tied to Bridge; it may outlive a crash");
     }
 }
@@ -46,6 +68,10 @@ pub(crate) fn attach(child: &Child) {
 /// Ties a spawned child to Bridge. Linux does it in [`prepare`].
 #[cfg(not(windows))]
 pub(crate) fn attach(_child: &Child) {}
+
+/// [`attach`] for a child that a thread runs without tokio.
+#[cfg(not(windows))]
+pub(crate) fn attach_std(_child: &std::process::Child) {}
 
 #[cfg(windows)]
 #[allow(unsafe_code)]

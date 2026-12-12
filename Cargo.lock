@@ -276,6 +276,7 @@ dependencies = [
  "libc",
  "pretty_assertions",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-tungstenite",
  "tracing",
@@ -287,6 +288,7 @@ name = "bridge-platform"
 version = "0.1.0"
 dependencies = [
  "bridge-contract",
+ "bridge-project",
  "image",
  "pretty_assertions",
  "serde_json",
