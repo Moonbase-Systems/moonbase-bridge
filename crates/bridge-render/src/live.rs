@@ -279,6 +279,25 @@ impl LiveTextures {
         }
     }
 
+    /// Lets go of everything after the device was lost (D12). Slots the renderer held are free at
+    /// once: nothing on the dead device reads them. The subscriptions are returned to keep.
+    pub(crate) fn abandon(&mut self) -> Vec<Subscription> {
+        let free = |(guard, slot): (Arc<SlotGuard>, usize)| guard.in_use[slot].store(false, Ordering::Release);
+        self.releasing.drain(..).for_each(free);
+        self.used.clear();
+        self.shared = None;
+        self.converter = None;
+        self.sources
+            .drain()
+            .filter_map(|(_, mut live)| {
+                if let Some(held) = live.held.take() {
+                    free(held);
+                }
+                live.subscription.take()
+            })
+            .collect()
+    }
+
     /// Every subscribed source with its session, for `runtime.stats`.
     pub(crate) fn live_sources(&self) -> Vec<(SourceId, LiveSource)> {
         self.sources

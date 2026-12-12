@@ -7,9 +7,9 @@
 //! and `wgpu` is pinned to the version this was proved against (`examples/gpu-share.rs`).
 
 #[cfg(windows)]
-pub(crate) use imp::SharedTextures;
+pub(crate) use imp::{SharedTextures, remove_device, removed_reason};
 #[cfg(not(windows))]
-pub(crate) use stub::SharedTextures;
+pub(crate) use stub::{SharedTextures, remove_device, removed_reason};
 
 #[cfg(not(windows))]
 mod stub {
@@ -22,6 +22,16 @@ mod stub {
     /// No sharing outside Windows.
     #[derive(Debug)]
     pub(crate) struct SharedTextures;
+
+    /// Direct3D 12 only: elsewhere wgpu reports a lost device itself.
+    pub(crate) fn removed_reason(_: &wgpu::Device) -> Option<String> {
+        None
+    }
+
+    /// Direct3D 12 only.
+    pub(crate) fn remove_device(_: &wgpu::Device) -> bool {
+        false
+    }
 
     #[allow(clippy::unused_self)]
     impl SharedTextures {
@@ -57,9 +67,38 @@ mod imp {
     use bridge_platform::{GpuShare, NtHandle, SharedFrame, SlotGuard};
     use wgpu::hal::api::Dx12;
     use windows::Win32::Foundation::{GENERIC_ALL, HANDLE};
-    use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_SHARED, ID3D12Device, ID3D12Fence, ID3D12Resource};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FENCE_FLAG_SHARED, ID3D12Device, ID3D12Device5, ID3D12Fence, ID3D12Resource,
+    };
+    use windows::core::Interface;
 
     use crate::textures::TextureLayout;
+
+    /// Why the Direct3D 12 device was removed (a driver reset, `RemoveDevice`), or `None` while it
+    /// works or when wgpu is not on Direct3D 12 (D12).
+    pub(crate) fn removed_reason(device: &wgpu::Device) -> Option<String> {
+        // SAFETY: only borrows the raw device for the call below.
+        let hal = unsafe { device.as_hal::<Dx12>() }?;
+        // SAFETY: plain call on a live device.
+        unsafe { hal.raw_device().GetDeviceRemovedReason() }
+            .err()
+            .map(|error| format!("the Direct3D 12 device was removed: {error}"))
+    }
+
+    /// Removes the Direct3D 12 device as a driver reset would. `false` when wgpu is not on
+    /// Direct3D 12 or the device cannot be removed.
+    pub(crate) fn remove_device(device: &wgpu::Device) -> bool {
+        // SAFETY: only borrows the raw device for the calls below.
+        let Some(hal) = (unsafe { device.as_hal::<Dx12>() }) else {
+            return false;
+        };
+        let Ok(device5) = hal.raw_device().cast::<ID3D12Device5>() else {
+            return false;
+        };
+        // SAFETY: plain call on a live device. wgpu sees the removal on its next call.
+        unsafe { device5.RemoveDevice() };
+        true
+    }
 
     /// Imported textures kept per renderer. Capture cycles three per size.
     const KEEP: usize = 12;
