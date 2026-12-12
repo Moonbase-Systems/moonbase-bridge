@@ -22,8 +22,11 @@ use bridge_contract::{
     ServerFrame,
 };
 use bridge_encoder::{FfmpegConfig, FfmpegOutput, Input, ShutdownTrigger, Telemetry, shutdown_pair};
-use bridge_platform::{CpuReason, DeviceWatcher, SourceManager};
-use bridge_render::{AssetDir, Compositor, FrameBus, Gpu, PreviewSubscription, ProgramRenderer, Size, SourceEvent};
+use bridge_platform::{DeviceWatcher, GpuShareSlot, SourceManager};
+use bridge_render::{
+    AssetDir, Compositor, FrameBus, PreviewSubscription, ProgramHooks, ProgramRenderer, RendererSetup, Size,
+    SoftwareAdapter, SourceEvent,
+};
 use bridge_server::{
     AssetStore, Config, PreviewMeter, PreviewPixels, PreviewSource, PreviewWatch, ProgramPreview, Publisher, Server,
 };
@@ -70,6 +73,8 @@ struct Render {
     bus: FrameBus,
     /// Captures for the editor's source previews. `None` when the manager did not start.
     sources: Option<Arc<SourceManager>>,
+    /// Opens the compositor again after its GPU device was lost (D12).
+    setup: RendererSetup,
 }
 
 /// Sends the renderer's source reports to every Studio connection.
@@ -141,7 +146,12 @@ impl App {
         }
         let events = forward_source_events(publisher.clone());
         let renderer = render.and_then(|render| {
-            ProgramRenderer::spawn_with_events(render.compositor, program, render.bus, Some(events))
+            let hooks = ProgramHooks {
+                events: Some(events),
+                rebuild: Some(Box::new(render.setup)),
+                delays: None,
+            };
+            ProgramRenderer::spawn_with(render.compositor, program, render.bus, hooks)
                 .inspect_err(|error| tracing::error!(%error, "cannot start the Program Output thread"))
                 .ok()
         });
@@ -176,34 +186,35 @@ impl bridge_server::Application for App {
 }
 
 /// Opens the GPU for Program Output. `None` leaves Bridge without a renderer.
-fn open_renderer(capture_path: CapturePathChoice, gpu: Option<&str>) -> Option<(Render, RendererInfo)> {
-    match Gpu::open(gpu) {
-        Ok(gpu) => {
-            let info = gpu.info().clone();
-            // The loop resizes to the loaded profile; this is only the first target.
-            let mut compositor = Compositor::new(gpu, Size::new(1920.0, 1080.0));
-            // The renderer owns the manager through its compositor: screens are captured only
-            // while the Program scene shows them, and the sessions close with the renderer.
-            let (share, no_share) = match compositor.gpu_share() {
-                Some(share) if capture_path == CapturePathChoice::Auto => (Some(share), CpuReason::GpuPathDisabled),
-                Some(_) => (None, CpuReason::GpuPathDisabled),
-                None => (None, CpuReason::NotDx12),
-            };
-            let sources = match SourceManager::spawn(bridge_platform::system_sessions(share, no_share)) {
-                Ok(sources) => {
-                    let sources = Arc::new(sources);
-                    compositor.set_sources(Arc::clone(&sources));
-                    Some(sources)
-                }
-                Err(error) => {
-                    tracing::error!(%error, "cannot start the source manager; screens stay empty");
-                    None
-                }
-            };
+///
+/// The source manager starts first, reading the renderer's share from a slot: the renderer may
+/// be rebuilt on another device later, and capture follows it (D12).
+fn open_renderer(
+    capture_path: CapturePathChoice,
+    gpu: Option<&str>,
+    assets: Option<AssetDir>,
+) -> Option<(Render, RendererInfo)> {
+    let slot = GpuShareSlot::resetting();
+    let sources = match SourceManager::spawn(bridge_platform::system_sessions_with(slot.clone())) {
+        Ok(sources) => Some(Arc::new(sources)),
+        Err(error) => {
+            tracing::error!(%error, "cannot start the source manager; screens stay empty");
+            None
+        }
+    };
+    let mut setup = RendererSetup::new(gpu.map(ToOwned::to_owned), capture_path == CapturePathChoice::Auto);
+    setup.assets = assets;
+    setup.sources.clone_from(&sources);
+    setup.share = Some(slot);
+    // The loop resizes to the loaded profile; this is only the first target.
+    match setup.open(Size::new(1920.0, 1080.0), SoftwareAdapter::Allow) {
+        Ok(compositor) => {
+            let info = compositor.info().clone();
             let render = Render {
                 compositor,
                 bus: FrameBus::new(),
                 sources,
+                setup,
             };
             Some((render, info))
         }
@@ -254,13 +265,11 @@ async fn main() -> Result<()> {
         })
         .ok()
         .map(Arc::new);
-    let (mut render, renderer_info) = open_renderer(cli.capture_path, cli.gpu.as_deref()).unzip();
-    if let (Some(render), Some(assets)) = (&mut render, &assets) {
-        render.compositor.set_assets(AssetDir {
-            dir: assets.dir().to_owned(),
-            arrivals: assets.arrivals(),
-        });
-    }
+    let asset_dir_for_render = assets.as_ref().map(|assets| AssetDir {
+        dir: assets.dir().to_owned(),
+        arrivals: assets.arrivals(),
+    });
+    let (render, renderer_info) = open_renderer(cli.capture_path, cli.gpu.as_deref(), asset_dir_for_render).unzip();
 
     let (mut features, preview) = preview_and_features(render.as_ref(), assets.is_some());
     let meter = Arc::default();
