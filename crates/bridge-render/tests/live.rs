@@ -4,15 +4,19 @@ mod common;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use bridge_contract::SourceError;
 use bridge_platform::{
-    LiveError, LiveSink, LiveStatus, Session, SessionFactory, SessionKey, SourceManager, VideoFrame,
+    ColorInfo, ColorMatrix, ColorRange, FramePixels, LiveError, LiveSink, LiveStatus, PixelFormat, Plane, Session,
+    SessionFactory, SessionKey, SourceManager, VideoFrame, VideoKey,
 };
-use bridge_project::Project;
-use bridge_render::{Compositor, Frame, Size, layout};
+use bridge_project::{Project, Rate};
+use bridge_render::{Compositor, Frame, FrameBus, ProgramRenderer, Size, SourceEvent, layout};
+use bridge_session::{LoadedProject, ProgramView};
 use common::{HEIGHT, WIDTH, assert_pixel, document_with, gpu, parse, scene, transform};
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
 const SCREEN_SOURCE: &str = "00000000-0000-4000-8000-000000000007";
 
@@ -525,4 +529,157 @@ fn a_window_source_asks_for_a_window_session_with_its_title() {
             cursor: true,
         }]
     );
+}
+
+const VIDEO_SOURCE: &str = "00000000-0000-4000-8000-000000000011";
+const VIDEO_ASSET: &str = "00000000-0000-4000-8000-000000000004";
+
+/// A scene with one video element over the whole frame. `stored` gives the fixture's video asset
+/// a file in the cache; without it the asset keeps its remote address.
+fn project_with_video(stored: bool, settings: &Value) -> Project {
+    let mut element = screen(10, [0.0, 0.0, 200.0, 100.0], "fill");
+    element["type"] = json!("video");
+    element["sourceId"] = json!(VIDEO_SOURCE);
+    element["settings"] = json!({
+        "fitMode": "fill", "cornerRadius": 0, "maskSourceId": null, "loop": false, "autoplay": true,
+        "restartOnSceneActivate": false, "playbackRate": 1, "muted": false, "volume": 1,
+        "startTime": 0, "endTime": null
+    });
+    for (name, value) in settings.as_object().expect("settings") {
+        element["settings"][name] = value.clone();
+    }
+    let mut document = document_with(vec![scene(
+        2,
+        json!({ "kind": "color", "color": "#000000" }),
+        vec![element],
+        &[],
+    )]);
+    if stored {
+        let asset = document["project"]["assets"]
+            .as_array_mut()
+            .expect("assets")
+            .iter_mut()
+            .find(|asset| asset["id"] == VIDEO_ASSET)
+            .expect("video asset");
+        asset["location"] = json!({ "kind": "storageKey", "key": "video" });
+        asset["metadata"]["sha256"] = json!("a".repeat(64));
+    }
+    parse(document)
+}
+
+/// The key of the only session the sinks know.
+fn only_key(sinks: &Sinks) -> SessionKey {
+    let sinks = sinks.0.lock().expect("sinks");
+    assert_eq!(sinks.len(), 1);
+    sinks.keys().next().expect("key").clone()
+}
+
+#[test]
+fn a_video_element_draws_the_frames_of_its_session() {
+    let Some(mut bench) = bench() else { return };
+    let settings = json!({ "playbackRate": 9, "startTime": 1.5, "endTime": 1.0, "loop": true });
+    let project = project_with_video(true, &settings);
+    bench.settle(&project);
+    let key = only_key(&bench.sinks);
+    assert_eq!(
+        key,
+        SessionKey::Video(VideoKey {
+            sha256: "a".repeat(64),
+            start_ms: 1500,
+            // An end before the start is no end.
+            end_ms: None,
+            // The element decides, not the source (which loops).
+            looping: true,
+            rate_milli: 4000,
+            fps: Rate::from_fps(30.0),
+            restart_on_activate: false,
+            autoplay: true,
+        })
+    );
+    // Red as a decoder writes it: NV12, BT.709, limited range.
+    let mut data = vec![63; 16];
+    data.extend([102, 240].repeat(4));
+    let sink = bench.sinks.0.lock().expect("sinks")[&key].clone();
+    sink.publish(VideoFrame {
+        seq: 1,
+        captured_ns: 0,
+        width: 4,
+        height: 4,
+        color: ColorInfo {
+            matrix: ColorMatrix::Bt709,
+            range: ColorRange::Limited,
+        },
+        pixels: FramePixels::Cpu {
+            format: PixelFormat::Nv12,
+            data,
+            planes: vec![Plane { offset: 0, stride: 4 }, Plane { offset: 16, stride: 4 }],
+        },
+    });
+    assert_pixel(&bench.render(&project), 100, 50, [255, 0, 0, 255]);
+}
+
+/// The first `source.error` of the Program loop for `project`, after `fail` had the sinks.
+fn first_error(project: Project, fail: impl FnOnce(&Sinks)) -> Option<SourceError> {
+    let bench = bench()?;
+    let scene = project.scenes[0].id.clone();
+    let loaded = Arc::new(LoadedProject {
+        revision: 1,
+        project,
+        issues: Vec::new(),
+    });
+    let (_view, receiver) = watch::channel(ProgramView {
+        project: Some(loaded),
+        scene_id: Some(scene),
+    });
+    let bus = FrameBus::new();
+    let (events, mut errors) = tokio::sync::mpsc::unbounded_channel();
+    let _renderer =
+        ProgramRenderer::spawn_with_events(bench.compositor, receiver, bus.clone(), Some(events)).expect("thread");
+    let _subscription = bus.subscribe();
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut fail = Some(fail);
+    loop {
+        if let Ok(event) = errors.try_recv() {
+            let SourceEvent::Error(error) = event else {
+                panic!("expected an error, got {event:?}")
+            };
+            return Some(error);
+        }
+        bench.manager.sweep(Instant::now());
+        if !bench.sinks.0.lock().expect("sinks").is_empty()
+            && let Some(fail) = fail.take()
+        {
+            fail(&bench.sinks);
+        }
+        assert!(Instant::now() < until, "no error came");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_video_that_does_not_decode_is_reported_on_its_source() {
+    let project = project_with_video(true, &json!({}));
+    let Some(error) = first_error(project, |sinks| {
+        for sink in sinks.0.lock().expect("sinks").values() {
+            sink.set_status(LiveStatus::Failed(LiveError {
+                code: "decode_failed",
+                message: "broken".to_owned(),
+            }));
+        }
+    }) else {
+        return;
+    };
+    assert_eq!(error.code, "decode_failed");
+    assert_eq!(error.source_id.as_ref(), VIDEO_SOURCE);
+    assert_eq!(error.asset_id.as_deref(), Some(VIDEO_ASSET));
+}
+
+#[test]
+fn a_video_at_a_remote_address_is_unsupported() {
+    let project = project_with_video(false, &json!({}));
+    let Some(error) = first_error(project, |_| panic!("no session for a remote file")) else {
+        return;
+    };
+    assert_eq!(error.code, "unsupported");
+    assert_eq!(error.source_id.as_ref(), VIDEO_SOURCE);
 }

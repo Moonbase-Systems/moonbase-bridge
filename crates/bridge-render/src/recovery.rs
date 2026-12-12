@@ -5,6 +5,7 @@
 //! compositor with it, and the Program loop calls it again ([`Rebuild`]) when the device is lost.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use bridge_platform::{CpuReason, GpuShareSlot, LiveError, SessionKey, SourceManager};
 
@@ -30,6 +31,8 @@ pub struct RendererSetup {
     pub share: Option<GpuShareSlot>,
     /// `--capture-path auto`: frames may stay on the GPU. `false` sends them through memory.
     pub share_allowed: bool,
+    /// Where video decoders read the time of the newest tick.
+    pub tick_hint: Option<Arc<AtomicU64>>,
     /// Whether the first device was a software adapter. Such a Bridge may rebuild on one at once.
     started_on_software: Option<bool>,
 }
@@ -43,6 +46,7 @@ impl RendererSetup {
             sources: None,
             share: None,
             share_allowed,
+            tick_hint: None,
             started_on_software: None,
         }
     }
@@ -62,6 +66,9 @@ impl RendererSetup {
         let mut compositor = Compositor::new(gpu, logical);
         if let Some(assets) = &self.assets {
             compositor.set_assets(assets.clone());
+        }
+        if let Some(hint) = &self.tick_hint {
+            compositor.set_tick_hint(Arc::clone(hint));
         }
         let share = compositor.gpu_share();
         if let Some(slot) = &self.share {

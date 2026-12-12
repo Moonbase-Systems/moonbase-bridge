@@ -20,6 +20,21 @@
 //!
 //! With `-f rawvideo … -s WxH … -i pipe:0` it reads raw RGBA frames from stdin instead of
 //! waiting for `q`, reports the frames read as `frame=`, and ends cleanly on EOF.
+//!
+//! ## Decoding
+//!
+//! `-i FILE` alone, and `-i FILE … -f rawvideo pipe:1`, pretend to read a video. The text of
+//! `FILE` is the video, for example `fake-video 64x36 frames=10 color=red`:
+//!
+//! | Word | Meaning |
+//! | --- | --- |
+//! | `WxH` | size of the picture |
+//! | `frames=N` | frames of one decode, at 25 per second for the length |
+//! | `color=C` | `red`, `green`, or `blue` |
+//! | `alpha` | a `WebM` with an alpha channel, half transparent |
+//! | `crash-after=N` | after `N` frames, an error on stderr and exit 1 |
+//!
+//! Every run appends its arguments as one line to `FILE.log`.
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
@@ -60,6 +75,10 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    if let Some(file) = decode_input(&args) {
+        return decode(&args, &file);
+    }
+
     let target = args.last().cloned().unwrap_or_default();
     let scenario = target
         .split('/')
@@ -71,6 +90,83 @@ fn main() -> ExitCode {
         .then(|| frame_bytes(&args))
         .flatten();
     publish(scenario, &target, raw)
+}
+
+/// The file of a probe (`-i FILE` last) or of a decode (`pipe:1` last).
+fn decode_input(args: &[String]) -> Option<String> {
+    let index = args.iter().position(|arg| arg == "-i")?;
+    let file = args.get(index + 1)?;
+    let probe = index + 2 == args.len();
+    let decode = args.last().is_some_and(|arg| arg == "pipe:1");
+    (probe || decode).then(|| file.clone())
+}
+
+fn decode(args: &[String], file: &str) -> ExitCode {
+    let video = std::fs::read_to_string(file).unwrap_or_default();
+    if let Ok(mut log) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(format!("{file}.log"))
+    {
+        let _ = writeln!(log, "{}", args.join(" "));
+    }
+    let value = |name: &str| video.split_whitespace().find_map(|word| word.strip_prefix(name));
+    let size = video
+        .split_whitespace()
+        .find_map(|word| word.split_once('x'))
+        .and_then(|(width, height)| Some((width.parse::<usize>().ok()?, height.parse::<usize>().ok()?)));
+    let Some((width, height)) = size.filter(|_| video.starts_with("fake-video")) else {
+        eprintln!("{file}: Invalid data found when processing input");
+        return ExitCode::FAILURE;
+    };
+    let frames: u32 = value("frames=").and_then(|count| count.parse().ok()).unwrap_or(10);
+    let crash_after: Option<u32> = value("crash-after=").and_then(|count| count.parse().ok());
+    let alpha = video.split_whitespace().any(|word| word == "alpha");
+    if !args.iter().any(|arg| arg == "pipe:1") {
+        let length = f64::from(frames) / 25.0;
+        eprintln!("Input #0, matroska,webm, from '{file}':");
+        eprintln!("  Duration: 00:00:{length:05.2}, start: 0.000000, bitrate: 1 kb/s");
+        eprintln!("  Stream #0:0: Video: vp9 (Profile 0), yuv420p(tv, progressive), {width}x{height}, 25 fps");
+        if alpha {
+            eprintln!("    Metadata:\n      alpha_mode      : 1");
+        }
+        eprintln!("At least one output file must be specified");
+        return ExitCode::FAILURE;
+    }
+    // BT.709 limited range for NV12.
+    let (nv12, bgra) = match value("color=") {
+        Some("green") => ([173, 42, 26], [0, 255, 0]),
+        Some("blue") => ([32, 240, 118], [255, 0, 0]),
+        _ => ([63, 102, 240], [0, 0, 255]),
+    };
+    let bgra_wanted = args.windows(2).any(|pair| pair[0] == "-pix_fmt" && pair[1] == "bgra");
+    let (pixels, frame) = if bgra_wanted {
+        let pixel = [bgra[0], bgra[1], bgra[2], if alpha { 128 } else { 255 }];
+        (
+            "bgra(pc, gbr/unknown/unknown, progressive)",
+            pixel.repeat(width * height),
+        )
+    } else {
+        let mut frame = vec![nv12[0]; width * height];
+        frame.extend([nv12[1], nv12[2]].repeat(width.div_ceil(2) * height.div_ceil(2)));
+        ("nv12(tv, bt709, progressive)", frame)
+    };
+    eprintln!("Output #0, rawvideo, to 'pipe:1':");
+    eprintln!("  Stream #0:0: Video: rawvideo (RAW), {pixels}, {width}x{height} [SAR 1:1], q=2-31, 30 fps");
+    let looping = args.iter().any(|arg| arg == "-stream_loop");
+    let mut stdout = std::io::stdout().lock();
+    let mut written = 0;
+    while looping || written < frames {
+        if crash_after == Some(written) {
+            eprintln!("[matroska @ 0x1] Invalid data found when processing input");
+            return ExitCode::FAILURE;
+        }
+        if stdout.write_all(&frame).and_then(|()| stdout.flush()).is_err() {
+            return ExitCode::FAILURE;
+        }
+        written += 1;
+    }
+    ExitCode::SUCCESS
 }
 
 /// Bytes per raw RGBA frame from `-s WxH`.

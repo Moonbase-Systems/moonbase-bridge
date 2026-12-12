@@ -87,6 +87,11 @@ impl SessionFactory for WindowsSessions {
                 )?;
                 Ok(Box::new(session))
             }
+            // Video files are decoded by `bridge-encoder`, which wraps this factory.
+            SessionKey::Video(_) => Err(failure(
+                bridge_contract::source_error_code::UNSUPPORTED,
+                "video files are not devices",
+            )),
         }
     }
 }

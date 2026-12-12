@@ -38,6 +38,18 @@ pub fn element_asset<'a>(project: &'a Project, element: &SceneElement) -> Option
     project.asset(&asset.asset_id)
 }
 
+/// The file of a `video` element. It does not size the element, as in Studio's preview: the
+/// decoder's frames do.
+fn video_asset<'a>(project: &'a Project, element: &SceneElement) -> Option<&'a Asset> {
+    let ElementKind::Video(video) = &element.kind else {
+        return None;
+    };
+    let SourceKind::Video(source) = &project.source(&video.source_id)?.kind else {
+        return None;
+    };
+    project.asset(&source.asset_id)
+}
+
 impl MediaSizes for MetadataSizes {
     fn element(&self, project: &Project, element: &SceneElement) -> Option<Size> {
         self.asset(project, &element_asset(project, element)?.id)
@@ -94,7 +106,7 @@ pub struct DrawItem<'a> {
     pub corner_radius: f64,
     /// Fitted and cropped source, when its size is known.
     pub content: Option<Content>,
-    /// The picture of an `image` element.
+    /// The picture of an `image` element, or the file of a `video` element.
     pub asset: Option<&'a Asset>,
     /// Blur and mask, when the element has them.
     pub effects: LiveEffects<'a>,
@@ -184,7 +196,7 @@ fn item<'a>(
             .unwrap_or(BlendMode::Normal),
         corner_radius: corner_radius(element),
         content,
-        asset: element_asset(project, element),
+        asset: element_asset(project, element).or_else(|| video_asset(project, element)),
         effects: live_effects(project, element),
     })
 }

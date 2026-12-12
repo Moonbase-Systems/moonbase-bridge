@@ -807,7 +807,8 @@ fn check_sources(compositor: &mut Compositor, reports: &mut SourceReports, list:
                 (&image.source_id, problem)
             }
             ElementKind::Screen(SourceBacked { source_id, .. })
-            | ElementKind::Camera(SourceBacked { source_id, .. }) => {
+            | ElementKind::Camera(SourceBacked { source_id, .. })
+            | ElementKind::Video(SourceBacked { source_id, .. }) => {
                 let problem = match compositor.live_report(source_id) {
                     Some(LiveReport::Failed(error)) => Some((error.code, error.message)),
                     Some(LiveReport::Drawing) => {
@@ -841,7 +842,11 @@ fn check_sources(compositor: &mut Compositor, reports: &mut SourceReports, list:
                 revision,
             ),
             None => {
-                if !masks.contains(source_id) && compositor.texture_status_ready(item.asset) {
+                // Live sources said so above; only pictures are decoded here.
+                if matches!(element.kind, ElementKind::Image(_))
+                    && !masks.contains(source_id)
+                    && compositor.texture_status_ready(item.asset)
+                {
                     reports.drawing(source_id);
                 }
             }

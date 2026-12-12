@@ -4,7 +4,7 @@ use std::fmt;
 use std::time::Duration;
 
 /// A frame rate as `num/den`, for example `30000/1001` for 29.97.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Rate {
     /// Numerator.
     pub num: u32,

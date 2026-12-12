@@ -1,0 +1,29 @@
+//! What a video file session plays.
+//!
+//! The decoder itself runs `ffmpeg` and lives in `bridge-encoder` (ADR-003). The key is here so
+//! that video files are shared, kept, and retried by the same [`SourceManager`] as devices.
+//!
+//! [`SourceManager`]: crate::SourceManager
+
+use bridge_project::Rate;
+
+/// One video file and how it plays. Elements with equal keys share one decoder.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VideoKey {
+    /// Lowercase hex SHA-256 of the file, its name in the asset cache.
+    pub sha256: String,
+    /// Where playing starts in the file, in milliseconds.
+    pub start_ms: u64,
+    /// Where it ends, `None` for the end of the file.
+    pub end_ms: Option<u64>,
+    /// Start again at the end.
+    pub looping: bool,
+    /// Playback speed in thousandths: 1000 is normal.
+    pub rate_milli: u32,
+    /// Frames per second the decoder delivers, the rate of Program Output.
+    pub fps: Rate,
+    /// Start again when the file comes back on screen.
+    pub restart_on_activate: bool,
+    /// Play at once. Otherwise the first frame stays.
+    pub autoplay: bool,
+}
