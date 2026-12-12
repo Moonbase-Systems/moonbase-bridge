@@ -18,6 +18,7 @@ pub mod program;
 mod recovery;
 mod shared_texture;
 mod text;
+mod text_ink;
 pub mod textures;
 mod yuv;
 

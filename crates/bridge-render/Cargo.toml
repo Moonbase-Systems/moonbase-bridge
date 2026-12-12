@@ -25,6 +25,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tracing.workspace = true
 wgpu.workspace = true
+zeno.workspace = true
 
 [dev-dependencies]
 image = { workspace = true, features = ["png"] }

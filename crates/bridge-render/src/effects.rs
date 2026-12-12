@@ -24,6 +24,9 @@ use crate::textures::{KEEP_REVISIONS, TextureLayout};
 
 /// Passes per axis (Pixi's `quality`).
 const PASSES: usize = 4;
+/// Standard deviation of the whole blur per unit of strength: the square root of the kernel's
+/// variance, 1.670026.
+const SIGMA_PER_STRENGTH: f64 = 1.292_29;
 /// Which channel of the mask counts: Pixi's default, red times alpha. `true` would take alpha.
 const MASK_ALPHA_CHANNEL: bool = false;
 
@@ -132,6 +135,11 @@ impl BlurKernel {
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped")]
         let padding = (strength * 2.0).min(1_000_000.0) as u32;
         Self { passes, padding }
+    }
+
+    /// A blur close to a Gaussian of standard deviation `sigma`.
+    pub(crate) fn gaussian(sigma: f64) -> Self {
+        Self::pixi(sigma / SIGMA_PER_STRENGTH)
     }
 }
 
@@ -627,6 +635,12 @@ mod tests {
         assert!((kernel.passes[0] - 10.0 / 1.152_443).abs() < 1e-4);
         assert!((kernel.passes[3] - kernel.passes[0] / 8.0).abs() < 1e-12);
         assert_eq!(kernel.padding, 20);
+    }
+
+    #[test]
+    fn a_gaussian_kernel_has_its_sigma() {
+        let kernel = BlurKernel::gaussian(3.0);
+        assert!((variance(&kernel).sqrt() - 3.0).abs() < 1e-3);
     }
 
     #[test]

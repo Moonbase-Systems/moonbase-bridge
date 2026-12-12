@@ -694,7 +694,7 @@ impl Compositor {
         let picture_pipelines = BLENDS.map(|blend| pipeline(device, &layout, &shader, blend, "picture"));
         let max_side = device.limits().max_texture_dimension_2d;
         let textures = Textures::new(max_side);
-        let text = TextLayer::new(device, &gpu.queue, max_side);
+        let text = TextLayer::new(device, &gpu.queue, &texture_layout, max_side);
         let effects = Box::new(EffectLayers::new(device, &gpu.queue, &texture_layout, BLENDS, max_side));
         let scale = ScalePipeline::new(device);
 
@@ -1265,7 +1265,6 @@ impl Compositor {
             ElementKind::Screen(screen) => self.live_content(&screen.source_id, false, fitted()?),
             ElementKind::Camera(camera) => self.live_content(&camera.source_id, camera.settings.mirror, fitted()?),
             ElementKind::Text(text) => {
-                self.text.warn_skipped(&element.id, &text.settings);
                 let placed = self.text.place(
                     &self.gpu.device,
                     &self.gpu.queue,
