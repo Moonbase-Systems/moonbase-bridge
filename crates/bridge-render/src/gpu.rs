@@ -15,10 +15,11 @@ use bridge_project::{
 use bytemuck::{Pod, Zeroable};
 
 use crate::color::{self, Rgba};
+use crate::effects::{self, BlurKernel, CompositeUniform, EffectLayers, IRect};
 use crate::geometry::{Affine, Rect, Size};
 use crate::layout::{Background, DrawItem, DrawList, MediaSizes, MetadataSizes, element_asset};
 use crate::live::{self, LiveReport, LiveTextures};
-use crate::text::TextLayer;
+use crate::text::{Placement, TextLayer};
 use crate::textures::{AssetDir, TextureLayout, TextureStatus, Textures};
 
 /// Format of the target and of every frame read back: 8-bit RGBA, sRGB values, alpha 1.
@@ -476,7 +477,7 @@ impl Target {
 
 /// Dynamic-offset uniform blocks of one type, one per draw.
 #[derive(Debug)]
-struct Uniforms {
+pub(crate) struct Uniforms {
     label: &'static str,
     block: u64,
     stride: u64,
@@ -487,7 +488,7 @@ struct Uniforms {
 }
 
 impl Uniforms {
-    fn new(device: &wgpu::Device, label: &'static str, block: usize) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, label: &'static str, block: usize) -> Self {
         let block = block as u64;
         let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -516,8 +517,16 @@ impl Uniforms {
         }
     }
 
+    pub(crate) fn layout(&self) -> &wgpu::BindGroupLayout {
+        &self.layout
+    }
+
+    pub(crate) fn bind_group(&self) -> &wgpu::BindGroup {
+        &self.bind_group
+    }
+
     /// Writes `blocks` from offset 0, growing the buffer when needed.
-    fn write<T: Pod>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, blocks: &[T]) {
+    pub(crate) fn write<T: Pod>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, blocks: &[T]) {
         let count = blocks.len() as u64;
         if count > self.capacity {
             self.capacity = count.next_power_of_two();
@@ -535,7 +544,7 @@ impl Uniforms {
     }
 
     #[expect(clippy::cast_possible_truncation, reason = "offsets stay far below 4 GiB")]
-    fn offset(&self, index: usize) -> u32 {
+    pub(crate) fn offset(&self, index: usize) -> u32 {
         (index as u64 * self.stride) as u32
     }
 }
@@ -573,6 +582,62 @@ enum Draw<'a> {
         index: usize,
         source: &'a SourceId,
     },
+    /// The layer of an element with effects.
+    Layer {
+        blend: usize,
+        index: usize,
+        element: &'a ElementId,
+        mask: Option<&'a Asset>,
+    },
+}
+
+/// The draw that fills the layer of an element with effects.
+struct LayerJob<'a> {
+    element: &'a ElementId,
+    content: Draw<'a>,
+}
+
+/// The draws of one frame and their uniform blocks.
+#[derive(Default)]
+struct Plan<'a> {
+    /// The frame pass, in list order.
+    draws: Vec<Draw<'a>>,
+    /// Layers, drawn before the frame pass.
+    layers: Vec<LayerJob<'a>>,
+    shapes: Vec<ShapeUniform>,
+    pictures: Vec<PictureUniform>,
+    composites: Vec<CompositeUniform>,
+}
+
+/// What an element draws, before it has a place on a target.
+enum Content<'a> {
+    Shape(&'a ShapeSettings),
+    Picture { texture: &'a Asset, smoothing: bool },
+    Live { source: &'a SourceId, mirror: bool },
+    Text(Placement),
+}
+
+/// The part of the output a target shows: the whole frame, or a layer's rectangle.
+#[derive(Debug, Clone, Copy)]
+struct Mapping {
+    origin: (f64, f64),
+    size: Size,
+}
+
+impl Mapping {
+    const fn frame(logical: Size) -> Self {
+        Self {
+            origin: (0.0, 0.0),
+            size: logical,
+        }
+    }
+
+    fn layer(rect: IRect) -> Self {
+        Self {
+            origin: (f64::from(rect.x), f64::from(rect.y)),
+            size: Size::new(f64::from(rect.width), f64::from(rect.height)),
+        }
+    }
 }
 
 /// Draws a [`DrawList`] into an off-screen target and reads it back.
@@ -588,6 +653,7 @@ pub struct Compositor {
     textures: Textures,
     live: Box<LiveTextures>,
     text: TextLayer,
+    effects: Box<EffectLayers>,
     scale: ScalePipeline,
     /// Preview copy in flight, if a monitor asked for one.
     preview: Option<PreviewCopy>,
@@ -629,6 +695,7 @@ impl Compositor {
         let max_side = device.limits().max_texture_dimension_2d;
         let textures = Textures::new(max_side);
         let text = TextLayer::new(device, &gpu.queue, max_side);
+        let effects = Box::new(EffectLayers::new(device, &gpu.queue, &texture_layout, BLENDS, max_side));
         let scale = ScalePipeline::new(device);
 
         Self {
@@ -642,6 +709,7 @@ impl Compositor {
             textures,
             live: Box::default(),
             text,
+            effects,
             scale,
             preview: None,
             preview_width: 0,
@@ -737,6 +805,7 @@ impl Compositor {
         self.textures
             .update(&self.gpu.device, &self.gpu.queue, &self.texture_layout, revision);
         self.text.begin_frame(revision);
+        self.effects.begin_frame(revision);
     }
 
     /// What capture needs to keep frames on the GPU. `None` when this renderer is not on
@@ -1042,19 +1111,18 @@ impl Compositor {
 
     /// Records the draw of `list` into the target.
     fn draw(&mut self, list: &DrawList<'_>) -> wgpu::CommandEncoder {
-        let (draws, shapes, pictures) = self.plan(list);
-        self.shapes.write(&self.gpu.device, &self.gpu.queue, &shapes);
-        self.pictures.write(&self.gpu.device, &self.gpu.queue, &pictures);
-        self.encode(list, &draws)
+        self.effects.clear();
+        let plan = self.plan(list);
+        self.shapes.write(&self.gpu.device, &self.gpu.queue, &plan.shapes);
+        self.pictures.write(&self.gpu.device, &self.gpu.queue, &plan.pictures);
+        self.effects.upload(&self.gpu.device, &self.gpu.queue, &plan.composites);
+        self.encode(list, &plan)
     }
 
     /// The draws of `list` in order, with their uniform blocks. Pictures not ready are skipped.
-    #[allow(clippy::too_many_lines, reason = "one arm per kind of element")]
-    fn plan<'a>(&mut self, list: &DrawList<'a>) -> (Vec<Draw<'a>>, Vec<ShapeUniform>, Vec<PictureUniform>) {
+    fn plan<'a>(&mut self, list: &DrawList<'a>) -> Plan<'a> {
         let logical = self.target.logical;
-        let mut shapes = Vec::new();
-        let mut pictures = Vec::new();
-        let mut draws = Vec::new();
+        let mut plan = Plan::default();
 
         if let Background::Image {
             asset: Some(asset),
@@ -1064,12 +1132,12 @@ impl Compositor {
             && self.textures.get(asset).is_some()
         {
             let frame = Rect::from_size(logical);
-            draws.push(Draw::Picture {
+            plan.draws.push(Draw::Picture {
                 blend: 0,
-                index: pictures.len(),
+                index: plan.pictures.len(),
                 texture: asset,
             });
-            pictures.push(picture_uniform(
+            plan.pictures.push(picture_uniform(
                 Affine::IDENTITY,
                 frame,
                 *rect,
@@ -1077,136 +1145,243 @@ impl Compositor {
                 0.0,
                 1.0,
                 true,
-                logical,
+                Mapping::frame(logical),
             ));
         }
         for item in &list.items {
-            match &item.element.kind {
-                ElementKind::Shape(shape) => {
-                    if let Some(uniform) = shape_uniform(item, &shape.settings, logical) {
-                        draws.push(Draw::Shape {
-                            blend: blend_index(item.blend),
-                            index: shapes.len(),
-                        });
-                        shapes.push(uniform);
-                    }
-                }
-                ElementKind::Image(image) => {
-                    let (Some(asset), Some(content)) = (item.asset, item.content) else {
-                        continue;
-                    };
-                    if self.textures.get(asset).is_none() {
-                        continue;
-                    }
-                    draws.push(Draw::Picture {
-                        blend: blend_index(item.blend),
-                        index: pictures.len(),
-                        texture: asset,
-                    });
-                    pictures.push(picture_uniform(
-                        item.transform,
-                        Rect::from_size(item.size),
-                        content.rect,
-                        content.uv,
-                        item.corner_radius,
-                        item.opacity,
-                        image.settings.smoothing,
-                        logical,
-                    ));
-                }
-                ElementKind::Screen(screen) => {
-                    self.plan_screen(item, &screen.source_id, false, &mut draws, &mut pictures, logical);
-                }
-                ElementKind::Camera(camera) => {
-                    self.plan_screen(
-                        item,
-                        &camera.source_id,
-                        camera.settings.mirror,
-                        &mut draws,
-                        &mut pictures,
-                        logical,
-                    );
-                }
-                ElementKind::Text(text) => {
-                    self.text.warn_skipped(&item.element.id, &text.settings);
-                    let Some(placed) = self.text.place(
-                        &self.gpu.device,
-                        &self.gpu.queue,
-                        &self.texture_layout,
-                        &item.element.id,
-                        &text.settings,
-                        item.size,
-                    ) else {
-                        continue;
-                    };
-                    draws.push(Draw::Text {
-                        blend: blend_index(item.blend),
-                        index: pictures.len(),
-                        element: &item.element.id,
-                    });
-                    pictures.push(picture_uniform(
-                        item.transform
-                            .then_after(Affine::translate(placed.origin.0, placed.origin.1)),
-                        Rect::new(0.0, 0.0, placed.size.0, placed.size.1),
-                        Rect::new(0.0, 0.0, placed.size.0, placed.size.1),
-                        Rect::new(0.0, 0.0, 1.0, 1.0),
-                        0.0,
-                        item.opacity,
-                        true,
-                        logical,
-                    ));
-                }
-                _ => {}
-            }
+            self.plan_item(item, &mut plan);
         }
-        (draws, shapes, pictures)
+        plan
     }
 
-    /// Adds the draw of a screen element, when its source has a frame and its size is known.
-    fn plan_screen<'a>(
-        &self,
-        item: &DrawItem<'a>,
-        source: &'a SourceId,
-        mirror: bool,
-        draws: &mut Vec<Draw<'a>>,
-        pictures: &mut Vec<PictureUniform>,
-        logical: Size,
-    ) {
-        let (Some(content), Some(_)) = (item.content, self.live.bind_group(source)) else {
+    /// Adds the draws of one element: straight into the frame, or through a layer when it has
+    /// effects.
+    fn plan_item<'a>(&mut self, item: &DrawItem<'a>, plan: &mut Plan<'a>) {
+        let logical = self.target.logical;
+        self.effects.warn_skipped(item.element);
+        // A mask that is missing or still decoding hides the element: what it covers must not go
+        // on air. Studio's preview draws the element unmasked meanwhile.
+        let mask = match item.effects.mask {
+            Some(mask) => {
+                let ready = self.texture_status_ready(mask.asset);
+                let (true, Some(asset), Some(inverse)) = (ready, mask.asset, item.transform.inverse()) else {
+                    return;
+                };
+                Some((asset, inverse))
+            }
+            None => None,
+        };
+        let Some((content, bounds)) = self.content(item) else {
             return;
         };
-        draws.push(Draw::Live {
-            blend: blend_index(item.blend),
-            index: pictures.len(),
-            source,
+        let frame = Mapping::frame(logical);
+        let blend = blend_index(item.blend);
+        if !item.effects.any() {
+            if let Some(draw) = Self::emit(item, &content, blend, frame, plan) {
+                plan.draws.push(draw);
+            }
+            return;
+        }
+
+        let kernel = item.effects.blur.map(BlurKernel::pixi);
+        let corners = bounds.corners().map(|point| item.transform.apply(point));
+        let pad = kernel.map_or(0, |kernel| kernel.padding);
+        let Some(rect) = effects::layer_rect(corners, pad, logical) else {
+            return;
+        };
+        if !self.effects.prepare(
+            &self.gpu.device,
+            &self.texture_layout,
+            &item.element.id,
+            rect,
+            kernel.as_ref(),
+        ) {
+            // Too large for the GPU: the blur goes, but a masked element stays hidden.
+            if mask.is_none()
+                && let Some(draw) = Self::emit(item, &content, blend, frame, plan)
+            {
+                plan.draws.push(draw);
+            }
+            return;
+        }
+        // Inside the layer the element draws normally; its blend mode applies to the whole layer.
+        let Some(draw) = Self::emit(item, &content, 0, Mapping::layer(rect), plan) else {
+            return;
+        };
+        plan.layers.push(LayerJob {
+            element: &item.element.id,
+            content: draw,
         });
-        pictures.push(picture_uniform(
-            item.transform,
-            Rect::from_size(item.size),
-            content.rect,
-            // A mirrored picture reads its columns from right to left.
-            if mirror {
-                Rect::new(
-                    content.uv.x + content.uv.width,
-                    content.uv.y,
-                    -content.uv.width,
-                    content.uv.height,
-                )
-            } else {
-                content.uv
-            },
-            item.corner_radius,
-            item.opacity,
-            true,
+        plan.draws.push(Draw::Layer {
+            blend,
+            index: plan.composites.len(),
+            element: &item.element.id,
+            mask: mask.map(|(asset, _)| asset),
+        });
+        plan.composites.push(effects::composite_uniform(
+            rect,
             logical,
+            mask.map(|(_, inverse)| (inverse, item.size)),
         ));
     }
 
-    fn encode(&mut self, list: &DrawList<'_>, draws: &[Draw<'_>]) -> wgpu::CommandEncoder {
+    /// What `item` draws and the box-local rectangle it covers. `None` when it draws nothing yet.
+    fn content<'a>(&mut self, item: &DrawItem<'a>) -> Option<(Content<'a>, Rect)> {
+        let element: &'a bridge_project::SceneElement = item.element;
+        // The part of the fitted content inside the box.
+        let fitted = || {
+            let content = item.content?;
+            let left = content.rect.x.max(0.0);
+            let top = content.rect.y.max(0.0);
+            let right = (content.rect.x + content.rect.width).min(item.size.width);
+            let bottom = (content.rect.y + content.rect.height).min(item.size.height);
+            (right > left && bottom > top).then(|| Rect::new(left, top, right - left, bottom - top))
+        };
+        match &element.kind {
+            ElementKind::Shape(shape) => {
+                let half = if shape.settings.stroke_color.is_some() {
+                    shape.settings.stroke_width.max(0.0) / 2.0
+                } else {
+                    0.0
+                };
+                let bounds = Rect::new(
+                    -half,
+                    -half,
+                    item.size.width + 2.0 * half,
+                    item.size.height + 2.0 * half,
+                );
+                Some((Content::Shape(&shape.settings), bounds))
+            }
+            ElementKind::Image(image) => {
+                let texture = item.asset?;
+                let bounds = fitted()?;
+                self.textures.get(texture)?;
+                let content = Content::Picture {
+                    texture,
+                    smoothing: image.settings.smoothing,
+                };
+                Some((content, bounds))
+            }
+            ElementKind::Screen(screen) => self.live_content(&screen.source_id, false, fitted()?),
+            ElementKind::Camera(camera) => self.live_content(&camera.source_id, camera.settings.mirror, fitted()?),
+            ElementKind::Text(text) => {
+                self.text.warn_skipped(&element.id, &text.settings);
+                let placed = self.text.place(
+                    &self.gpu.device,
+                    &self.gpu.queue,
+                    &self.texture_layout,
+                    &element.id,
+                    &text.settings,
+                    item.size,
+                )?;
+                let bounds = Rect::new(placed.origin.0, placed.origin.1, placed.size.0, placed.size.1);
+                Some((Content::Text(placed), bounds))
+            }
+            _ => None,
+        }
+    }
+
+    /// The newest frame of a live source, when it has one.
+    fn live_content<'a>(&self, source: &'a SourceId, mirror: bool, bounds: Rect) -> Option<(Content<'a>, Rect)> {
+        self.live.bind_group(source)?;
+        Some((Content::Live { source, mirror }, bounds))
+    }
+
+    /// The draw of `content` on a target showing `mapping`, with its uniform block.
+    fn emit<'a>(
+        item: &DrawItem<'a>,
+        content: &Content<'a>,
+        blend: usize,
+        mapping: Mapping,
+        plan: &mut Plan<'a>,
+    ) -> Option<Draw<'a>> {
+        match content {
+            Content::Shape(settings) => {
+                let uniform = shape_uniform(item, settings, mapping)?;
+                plan.shapes.push(uniform);
+                Some(Draw::Shape {
+                    blend,
+                    index: plan.shapes.len() - 1,
+                })
+            }
+            Content::Picture { texture, smoothing } => {
+                let fit = item.content?;
+                plan.pictures.push(picture_uniform(
+                    item.transform,
+                    Rect::from_size(item.size),
+                    fit.rect,
+                    fit.uv,
+                    item.corner_radius,
+                    item.opacity,
+                    *smoothing,
+                    mapping,
+                ));
+                Some(Draw::Picture {
+                    blend,
+                    index: plan.pictures.len() - 1,
+                    texture,
+                })
+            }
+            Content::Live { source, mirror } => {
+                let fit = item.content?;
+                plan.pictures.push(picture_uniform(
+                    item.transform,
+                    Rect::from_size(item.size),
+                    fit.rect,
+                    // A mirrored picture reads its columns from right to left.
+                    if *mirror {
+                        Rect::new(fit.uv.x + fit.uv.width, fit.uv.y, -fit.uv.width, fit.uv.height)
+                    } else {
+                        fit.uv
+                    },
+                    item.corner_radius,
+                    item.opacity,
+                    true,
+                    mapping,
+                ));
+                Some(Draw::Live {
+                    blend,
+                    index: plan.pictures.len() - 1,
+                    source,
+                })
+            }
+            Content::Text(placed) => {
+                let area = Rect::new(0.0, 0.0, placed.size.0, placed.size.1);
+                plan.pictures.push(picture_uniform(
+                    item.transform
+                        .then_after(Affine::translate(placed.origin.0, placed.origin.1)),
+                    area,
+                    area,
+                    Rect::new(0.0, 0.0, 1.0, 1.0),
+                    0.0,
+                    item.opacity,
+                    true,
+                    mapping,
+                ));
+                Some(Draw::Text {
+                    blend,
+                    index: plan.pictures.len() - 1,
+                    element: &item.element.id,
+                })
+            }
+        }
+    }
+
+    fn encode(&mut self, list: &DrawList<'_>, plan: &Plan<'_>) -> wgpu::CommandEncoder {
         let mut encoder = self
             .gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("program") });
+        for layer in &plan.layers {
+            let Some(view) = self.effects.content_view(layer.element).cloned() else {
+                continue;
+            };
+            {
+                let mut pass = effects::begin_pass(&mut encoder, &view, "layer");
+                self.encode_draw(&mut pass, &layer.content);
+            }
+            self.effects.record_blur(&mut encoder, layer.element);
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("program"),
@@ -1224,41 +1399,63 @@ impl Compositor {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            for draw in draws {
-                match draw {
-                    Draw::Shape { blend, index } => {
-                        pass.set_pipeline(&self.shape_pipelines[*blend]);
-                        pass.set_bind_group(0, &self.shapes.bind_group, &[self.shapes.offset(*index)]);
-                    }
-                    Draw::Picture { blend, index, texture } => {
-                        let Some(texture) = self.textures.get(texture) else {
-                            continue;
-                        };
-                        pass.set_pipeline(&self.picture_pipelines[*blend]);
-                        pass.set_bind_group(0, &self.pictures.bind_group, &[self.pictures.offset(*index)]);
-                        pass.set_bind_group(1, &texture.bind_group, &[]);
-                    }
-                    Draw::Live { blend, index, source } => {
-                        let Some(bind_group) = self.live.bind_group(source) else {
-                            continue;
-                        };
-                        pass.set_pipeline(&self.picture_pipelines[*blend]);
-                        pass.set_bind_group(0, &self.pictures.bind_group, &[self.pictures.offset(*index)]);
-                        pass.set_bind_group(1, bind_group, &[]);
-                    }
-                    Draw::Text { blend, index, element } => {
-                        let Some(texture) = self.text.bind_group(element) else {
-                            continue;
-                        };
-                        pass.set_pipeline(&self.picture_pipelines[*blend]);
-                        pass.set_bind_group(0, &self.pictures.bind_group, &[self.pictures.offset(*index)]);
-                        pass.set_bind_group(1, texture, &[]);
-                    }
-                }
-                pass.draw(0..6, 0..1);
+            for draw in &plan.draws {
+                self.encode_draw(&mut pass, draw);
             }
         }
         encoder
+    }
+
+    fn encode_draw(&mut self, pass: &mut wgpu::RenderPass<'_>, draw: &Draw<'_>) {
+        match draw {
+            Draw::Shape { blend, index } => {
+                pass.set_pipeline(&self.shape_pipelines[*blend]);
+                pass.set_bind_group(0, &self.shapes.bind_group, &[self.shapes.offset(*index)]);
+            }
+            Draw::Picture { blend, index, texture } => {
+                let Some(texture) = self.textures.get(texture) else {
+                    return;
+                };
+                pass.set_pipeline(&self.picture_pipelines[*blend]);
+                pass.set_bind_group(0, &self.pictures.bind_group, &[self.pictures.offset(*index)]);
+                pass.set_bind_group(1, &texture.bind_group, &[]);
+            }
+            Draw::Live { blend, index, source } => {
+                let Some(bind_group) = self.live.bind_group(source) else {
+                    return;
+                };
+                pass.set_pipeline(&self.picture_pipelines[*blend]);
+                pass.set_bind_group(0, &self.pictures.bind_group, &[self.pictures.offset(*index)]);
+                pass.set_bind_group(1, bind_group, &[]);
+            }
+            Draw::Text { blend, index, element } => {
+                let Some(texture) = self.text.bind_group(element) else {
+                    return;
+                };
+                pass.set_pipeline(&self.picture_pipelines[*blend]);
+                pass.set_bind_group(0, &self.pictures.bind_group, &[self.pictures.offset(*index)]);
+                pass.set_bind_group(1, texture, &[]);
+            }
+            Draw::Layer {
+                blend,
+                index,
+                element,
+                mask,
+            } => {
+                let mask = match mask {
+                    Some(asset) => match self.textures.get(asset) {
+                        Some(texture) => Some(&texture.bind_group),
+                        // Never unmasked.
+                        None => return,
+                    },
+                    None => None,
+                };
+                if !self.effects.bind_composite(pass, element, *blend, *index, mask) {
+                    return;
+                }
+            }
+        }
+        pass.draw(0..6, 0..1);
     }
 }
 
@@ -1290,13 +1487,14 @@ impl MediaSizes for TextureSizes<'_> {
     }
 }
 
-/// Box pixels to clip space for `transform`, as `row0` and `row1`.
+/// Box pixels to clip space of a target showing `mapping`, for `transform`, as `row0` and `row1`.
 #[expect(clippy::cast_possible_truncation, reason = "GPU math is f32")]
-fn clip_rows(t: Affine, logical: Size) -> ([f32; 4], [f32; 4]) {
-    let (sx, sy) = (2.0 / logical.width, 2.0 / logical.height);
+fn clip_rows(t: Affine, mapping: Mapping) -> ([f32; 4], [f32; 4]) {
+    let (sx, sy) = (2.0 / mapping.size.width, 2.0 / mapping.size.height);
+    let (tx, ty) = (t.tx - mapping.origin.0, t.ty - mapping.origin.1);
     (
-        [(t.a * sx) as f32, (t.c * sx) as f32, (t.tx * sx - 1.0) as f32, 0.0],
-        [(-t.b * sy) as f32, (-t.d * sy) as f32, (1.0 - t.ty * sy) as f32, 0.0],
+        [(t.a * sx) as f32, (t.c * sx) as f32, (tx * sx - 1.0) as f32, 0.0],
+        [(-t.b * sy) as f32, (-t.d * sy) as f32, (1.0 - ty * sy) as f32, 0.0],
     )
 }
 
@@ -1313,9 +1511,9 @@ fn picture_uniform(
     corner_radius: f64,
     opacity: f64,
     smoothing: bool,
-    logical: Size,
+    mapping: Mapping,
 ) -> PictureUniform {
-    let (row0, row1) = clip_rows(transform, logical);
+    let (row0, row1) = clip_rows(transform, mapping);
     PictureUniform {
         row0,
         row1,
@@ -1391,7 +1589,7 @@ fn blend_index(blend: BlendMode) -> usize {
     }
 }
 
-fn pipeline(
+pub(crate) fn pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
@@ -1444,7 +1642,7 @@ fn clear_color(background: &Background<'_>) -> wgpu::Color {
 }
 
 #[expect(clippy::cast_possible_truncation, reason = "GPU math is f32")]
-fn shape_uniform(item: &DrawItem<'_>, settings: &ShapeSettings, logical: Size) -> Option<ShapeUniform> {
+fn shape_uniform(item: &DrawItem<'_>, settings: &ShapeSettings, mapping: Mapping) -> Option<ShapeUniform> {
     let opacity = item.opacity.clamp(0.0, 1.0) as f32;
     let fill_alpha = (settings.fill_opacity.clamp(0.0, 1.0) as f32) * opacity;
     let mut stop_colors = [[0.0; 4]; MAX_STOPS];
@@ -1508,7 +1706,7 @@ fn shape_uniform(item: &DrawItem<'_>, settings: &ShapeSettings, logical: Size) -
         ShapeType::Triangle => 2,
         ShapeType::Rectangle | ShapeType::Unknown => 0,
     };
-    let (row0, row1) = clip_rows(item.transform, logical);
+    let (row0, row1) = clip_rows(item.transform, mapping);
     Some(ShapeUniform {
         row0,
         row1,
