@@ -6,10 +6,13 @@ use std::time::{Duration, Instant};
 
 use bridge_project::Project;
 use bridge_render::{AssetDir, Compositor, Frame, Size, TextureStatus, layout};
-use common::{HEIGHT, WIDTH, assert_pixel, document_with, gpu, parse, picture, scene, set_image_asset, store_png};
+use common::{
+    HEIGHT, WIDTH, assert_pixel, document_with, gpu, parse, picture, scene, set_image_asset, store_gif, store_png,
+};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
+const ANIMATION_SOURCE: &str = "00000000-0000-4000-8000-000000000022";
 const RED: [u8; 4] = [255, 0, 0, 255];
 const GREEN: [u8; 4] = [0, 255, 0, 255];
 
@@ -158,4 +161,31 @@ fn an_edit_keeps_the_picture_on_screen_however_far_the_revision_jumps() {
     bench.compositor.update_textures(edit + 2_000_000);
     bench.compositor.update_textures(edit + 5_000_000);
     assert_eq!(bench.compositor.texture_status(&asset), TextureStatus::Loading);
+}
+
+#[test]
+fn an_animation_that_is_not_a_video_shows_its_first_frame() {
+    let Some(mut bench) = bench() else { return };
+    // Red on the left and green on the right in the first frame; all blue in the second.
+    let blue = [0, 0, 255, 255, 0, 0, 255, 255];
+    let sha = store_gif(bench.dir.path(), 2, 1, &[&RED_GREEN, &blue]);
+    let mut element = picture(10, [0.0, 0.0, 200.0, 100.0], "fill", 0.0, true);
+    element["type"] = json!("animation");
+    element["sourceId"] = json!(ANIMATION_SOURCE);
+    element["settings"] = json!({});
+    let mut document = document_with(vec![scene(2, json!({ "kind": "none" }), vec![element], &[])]);
+    let asset = common::IMAGE_ASSET;
+    let source = document["project"]["sources"]
+        .as_array_mut()
+        .expect("sources")
+        .iter_mut()
+        .find(|source| source["id"] == ANIMATION_SOURCE)
+        .expect("animation source");
+    source["assetId"] = json!(asset);
+    set_image_asset(&mut document, &sha, 2, 1);
+    let project = parse(document);
+    let frame = bench.render(&project);
+    // Contained 2:1 in the 200x100 box: the whole box. Frames after the first never show.
+    assert_pixel(&frame, 20, 50, RED);
+    assert_pixel(&frame, 180, 50, GREEN);
 }

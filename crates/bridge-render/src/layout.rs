@@ -5,7 +5,8 @@
 //! the box center. Images get their crop and fit when their size is known.
 
 use bridge_project::{
-    Asset, AssetId, BlendMode, ElementKind, FitMode, Project, Scene, SceneBackground, SceneElement, SourceKind,
+    AnimationSource, Asset, AssetId, BlendMode, ElementKind, FitMode, MediaKind, Project, Scene, SceneBackground,
+    SceneElement, SourceKind,
 };
 
 use crate::effects::{LiveEffects, live_effects};
@@ -26,28 +27,62 @@ pub trait MediaSizes {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MetadataSizes;
 
-/// The asset an `image` element shows, through its source.
-pub fn element_asset<'a>(project: &'a Project, element: &SceneElement) -> Option<&'a Asset> {
-    let ElementKind::Image(image) = &element.kind else {
+/// The source of an `animation` element.
+fn animation_source<'a>(project: &'a Project, element: &SceneElement) -> Option<&'a AnimationSource> {
+    let ElementKind::Animation(animation) = &element.kind else {
         return None;
     };
-    let source = project.source(&image.source_id)?;
-    let SourceKind::Image(asset) = &source.kind else {
-        return None;
-    };
-    project.asset(&asset.asset_id)
+    match &project.source(&animation.source_id)?.kind {
+        SourceKind::Animation(source) => Some(source),
+        _ => None,
+    }
 }
 
-/// The file of a `video` element. It does not size the element, as in Studio's preview: the
-/// decoder's frames do.
-fn video_asset<'a>(project: &'a Project, element: &SceneElement) -> Option<&'a Asset> {
-    let ElementKind::Video(video) = &element.kind else {
-        return None;
-    };
-    let SourceKind::Video(source) = &project.source(&video.source_id)?.kind else {
-        return None;
-    };
-    project.asset(&source.asset_id)
+/// Whether `element` shows the frames of a live session: a screen, a camera, a video, or an
+/// animation that is a video file. Every other element shows a picture or is drawn by itself.
+pub(crate) fn shows_live(project: &Project, element: &SceneElement) -> bool {
+    match &element.kind {
+        ElementKind::Screen(_) | ElementKind::Camera(_) | ElementKind::Video(_) => true,
+        ElementKind::Animation(_) => {
+            animation_source(project, element).is_some_and(|source| source.media_kind == MediaKind::Video)
+        }
+        _ => false,
+    }
+}
+
+/// The picture an element shows, through its source: an `image` element's asset, or the asset of
+/// an `animation` that is not a video (its first frame).
+pub fn element_asset<'a>(project: &'a Project, element: &SceneElement) -> Option<&'a Asset> {
+    match &element.kind {
+        ElementKind::Image(image) => {
+            let source = project.source(&image.source_id)?;
+            let SourceKind::Image(asset) = &source.kind else {
+                return None;
+            };
+            project.asset(&asset.asset_id)
+        }
+        ElementKind::Animation(_) if !shows_live(project, element) => {
+            project.asset(animation_source(project, element)?.asset_id.as_ref()?)
+        }
+        _ => None,
+    }
+}
+
+/// The file of a live `video` element or `animation`. It does not size the element, as in
+/// Studio's preview: the decoder's frames do.
+fn live_asset<'a>(project: &'a Project, element: &SceneElement) -> Option<&'a Asset> {
+    match &element.kind {
+        ElementKind::Video(video) => {
+            let SourceKind::Video(source) = &project.source(&video.source_id)?.kind else {
+                return None;
+            };
+            project.asset(&source.asset_id)
+        }
+        ElementKind::Animation(_) if shows_live(project, element) => {
+            project.asset(animation_source(project, element)?.asset_id.as_ref()?)
+        }
+        _ => None,
+    }
 }
 
 impl MediaSizes for MetadataSizes {
@@ -106,8 +141,12 @@ pub struct DrawItem<'a> {
     pub corner_radius: f64,
     /// Fitted and cropped source, when its size is known.
     pub content: Option<Content>,
-    /// The picture of an `image` element, or the file of a `video` element.
+    /// The picture of an `image` element or of an `animation` that is not a video, or the file of
+    /// a `video` element or of an `animation` that is a video.
     pub asset: Option<&'a Asset>,
+    /// Shows the frames of a live session (screen, camera, video, or an animation that is a video
+    /// file), not a picture.
+    pub live: bool,
     /// Blur and mask, when the element has them.
     pub effects: LiveEffects<'a>,
 }
@@ -196,7 +235,8 @@ fn item<'a>(
             .unwrap_or(BlendMode::Normal),
         corner_radius: corner_radius(element),
         content,
-        asset: element_asset(project, element).or_else(|| video_asset(project, element)),
+        asset: element_asset(project, element).or_else(|| live_asset(project, element)),
+        live: shows_live(project, element),
         effects: live_effects(project, element),
     })
 }
@@ -207,6 +247,8 @@ fn fit(element: &SceneElement) -> Option<FitMode> {
         ElementKind::Screen(screen) => Some(screen.settings.fit.fit_mode),
         ElementKind::Image(image) => Some(image.settings.fit.fit_mode),
         ElementKind::Video(video) => Some(video.settings.fit.fit_mode),
+        // As Studio's `drawStill` and video path: contain.
+        ElementKind::Animation(_) => Some(FitMode::Contain),
         _ => None,
     }
 }

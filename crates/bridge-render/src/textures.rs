@@ -374,6 +374,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_gif_decodes_to_its_first_frame() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("two-frames");
+        let mut file = std::fs::File::create(&path).expect("file");
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut file);
+            for color in [[255, 0, 0, 255], [0, 255, 0, 255]] {
+                let frame = image::RgbaImage::from_pixel(2, 1, image::Rgba(color));
+                encoder.encode_frame(image::Frame::new(frame)).expect("frame");
+            }
+        }
+        drop(file);
+        let decoded = decode(&path, 4096).expect("decoded");
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+        assert_eq!(decoded.pixels, [255, 0, 0, 255, 255, 0, 0, 255]);
+    }
+
+    #[test]
     fn premultiplies_translucent_pixels_only() {
         let mut pixels = vec![200, 100, 50, 255, 200, 100, 50, 128, 255, 255, 255, 0];
         premultiply(&mut pixels);

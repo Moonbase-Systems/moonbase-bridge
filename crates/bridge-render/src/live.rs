@@ -1,5 +1,5 @@
-//! Live sources on the GPU: the newest frame of every screen, camera, and video in the Program
-//! scene.
+//! Live sources on the GPU: the newest frame of every screen, camera, video, and video animation in
+//! the Program scene.
 //!
 //! The renderer never waits for a source. Each tick it takes the newest frame the session
 //! published and uploads it when it is new. A source with no frame draws nothing.
@@ -14,8 +14,8 @@ use bridge_platform::{
     SourceManager, Subscription, VideoKey,
 };
 use bridge_project::{
-    AssetLocation, CameraSource, CaptureTarget, ElementKind, Project, Rate, Scene, SourceKind, VideoSettings,
-    VideoSource,
+    AnimationSource, AssetId, AssetLocation, CameraSource, CaptureTarget, ElementKind, MediaKind, PlaybackMode,
+    Project, Rate, Scene, SourceKind, VideoSettings, VideoSource,
 };
 
 use crate::geometry::Size;
@@ -32,27 +32,36 @@ pub(crate) enum Wanted {
     Unavailable(LiveError),
 }
 
+/// The digest of the stored file `asset_id` names, or why there is none. `what` names the source
+/// in the message.
+fn stored_file<'a>(project: &'a Project, asset_id: Option<&AssetId>, what: &str) -> Result<&'a str, LiveError> {
+    let error = |code, message: String| LiveError { code, message };
+    let Some(asset) = asset_id.and_then(|id| project.asset(id)) else {
+        return Err(error(
+            source_error_code::ASSET_MISSING,
+            format!("the {what} source has no file"),
+        ));
+    };
+    if !matches!(asset.location, AssetLocation::StorageKey(_)) {
+        return Err(error(
+            source_error_code::UNSUPPORTED,
+            format!("asset {} is not a stored file", asset.id),
+        ));
+    }
+    asset.sha256().ok_or_else(|| {
+        error(
+            source_error_code::ASSET_MISSING,
+            format!("asset {} has no digest yet", asset.id),
+        )
+    })
+}
+
 /// What a video element plays, or why it cannot. The settings of the element count, as in Studio,
 /// not the `loop` of the source.
 fn video(project: &Project, source: &VideoSource, settings: &VideoSettings) -> Wanted {
-    let unavailable = |code, message: String| Wanted::Unavailable(LiveError { code, message });
-    let Some(asset) = project.asset(&source.asset_id) else {
-        return unavailable(
-            source_error_code::ASSET_MISSING,
-            "the video source has no file".to_owned(),
-        );
-    };
-    if !matches!(asset.location, AssetLocation::StorageKey(_)) {
-        return unavailable(
-            source_error_code::UNSUPPORTED,
-            format!("asset {} is not a stored file", asset.id),
-        );
-    }
-    let Some(sha256) = asset.sha256() else {
-        return unavailable(
-            source_error_code::ASSET_MISSING,
-            format!("asset {} has no digest yet", asset.id),
-        );
+    let sha256 = match stored_file(project, Some(&source.asset_id), "video") {
+        Ok(sha256) => sha256,
+        Err(error) => return Wanted::Unavailable(error),
     };
     // A day is far beyond any clip and keeps the cast exact.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -76,6 +85,34 @@ fn video(project: &Project, source: &VideoSource, settings: &VideoSettings) -> W
         restart_on_activate: settings.restart_on_scene_activate,
         autoplay: settings.autoplay,
     }))
+}
+
+/// What an animation that is a video file plays. Studio's composition engine reads only
+/// `playbackMode`: it plays at once, from the start, at normal speed, and a clip that does not
+/// loop stays on its last frame. The other fields belong to the inspector preview.
+fn animation_key(source: &AnimationSource, sha256: &str, fps: Rate) -> VideoKey {
+    VideoKey {
+        sha256: sha256.to_owned(),
+        start_ms: 0,
+        end_ms: None,
+        looping: source.playback_mode == PlaybackMode::Loop,
+        rate_milli: 1000,
+        fps,
+        restart_on_activate: false,
+        autoplay: true,
+    }
+}
+
+/// What an animation that is a video file plays, or why it cannot.
+fn animation(project: &Project, source: &AnimationSource) -> Wanted {
+    match stored_file(project, source.asset_id.as_ref(), "animation") {
+        Ok(sha256) => Wanted::Session(SessionKey::Video(animation_key(
+            source,
+            sha256,
+            Rate::from_fps(project.settings.output_profile.frame_rate),
+        ))),
+        Err(error) => Wanted::Unavailable(error),
+    }
 }
 
 /// The size and rate a camera source asks for: its own settings, else the output size and the
@@ -117,6 +154,7 @@ pub(crate) fn wanted(project: &Project, scene: &Scene) -> Vec<(SourceId, Wanted)
             ElementKind::Screen(screen) => &screen.source_id,
             ElementKind::Camera(camera) => &camera.source_id,
             ElementKind::Video(video) => &video.source_id,
+            ElementKind::Animation(animation) => &animation.source_id,
             _ => continue,
         };
         if wanted.iter().any(|(id, _)| id == source_id) || cameras.iter().any(|(id, ..)| id == source_id) {
@@ -164,6 +202,11 @@ pub(crate) fn wanted(project: &Project, scene: &Scene) -> Vec<(SourceId, Wanted)
             SourceKind::Video(source) => {
                 if let ElementKind::Video(element) = &element.kind {
                     wanted.push((source_id.clone(), video(project, source, &element.settings)));
+                }
+            }
+            SourceKind::Animation(source) if source.media_kind == MediaKind::Video => {
+                if matches!(element.kind, ElementKind::Animation(_)) {
+                    wanted.push((source_id.clone(), animation(project, source)));
                 }
             }
             _ => {}
@@ -588,5 +631,43 @@ impl Live {
                 subscription.source().report_gpu_failure();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn source(playback_mode: &str) -> AnimationSource {
+        serde_json::from_value(json!({
+            "mediaKind": "video", "format": "mp4", "startFrame": 4, "startOffsetMs": 500,
+            "startPositionMs": 1500, "durationMs": 2000, "trigger": "manual", "intervalMs": null,
+            "playbackMode": playback_mode, "repeatCount": 3, "playbackRate": 2, "pauseOnHide": false,
+            "resetOnSceneStart": true, "endBehavior": "reset", "volume": 0.5
+        }))
+        .expect("animation source")
+    }
+
+    fn key(source: &AnimationSource) -> VideoKey {
+        animation_key(source, "abc", Rate::from_fps(30.0))
+    }
+
+    #[test]
+    fn only_the_playback_mode_of_an_animation_counts() {
+        let expected = |looping| VideoKey {
+            sha256: "abc".to_owned(),
+            start_ms: 0,
+            end_ms: None,
+            looping,
+            rate_milli: 1000,
+            fps: Rate::from_fps(30.0),
+            restart_on_activate: false,
+            autoplay: true,
+        };
+        assert_eq!(key(&source("once")), expected(false));
+        assert_eq!(key(&source("loop")), expected(true));
+        assert_eq!(key(&source("something-new")), expected(false));
     }
 }

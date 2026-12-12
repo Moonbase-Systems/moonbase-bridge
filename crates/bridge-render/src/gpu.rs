@@ -11,14 +11,14 @@ use bridge_contract::{AdapterInfo, RendererInfo, SourceId};
 use bridge_platform::MediaClock;
 use bridge_project::{
     Asset, AssetId, BlendMode, ElementId, ElementKind, GradientKind, Project, Scene, SceneElement, ShapeSettings,
-    ShapeType, SourceBacked,
+    ShapeType,
 };
 use bytemuck::{Pod, Zeroable};
 
 use crate::color::{self, Rgba};
 use crate::effects::{self, BlurKernel, CompositeUniform, EffectLayers, IRect};
 use crate::geometry::{Affine, Rect, Size};
-use crate::layout::{Background, DrawItem, DrawList, MediaSizes, MetadataSizes, element_asset};
+use crate::layout::{Background, DrawItem, DrawList, MediaSizes, MetadataSizes, element_asset, shows_live};
 use crate::live::{self, LiveReport, LiveTextures};
 use crate::text::{Placement, TextLayer};
 use crate::textures::{AssetDir, TextureLayout, TextureStatus, Textures};
@@ -1265,16 +1265,10 @@ impl Compositor {
                 );
                 Some((Content::Shape(&shape.settings), bounds))
             }
-            ElementKind::Image(image) => {
-                let texture = item.asset?;
-                let bounds = fitted()?;
-                self.textures.get(texture)?;
-                let content = Content::Picture {
-                    texture,
-                    smoothing: image.settings.smoothing,
-                };
-                Some((content, bounds))
-            }
+            ElementKind::Image(image) => self.picture(item, image.settings.smoothing, fitted()?),
+            ElementKind::Animation(animation) if item.live => self.live_content(&animation.source_id, false, fitted()?),
+            // Not a video: the first frame, smoothed, as Studio's `drawStill`.
+            ElementKind::Animation(_) => self.picture(item, true, fitted()?),
             ElementKind::Screen(screen) => self.live_content(&screen.source_id, false, fitted()?),
             ElementKind::Camera(camera) => self.live_content(&camera.source_id, camera.settings.mirror, fitted()?),
             ElementKind::Video(video) => self.live_content(&video.source_id, false, fitted()?),
@@ -1292,6 +1286,13 @@ impl Compositor {
             }
             _ => None,
         }
+    }
+
+    /// The decoded picture of `item`'s asset, when it is uploaded.
+    fn picture<'a>(&mut self, item: &DrawItem<'a>, smoothing: bool, bounds: Rect) -> Option<(Content<'a>, Rect)> {
+        let texture = item.asset?;
+        self.textures.get(texture)?;
+        Some((Content::Picture { texture, smoothing }, bounds))
     }
 
     /// The newest frame of a live source, when it has one.
@@ -1480,12 +1481,9 @@ struct TextureSizes<'t> {
 
 impl MediaSizes for TextureSizes<'_> {
     fn element(&self, project: &Project, element: &SceneElement) -> Option<Size> {
-        if let ElementKind::Screen(SourceBacked { source_id, .. })
-        | ElementKind::Camera(SourceBacked { source_id, .. })
-        | ElementKind::Video(SourceBacked { source_id, .. }) = &element.kind
-        {
+        if shows_live(project, element) {
             // The size of the newest frame. Until the first one arrives the element is empty.
-            return self.live.size(source_id);
+            return self.live.size(element.source_id()?);
         }
         let asset = element_asset(project, element)?;
         self.textures

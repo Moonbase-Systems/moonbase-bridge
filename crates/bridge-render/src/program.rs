@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use bridge_contract::{SourceError, SourceId, SourceRecovered, source_error_code};
 use bridge_platform::{LiveSource, Subscription};
-use bridge_project::{ElementKind, Rate, SourceBacked};
+use bridge_project::{Asset, ElementKind, Rate, SourceBacked};
 use bridge_session::{LoadedProject, ProgramView};
 use tokio::sync::{mpsc, watch};
 
@@ -785,30 +785,17 @@ fn check_sources(compositor: &mut Compositor, reports: &mut SourceReports, list:
     for item in &list.items {
         let element = item.element;
         let (source_id, problem) = match &element.kind {
-            ElementKind::Image(image) => {
-                let problem = match item.asset {
-                    None => Some((
-                        source_error_code::ASSET_MISSING,
-                        "the image source has no asset".to_owned(),
-                    )),
-                    Some(asset) => match compositor.texture_status(asset) {
-                        TextureStatus::Ready | TextureStatus::Loading => None,
-                        TextureStatus::Missing => Some((
-                            source_error_code::ASSET_MISSING,
-                            format!("the file of asset {} is not in the Bridge cache", asset.id),
-                        )),
-                        TextureStatus::Unsupported => Some((
-                            source_error_code::UNSUPPORTED,
-                            format!("asset {} is not a stored file", asset.id),
-                        )),
-                        TextureStatus::Failed(error) => Some((source_error_code::DECODE_FAILED, error)),
-                    },
+            ElementKind::Image(image) => (&image.source_id, picture_problem(compositor, item.asset, "image")),
+            ElementKind::Animation(animation) if !item.live => (
+                &animation.source_id,
+                picture_problem(compositor, item.asset, "animation"),
+            ),
+            ElementKind::Screen(_) | ElementKind::Camera(_) | ElementKind::Video(_) | ElementKind::Animation(_)
+                if item.live =>
+            {
+                let Some(source_id) = element.source_id() else {
+                    continue;
                 };
-                (&image.source_id, problem)
-            }
-            ElementKind::Screen(SourceBacked { source_id, .. })
-            | ElementKind::Camera(SourceBacked { source_id, .. })
-            | ElementKind::Video(SourceBacked { source_id, .. }) => {
                 let problem = match compositor.live_report(source_id) {
                     Some(LiveReport::Failed(error)) => Some((error.code, error.message)),
                     Some(LiveReport::Drawing) => {
@@ -821,7 +808,7 @@ fn check_sources(compositor: &mut Compositor, reports: &mut SourceReports, list:
                 };
                 (source_id, problem)
             }
-            ElementKind::Browser(source) | ElementKind::Animation(source) => (
+            ElementKind::Browser(source) => (
                 &source.source_id,
                 Some((
                     source_error_code::UNSUPPORTED,
@@ -843,7 +830,8 @@ fn check_sources(compositor: &mut Compositor, reports: &mut SourceReports, list:
             ),
             None => {
                 // Live sources said so above; only pictures are decoded here.
-                if matches!(element.kind, ElementKind::Image(_))
+                if !item.live
+                    && matches!(element.kind, ElementKind::Image(_) | ElementKind::Animation(_))
                     && !masks.contains(source_id)
                     && compositor.texture_status_ready(item.asset)
                 {
@@ -851,6 +839,29 @@ fn check_sources(compositor: &mut Compositor, reports: &mut SourceReports, list:
                 }
             }
         }
+    }
+}
+
+/// Why a picture cannot be drawn yet, if it cannot. Starts decoding it when it is new. `what`
+/// names the element in the message.
+fn picture_problem(compositor: &mut Compositor, asset: Option<&Asset>, what: &str) -> Option<(&'static str, String)> {
+    let Some(asset) = asset else {
+        return Some((
+            source_error_code::ASSET_MISSING,
+            format!("the {what} source has no asset"),
+        ));
+    };
+    match compositor.texture_status(asset) {
+        TextureStatus::Ready | TextureStatus::Loading => None,
+        TextureStatus::Missing => Some((
+            source_error_code::ASSET_MISSING,
+            format!("the file of asset {} is not in the Bridge cache", asset.id),
+        )),
+        TextureStatus::Unsupported => Some((
+            source_error_code::UNSUPPORTED,
+            format!("asset {} is not a stored file", asset.id),
+        )),
+        TextureStatus::Failed(error) => Some((source_error_code::DECODE_FAILED, error)),
     }
 }
 
