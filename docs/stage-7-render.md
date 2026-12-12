@@ -165,7 +165,7 @@ Wybór: C. Kopia dzieje się sama, więc dla operatora to jest „Bridge ma plik
 | `text` | tak, bez obrysu i cienia | `glyphon` (D10) |
 | `video` | nie, etap 8 | pusto, bez `source.error` (D9) |
 | `camera`, `screen` | nie, etap 8 | pusto, bez `source.error` |
-| `animation` | nie | pusto, `source.error` `unsupported` raz |
+| `animation` | nie, etap 8 (krok G) | wideo jak `video`, GIF / WebP / APNG jako pierwsza klatka, jak Pixi |
 | `overlay`, `browser` | nie | pusto, `source.error` `unsupported` raz |
 | `audioVisual` | nie rysuje się | jak w Pixi |
 | nieznany typ | nie | pusto, `warn` raz (ADR-004) |
@@ -432,7 +432,7 @@ Bridge na Windows (`just run-win`) z `ffmpeg.exe`, MediaMTX w WSL, Studio w prze
 - Przejścia między scenami (etap 10). Teraz zawsze cięcie.
 - Źródło `browser` renderowane w Bridge (CEF / WebView2, plan.md punkt 10).
 - Pozostałe efekty (chroma key, korekcja koloru, cień i obrys elementu).
-- `animation`, `overlay`.
+- `animation` (etap 8, krok G), `overlay`.
 - Assety jako ścieżka na dysku Bridge (D7, droga A).
 - Adaptacja scen przy zmianie `outputProfile` (Studio jej też nie ma).
 - Automatyczny zrzut Pixi do testów pikselowych (Playwright).

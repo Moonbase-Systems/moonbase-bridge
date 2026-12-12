@@ -493,6 +493,7 @@ Zmiany względem planu:
 - [x] Wideo z pliku: `ffmpeg` jako dekoder do `LiveSource` (asset z cache Bridge, pętla, pauza poza programem).
 - [x] Blur i maska alfa w `bridge-render` (efekty elementu).
 - [x] Obrys i cień tekstu.
+- [x] Element `animation`: wideo z pliku przez dekoder wideo, GIF / WebP / APNG jako pierwsza klatka.
 
 Zmiany względem planu:
 
@@ -523,9 +524,19 @@ Wideo:
 - Brak pliku w cache to `asset_missing`, brak `ffmpeg` to `unsupported`.
 - Poza zakresem: wideo spod `remoteUrl` (`unsupported`), dźwięk z pliku i zmniejszanie dużych klatek w dekoderze.
 
+Animacja:
+
+- Element `animation` rysuje się jak w Studio. `mediaKind: video` gra przez ten sam dekoder co wideo z pliku. Każdy inny rodzaj (GIF, WebP, APNG) to pierwsza klatka, jak `drawStill` w Pixi.
+- Ze źródła liczy się tylko `playbackMode`: `loop` to pętla. Wideo gra od razu, od początku, w normalnym tempie. Bez pętli zostaje ostatnia klatka.
+- Studio używa `trigger`, `startOffsetMs`, `startPositionMs`, `durationMs`, `repeatCount`, `playbackRate`, `endBehavior`, `resetOnSceneStart`, `pauseOnHide` i `volume` tylko w podglądzie w inspektorze. Bridge też ich nie używa, więc program pokazuje to samo co edytor. Domyślne `trigger: manual` nie zatrzymuje animacji.
+- Dopasowanie `contain`, bez zaokrąglenia rogów, jak w Pixi.
+- Błędy jak przy obrazie i wideo: brak pliku `asset_missing`, plik spod `remoteUrl` `unsupported`, zły plik `decode_failed`. `browser` nadal zgłasza `unsupported`.
+- Poza zakresem: animowany GIF, WebP i APNG (Studio też pokazuje pierwszą klatkę), wyzwalacze i `endBehavior`.
+
 Do sprawdzenia ręcznie na Windows:
 
 - MP4 i WebM z alfą widoczne w VLC.
+- Animacja MP4 z `playbackMode` `once` i `loop` widoczna w VLC.
 - Przejście na inną scenę i powrót.
 - Zabicie `ffmpeg.exe` dekodera w trakcie odtwarzania.
 - Blur i maska obok monitora programu w Studio.
