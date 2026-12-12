@@ -140,11 +140,29 @@ pub(crate) fn store_png(dir: &std::path::Path, width: u32, height: u32, pixels: 
         image::ExtendedColorType::Rgba8,
     )
     .expect("png");
-    let digest = sha2::Sha256::digest(&png).iter().fold(String::new(), |mut out, byte| {
+    store(dir, &png)
+}
+
+/// Writes a GIF of `frames` (RGBA rows, `width` by `height` each) named by its SHA-256 into
+/// `dir`. Returns the digest.
+pub(crate) fn store_gif(dir: &std::path::Path, width: u32, height: u32, frames: &[&[u8]]) -> String {
+    let mut gif = Vec::new();
+    {
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+        for pixels in frames {
+            let frame = image::RgbaImage::from_raw(width, height, pixels.to_vec()).expect("frame size");
+            encoder.encode_frame(image::Frame::new(frame)).expect("gif frame");
+        }
+    }
+    store(dir, &gif)
+}
+
+fn store(dir: &std::path::Path, bytes: &[u8]) -> String {
+    let digest = sha2::Sha256::digest(bytes).iter().fold(String::new(), |mut out, byte| {
         let _ = write!(out, "{byte:02x}");
         out
     });
-    std::fs::write(dir.join(&digest), &png).expect("write png");
+    std::fs::write(dir.join(&digest), bytes).expect("write file");
     digest
 }
 

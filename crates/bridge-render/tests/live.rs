@@ -683,3 +683,132 @@ fn a_video_at_a_remote_address_is_unsupported() {
     assert_eq!(error.code, "unsupported");
     assert_eq!(error.source_id.as_ref(), VIDEO_SOURCE);
 }
+
+const ANIMATION_SOURCE: &str = "00000000-0000-4000-8000-000000000022";
+
+/// A scene with one animation element, 200x100 over the whole frame, on the fixture's animation
+/// source with this `mediaKind` and `playbackMode`. `stored` gives the video asset a file in the
+/// cache.
+fn project_with_animation(media_kind: &str, playback_mode: &str, stored: bool) -> Project {
+    let mut element = screen(10, [0.0, 0.0, 200.0, 100.0], "fill");
+    element["type"] = json!("animation");
+    element["sourceId"] = json!(ANIMATION_SOURCE);
+    element["settings"] = json!({});
+    let mut document = document_with(vec![scene(
+        2,
+        json!({ "kind": "color", "color": "#000000" }),
+        vec![element],
+        &[],
+    )]);
+    let source = document["project"]["sources"]
+        .as_array_mut()
+        .expect("sources")
+        .iter_mut()
+        .find(|source| source["id"] == ANIMATION_SOURCE)
+        .expect("animation source");
+    source["mediaKind"] = json!(media_kind);
+    source["playbackMode"] = json!(playback_mode);
+    source["assetId"] = json!(VIDEO_ASSET);
+    if stored {
+        let asset = document["project"]["assets"]
+            .as_array_mut()
+            .expect("assets")
+            .iter_mut()
+            .find(|asset| asset["id"] == VIDEO_ASSET)
+            .expect("video asset");
+        asset["location"] = json!({ "kind": "storageKey", "key": "video" });
+        asset["metadata"]["sha256"] = json!("a".repeat(64));
+    }
+    parse(document)
+}
+
+fn animation_key(looping: bool) -> SessionKey {
+    SessionKey::Video(VideoKey {
+        sha256: "a".repeat(64),
+        start_ms: 0,
+        end_ms: None,
+        looping,
+        rate_milli: 1000,
+        fps: Rate::from_fps(30.0),
+        restart_on_activate: false,
+        autoplay: true,
+    })
+}
+
+#[test]
+fn an_animation_video_plays_through_the_video_decoder() {
+    for (mode, looping) in [("once", false), ("loop", true)] {
+        let Some(mut bench) = bench() else { return };
+        let project = project_with_animation("video", mode, true);
+        bench.settle(&project);
+        let key = only_key(&bench.sinks);
+        assert_eq!(key, animation_key(looping));
+        // Red as a decoder writes it: NV12, BT.709, limited range.
+        let mut data = vec![63; 16];
+        data.extend([102, 240].repeat(4));
+        let sink = bench.sinks.0.lock().expect("sinks")[&key].clone();
+        sink.publish(VideoFrame {
+            seq: 1,
+            captured_ns: 0,
+            width: 4,
+            height: 4,
+            color: ColorInfo {
+                matrix: ColorMatrix::Bt709,
+                range: ColorRange::Limited,
+            },
+            pixels: FramePixels::Cpu {
+                format: PixelFormat::Nv12,
+                data,
+                planes: vec![Plane { offset: 0, stride: 4 }, Plane { offset: 16, stride: 4 }],
+            },
+        });
+        // Contained: a 100x100 square in the middle of the 200x100 box.
+        let frame = bench.render(&project);
+        assert_pixel(&frame, 100, 50, [255, 0, 0, 255]);
+        assert_pixel(&frame, 20, 50, [0, 0, 0, 255]);
+    }
+}
+
+#[test]
+fn an_animation_video_that_does_not_decode_is_reported_on_its_source() {
+    let project = project_with_animation("video", "once", true);
+    let Some(error) = first_error(project, |sinks| {
+        for sink in sinks.0.lock().expect("sinks").values() {
+            sink.set_status(LiveStatus::Failed(LiveError {
+                code: "decode_failed",
+                message: "broken".to_owned(),
+            }));
+        }
+    }) else {
+        return;
+    };
+    assert_eq!(error.code, "decode_failed");
+    assert_eq!(error.source_id.as_ref(), ANIMATION_SOURCE);
+    assert_eq!(error.asset_id.as_deref(), Some(VIDEO_ASSET));
+}
+
+#[test]
+fn a_gif_animation_asks_for_no_session() {
+    let Some(mut bench) = bench() else { return };
+    bench.settle(&project_with_animation("gif", "loop", true));
+    assert!(bench.sinks.0.lock().expect("sinks").is_empty());
+}
+
+#[test]
+fn a_browser_is_still_unsupported() {
+    let mut element = screen(10, [0.0, 0.0, 200.0, 100.0], "fill");
+    element["type"] = json!("browser");
+    element["sourceId"] = json!("00000000-0000-4000-8000-000000000017");
+    element["settings"] = json!({});
+    let project = parse(document_with(vec![scene(
+        2,
+        json!({ "kind": "color", "color": "#000000" }),
+        vec![element],
+        &[],
+    )]));
+    let Some(error) = first_error(project, |_| panic!("no session for a browser")) else {
+        return;
+    };
+    assert_eq!(error.code, "unsupported");
+    assert_eq!(error.source_id.as_ref(), "00000000-0000-4000-8000-000000000017");
+}
