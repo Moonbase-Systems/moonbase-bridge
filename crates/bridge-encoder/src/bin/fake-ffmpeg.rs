@@ -12,6 +12,11 @@
 //! | `drop` | live for 300 ms, then “Broken pipe” and exit 1 |
 //! | `hang` | live, ignores `q` |
 //! | `slowread` | with `-i pipe:0`: takes one frame per 100 ms |
+//! | `report` | with `-i pipe:0`: on EOF writes what it saw of the stream to a file |
+//!
+//! `report` writes `fake-ffmpeg-{last segment}.report` into the temporary directory: the frames
+//! read, the longest gap between two frames in milliseconds, and the black frames after the first
+//! picture.
 //!
 //! With `-f rawvideo … -s WxH … -i pipe:0` it reads raw RGBA frames from stdin instead of
 //! waiting for `q`, reports the frames read as `frame=`, and ends cleanly on EOF.
@@ -25,7 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const SCENARIOS: [&str; 7] = ["live", "slow", "refuse", "auth", "drop", "hang", "slowread"];
+const SCENARIOS: [&str; 8] = ["live", "slow", "refuse", "auth", "drop", "hang", "slowread", "report"];
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -78,14 +83,56 @@ fn frame_bytes(args: &[String]) -> Option<usize> {
     Some(width.parse::<usize>().ok()? * height.parse::<usize>().ok()? * 4)
 }
 
-/// Reads frames until EOF, counting them.
-fn read_frames(frame_bytes: usize, slow: bool, frames: &AtomicU64, quit: &AtomicBool) {
+/// What `report` saw of the stream.
+#[derive(Default)]
+struct Seen {
+    last: Option<Instant>,
+    max_gap: Duration,
+    picture: bool,
+    black_after_picture: u64,
+}
+
+impl Seen {
+    fn frame(&mut self, data: &[u8]) {
+        let now = Instant::now();
+        if let Some(last) = self.last.replace(now) {
+            self.max_gap = self.max_gap.max(now - last);
+        }
+        if data.starts_with(&[0, 0, 0, 255]) {
+            self.black_after_picture += u64::from(self.picture);
+        } else {
+            self.picture = true;
+        }
+    }
+}
+
+/// Reads frames until EOF, counting them. With `report`, writes what it saw there at the end.
+fn read_frames(
+    frame_bytes: usize,
+    slow: bool,
+    report: Option<&std::path::Path>,
+    frames: &AtomicU64,
+    quit: &AtomicBool,
+) {
     let mut buffer = vec![0_u8; frame_bytes];
     let mut stdin = std::io::stdin().lock();
+    let mut seen = Seen::default();
     while stdin.read_exact(&mut buffer).is_ok() {
         frames.fetch_add(1, Ordering::SeqCst);
+        seen.frame(&buffer);
         if slow {
             thread::sleep(Duration::from_millis(100));
+        }
+    }
+    if let Some(path) = report {
+        let text = format!(
+            "frames={}\nmax_gap_ms={}\nblack_after_picture={}\n",
+            frames.load(Ordering::SeqCst),
+            seen.max_gap.as_millis(),
+            seen.black_after_picture,
+        );
+        if let Err(error) = std::fs::write(path, text) {
+            eprintln!("cannot write the report: {error}");
         }
     }
     quit.store(true, Ordering::SeqCst);
@@ -113,7 +160,11 @@ fn publish(scenario: &str, target: &str, raw: Option<usize>) -> ExitCode {
         let quit = Arc::clone(&quit);
         let read = Arc::clone(&read);
         let slow = scenario == "slowread";
-        thread::spawn(move || read_frames(frame_bytes, slow, &read, &quit));
+        let report = (scenario == "report").then(|| {
+            let name = target.rsplit('/').next().unwrap_or_default();
+            std::env::temp_dir().join(format!("fake-ffmpeg-{name}.report"))
+        });
+        thread::spawn(move || read_frames(frame_bytes, slow, report.as_deref(), &read, &quit));
     } else if scenario != "hang" {
         let quit = Arc::clone(&quit);
         thread::spawn(move || {

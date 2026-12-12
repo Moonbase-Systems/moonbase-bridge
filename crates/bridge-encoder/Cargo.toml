@@ -40,6 +40,8 @@ windows-sys = { workspace = true, features = [
 
 [dev-dependencies]
 bridge-contract.workspace = true
+bridge-platform.workspace = true
+bridge-project.workspace = true
 bridge-render.workspace = true
 bridge-server.workspace = true
 futures-util.workspace = true
