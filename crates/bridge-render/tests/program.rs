@@ -226,3 +226,52 @@ fn a_missing_picture_is_reported_once_and_recovers_when_its_file_arrives() {
         "the picture never showed"
     );
 }
+
+#[test]
+fn a_missing_mask_is_reported_on_its_source_and_hides_the_element() {
+    use bridge_render::{AssetDir, ProgramRenderer as Renderer, SourceEvent};
+    use common::{document_with, parse, set_image_asset, shape};
+
+    let Some(gpu) = gpu() else { return };
+    let dir = tempfile::tempdir().expect("dir");
+    let mut element = shape(10, [0.0, 0.0, 100.0, 100.0], &json!({ "fillColor": "#ff0000" }));
+    element["effects"] = json!([{
+        "id": "00000000-0000-4000-9000-000000000001", "name": "Mask", "enabled": true, "type": "mask",
+        "parameters": { "sourceId": common::IMAGE_SOURCE, "mode": "alpha", "inverted": false }
+    }]);
+    let mut document = document_with(vec![scene(RED, json!({ "kind": "none" }), vec![element], &[])]);
+    set_image_asset(&mut document, &"0".repeat(64), 1, 1);
+    let loaded = Arc::new(LoadedProject {
+        revision: 1,
+        project: parse(document),
+        issues: Vec::new(),
+    });
+
+    let mut compositor = Compositor::new(gpu, Size::new(WIDTH, HEIGHT));
+    let (_arrivals, arrivals_rx) = watch::channel(0_u64);
+    compositor.set_assets(AssetDir {
+        dir: dir.path().to_owned(),
+        arrivals: arrivals_rx,
+    });
+    let (_view, receiver) = watch::channel(view(&loaded, RED));
+    let bus = FrameBus::new();
+    let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let _renderer = Renderer::spawn_with_events(compositor, receiver, bus.clone(), Some(events_tx)).expect("thread");
+    let _subscription = bus.subscribe();
+
+    let frame = wait_for(&bus, Duration::from_secs(5), |_| true).expect("frame");
+    assert_eq!(frame.pixel(50, 50), [0, 0, 0, 255], "drawn without its mask");
+    let first = events.blocking_recv().expect("source.error");
+    let SourceEvent::Error(error) = first else {
+        panic!("expected an error, got {first:?}")
+    };
+    assert_eq!(error.code, "asset_missing");
+    assert_eq!(error.source_id.as_ref(), common::IMAGE_SOURCE);
+    assert_eq!(error.asset_id.as_deref(), Some(common::IMAGE_ASSET));
+    assert_eq!(
+        error.element_id.as_deref(),
+        Some("00000000-0000-4000-8000-000000000010")
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(events.try_recv().is_err(), "the error went out more than once");
+}

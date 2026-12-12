@@ -6,7 +6,7 @@
 //! while nobody subscribes to the bus, so an idle Bridge does not keep the GPU busy.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -781,6 +781,7 @@ fn check_sources(compositor: &mut Compositor, reports: &mut SourceReports, list:
         // A background has no source to report on; Studio uploads every digest anyway.
         tracing::trace!(asset = %asset.id, "background picture is not here yet");
     }
+    let masks = check_masks(compositor, reports, list, revision);
     for item in &list.items {
         let element = item.element;
         let (source_id, problem) = match &element.kind {
@@ -810,7 +811,9 @@ fn check_sources(compositor: &mut Compositor, reports: &mut SourceReports, list:
                 let problem = match compositor.live_report(source_id) {
                     Some(LiveReport::Failed(error)) => Some((error.code, error.message)),
                     Some(LiveReport::Drawing) => {
-                        reports.drawing(source_id);
+                        if !masks.contains(source_id) {
+                            reports.drawing(source_id);
+                        }
                         None
                     }
                     Some(LiveReport::Waiting) | None => None,
@@ -838,10 +841,69 @@ fn check_sources(compositor: &mut Compositor, reports: &mut SourceReports, list:
                 revision,
             ),
             None => {
-                if compositor.texture_status_ready(item.asset) {
+                if !masks.contains(source_id) && compositor.texture_status_ready(item.asset) {
                     reports.drawing(source_id);
                 }
             }
         }
     }
+}
+
+/// Starts loading masks and reports the ones that cannot be read, on the mask's source. Such an
+/// element is not drawn. Returns the sources that failed, so another element does not count
+/// them as recovered.
+fn check_masks<'a>(
+    compositor: &mut Compositor,
+    reports: &mut SourceReports,
+    list: &DrawList<'a>,
+    revision: u64,
+) -> HashSet<&'a SourceId> {
+    let mut failed = HashSet::new();
+    let mut ready = Vec::new();
+    for item in &list.items {
+        let Some(mask) = item.effects.mask else {
+            continue;
+        };
+        let problem = match mask.asset {
+            None => Some((
+                source_error_code::ASSET_MISSING,
+                "the mask source has no image".to_owned(),
+            )),
+            Some(asset) => match compositor.texture_status(asset) {
+                TextureStatus::Ready => {
+                    ready.push(mask.source_id);
+                    None
+                }
+                TextureStatus::Loading => None,
+                TextureStatus::Missing => Some((
+                    source_error_code::ASSET_MISSING,
+                    format!("the file of mask asset {} is not in the Bridge cache", asset.id),
+                )),
+                TextureStatus::Unsupported => Some((
+                    source_error_code::UNSUPPORTED,
+                    format!("mask asset {} is not a stored file", asset.id),
+                )),
+                TextureStatus::Failed(error) => Some((source_error_code::DECODE_FAILED, error)),
+            },
+        };
+        if let Some((code, message)) = problem {
+            failed.insert(mask.source_id);
+            reports.failed(
+                SourceError {
+                    source_id: mask.source_id.clone(),
+                    element_id: Some(item.element.id.to_string()),
+                    asset_id: mask.asset.map(|asset| asset.id.to_string()),
+                    code: code.to_owned(),
+                    message,
+                },
+                revision,
+            );
+        }
+    }
+    for source_id in ready {
+        if !failed.contains(source_id) {
+            reports.drawing(source_id);
+        }
+    }
+    failed
 }

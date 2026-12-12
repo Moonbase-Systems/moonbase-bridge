@@ -137,6 +137,23 @@ impl Affine {
         (self.a * x + self.c * y + self.tx, self.b * x + self.d * y + self.ty)
     }
 
+    /// The map that undoes this one, `None` when it squashes the plane onto a line.
+    pub fn inverse(self) -> Option<Self> {
+        let det = self.a * self.d - self.b * self.c;
+        if !det.is_finite() || det.abs() < 1e-12 {
+            return None;
+        }
+        let (a, b, c, d) = (self.d / det, -self.b / det, -self.c / det, self.a / det);
+        Some(Self {
+            a,
+            b,
+            c,
+            d,
+            tx: -(a * self.tx + c * self.ty),
+            ty: -(b * self.tx + d * self.ty),
+        })
+    }
+
     /// A Pixi container's local transform: `position · rotation · scale · (−pivot)`.
     pub fn container(position: (f64, f64), pivot: (f64, f64), scale: (f64, f64), rotation: f64) -> Self {
         Self::translate(position.0, position.1)

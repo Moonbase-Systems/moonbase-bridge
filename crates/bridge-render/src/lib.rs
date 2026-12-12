@@ -8,6 +8,7 @@
 //! frame back. [`ProgramRenderer`] runs it on the Program clock and feeds the [`FrameBus`].
 
 pub mod color;
+pub mod effects;
 pub mod geometry;
 pub mod gpu;
 pub mod layout;

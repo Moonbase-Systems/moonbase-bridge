@@ -8,6 +8,7 @@ use bridge_project::{
     Asset, AssetId, BlendMode, ElementKind, FitMode, Project, Scene, SceneBackground, SceneElement, SourceKind,
 };
 
+use crate::effects::{LiveEffects, live_effects};
 use crate::geometry::{Affine, Rect, Size, crop_frame, fit_content_rect, placement};
 use crate::order::{Root, roots};
 
@@ -95,6 +96,8 @@ pub struct DrawItem<'a> {
     pub content: Option<Content>,
     /// The picture of an `image` element.
     pub asset: Option<&'a Asset>,
+    /// Blur and mask, when the element has them.
+    pub effects: LiveEffects<'a>,
 }
 
 impl DrawItem<'_> {
@@ -182,6 +185,7 @@ fn item<'a>(
         corner_radius: corner_radius(element),
         content,
         asset: element_asset(project, element),
+        effects: live_effects(project, element),
     })
 }
 
