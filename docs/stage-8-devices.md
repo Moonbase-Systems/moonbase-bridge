@@ -490,9 +490,45 @@ Zmiany względem planu:
 
 ### G. Przeniesione z etapu 7 (2,5 dnia)
 
-- [ ] Wideo z pliku: `ffmpeg` jako dekoder do `LiveSource` (asset z cache Bridge, pętla, pauza poza programem).
-- [ ] Blur i maska alfa w `bridge-render` (efekty elementu).
-- [ ] Obrys i cień tekstu.
+- [x] Wideo z pliku: `ffmpeg` jako dekoder do `LiveSource` (asset z cache Bridge, pętla, pauza poza programem).
+- [x] Blur i maska alfa w `bridge-render` (efekty elementu).
+- [x] Obrys i cień tekstu.
+
+Zmiany względem planu:
+
+Efekty:
+
+- Bridge liczy efekty jak Studio. Działa pierwszy włączony blur i pierwsza włączona maska. Pozostałe efekty Bridge pomija i ostrzega o nich w logu.
+- Element z efektem jest najpierw rysowany na osobnej warstwie, przed głównym przebiegiem. Tryb mieszania działa na całą warstwę.
+- Blur to algorytm Pixi w pikselach wyjścia. Wychodzi poza ramkę elementu o dwa razy siłę blura, tak jak w Pixi.
+- Maska to obraz rozciągnięty na ramkę elementu. Jest nakładana po blurze. O przezroczystości decyduje kanał czerwony razy alfa, jak w Pixi.
+- Gdy brakuje obrazu maski, element nie jest rysowany, a źródło maski zgłasza `asset_missing`. Studio rysuje wtedy element bez maski. Na program nie może trafić to, co maska miała zakryć.
+- Gdy warstwa jest za duża dla karty, element bez maski jest rysowany bez blura. Element z maską nie jest rysowany.
+
+Tekst:
+
+- Obrys to prawdziwy kontur pod wypełnieniem (`zeno`, łączenie `miter` 10). Blok tekstu rośnie jak w Pixi.
+- Cień rzucają tylko obrys i wypełnienie, nie podkreślenie ani przekreślenie. Rozmycie to Gauss o sigmie `blur / 2`.
+- Obrys ma najwyżej 256 px, a rozmycie cienia najwyżej 512 px.
+
+Wideo:
+
+- Dekoder to sesja `SourceManager`. Klucz to plik, początek, koniec, pętla, tempo, liczba klatek na sekundę, `autoplay` i `restartOnSceneActivate`. Elementy z równym kluczem dzielą jeden dekoder.
+- `ffmpeg` oddaje klatki NV12 (z alfą: BGRA) w tempie programu. Tempo trzyma Bridge, bez `-re`: nieczytany potok zatrzymuje `ffmpeg`.
+- Wideo poza programem stoi. Po 10 s proces się zamyka, a Bridge pamięta pozycję. Z `restartOnSceneActivate` wideo po powrocie gra od początku.
+- Bez pętli zostaje ostatnia klatka. Z `autoplay: false` zostaje pierwsza.
+- Liczą się ustawienia elementu, tak jak w Studio. Studio nie używa dziś `startTime`, `endTime`, `playbackRate`, `autoplay` ani `restartOnSceneActivate`, więc przy wartościach domyślnych obraz jest ten sam. `playbackRate` jest ograniczone do 0,25–4.
+- Alfa działa dla plików z kanałem alfa, w tym WebM VP8 i VP9 (dekoder `libvpx`).
+- Gdy `ffmpeg` padnie, źródło zgłasza `decode_failed`. Po 2 s Bridge otwiera je od tej samej pozycji.
+- Brak pliku w cache to `asset_missing`, brak `ffmpeg` to `unsupported`.
+- Poza zakresem: wideo spod `remoteUrl` (`unsupported`), dźwięk z pliku i zmniejszanie dużych klatek w dekoderze.
+
+Do sprawdzenia ręcznie na Windows:
+
+- MP4 i WebM z alfą widoczne w VLC.
+- Przejście na inną scenę i powrót.
+- Zabicie `ffmpeg.exe` dekodera w trakcie odtwarzania.
+- Blur i maska obok monitora programu w Studio.
 
 ### H. Linux (1,5 dnia)
 

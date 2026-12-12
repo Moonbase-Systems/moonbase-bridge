@@ -69,7 +69,8 @@ bridge-platform
 SourceManager (bridge-platform)
  ├── camera session (deviceId) ─── one per device; a camera cannot be opened twice
  ├── display session (displayId, cursor)
- └── window session (windowId, cursor)
+ ├── window session (windowId, cursor)
+ └── video session (file, trim, loop, rate) ── an ffmpeg decoder from bridge-encoder
         │  each session: consumers held as RAII subscriptions,
         │  closed 10 s after the last one leaves
         ▼
