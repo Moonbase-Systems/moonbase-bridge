@@ -158,6 +158,11 @@ screen-win seconds="5":
 test-win:
     cargo xwin test --target {{ win_target }} --workspace
 
+# Remove the D3D12 device in the middle of a stream and check the stream has no gap (D12)
+[linux]
+recovery-win:
+    cargo xwin test --target {{ win_target }} -p bridge-encoder --test recovery -- --include-ignored --nocapture --test-threads 1
+
 # FFmpeg for Windows: a pinned BtbN GPL build (ADR-003), checked by SHA-256.
 # Autobuild tags are pruned upstream after a while; bump all three values together.
 ffmpeg_win_tag := "autobuild-2026-12-03-12-48"
