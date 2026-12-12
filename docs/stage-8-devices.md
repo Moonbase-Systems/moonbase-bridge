@@ -541,10 +541,12 @@ Do sprawdzenia ręcznie na Windows:
 - Zabicie `ffmpeg.exe` dekodera w trakcie odtwarzania.
 - Blur i maska obok monitora programu w Studio.
 
-### H. Linux (1,5 dnia)
+### H. Linux (około 3 dni, przesunięty na koniec)
 
-- [ ] Ekran: portal ScreenCast i PipeWire z tokenem przywrócenia (D11). Studio zapisuje token w `restoreToken`.
-- [ ] Kamery: V4L2 przez `nokhwa`.
+Operator przesunął Linuksa na sam koniec 12 grudnia 2026, po dalszych etapach. Cały plan, z decyzjami, punktami styku, testami i pytaniami: [linux-plan.md](./linux-plan.md). Rozpoznanie zmieniło trzy rzeczy względem pierwotnego planu: kamery idą przez `v4l`, nie `nokhwa`, token przywrócenia ma trzymać Bridge, nie dokument (do zgody operatora), a praca zajmie około 3 dni, nie 1,5.
+
+- [ ] Ekran: portal ScreenCast i PipeWire z tokenem przywrócenia (D11).
+- [ ] Kamery: V4L2 przez `v4l`.
 - [ ] CI Linux: testy `bridge-platform` bez urządzeń.
 
 ### M. Kamień milowy i domknięcie (0,5–1 dnia)
