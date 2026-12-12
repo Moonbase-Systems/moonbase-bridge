@@ -12,6 +12,7 @@ mod list;
 mod live;
 mod manager;
 mod preview;
+mod share;
 mod window;
 #[cfg(windows)]
 mod windows;
@@ -26,8 +27,9 @@ pub use frame::{
 };
 pub use list::{DeviceBackend, DeviceError, DeviceWatcher, NoDevices, POLL_INTERVAL, order};
 pub use live::{CapturePath, CpuReason, LiveError, LiveSink, LiveSource, LiveStatus, PathChoice, choose_path};
-pub use manager::{LINGER, RETRY, Session, SessionFactory, SessionKey, SourceManager, Subscription};
+pub use manager::{LINGER, RECOVERY_DELAYS, RETRY, Session, SessionFactory, SessionKey, SourceManager, Subscription};
 pub use preview::{PreviewDemand, PreviewLease, PreviewPace, PreviewPath, PreviewPicture, preview_size};
+pub use share::{GpuShareSlot, is_device_removed};
 pub use window::{SystemWindow, WINDOW_ID_PREFIX, WindowId, WindowMatch, match_window, picker_list};
 
 /// The backend of this operating system.
@@ -69,13 +71,23 @@ pub const fn device_platform() -> DevicePlatform {
 /// `share` is what the renderer gives capture so that frames stay on the GPU. Without it, and
 /// `no_share` says why, every frame goes through memory.
 pub fn system_sessions(share: Option<std::sync::Arc<GpuShare>>, no_share: CpuReason) -> Box<dyn SessionFactory> {
+    system_sessions_with(GpuShareSlot::new(share, no_share))
+}
+
+/// Like [`system_sessions`], reading the renderer's share from `slot` at every open, so display
+/// and window sessions follow a renderer rebuilt on a new GPU device (D12).
+#[cfg_attr(
+    not(windows),
+    allow(clippy::needless_pass_by_value, reason = "Windows keeps the slot")
+)]
+pub fn system_sessions_with(slot: GpuShareSlot) -> Box<dyn SessionFactory> {
     #[cfg(windows)]
     {
-        Box::new(windows::WindowsSessions::new(share, no_share))
+        Box::new(windows::WindowsSessions::new(slot))
     }
     #[cfg(not(windows))]
     {
-        let _ = (share, no_share);
+        let _ = slot;
         Box::new(NoSessions)
     }
 }

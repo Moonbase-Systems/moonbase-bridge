@@ -40,24 +40,22 @@ use crate::frame::{FramePixels, GpuShare, NtHandle, SLOTS, SharedFrame, SlotGuar
 use crate::live::{CapturePath, CpuReason, LiveError, LiveSink, LiveStatus, PathChoice, choose_path};
 use crate::manager::{Session, SessionFactory, SessionKey};
 use crate::preview::{PreviewPace, PreviewPath, PreviewPicture};
+use crate::share::GpuShareSlot;
 
 /// Opens WGC sessions.
 #[derive(Debug)]
 pub(crate) struct WindowsSessions {
-    /// What the renderer shares. `None` keeps every frame on the memory path.
-    share: Option<Arc<GpuShare>>,
-    /// Why there is no share, for the log and `runtime.stats`.
-    reason: CpuReason,
+    /// What the renderer shares now. It changes when the renderer is rebuilt on a new device.
+    slot: GpuShareSlot,
     /// Windows found by program and class after their saved handle went away (D4), by window id.
     /// Only in memory: the document changes when the operator picks again.
     remembered: Mutex<HashMap<String, usize>>,
 }
 
 impl WindowsSessions {
-    pub(crate) fn new(share: Option<Arc<GpuShare>>, reason: CpuReason) -> Self {
+    pub(crate) fn new(slot: GpuShareSlot) -> Self {
         Self {
-            share,
-            reason,
+            slot,
             remembered: Mutex::new(HashMap::new()),
         }
     }
@@ -68,7 +66,8 @@ impl SessionFactory for WindowsSessions {
         init_winrt();
         match key {
             SessionKey::Display { id, cursor } => {
-                let session = DisplayCapture::open(id, *cursor, &sink, self.share.as_ref(), self.reason)?;
+                let (share, reason) = self.slot.current()?;
+                let session = DisplayCapture::open(id, *cursor, &sink, share.as_ref(), reason)?;
                 Ok(Box::new(session))
             }
             SessionKey::Camera { id, request } => {
@@ -76,13 +75,14 @@ impl SessionFactory for WindowsSessions {
                 Ok(Box::new(session))
             }
             SessionKey::Window { id, title, cursor } => {
+                let (share, reason) = self.slot.current()?;
                 let session = super::window_capture::open(
                     id,
                     title.as_deref(),
                     *cursor,
                     &sink,
-                    self.share.as_ref(),
-                    self.reason,
+                    share.as_ref(),
+                    reason,
                     &self.remembered,
                 )?;
                 Ok(Box::new(session))
@@ -121,6 +121,34 @@ struct Gpu {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     winrt: IDirect3DDevice,
+}
+
+impl Gpu {
+    /// Why the device is gone (removed, reset, hung), or `None` while it works (D12).
+    fn removed(&self) -> Option<String> {
+        removed_reason(&self.device)
+    }
+}
+
+fn removed_reason(device: &ID3D11Device) -> Option<String> {
+    // SAFETY: plain call on a live device; the device methods are free-threaded.
+    unsafe { device.GetDeviceRemovedReason() }
+        .err()
+        .map(|error| error.to_string())
+}
+
+/// Asks the capture device whether it was removed, from the watchdog threads.
+pub(super) struct DeviceProbe(ID3D11Device);
+
+// SAFETY: `ID3D11Device` methods may be called from any thread; the probe calls only
+// `GetDeviceRemovedReason`, never the immediate context.
+unsafe impl Send for DeviceProbe {}
+
+impl DeviceProbe {
+    /// Why the device is gone, or `None` while it works.
+    pub(super) fn removed(&self) -> Option<String> {
+        removed_reason(&self.0)
+    }
 }
 
 fn create_gpu(luid: Option<(u32, i32)>) -> windows::core::Result<Gpu> {
@@ -185,6 +213,15 @@ pub(super) struct Running {
     pub(super) stop: Arc<AtomicBool>,
     /// Set once the captured thing is gone. Frames still in flight are dropped then.
     pub(super) gone: Arc<AtomicBool>,
+    /// The capture device, for the watchdog: a reset GPU stops delivering frames without an error.
+    probe: Option<DeviceProbe>,
+}
+
+impl Running {
+    /// The device check for the watchdog thread. `None` after the first call.
+    pub(super) fn take_probe(&mut self) -> Option<DeviceProbe> {
+        self.probe.take()
+    }
 }
 
 /// A display captured through WGC.
@@ -219,6 +256,14 @@ fn flush_previews(state: std::sync::Weak<Mutex<Copier>>, stop: Arc<AtomicBool>) 
 /// How often the watchdog looks whether the captured display or window is still there.
 pub(super) const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Marks the session lost because its GPU device was removed or reset (D12). The manager opens it
+/// again at once, on a new device, and then with the recovery delays.
+pub(super) fn mark_reset(lost: &AtomicBool, sink: &LiveSink, reason: &str) {
+    tracing::warn!(reason, "the capture GPU device was removed");
+    sink.mark_device_reset();
+    mark_lost(lost, sink, &format!("the capture GPU was reset ({reason})"));
+}
+
 /// Marks the session lost: later frames are dropped and the source fails with `device_lost`, so
 /// the manager closes the session and opens it again.
 pub(super) fn mark_lost(lost: &AtomicBool, sink: &LiveSink, why: &str) {
@@ -233,13 +278,25 @@ pub(super) fn mark_lost(lost: &AtomicBool, sink: &LiveSink, why: &str) {
 /// `GraphicsCaptureItem::Closed` does not always fire when a monitor goes away, and a still screen
 /// delivers no frames either way. So the display itself is checked: when it is gone, or came back
 /// as another monitor handle, the session fails with `device_lost` and the manager reopens it.
-fn watch_display(id: String, monitor: isize, sink: LiveSink, stop: Arc<AtomicBool>, gone: Arc<AtomicBool>) {
+fn watch_display(
+    id: String,
+    monitor: isize,
+    sink: LiveSink,
+    stop: Arc<AtomicBool>,
+    gone: Arc<AtomicBool>,
+    probe: Option<DeviceProbe>,
+) {
     let spawned = std::thread::Builder::new()
         .name("display-watch".to_owned())
         .spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(WATCH_INTERVAL);
                 if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                // After a driver reset WGC may stop calling back at all: look at the device too.
+                if let Some(reason) = probe.as_ref().and_then(DeviceProbe::removed) {
+                    mark_reset(&gone, &sink, &reason);
                     break;
                 }
                 let found = displays::find_monitor(&id);
@@ -287,7 +344,7 @@ impl DisplayCapture {
             .map_err(|error| lost(&error))?;
         // SAFETY: `monitor` is a handle the enumeration just returned.
         let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor) }.map_err(|error| lost(&error))?;
-        let running = start(
+        let mut running = start(
             &item,
             display_luid,
             cursor,
@@ -303,6 +360,7 @@ impl DisplayCapture {
             sink.clone(),
             Arc::clone(&running.stop),
             Arc::clone(&running.gone),
+            running.take_probe(),
         );
         Ok(Self { _running: running })
     }
@@ -354,6 +412,7 @@ pub(super) fn start(
     }
 
     let gone = Arc::new(AtomicBool::new(false));
+    let probe = DeviceProbe(gpu.device.clone());
     let mut copier = Copier::new(gpu, sink.clone(), Arc::clone(&gone));
     let path = if share.is_some() {
         CapturePath::Gpu
@@ -397,6 +456,7 @@ pub(super) fn start(
         item: item.clone(),
         stop,
         gone,
+        probe: Some(probe),
     })
 }
 
@@ -546,8 +606,12 @@ impl Copier {
             Ok(())
         })();
         if let Err(error) = result {
-            tracing::warn!(%error, "a captured frame could not be read");
-            self.sink.set_status(LiveStatus::Failed(lost(&error)));
+            if let Some(reason) = self.gpu.removed() {
+                mark_reset(&self.lost, &self.sink, &reason);
+            } else {
+                tracing::warn!(%error, "a captured frame could not be read");
+                self.sink.set_status(LiveStatus::Failed(lost(&error)));
+            }
         }
     }
 
@@ -563,6 +627,12 @@ impl Copier {
         }
         match self.share_frame(&share, texture, desc, captured_ns) {
             Ok(()) => true,
+            // A removed device is not a share failure: the session reopens on a new device and
+            // tries the GPU path again (D12).
+            Err(_) if let Some(reason) = self.gpu.removed() => {
+                mark_reset(&self.lost, &self.sink, &reason);
+                true
+            }
             Err(error) => {
                 self.fall_back(&error.to_string());
                 false

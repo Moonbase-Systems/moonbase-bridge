@@ -20,6 +20,15 @@ pub const LINGER: Duration = Duration::from_secs(10);
 /// How long to wait before opening a failed session again.
 pub const RETRY: Duration = Duration::from_secs(2);
 
+/// Waits between tries to reopen a session after its GPU device was lost (D12): the first try is
+/// at once, then these, the last one repeating. A session back to `Live` returns to [`RETRY`].
+pub const RECOVERY_DELAYS: [Duration; 4] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+];
+
 /// What a session captures. Two consumers with equal keys share one session.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SessionKey {
@@ -52,6 +61,14 @@ pub enum SessionKey {
     },
 }
 
+impl SessionKey {
+    /// Whether the session draws through the renderer's GPU share, and so must reopen when the
+    /// renderer is rebuilt on a new device. Displays and windows do; cameras go through memory.
+    pub fn shares_with_renderer(&self) -> bool {
+        matches!(self, Self::Display { .. } | Self::Window { .. })
+    }
+}
+
 /// An open capture. Dropping it closes the device.
 pub trait Session: Send {}
 
@@ -71,6 +88,28 @@ struct Entry {
     /// When to open, `None` while open or while a try is running.
     next_open: Option<Instant>,
     opening: bool,
+    /// Reopening after a lost GPU device: delays follow [`RECOVERY_DELAYS`] until `Live`.
+    recovering: bool,
+    /// Failed tries in a row while recovering.
+    failures: u32,
+    /// Bumped by [`SourceManager::restart`]. An open that started before is thrown away.
+    generation: u64,
+    /// [`SourceManager::restart`] asked to close this session and open it again at once.
+    restart_now: bool,
+}
+
+impl Entry {
+    /// When to try again after a failure at `now`.
+    fn retry_at(&mut self, now: Instant, retry: Duration) -> Instant {
+        if !self.recovering {
+            return now + retry;
+        }
+        self.failures += 1;
+        let index = usize::try_from(self.failures - 1)
+            .unwrap_or(usize::MAX)
+            .min(RECOVERY_DELAYS.len() - 1);
+        now + RECOVERY_DELAYS[index]
+    }
 }
 
 struct Inner {
@@ -163,6 +202,10 @@ impl SourceManager {
                     session: None,
                     next_open: Some(Instant::now()),
                     opening: false,
+                    recovering: false,
+                    failures: 0,
+                    generation: 0,
+                    restart_now: false,
                 }
             });
             entry.refs += 1;
@@ -270,6 +313,33 @@ impl SourceManager {
             )
     }
 
+    /// Closes the sessions `which` selects and opens them again at once, with the same consumers
+    /// (D12). Used when the renderer moved to a new GPU device: the sessions' shared textures and
+    /// fences belong to the old one. Later failures wait [`RECOVERY_DELAYS`]. Each session forgets
+    /// that the renderer could not use its GPU frames, so the new renderer gets to try.
+    pub fn restart(&self, which: impl Fn(&SessionKey) -> bool, why: &LiveError) {
+        let now = Instant::now();
+        {
+            let mut entries = self.inner.lock();
+            for (key, entry) in entries.iter_mut().filter(|(key, _)| which(key)) {
+                tracing::debug!(?key, "session restarts for a new GPU device");
+                entry.sink.clear_gpu_failure();
+                entry.generation += 1;
+                entry.recovering = true;
+                entry.failures = 0;
+                if entry.session.is_some() {
+                    // The manager thread closes it: dropping a session here could block the caller.
+                    entry.restart_now = true;
+                    entry.sink.clear_frame();
+                    entry.sink.set_status(LiveStatus::Failed(why.clone()));
+                } else if !entry.opening {
+                    entry.next_open = Some(now);
+                }
+            }
+        }
+        self.inner.wake.notify_all();
+    }
+
     /// Keys and sources of every open or opening session, for `runtime.stats`.
     pub fn sessions(&self) -> Vec<(SessionKey, LiveSource)> {
         self.inner
@@ -291,7 +361,7 @@ impl Drop for SourceManager {
 
 fn sweep(inner: &Inner, now: Instant) {
     let mut closing: Vec<Box<dyn Session>> = Vec::new();
-    let mut opening: Vec<(SessionKey, LiveSink)> = Vec::new();
+    let mut opening: Vec<(SessionKey, LiveSink, u64)> = Vec::new();
     {
         let mut entries = inner.lock();
         entries.retain(|_, entry| {
@@ -309,35 +379,62 @@ fn sweep(inner: &Inner, now: Instant) {
             if entry.refs == 0 || entry.opening {
                 continue;
             }
+            let status = entry.sink.status();
+            if entry.recovering && entry.session.is_some() && status == LiveStatus::Live {
+                // Back after a lost device: later failures wait the plain retry again.
+                entry.recovering = false;
+                entry.failures = 0;
+            }
             // A session that reported a failure is closed and opened again after the delay.
-            if entry.session.is_some() && matches!(entry.sink.status(), LiveStatus::Failed(_)) {
+            if entry.session.is_some() && matches!(status, LiveStatus::Failed(_)) {
                 closing.extend(entry.session.take());
-                entry.next_open = Some(now + inner.retry);
+                let reset = entry.sink.take_device_reset() || std::mem::take(&mut entry.restart_now);
+                entry.next_open = Some(if reset {
+                    // The GPU device went away: the first try is at once (D12).
+                    entry.recovering = true;
+                    entry.failures = 0;
+                    now
+                } else {
+                    entry.retry_at(now, inner.retry)
+                });
             }
             if entry.session.is_none() && entry.next_open.is_some_and(|at| at <= now) {
                 entry.opening = true;
                 entry.next_open = None;
-                opening.push((key.clone(), entry.sink.clone()));
+                opening.push((key.clone(), entry.sink.clone(), entry.generation));
             }
         }
     }
     drop(closing);
-    for (key, sink) in opening {
+    for (key, sink, generation) in opening {
         let result = inner.factory.open(&key, sink.clone());
-        let mut entries = inner.lock();
-        let Some(entry) = entries.get_mut(&key) else {
-            continue;
-        };
-        entry.opening = false;
-        match result {
-            Ok(session) => entry.session = Some(session),
-            Err(error) => {
-                tracing::warn!(?key, code = error.code, "{}", error.message);
-                sink.clear_frame();
-                sink.set_status(LiveStatus::Failed(error));
-                entry.next_open = Some(now + inner.retry);
+        let mut stale = None;
+        {
+            let mut entries = inner.lock();
+            let Some(entry) = entries.get_mut(&key) else {
+                continue;
+            };
+            entry.opening = false;
+            if entry.generation == generation {
+                match result {
+                    Ok(session) => entry.session = Some(session),
+                    Err(error) => {
+                        tracing::warn!(?key, code = error.code, "{}", error.message);
+                        sink.clear_frame();
+                        sink.set_status(LiveStatus::Failed(error));
+                        if sink.take_device_reset() {
+                            entry.recovering = true;
+                        }
+                        entry.next_open = Some(entry.retry_at(now, inner.retry));
+                    }
+                }
+            } else {
+                // A restart came while this was opening, maybe on the old GPU share: open again.
+                stale = result.ok();
+                entry.next_open = Some(now);
             }
         }
+        drop(stale);
     }
 }
 
@@ -386,12 +483,20 @@ mod tests {
     use super::*;
     use crate::frame::VideoFrame;
 
+    /// Runs inside `open`, as if something happened while the device was opening.
+    type OnOpen = Box<dyn FnMut() + Send>;
+
     #[derive(Default)]
     struct Counts {
         opened: AtomicUsize,
         closed: AtomicUsize,
+        /// Every call of `open`, failed or not.
+        calls: AtomicUsize,
         fail: AtomicBool,
+        /// The next failed opens report a removed GPU device.
+        fail_reset: AtomicBool,
         sinks: Mutex<Vec<LiveSink>>,
+        on_open: Mutex<Option<OnOpen>>,
     }
 
     struct Mock(Arc<Counts>);
@@ -408,7 +513,14 @@ mod tests {
 
     impl SessionFactory for Mock {
         fn open(&self, _: &SessionKey, sink: LiveSink) -> Result<Box<dyn Session>, LiveError> {
+            self.0.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(hook) = self.0.on_open.lock().expect("hook").as_mut() {
+                hook();
+            }
             if self.0.fail.load(Ordering::SeqCst) {
+                if self.0.fail_reset.load(Ordering::SeqCst) {
+                    sink.mark_device_reset();
+                }
                 return Err(LiveError {
                     code: "device_lost",
                     message: "gone".to_owned(),
@@ -647,5 +759,163 @@ mod tests {
         assert_eq!(closed(&counts), 1);
         manager.sweep(Instant::now() + Duration::from_secs(3));
         assert_eq!(opened(&counts), 2);
+    }
+
+    fn fail_live(counts: &Counts, index: usize, reset: bool) {
+        let sink = counts.sinks.lock().expect("sinks")[index].clone();
+        if reset {
+            sink.mark_device_reset();
+        }
+        sink.set_status(LiveStatus::Failed(LiveError {
+            code: "device_lost",
+            message: "gone".to_owned(),
+        }));
+    }
+
+    /// Sweeps once a second from `start` for `seconds` and returns the seconds at which it tried to open.
+    fn opens_over(manager: &SourceManager, counts: &Counts, start: Instant, seconds: u64) -> Vec<u64> {
+        let mut at = Vec::new();
+        for second in 0..=seconds {
+            let before = counts.calls.load(Ordering::SeqCst);
+            manager.sweep(start + Duration::from_secs(second));
+            if counts.calls.load(Ordering::SeqCst) > before {
+                at.push(second);
+            }
+        }
+        at
+    }
+
+    #[test]
+    fn after_a_device_reset_failed_opens_wait_one_two_five_then_ten_seconds() {
+        let (manager, counts) = manager();
+        let _subscription = manager.acquire(display());
+        let start = Instant::now();
+        manager.sweep(start);
+        assert_eq!(opened(&counts), 1);
+        // The GPU was reset, and the new device is not there yet: every open fails.
+        counts.fail.store(true, Ordering::SeqCst);
+        counts.fail_reset.store(true, Ordering::SeqCst);
+        fail_live(&counts, 0, true);
+        let at = opens_over(&manager, &counts, start, 30);
+        assert_eq!(at, vec![0, 1, 3, 8, 18, 28], "at once, then +1, +2, +5, +10, +10 s");
+    }
+
+    #[test]
+    fn a_session_back_live_after_a_reset_retries_every_two_seconds_again() {
+        let (manager, counts) = manager();
+        let _subscription = manager.acquire(display());
+        let start = Instant::now();
+        manager.sweep(start);
+        fail_live(&counts, 0, true);
+        manager.sweep(start);
+        assert_eq!(opened(&counts), 2, "reopened at once");
+        counts.sinks.lock().expect("sinks")[1].publish(VideoFrame::bgra(1, 0, 1, 1, 4, vec![0; 4]));
+        manager.sweep(start + Duration::from_secs(1));
+        // An ordinary failure now: the plain retry delay.
+        counts.fail.store(true, Ordering::SeqCst);
+        fail_live(&counts, 1, false);
+        let at = opens_over(&manager, &counts, start + Duration::from_secs(1), 6);
+        assert_eq!(at, vec![2, 4, 6], "every 2 s, as before the reset");
+    }
+
+    #[test]
+    fn an_ordinary_failure_keeps_the_flat_retry() {
+        let (manager, counts) = manager();
+        counts.fail.store(true, Ordering::SeqCst);
+        let _subscription = manager.acquire(display());
+        let at = opens_over(&manager, &counts, Instant::now(), 9);
+        assert_eq!(
+            at,
+            vec![0, 2, 4, 6, 8],
+            "a missing display is looked for every 2 s (D4)"
+        );
+    }
+
+    #[test]
+    fn restart_closes_and_reopens_at_once_with_a_fresh_gpu_flag() {
+        let (manager, counts) = manager();
+        let subscription = manager.acquire(display());
+        let start = Instant::now();
+        manager.sweep(start);
+        subscription.source().report_gpu_failure();
+        assert!(counts.sinks.lock().expect("sinks")[0].gpu_failed());
+        manager.restart(
+            SessionKey::shares_with_renderer,
+            &LiveError {
+                code: "device_lost",
+                message: "the renderer's GPU was reset".to_owned(),
+            },
+        );
+        assert!(
+            matches!(&*subscription.source().status.borrow(), LiveStatus::Failed(error) if error.code == "device_lost")
+        );
+        manager.sweep(start);
+        assert_eq!(closed(&counts), 1);
+        assert_eq!(opened(&counts), 2, "opened again in the same pass");
+        assert!(
+            !counts.sinks.lock().expect("sinks")[1].gpu_failed(),
+            "the new renderer gets to try the GPU path"
+        );
+    }
+
+    #[test]
+    fn restart_leaves_cameras_alone() {
+        let (manager, counts) = manager();
+        let _camera = manager.acquire(camera(1280));
+        let _display = manager.acquire(display());
+        let start = Instant::now();
+        manager.sweep(start);
+        assert_eq!(opened(&counts), 2);
+        manager.restart(
+            SessionKey::shares_with_renderer,
+            &LiveError {
+                code: "device_lost",
+                message: "reset".to_owned(),
+            },
+        );
+        manager.sweep(start);
+        assert_eq!(closed(&counts), 1, "only the display closed");
+        assert_eq!(opened(&counts), 3);
+    }
+
+    #[test]
+    fn an_open_finishing_after_a_restart_is_opened_again() {
+        let counts = Arc::new(Counts::default());
+        let manager = Arc::new(SourceManager::manual(
+            Box::new(Mock(Arc::clone(&counts))),
+            Duration::from_secs(10),
+            Duration::from_secs(2),
+        ));
+        let weak = Arc::downgrade(&manager);
+        let mut first = true;
+        *counts.on_open.lock().expect("hook") = Some(Box::new(move || {
+            // The renderer is rebuilt while the first open runs, maybe on the old share.
+            if std::mem::take(&mut first)
+                && let Some(manager) = weak.upgrade()
+            {
+                manager.restart(
+                    SessionKey::shares_with_renderer,
+                    &LiveError {
+                        code: "device_lost",
+                        message: "reset".to_owned(),
+                    },
+                );
+            }
+        }));
+        let _subscription = manager.acquire(display());
+        let start = Instant::now();
+        manager.sweep(start);
+        assert_eq!(opened(&counts), 1);
+        assert_eq!(closed(&counts), 1, "the stale session was dropped");
+        manager.sweep(start);
+        assert_eq!(opened(&counts), 2, "and opened again on the new share");
+        assert_eq!(closed(&counts), 1);
+    }
+
+    #[test]
+    fn displays_and_windows_share_with_the_renderer_and_cameras_do_not() {
+        assert!(display().shares_with_renderer());
+        assert!(window("Docs", true).shares_with_renderer());
+        assert!(!camera(1280).shares_with_renderer());
     }
 }

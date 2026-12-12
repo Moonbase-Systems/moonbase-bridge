@@ -130,6 +130,8 @@ pub struct LiveSink {
     status: watch::Sender<LiveStatus>,
     path: watch::Sender<CapturePath>,
     gpu_failed: Arc<AtomicBool>,
+    /// The session failed because its GPU device was removed or reset (D12).
+    device_reset: Arc<AtomicBool>,
     preview: Arc<PreviewShared>,
 }
 
@@ -148,6 +150,7 @@ impl LiveSink {
                 status,
                 path,
                 gpu_failed: Arc::clone(&gpu_failed),
+                device_reset: Arc::new(AtomicBool::new(false)),
                 preview: Arc::clone(&preview),
             },
             LiveSource {
@@ -197,6 +200,22 @@ impl LiveSink {
     /// Whether the renderer reported that it cannot use GPU frames.
     pub fn gpu_failed(&self) -> bool {
         self.gpu_failed.load(Ordering::Relaxed)
+    }
+
+    /// Forgets that the renderer could not use GPU frames. A rebuilt renderer may manage (D12).
+    pub fn clear_gpu_failure(&self) {
+        self.gpu_failed.store(false, Ordering::Relaxed);
+    }
+
+    /// The session's GPU device was removed or reset. The manager reopens it at once, then with
+    /// the recovery delays (D12), instead of the plain retry delay.
+    pub fn mark_device_reset(&self) {
+        self.device_reset.store(true, Ordering::Release);
+    }
+
+    /// Whether [`mark_device_reset`](Self::mark_device_reset) was called since the last take.
+    pub fn take_device_reset(&self) -> bool {
+        self.device_reset.swap(false, Ordering::AcqRel)
     }
 
     /// The status now.

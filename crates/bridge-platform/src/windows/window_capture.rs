@@ -11,7 +11,7 @@ use windows::Win32::Foundation::{E_ACCESSDENIED, HWND};
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 
-use super::capture::{Running, WATCH_INTERVAL, failure, lost, mark_lost, start};
+use super::capture::{DeviceProbe, Running, WATCH_INTERVAL, failure, lost, mark_lost, mark_reset, start};
 use super::{displays, window_list};
 use crate::frame::GpuShare;
 use crate::live::{CpuReason, LiveError, LiveSink};
@@ -85,7 +85,7 @@ pub(super) fn open(
             lost(&error)
         }
     })?;
-    let running = start(&item, luid, cursor, sink, share, no_share, "the window was closed")?;
+    let mut running = start(&item, luid, cursor, sink, share, no_share, "the window was closed")?;
     tracing::info!(window = id, cursor, "window capture started");
     watch_window(
         id.to_owned(),
@@ -94,6 +94,7 @@ pub(super) fn open(
         sink.clone(),
         Arc::clone(&running.stop),
         Arc::clone(&running.gone),
+        running.take_probe(),
     );
     Ok(WindowCapture { _running: running })
 }
@@ -101,13 +102,26 @@ pub(super) fn open(
 /// A still window delivers no frames, and a closed one may not fire `Closed` before its handle is
 /// reused. So the handle is checked every second: when it is gone or belongs to another process,
 /// the session fails with `device_lost` and the manager looks for the window again.
-fn watch_window(id: String, hwnd: usize, pid: u32, sink: LiveSink, stop: Arc<AtomicBool>, gone: Arc<AtomicBool>) {
+fn watch_window(
+    id: String,
+    hwnd: usize,
+    pid: u32,
+    sink: LiveSink,
+    stop: Arc<AtomicBool>,
+    gone: Arc<AtomicBool>,
+    probe: Option<DeviceProbe>,
+) {
     let spawned = std::thread::Builder::new()
         .name("window-watch".to_owned())
         .spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(WATCH_INTERVAL);
                 if stop.load(Ordering::Relaxed) || gone.load(Ordering::Acquire) {
+                    break;
+                }
+                // After a driver reset WGC may stop calling back at all: look at the device too.
+                if let Some(reason) = probe.as_ref().and_then(DeviceProbe::removed) {
+                    mark_reset(&gone, &sink, &reason);
                     break;
                 }
                 if !window_list::still_owned(hwnd, pid) {
