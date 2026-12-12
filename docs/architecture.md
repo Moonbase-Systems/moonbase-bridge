@@ -110,7 +110,7 @@ Commands and output reports change the session under one mutex and publish their
 | --- | --- |
 | Studio disconnects | The program keeps running and RTMP keeps publishing |
 | One source disappears | A source error is reported. The rest of the program keeps drawing. The capture session reopens when the device returns |
-| GPU device lost (driver reset) | The renderer and the capture sessions are recreated. The frame writer repeats the last frame meanwhile, so RTMP stays up |
+| GPU device lost (driver reset) | The renderer and the display and window capture sessions are recreated; cameras keep running. The frame writer repeats the last frame meanwhile, so RTMP stays up |
 | Source preview is slow | Preview frames are dropped. Program Output never waits for a preview |
 | Microphone lost | The picture continues |
 | `ffmpeg` exits | RTMP state becomes `error`. Bridge and the program stay up |
