@@ -569,6 +569,10 @@ Bridge na Windows (`just run-win`), MediaMTX w WSL, Studio w przeglądarce na ho
 9. Bez Bridge Studio nadal nagrywa lokalnie z `getDisplayMedia` i `getUserMedia`.
 10. Restart sterownika karty w trakcie `live` (`Win+Ctrl+Shift+B`): RTMP trwa, program wraca w ciągu kilku sekund, źródła zgłaszają `device_lost` i `source.recovered`.
 
+### Wyniki
+
+- Punkt 8 (12 grudnia 2026, RX 9070 XT): około 2 godzin `live` 1080p30 z ekranem, oknem, kamerą, animacją MP4 i otwartymi podglądami. `speed` 1,0, zero spóźnionych klatek. Próbki co 5 minut: uchwyty 1202–1212, pamięć prywatna 618–631 MB, bez wzrostu. CPU Bridge około 0,7 rdzenia. W logu brak błędów, tylko znane ostrzeżenia (źródło przeglądarki `unsupported`, brakujące assety starych elementów).
+
 ## Poza etapem
 
 - Wybór karty i kreator konfiguracji w Studio (etap 10, D2).
