@@ -2,8 +2,14 @@
 //!
 //! The glyphs are rasterized once per change of settings or box size, into a texture of the box
 //! (or larger, when `overflow` is `visible`). The compositor then draws that texture like a
-//! picture, so rotation, opacity, and blend mode stay on the existing quad. Stroke and shadow
-//! are left out until stage 8.
+//! picture, so rotation, opacity, and blend mode stay on the existing quad. The texture holds,
+//! bottom to top: the background, the shadow, the ink (stroke under fill), and the underline and
+//! strikethrough, which have neither stroke nor shadow.
+//!
+//! The block grows with a stroke and a shadow as Pixi's text metrics do: the width by the stroke
+//! width, the first line to the font size plus the stroke width, and both sides by the length of
+//! the shadow offset. The shadow is the ink blurred with a Gaussian of half the shadow blur, as
+//! a canvas shadow is.
 //!
 //! Line breaks and kerning follow `cosmic-text`, which does not match the browser. The block is
 //! placed with the same rules as Studio's `alignTextBlock`.
@@ -20,8 +26,10 @@ use glyphon::{
 };
 
 use crate::color::{self, Rgba};
+use crate::effects::{BlurKernel, BlurPipeline, Surface, begin_pass};
 use crate::geometry::Size;
 use crate::gpu::FORMAT;
+use crate::text_ink::{StampPipeline, add_stroke, paint_coverage, upload_rgba};
 use crate::textures::{KEEP_REVISIONS, TextureLayout};
 
 const INTER: &[u8] = include_bytes!("../assets/fonts/inter.ttf");
@@ -39,6 +47,8 @@ const ARIMO_BOLD_ITALIC: &[u8] = include_bytes!("../assets/fonts/arimo-bold-ital
 
 /// Extra pixels around the ink so italic and antialiasing are not cut off.
 const INK_PAD: f64 = 8.0;
+/// Wider strokes are drawn this wide: a glyph's mask grows with the square of the width.
+const MAX_STROKE_WIDTH: f64 = 256.0;
 
 /// Where a text block sits in its box. Studio's `alignTextBlock`.
 pub(crate) fn align_text_block(
@@ -65,8 +75,11 @@ pub(crate) fn align_text_block(
 pub(crate) struct LaidText {
     /// Top-left of the block in box pixels.
     pub origin: (f64, f64),
-    /// Width of the longest line and `lines * fontSize * lineHeight`.
+    /// Width of the longest line and `lines * fontSize * lineHeight`, grown by the stroke and
+    /// the shadow offset.
     pub block: Size,
+    /// How far the glyphs sit inside the block, right and down: half the stroke width.
+    pub inset: f64,
     /// Visual lines after wrap, `maxLines`, and ellipsis.
     #[cfg_attr(not(test), expect(dead_code, reason = "unit tests check the kept lines"))]
     pub lines: Vec<String>,
@@ -132,7 +145,15 @@ impl FontBook {
             .layout_runs()
             .map(|run| f64::from(run.line_w))
             .fold(0.0, f64::max);
-        let block = Size::new(block_width, count_as_f64(lines.len()) * line_height);
+        let stroke_width = stroke(settings).map_or(0.0, |stroke| stroke.width);
+        let distance = shadow_distance(settings);
+        // Pixi's metrics: the first line holds the stroked glyphs, however tight the line height.
+        let height = if lines.is_empty() {
+            0.0
+        } else {
+            line_height.max(font_size + stroke_width) + count_as_f64(lines.len() - 1) * line_height
+        };
+        let block = Size::new(block_width + stroke_width + distance, height + distance);
         let origin = align_text_block(
             settings.text_align,
             settings.vertical_align,
@@ -143,6 +164,7 @@ impl FontBook {
         Some(LaidText {
             origin,
             block,
+            inset: stroke_width / 2.0,
             lines,
             buffer,
         })
@@ -291,18 +313,26 @@ fn line_string(run: &glyphon::LayoutRun<'_>) -> String {
     run.text.get(start..end).unwrap_or("").to_owned()
 }
 
-/// Underline and strikethrough in buffer pixels, matching Studio's placement.
+/// Underline and strikethrough in block pixels, matching Studio's placement: they align within
+/// the whole block and do not move with the stroke.
 fn decorations(laid: &LaidText, font_size: f64, settings: &TextSettings) -> Vec<[f32; 4]> {
     if !settings.underline && !settings.strikethrough {
         return Vec::new();
     }
     let thickness = f32_from((font_size / 15.0).max(1.0));
     let mut rects = Vec::new();
+    let widest = laid.buffer.layout_runs().map(|run| run.line_w).fold(0.0, f32::max);
+    let spare = (f32_from(laid.block.width) - widest).max(0.0);
+    let shift = match settings.text_align {
+        TextAlign::Center => spare / 2.0,
+        TextAlign::Right => spare,
+        TextAlign::Left | TextAlign::Unknown => 0.0,
+    };
     for run in laid.buffer.layout_runs() {
         if run.glyphs.is_empty() || run.line_w <= 0.0 {
             continue;
         }
-        let left = run.glyphs.iter().map(|glyph| glyph.x).fold(f32::INFINITY, f32::min);
+        let left = shift + run.glyphs.iter().map(|glyph| glyph.x).fold(f32::INFINITY, f32::min);
         let ascent = (run.line_y - run.line_top).max(0.0);
         if settings.underline {
             rects.push([left, run.line_top + ascent + thickness, run.line_w, thickness]);
@@ -368,6 +398,8 @@ pub(crate) struct TextLayer {
     renderer: TextRenderer,
     viewport: Viewport,
     fill: FillPipeline,
+    stamp: StampPipeline,
+    blur: BlurPipeline,
     entries: HashMap<ElementId, Entry>,
     warned: HashSet<(ElementId, &'static str)>,
     revision: u64,
@@ -386,7 +418,7 @@ impl std::fmt::Debug for TextLayer {
 }
 
 impl TextLayer {
-    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue, max_side: u32) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue, textures: &TextureLayout, max_side: u32) -> Self {
         let glyph_cache = Cache::new(device);
         let viewport = Viewport::new(device, &glyph_cache);
         let mut atlas = TextAtlas::with_color_mode(device, queue, &glyph_cache, FORMAT, ColorMode::Web);
@@ -398,6 +430,8 @@ impl TextLayer {
             renderer,
             viewport,
             fill: FillPipeline::new(device),
+            stamp: StampPipeline::new(device, textures),
+            blur: BlurPipeline::new(device, textures),
             entries: HashMap::new(),
             warned: HashSet::new(),
             revision: 0,
@@ -416,24 +450,6 @@ impl TextLayer {
         let generation = self.generation;
         self.entries
             .retain(|_, entry| generation - entry.last_used < KEEP_REVISIONS);
-    }
-
-    /// Stroke and shadow are skipped. The warning is once per element, not once per frame.
-    pub(crate) fn warn_skipped(&mut self, id: &ElementId, settings: &TextSettings) {
-        if settings.stroke_color.is_some() && settings.stroke_width > 0.0 {
-            self.warn_once(
-                id,
-                "stroke",
-                "text stroke is not drawn yet; it arrives with blur in stage 8",
-            );
-        }
-        if settings.shadow.is_some() {
-            self.warn_once(
-                id,
-                "shadow",
-                "text shadow is not drawn yet; it arrives with blur in stage 8",
-            );
-        }
     }
 
     /// The texture for this element, rebuilt when the settings or the box change.
@@ -496,8 +512,10 @@ impl TextLayer {
     fn sheet(&mut self, id: &ElementId, settings: &TextSettings, box_size: Size, laid: &LaidText) -> Sheet {
         let bars = decorations(laid, settings.font_size, settings);
         let (origin, width, height) = texture_size(laid, &bars, settings, box_size, self.max_side);
-        let base_x = f32_from(laid.origin.0 - origin.0);
-        let base_y = f32_from(laid.origin.1 - origin.1);
+        let block_x = f32_from(laid.origin.0 - origin.0);
+        let block_y = f32_from(laid.origin.1 - origin.1);
+        let base_x = f32_from(laid.origin.0 + laid.inset - origin.0);
+        let base_y = f32_from(laid.origin.1 + laid.inset - origin.1);
         let mut under = Vec::new();
         if let Some(color) = background_color(settings) {
             under.push(FillRect {
@@ -516,10 +534,17 @@ impl TextLayer {
             self.warn_once(id, "color", "text color does not parse, drawing nothing");
             Rgba::TRANSPARENT.to_array()
         });
+        if settings.stroke_color.is_some() && settings.stroke_width > 0.0 && stroke(settings).is_none() {
+            self.warn_once(id, "stroke", "text stroke color does not parse, drawing no stroke");
+        }
+        let shadow = shadow(settings);
+        if shadow.is_none() && settings.shadow.as_ref().is_some_and(|shadow| shadow.opacity > 0.0) {
+            self.warn_once(id, "shadow", "text shadow color does not parse, drawing no shadow");
+        }
         let over = bars
             .into_iter()
             .map(|rect| FillRect {
-                rect: [base_x + rect[0], base_y + rect[1], rect[2], rect[3]],
+                rect: [block_x + rect[0], block_y + rect[1], rect[2], rect[3]],
                 color: text_color,
             })
             .collect();
@@ -532,9 +557,12 @@ impl TextLayer {
             under,
             over,
             text_color,
+            stroke: stroke(settings),
+            shadow,
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "one texture, in the order it is painted")]
     fn paint(
         &mut self,
         device: &wgpu::Device,
@@ -560,17 +588,33 @@ impl TextLayer {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.viewport.update(queue, Resolution { width, height });
+
+        // With a shadow the ink goes into a texture of its own first, with room around the box
+        // for what the shadow brings in from outside it.
+        let margin = sheet.shadow.map_or(0, |shadow| {
+            let reach = shadow.offset.0.abs().max(shadow.offset.1.abs()) + 3.0 * shadow.sigma;
+            let room = self.max_side.saturating_sub(width.max(height)) / 2;
+            side_pixels(reach, room.max(1)).min(room)
+        });
+        let ink_size = (width + 2 * margin, height + 2 * margin);
+        let shift = f32_from(f64::from(margin));
+        self.viewport.update(
+            queue,
+            Resolution {
+                width: ink_size.0,
+                height: ink_size.1,
+            },
+        );
         let area = [TextArea {
             buffer: &laid.buffer,
-            left: sheet.base_x,
-            top: sheet.base_y,
+            left: sheet.base_x + shift,
+            top: sheet.base_y + shift,
             scale: 1.0,
             bounds: TextBounds {
                 left: 0,
                 top: 0,
-                right: i32_from(width),
-                bottom: i32_from(height),
+                right: i32_from(ink_size.0),
+                bottom: i32_from(ink_size.1),
             },
             default_color: glyphon_color(sheet.text_color),
             custom_glyphs: &[],
@@ -579,32 +623,45 @@ impl TextLayer {
             tracing::warn!(%error, "text glyphs were not prepared");
             return None;
         }
+        let stroke = sheet.stroke.map(|stroke| {
+            self.upload_stroke(
+                device,
+                queue,
+                textures,
+                laid,
+                (area[0].left, area[0].top),
+                ink_size,
+                stroke,
+            )
+        });
         let under_fill = self.fill.upload(device, queue, &sheet.under, width, height);
         let over_fill = self.fill.upload(device, queue, &sheet.over, width, height);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("text") });
+
+        let shadow = match sheet.shadow {
+            Some(shadow) => Some(self.record_shadow(
+                device,
+                queue,
+                textures,
+                &mut encoder,
+                stroke.as_ref(),
+                (width, height),
+                margin,
+                shadow,
+            )?),
+            None => None,
+        };
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("text"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
+            let mut pass = begin_pass(&mut encoder, &view, "text");
             if let Some(fill) = &under_fill {
                 self.fill.paint(&mut pass, fill);
             }
-            if let Err(error) = self.renderer.render(&self.atlas, &self.viewport, &mut pass) {
-                tracing::warn!(%error, "text glyphs were not drawn");
-                return None;
+            if let Some(shadow) = &shadow {
+                let cast = shadow.blurred.as_ref().unwrap_or(&shadow.ink);
+                self.stamp.paint(&mut pass, &shadow.under, &cast.bind_group);
+                self.stamp.paint(&mut pass, &shadow.over, &shadow.ink.bind_group);
+            } else {
+                self.paint_ink(&mut pass, stroke.as_ref())?;
             }
             if let Some(fill) = &over_fill {
                 self.fill.paint(&mut pass, fill);
@@ -620,6 +677,114 @@ impl TextLayer {
             },
             last_used: self.generation,
         })
+    }
+
+    /// The stroke of the glyphs placed at `at`, as a texture and the stamp that draws it.
+    #[expect(clippy::too_many_arguments, reason = "the GPU handles of one text texture")]
+    fn upload_stroke(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        textures: &TextureLayout,
+        laid: &LaidText,
+        at: (f32, f32),
+        size: (u32, u32),
+        stroke: TextStroke,
+    ) -> (wgpu::BindGroup, wgpu::BindGroup) {
+        let coverage = self.stroke_coverage(laid, at, size, stroke);
+        let picture = upload_rgba(device, queue, textures, &paint_coverage(&coverage, stroke.color), size);
+        let whole = [0.0, 0.0, f64::from(size.0), f64::from(size.1)].map(f32_from);
+        (self.stamp.prepare(device, queue, whole, size, None), picture)
+    }
+
+    /// The stroke, then the fill over it.
+    fn paint_ink(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        stroke: Option<&(wgpu::BindGroup, wgpu::BindGroup)>,
+    ) -> Option<()> {
+        if let Some((stamp, picture)) = stroke {
+            self.stamp.paint(pass, stamp, picture);
+        }
+        if let Err(error) = self.renderer.render(&self.atlas, &self.viewport, pass) {
+            tracing::warn!(%error, "text glyphs were not drawn");
+            return None;
+        }
+        Some(())
+    }
+
+    /// Records the ink into a texture of its own, `margin` pixels larger than the text texture
+    /// on every side, and the blur of it for the shadow.
+    #[expect(clippy::too_many_arguments, reason = "the GPU handles of one text texture")]
+    fn record_shadow(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        textures: &TextureLayout,
+        encoder: &mut wgpu::CommandEncoder,
+        stroke: Option<&(wgpu::BindGroup, wgpu::BindGroup)>,
+        (width, height): (u32, u32),
+        margin: u32,
+        shadow: Shadow,
+    ) -> Option<ShadowPasses> {
+        let size = (width + 2 * margin, height + 2 * margin);
+        let ink = Surface::new(device, textures, size);
+        {
+            let mut pass = begin_pass(encoder, &ink.view, "text-ink");
+            self.paint_ink(&mut pass, stroke)?;
+        }
+        let blurred = (shadow.sigma > 0.0).then(|| {
+            let spare = Surface::new(device, textures, size);
+            let cast = Surface::new(device, textures, size);
+            self.blur.clear();
+            let start = self.blur.prepare(&BlurKernel::gaussian(shadow.sigma), size);
+            self.blur.upload(device, queue);
+            self.blur.record(encoder, start, &ink.bind_group, [&spare, &cast]);
+            cast
+        });
+        let shift = f64::from(margin);
+        let rect = |x: f64, y: f64| [x, y, f64::from(size.0), f64::from(size.1)].map(f32_from);
+        let under = self.stamp.prepare(
+            device,
+            queue,
+            rect(shadow.offset.0 - shift, shadow.offset.1 - shift),
+            (width, height),
+            Some(shadow.color),
+        );
+        let over = self
+            .stamp
+            .prepare(device, queue, rect(-shift, -shift), (width, height), None);
+        Some(ShadowPasses {
+            ink,
+            blurred,
+            under,
+            over,
+        })
+    }
+
+    /// The coverage of the outlines of every glyph of `laid`, placed as glyphon places the
+    /// glyphs of a text area at `at`.
+    fn stroke_coverage(&mut self, laid: &LaidText, at: (f32, f32), size: (u32, u32), stroke: TextStroke) -> Vec<u8> {
+        let mut coverage = vec![0; size.0 as usize * size.1 as usize];
+        for run in laid.buffer.layout_runs() {
+            let line = run.line_y.round();
+            for glyph in run.glyphs {
+                let physical = glyph.physical(at, 1.0);
+                let origin = (
+                    f32_from(f64::from(physical.x)) + physical.cache_key.x_bin.as_float(),
+                    line + f32_from(f64::from(physical.y)),
+                );
+                // A bitmap glyph, such as an emoji, has no outline to stroke.
+                let Some(outline) = self
+                    .swash
+                    .get_outline_commands(&mut self.fonts.system, physical.cache_key)
+                else {
+                    continue;
+                };
+                add_stroke(&mut coverage, size, outline, origin, f32_from(stroke.width));
+            }
+        }
+        coverage
     }
 
     fn prepare(
@@ -664,10 +829,26 @@ fn texture_size(
             side_pixels(box_size.height, limit),
         );
     }
-    let mut min_x = 0.0_f64.min(laid.origin.0 - INK_PAD);
-    let mut min_y = 0.0_f64.min(laid.origin.1 - INK_PAD);
-    let mut max_x = box_size.width.max(laid.origin.0 + laid.block.width + INK_PAD);
-    let mut max_y = box_size.height.max(laid.origin.1 + laid.block.height + INK_PAD);
+    // The ink, with the stroke around the glyphs, and its shadow.
+    let pad = INK_PAD + laid.inset;
+    let ink = [
+        laid.origin.0 - pad,
+        laid.origin.1 - pad,
+        laid.origin.0 + laid.block.width + pad,
+        laid.origin.1 + laid.block.height + pad,
+    ];
+    let mut min_x = 0.0_f64.min(ink[0]);
+    let mut min_y = 0.0_f64.min(ink[1]);
+    let mut max_x = box_size.width.max(ink[2]);
+    let mut max_y = box_size.height.max(ink[3]);
+    if let Some(shadow) = shadow(settings) {
+        let (dx, dy) = shadow.offset;
+        let reach = 3.0 * shadow.sigma;
+        min_x = min_x.min(ink[0] + dx - reach);
+        min_y = min_y.min(ink[1] + dy - reach);
+        max_x = max_x.max(ink[2] + dx + reach);
+        max_y = max_y.max(ink[3] + dy + reach);
+    }
     for rect in bars {
         let x = laid.origin.0 + f64::from(rect[0]);
         let y = laid.origin.1 + f64::from(rect[1]);
@@ -716,6 +897,63 @@ fn background_color(settings: &TextSettings) -> Option<[f32; 4]> {
 
 fn text_color(settings: &TextSettings) -> Option<[f32; 4]> {
     color::parse(&settings.color).map(Rgba::to_array)
+}
+
+/// The outline of the glyphs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TextStroke {
+    width: f64,
+    /// Premultiplied.
+    color: [f32; 4],
+}
+
+/// The stroke of `settings`: a width above zero and a color that parses.
+fn stroke(settings: &TextSettings) -> Option<TextStroke> {
+    let width = finite_positive(settings.stroke_width)?.min(MAX_STROKE_WIDTH);
+    let color = color::parse(settings.stroke_color.as_deref()?)?.to_array();
+    Some(TextStroke { width, color })
+}
+
+/// The shadow of the glyphs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Shadow {
+    offset: (f64, f64),
+    /// Standard deviation of its blur.
+    sigma: f64,
+    /// Premultiplied, with the shadow's opacity as alpha.
+    color: [f32; 4],
+}
+
+/// The shadow of `settings`, when it shows: an opacity above zero and a color that parses.
+fn shadow(settings: &TextSettings) -> Option<Shadow> {
+    let shadow = settings.shadow.as_ref()?;
+    if shadow.opacity.is_nan() || shadow.opacity <= 0.0 {
+        return None;
+    }
+    let parsed = color::parse(&shadow.color)?.to_array();
+    // The shadow's opacity replaces the color's own alpha, as Pixi sets it.
+    let alpha = f32_from(shadow.opacity.min(1.0));
+    let straight = |channel: f32| if parsed[3] > 0.0 { channel / parsed[3] } else { 0.0 };
+    let finite = |value: f64| if value.is_finite() { value } else { 0.0 };
+    Some(Shadow {
+        offset: (finite(shadow.offset_x), finite(shadow.offset_y)),
+        sigma: finite(shadow.blur).clamp(0.0, 2.0 * MAX_STROKE_WIDTH) / 2.0,
+        color: [
+            straight(parsed[0]) * alpha,
+            straight(parsed[1]) * alpha,
+            straight(parsed[2]) * alpha,
+            alpha,
+        ],
+    })
+}
+
+/// The length of the shadow offset, which Pixi's metrics add to the block, shown or not.
+fn shadow_distance(settings: &TextSettings) -> f64 {
+    let distance = settings
+        .shadow
+        .as_ref()
+        .map_or(0.0, |shadow| shadow.offset_x.hypot(shadow.offset_y));
+    if distance.is_finite() { distance } else { 0.0 }
 }
 
 fn glyphon_color(color: [f32; 4]) -> glyphon::Color {
@@ -767,6 +1005,14 @@ fn cache_key(settings: &TextSettings, box_size: Size) -> u64 {
     settings.padding.to_bits().hash(&mut hasher);
     settings.underline.hash(&mut hasher);
     settings.strikethrough.hash(&mut hasher);
+    settings.stroke_color.hash(&mut hasher);
+    settings.stroke_width.to_bits().hash(&mut hasher);
+    if let Some(shadow) = &settings.shadow {
+        shadow.color.hash(&mut hasher);
+        for value in [shadow.offset_x, shadow.offset_y, shadow.blur, shadow.opacity] {
+            value.to_bits().hash(&mut hasher);
+        }
+    }
     box_size.width.to_bits().hash(&mut hasher);
     box_size.height.to_bits().hash(&mut hasher);
     hasher.finish()
@@ -816,6 +1062,18 @@ struct Sheet {
     under: Vec<FillRect>,
     over: Vec<FillRect>,
     text_color: [f32; 4],
+    stroke: Option<TextStroke>,
+    shadow: Option<Shadow>,
+}
+
+/// What the final pass of a shadowed text texture stamps.
+struct ShadowPasses {
+    /// The stroke and the fill.
+    ink: Surface,
+    /// The blurred ink, when the shadow is not sharp.
+    blurred: Option<Surface>,
+    under: wgpu::BindGroup,
+    over: wgpu::BindGroup,
 }
 
 struct FillRect {
@@ -956,9 +1214,11 @@ struct PreparedFill {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::float_cmp, reason = "metrics are exact sums")]
+
     use super::*;
 
-    use bridge_project::{TextOverflow, TextSizing};
+    use bridge_project::{TextOverflow, TextShadow, TextSizing};
 
     fn sample(text: &str, family: &str) -> TextSettings {
         TextSettings {
@@ -1120,5 +1380,118 @@ mod tests {
             .face(id)
             .and_then(|face| face.families.first().map(|(name, _)| name.clone()))
             .expect("family")
+    }
+
+    fn shadow_of(offset_x: f64, offset_y: f64) -> TextShadow {
+        TextShadow {
+            color: "#000000".to_owned(),
+            offset_x,
+            offset_y,
+            blur: 0.0,
+            opacity: 1.0,
+        }
+    }
+
+    #[test]
+    fn a_stroke_and_a_shadow_grow_the_block_like_pixi() {
+        let mut fonts = FontBook::new();
+        let box_size = Size::new(400.0, 200.0);
+        let mut settings = sample("II", "Roboto");
+        settings.text_align = TextAlign::Center;
+        settings.line_height = 1.0;
+        let plain = fonts.layout(&settings, box_size).expect("layout");
+        assert_eq!(plain.inset, 0.0);
+        assert_eq!(plain.block.height, 32.0);
+
+        settings.stroke_color = Some("#ff0000".to_owned());
+        settings.stroke_width = 4.0;
+        let stroked = fonts.layout(&settings, box_size).expect("layout");
+        assert_eq!(stroked.inset, 2.0);
+        assert!((stroked.block.width - plain.block.width - 4.0).abs() < 1e-6);
+        assert_eq!(stroked.block.height, 36.0, "the line holds the stroked glyphs");
+        assert!((stroked.origin.0 - (plain.origin.0 - 2.0)).abs() < 1e-6);
+
+        settings.stroke_color = None;
+        settings.shadow = Some(shadow_of(3.0, 4.0));
+        let shadowed = fonts.layout(&settings, box_size).expect("layout");
+        assert!((shadowed.block.width - plain.block.width - 5.0).abs() < 1e-6);
+        assert_eq!(shadowed.block.height, 37.0);
+        assert!((shadowed.origin.0 - (plain.origin.0 - 2.5)).abs() < 1e-6);
+
+        settings.text_align = TextAlign::Right;
+        let right = fonts.layout(&settings, box_size).expect("layout");
+        assert!((right.origin.0 - (400.0 - right.block.width)).abs() < 1e-6);
+
+        // A stroke whose color does not parse draws nothing and takes no room.
+        settings.shadow = None;
+        settings.stroke_color = Some("nope".to_owned());
+        let broken = fonts.layout(&settings, box_size).expect("layout");
+        assert_eq!(broken.inset, 0.0);
+    }
+
+    #[test]
+    fn stroke_and_shadow_change_the_cache_key() {
+        let size = Size::new(100.0, 50.0);
+        let base = sample("A", "Roboto");
+        let key = cache_key(&base, size);
+        let changed = |change: &dyn Fn(&mut TextSettings)| {
+            let mut settings = base.clone();
+            change(&mut settings);
+            cache_key(&settings, size)
+        };
+        assert_ne!(changed(&|s| s.stroke_color = Some("#fff".to_owned())), key);
+        assert_ne!(changed(&|s| s.stroke_width = 2.0), key);
+        let shadowed = changed(&|s| s.shadow = Some(shadow_of(1.0, 1.0)));
+        assert_ne!(shadowed, key);
+        let edits: [fn(&mut TextShadow); 5] = [
+            |s| s.color = "#111".to_owned(),
+            |s| s.offset_x = 2.0,
+            |s| s.offset_y = 2.0,
+            |s| s.blur = 2.0,
+            |s| s.opacity = 0.5,
+        ];
+        for edit in edits {
+            let other = changed(&|settings| {
+                let mut shadow = shadow_of(1.0, 1.0);
+                edit(&mut shadow);
+                settings.shadow = Some(shadow);
+            });
+            assert_ne!(other, shadowed);
+        }
+    }
+
+    #[test]
+    fn the_outline_of_a_glyph_is_stroked_half_outside_it() {
+        let mut fonts = FontBook::new();
+        let mut swash = SwashCache::new();
+        let mut settings = sample("I", "Roboto");
+        settings.font_size = 100.0;
+        let laid = fonts.layout(&settings, Size::new(200.0, 200.0)).expect("layout");
+        let run = laid.buffer.layout_runs().next().expect("run");
+        let physical = run.glyphs[0].physical((40.0, 10.0), 1.0);
+        let origin = (
+            f32_from(f64::from(physical.x)) + physical.cache_key.x_bin.as_float(),
+            run.line_y.round() + f32_from(f64::from(physical.y)),
+        );
+        let image = swash
+            .get_image_uncached(&mut fonts.system, physical.cache_key)
+            .expect("image");
+        let outline = swash
+            .get_outline_commands(&mut fonts.system, physical.cache_key)
+            .expect("outline");
+        let size = (200_u32, 200_u32);
+        let mut coverage = vec![0; 200 * 200];
+        add_stroke(&mut coverage, size, outline, origin, 4.0);
+
+        // The left edge of the filled stem, as glyphon draws it, halfway down. The first column of
+        // the glyph image may hold only a part of the stem.
+        #[expect(clippy::cast_possible_truncation, reason = "a whole number of pixels")]
+        let line = run.line_y.round() as i32;
+        let middle = line + physical.y - image.placement.top + i32_from(image.placement.height) / 2;
+        let left = physical.x + image.placement.left;
+        let at = |x: i32| coverage[usize::try_from(middle * 200 + x).expect("inside the sheet")];
+        assert_eq!(at(left - 1), 255, "1px outside the stem");
+        assert!(at(left - 2) > 0, "2px outside the stem");
+        assert_eq!(at(left - 3), 0, "3px outside the stem");
     }
 }
