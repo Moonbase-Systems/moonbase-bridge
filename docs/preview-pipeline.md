@@ -22,6 +22,10 @@ Gdy renderer udostępnia `GpuShare` i monitor jest na tej samej karcie:
 
 Program czeka na swój fence, a ten jest sygnalizowany po nagraniu resize, więc nie czyta tekstury w trakcie zapisu. Sam odczyt małego obrazu dzieje się później i nie przedłuża slotu.
 
+## Po resecie GPU
+
+Renderer buduje się od nowa na nowym urządzeniu. Sesje ekranu i okna zamykają się i otwierają ponownie z nowym `GpuShare`, a ścieżka (`gpu` albo `cpu`) jest wybierana od nowa. Do czasu nowego urządzenia renderera sesja się nie otwiera (`device_lost`). Program trzyma ostatnią klatkę.
+
 ## Ścieżka CPU
 
 Gdy współdzielenia nie ma (inny adapter, brak Direct3D 12, flaga, Linux), sesja publikuje klatkę w pamięci jak dotychczas. Podgląd pomniejsza ją na CPU w wątku blokującym serwera HTTP, nie w wątku capture, żeby skalowanie 4K nie opóźniało Programu. Stary mały obraz z GPU nigdy nie zastępuje nowszych klatek z pamięci.

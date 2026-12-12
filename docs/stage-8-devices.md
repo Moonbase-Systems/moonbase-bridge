@@ -450,13 +450,28 @@ Zmiany względem planu:
 
 ### J. Odporność (1 dzień, po C)
 
-- [ ] Utrata urządzenia wgpu: odtworzenie `Gpu` i `Compositor` w pętli programu, ostatnia klatka na `FrameBus` w tym czasie (D12). Dotyczy też obrazów i tekstu z etapu 7.
-- [ ] Utrata urządzenia D3D11 przechwytywania: ponowne otwarcie sesji z tymi samymi odbiorcami, ponowny wybór ścieżki, odstępy 1, 2, 5, 10 s.
-- [ ] Wstrzykiwanie błędów w testach:
+- [x] Utrata urządzenia wgpu: odtworzenie `Gpu` i `Compositor` w pętli programu, ostatnia klatka na `FrameBus` w tym czasie (D12). Dotyczy też obrazów i tekstu z etapu 7.
+- [x] Utrata urządzenia D3D11 przechwytywania: ponowne otwarcie sesji z tymi samymi odbiorcami, ponowny wybór ścieżki, odstępy 1, 2, 5, 10 s.
+- [x] Wstrzykiwanie błędów w testach:
   - atrapa `LiveSource`, która przestaje dawać klatki, zgłasza błąd i wraca;
   - wymuszony błąd współdzielenia (przejście na CPU w trakcie);
   - `ID3D12Device5::RemoveDevice` w binarce Windows;
   - atrapa `ffmpeg` sprawdza, że strumień nie miał przerwy.
+
+Zmiany względem planu:
+
+- Utratę urządzenia wykrywają cztery miejsca: callback `wgpu`, błąd OOM albo wewnętrzny `wgpu`, `GetDeviceRemovedReason` renderera i panika `wgpu` w pętli (`poll` panikuje na utraconym urządzeniu). Stan jest sprawdzany też przed publikacją klatki.
+- Błąd walidacji `wgpu` to nie utrata. W buildzie debug panikuje, w release trafia raz do logu.
+- Pierwsze odtworzenie rusza od razu, kolejne po 1, 2, 5 i 10 s. Utrata do 5 s po odtworzeniu liczy odstępy dalej.
+- Cztery pierwsze próby biorą tylko kartę sprzętową, potem może być programowa. Karta z `--gpu`, której nie ma, ustępuje domyślnej. `capabilities.renderer` się nie zmienia.
+- Po resecie renderera od nowa otwierają się tylko sesje ekranu i okna, bo korzystają z jego karty. Kamery działają dalej i nie zgłaszają `device_lost`. Ekran i okno zgłaszają `device_lost`, a po powrocie `source.recovered`.
+- Zwykłe ponowne próby (brak monitora, okna albo kamery) zostają co 2 s (D4). Odstępy 1, 2, 5, 10 s obowiązują tylko po utracie urządzenia, do powrotu źródła.
+- Stare subskrypcje źródeł żyją, aż nowy `Compositor` zasubskrybuje, więc sesje się nie zamykają.
+- Sesja przechwytywania sprawdza swoje urządzenie D3D11 co sekundę i przy błędach kopii.
+- `wgpu` jest przypięte na `=30.0.2`, bo odtwarzanie zależy od tego, jak ta wersja zgłasza utratę.
+- Atrapa `ffmpeg` ma scenariusz `report`: liczba klatek, najdłuższa przerwa i czarne klatki po pierwszym obrazie.
+- `just recovery-win` usuwa prawdziwe urządzenie Direct3D 12 w trakcie strumienia. Na RX 9070 XT przechodzi: strumień bez przerwy, ekran wraca na ścieżkę `gpu`, po 8 resetach liczba uchwytów nie rośnie. Ten test nie usuwa urządzenia D3D11 przechwytywania.
+- Do sprawdzenia ręcznie: `Win+Ctrl+Shift+B` w trakcie `live` (kamień milowy, punkt 10).
 
 ### F. Lista audio w Studio (0,25 dnia)
 
