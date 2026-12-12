@@ -4,7 +4,8 @@
 //! gamma-encoded values, and so does Program Output (ADR-011).
 
 use std::num::NonZeroU64;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use bridge_contract::{AdapterInfo, RendererInfo, SourceId};
 use bridge_project::{
@@ -41,12 +42,121 @@ pub enum RenderError {
     Readback(String),
 }
 
+/// Whether the GPU device still works (D12). Clones see the same state.
+///
+/// wgpu reports a lost device through a callback that may run inside any wgpu call, so the
+/// callback only sets this flag. The Program loop looks at it every tick.
+#[derive(Debug, Clone, Default)]
+pub struct DeviceHealth(Arc<HealthState>);
+
+#[derive(Debug, Default)]
+struct HealthState {
+    lost: AtomicBool,
+    why: Mutex<Option<String>>,
+    validation: AtomicU64,
+}
+
+impl DeviceHealth {
+    /// Why the device is lost, or `None` while it works.
+    pub fn lost(&self) -> Option<String> {
+        if !self.0.lost.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(
+            self.0
+                .why
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+                .unwrap_or_else(|| "the GPU device was lost".to_owned()),
+        )
+    }
+
+    /// wgpu validation errors seen while the device worked.
+    pub fn validation_errors(&self) -> u64 {
+        self.0.validation.load(Ordering::Relaxed)
+    }
+
+    /// Marks the device lost. Only the first call is kept and logged.
+    pub(crate) fn mark_lost(&self, why: impl Into<String>) {
+        let mut slot = self.0.why.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.is_none() {
+            let why = why.into();
+            tracing::error!(%why, "the GPU device of Program Output is lost");
+            *slot = Some(why);
+        }
+        self.0.lost.store(true, Ordering::Release);
+    }
+
+    /// Watches `device`: a lost device, and errors that mean one (D12).
+    fn watch(&self, device: &wgpu::Device) {
+        let health = self.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            // May run inside a wgpu call: set the flag and nothing else.
+            health.mark_lost(format!("{reason:?}: {message}"));
+        });
+        let health = self.clone();
+        let logged = Mutex::new(std::collections::HashSet::<String>::new());
+        device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| match error {
+            wgpu::Error::OutOfMemory { .. } | wgpu::Error::Internal { .. } => {
+                health.mark_lost(error.to_string());
+            }
+            wgpu::Error::Validation { .. } if health.lost().is_some() => {}
+            wgpu::Error::Validation { description, .. } => {
+                health.0.validation.fetch_add(1, Ordering::Relaxed);
+                // A validation error is a bug. Debug builds stop as wgpu does by default; release
+                // keeps the stream going and logs each message once.
+                #[allow(clippy::manual_assert, reason = "debug builds only")]
+                if cfg!(debug_assertions) {
+                    panic!("wgpu validation error: {description}");
+                }
+                if logged
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(description.clone())
+                {
+                    tracing::error!(%description, "wgpu validation error");
+                }
+            }
+        }));
+    }
+}
+
+/// Which adapters a GPU may open on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoftwareAdapter {
+    /// Hardware first, else the software fallback (WARP, lavapipe).
+    Allow,
+    /// Hardware only. Right after a driver reset Windows may briefly list only WARP.
+    Refuse,
+}
+
+/// Loses a GPU device on purpose, for tests and fault injection (D12).
+#[derive(Debug, Clone)]
+pub struct DeviceLossTrigger {
+    device: wgpu::Device,
+}
+
+impl DeviceLossTrigger {
+    /// Destroys the device. wgpu reports it lost on the next poll.
+    pub fn destroy(&self) {
+        self.device.destroy();
+    }
+
+    /// Removes the Direct3D 12 device as a driver reset would (`ID3D12Device5::RemoveDevice`).
+    /// `false` when the device is not on Direct3D 12.
+    pub fn remove(&self) -> bool {
+        crate::shared_texture::remove_device(&self.device)
+    }
+}
+
 /// An adapter and its device.
 #[derive(Debug)]
 pub struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     info: RendererInfo,
+    health: DeviceHealth,
 }
 
 impl Gpu {
@@ -59,6 +169,11 @@ impl Gpu {
     /// Like [`Gpu::new`], with `choice` picking the adapter: its index in
     /// `capabilities.renderer.adapters`, or part of its name (`--gpu`).
     pub fn open(choice: Option<&str>) -> Result<Self, RenderError> {
+        Self::open_with(choice, SoftwareAdapter::Allow)
+    }
+
+    /// Like [`Gpu::open`]. With [`SoftwareAdapter::Refuse`] a software adapter is an error.
+    pub fn open_with(choice: Option<&str>, software_adapter: SoftwareAdapter) -> Result<Self, RenderError> {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         let backends = wgpu::Backends::from_env().unwrap_or(default_backends());
         descriptor.backends = backends;
@@ -93,6 +208,12 @@ impl Gpu {
 
         let adapter_info = adapter.get_info();
         let software = adapter_info.device_type == wgpu::DeviceType::Cpu;
+        if software && software_adapter == SoftwareAdapter::Refuse {
+            return Err(RenderError::NoAdapter(format!(
+                "only a software adapter ({}) is there",
+                adapter_info.name
+            )));
+        }
         let backend = adapter_info.backend.to_str().to_owned();
         let same = |other: &wgpu::AdapterInfo| {
             other.name == adapter_info.name
@@ -135,12 +256,31 @@ impl Gpu {
             ..wgpu::DeviceDescriptor::default()
         }))
         .map_err(|error| RenderError::Device(error.to_string()))?;
-        Ok(Self { device, queue, info })
+        let health = DeviceHealth::default();
+        health.watch(&device);
+        Ok(Self {
+            device,
+            queue,
+            info,
+            health,
+        })
     }
 
     /// What `capabilities.renderer` reports.
     pub fn info(&self) -> &RendererInfo {
         &self.info
+    }
+
+    /// Whether the device still works.
+    pub fn health(&self) -> &DeviceHealth {
+        &self.health
+    }
+
+    /// Loses this device on purpose, for tests.
+    pub fn loss_trigger(&self) -> DeviceLossTrigger {
+        DeviceLossTrigger {
+            device: self.device.clone(),
+        }
     }
 }
 
@@ -506,6 +646,32 @@ impl Compositor {
             preview: None,
             preview_width: 0,
         }
+    }
+
+    /// Whether the device still works.
+    pub fn health(&self) -> &DeviceHealth {
+        &self.gpu.health
+    }
+
+    /// Loses the device on purpose, for tests.
+    pub fn loss_trigger(&self) -> DeviceLossTrigger {
+        self.gpu.loss_trigger()
+    }
+
+    /// Why the device cannot be used any more, or `None`: lost as wgpu says, or removed as
+    /// Direct3D 12 says. The removal check catches a driver reset before wgpu notices it.
+    pub(crate) fn device_problem(&self) -> Option<String> {
+        self.gpu
+            .health
+            .lost()
+            .or_else(|| crate::shared_texture::removed_reason(&self.gpu.device))
+    }
+
+    /// Gives up this compositor after its device was lost. Frees the shared texture slots without
+    /// waiting on the dead device and returns the live subscriptions, so the sessions keep their
+    /// consumers until a new compositor takes over (D6, D12).
+    pub(crate) fn abandon(mut self) -> Vec<bridge_platform::Subscription> {
+        self.live.abandon()
     }
 
     /// The preview recorded on the next [`submit`](Self::submit), in output pixels of width.

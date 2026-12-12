@@ -51,7 +51,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 windows-sys = "0.61.2"
 windows = "0.62.2"
 windows-core = "0.62.2"
-wgpu = { version = "30.0.2", default-features = false, features = ["dx12", "std", "vulkan", "wgsl"] }
+wgpu = { version = "=30.0.2", default-features = false, features = ["dx12", "std", "vulkan", "wgsl"] }
 
 [workspace.lints.rust]
 unsafe_code = "warn"

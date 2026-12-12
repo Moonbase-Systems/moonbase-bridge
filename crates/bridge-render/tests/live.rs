@@ -239,6 +239,79 @@ fn leaving_the_scene_releases_the_session_after_the_linger_time() {
     assert_eq!(bench.manager.sessions().len(), 0);
 }
 
+// ---- Fault injection (D12): sources that stop, fail, and come back ----
+
+#[test]
+fn a_source_that_stops_keeps_its_last_picture() {
+    let Some(mut bench) = bench() else { return };
+    let project = project_with_screen("fill");
+    bench.settle(&project);
+    bench.sink().publish(frame(1, &[RED, RED], 8));
+    assert_pixel(&bench.render(&project), 100, 50, [255, 0, 0, 255]);
+    // A still screen or a stalled device sends nothing new: the picture stays, no error.
+    for _ in 0..3 {
+        assert_pixel(&bench.render(&project), 100, 50, [255, 0, 0, 255]);
+    }
+    assert_eq!(bench.sink().status(), LiveStatus::Live);
+}
+
+#[test]
+fn a_source_that_fails_is_empty_and_draws_again_after_reopen() {
+    let Some(mut bench) = bench() else { return };
+    let project = project_with_screen("fill");
+    bench.settle(&project);
+    bench.sink().publish(frame(1, &[RED, RED], 8));
+    assert_pixel(&bench.render(&project), 100, 50, [255, 0, 0, 255]);
+    let sink = bench.sink();
+    sink.clear_frame();
+    sink.set_status(LiveStatus::Failed(LiveError {
+        code: "device_lost",
+        message: "the capture GPU was reset".to_owned(),
+    }));
+    let now = Instant::now();
+    bench.manager.sweep(now);
+    assert_pixel(&bench.render(&project), 100, 50, [0, 0, 0, 255]);
+    // The manager opens the session again after its retry delay, with the same consumers.
+    bench.manager.sweep(now + std::time::Duration::from_secs(3));
+    bench.sink().publish(frame(1, &[BLUE, BLUE], 8));
+    assert_pixel(&bench.render(&project), 100, 50, [0, 0, 255, 255]);
+}
+
+#[test]
+fn a_shared_frame_the_renderer_cannot_import_falls_back_to_memory() {
+    use bridge_platform::{ColorInfo, FramePixels, NtHandle, SharedFrame, SlotGuard};
+
+    let Some(mut bench) = bench() else { return };
+    let project = project_with_screen("fill");
+    bench.settle(&project);
+    bench.sink().publish(frame(1, &[RED, RED], 8));
+    assert_pixel(&bench.render(&project), 100, 50, [255, 0, 0, 255]);
+    // A GPU frame whose texture cannot be opened (a bad handle here; a lost device for real).
+    let guard = Arc::new(SlotGuard::default());
+    bench.sink().publish(VideoFrame {
+        seq: 2,
+        captured_ns: 0,
+        width: 2,
+        height: 1,
+        color: ColorInfo::RGB,
+        pixels: FramePixels::Gpu(SharedFrame {
+            texture_id: u64::MAX,
+            texture: Arc::new(NtHandle(0)),
+            fence_id: u64::MAX,
+            fence: Arc::new(NtHandle(0)),
+            fence_value: 1,
+            slot: 0,
+            guard: Arc::clone(&guard),
+        }),
+    });
+    // The last picture stays, the slot is free again, and capture is told to use memory.
+    assert_pixel(&bench.render(&project), 100, 50, [255, 0, 0, 255]);
+    assert!(bench.sink().gpu_failed());
+    assert!(!guard.in_use[0].load(std::sync::atomic::Ordering::Acquire));
+    bench.sink().publish(frame(3, &[BLUE, BLUE], 8));
+    assert_pixel(&bench.render(&project), 100, 50, [0, 0, 255, 255]);
+}
+
 // ---- Cameras: NV12 on the GPU, the mirror, and one session per device ----
 
 const CAMERA_SOURCE: &str = "00000000-0000-4000-8000-000000000005";

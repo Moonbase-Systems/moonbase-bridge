@@ -5,21 +5,22 @@
 //! of the output profile's [`Rate`], and puts the newest frame on the [`FrameBus`]. It sleeps
 //! while nobody subscribes to the bus, so an idle Bridge does not keep the GPU busy.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::any::Any;
+use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use std::collections::HashMap;
-
 use bridge_contract::{SourceError, SourceId, SourceRecovered, source_error_code};
-use bridge_platform::LiveSource;
+use bridge_platform::{LiveSource, Subscription};
 use bridge_project::{ElementKind, Rate, SourceBacked};
-use bridge_session::ProgramView;
+use bridge_session::{LoadedProject, ProgramView};
 use tokio::sync::{mpsc, watch};
 
 use crate::geometry::Size;
-use crate::gpu::{Compositor, Frame};
+use crate::gpu::{Compositor, Frame, RenderError};
 use crate::layout::{Background, DrawList, layout};
 use crate::live::LiveReport;
 use crate::textures::TextureStatus;
@@ -198,6 +199,8 @@ pub struct ProgramStats {
 struct Counters {
     frames: AtomicU64,
     late: AtomicU64,
+    resets: AtomicU64,
+    lost: AtomicBool,
 }
 
 impl ProgramStats {
@@ -211,9 +214,74 @@ impl ProgramStats {
         self.live.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    /// Ticks skipped because drawing took longer than a frame (`renderLateFrames`).
+    /// Ticks skipped because drawing took longer than a frame (`renderLateFrames`). The time
+    /// Program spends without a GPU device counts too.
     pub fn late_frames(&self) -> u64 {
         self.counters.late.load(Ordering::Relaxed)
+    }
+
+    /// Times the renderer was rebuilt on a new GPU device (D12).
+    pub fn device_resets(&self) -> u64 {
+        self.counters.resets.load(Ordering::Relaxed)
+    }
+
+    /// Whether the renderer is without a GPU device now.
+    pub fn device_lost(&self) -> bool {
+        self.counters.lost.load(Ordering::Relaxed)
+    }
+}
+
+/// Rebuilds the renderer after its GPU device was lost (D12).
+pub trait Rebuild: Send {
+    /// The device is lost. Runs once per loss, before the first [`rebuild`](Self::rebuild).
+    fn lost(&mut self) {}
+
+    /// A new compositor for frames of `logical` size. `attempt` counts from 1 for each loss.
+    fn rebuild(&mut self, logical: Size, attempt: u32) -> Result<Compositor, RenderError>;
+}
+
+impl<F> Rebuild for F
+where
+    F: FnMut(Size, u32) -> Result<Compositor, RenderError> + Send,
+{
+    fn rebuild(&mut self, logical: Size, attempt: u32) -> Result<Compositor, RenderError> {
+        self(logical, attempt)
+    }
+}
+
+/// Waits between tries to rebuild the renderer: the first try is at once, then these, the last
+/// one repeating (D12).
+pub const RECOVERY_DELAYS: [Duration; 4] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+];
+
+/// A device lost again this soon after a rebuild keeps counting tries, so a device that never
+/// holds does not make the loop spin.
+const LOST_AGAIN: Duration = Duration::from_secs(5);
+
+/// What the loop reports to, and how it recovers.
+#[derive(Default)]
+pub struct ProgramHooks {
+    /// Source problems, as `source.error` and `source.recovered`.
+    pub events: Option<mpsc::UnboundedSender<SourceEvent>>,
+    /// Builds a new compositor after the device was lost. Without it Program stays on its last
+    /// frame until Bridge restarts.
+    pub rebuild: Option<Box<dyn Rebuild>>,
+    /// Waits between tries, [`RECOVERY_DELAYS`] when `None`. Tests pass shorter ones.
+    pub delays: Option<Vec<Duration>>,
+}
+
+impl std::fmt::Debug for ProgramHooks {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProgramHooks")
+            .field("events", &self.events.is_some())
+            .field("rebuild", &self.rebuild.is_some())
+            .field("delays", &self.delays)
+            .finish()
     }
 }
 
@@ -271,7 +339,7 @@ pub struct ProgramRenderer {
 impl ProgramRenderer {
     /// Starts the loop on its own thread.
     pub fn spawn(compositor: Compositor, view: watch::Receiver<ProgramView>, bus: FrameBus) -> std::io::Result<Self> {
-        Self::spawn_with_events(compositor, view, bus, None)
+        Self::spawn_with(compositor, view, bus, ProgramHooks::default())
     }
 
     /// [`spawn`](Self::spawn), reporting source problems on `events`.
@@ -281,16 +349,43 @@ impl ProgramRenderer {
         bus: FrameBus,
         events: Option<mpsc::UnboundedSender<SourceEvent>>,
     ) -> std::io::Result<Self> {
+        Self::spawn_with(
+            compositor,
+            view,
+            bus,
+            ProgramHooks {
+                events,
+                ..ProgramHooks::default()
+            },
+        )
+    }
+
+    /// [`spawn`](Self::spawn) with reports and the rebuild after a lost GPU device.
+    pub fn spawn_with(
+        compositor: Compositor,
+        view: watch::Receiver<ProgramView>,
+        bus: FrameBus,
+        hooks: ProgramHooks,
+    ) -> std::io::Result<Self> {
         let stats = ProgramStats::default();
         let demand = Arc::clone(&bus.demand);
         let program = Loop {
-            compositor,
+            compositor: Some(Box::new(compositor)),
+            recovery: None,
+            rebuild: hooks.rebuild,
+            delays: hooks
+                .delays
+                .filter(|delays| !delays.is_empty())
+                .unwrap_or_else(|| RECOVERY_DELAYS.to_vec()),
+            held: Vec::new(),
+            rebuilt_at: None,
+            pending_loss: None,
             view,
             bus,
             stats: stats.clone(),
             failing: false,
             reports: SourceReports {
-                events,
+                events: hooks.events,
                 reported: HashMap::new(),
             },
         };
@@ -330,8 +425,28 @@ struct Clock {
     next: u64,
 }
 
+/// The loop without a GPU device, waiting to rebuild it.
+#[derive(Debug, Clone, Copy)]
+struct Recovery {
+    since: Instant,
+    /// Tries made for this loss.
+    attempt: u32,
+    next_try: Instant,
+}
+
 struct Loop {
-    compositor: Compositor,
+    /// `None` while the device is lost.
+    compositor: Option<Box<Compositor>>,
+    recovery: Option<Recovery>,
+    rebuild: Option<Box<dyn Rebuild>>,
+    delays: Vec<Duration>,
+    /// Subscriptions of a lost compositor, kept until the new one has subscribed, so no session
+    /// drops to zero consumers and closes meanwhile (D6).
+    held: Vec<Subscription>,
+    /// When the last rebuild finished, and after how many tries.
+    rebuilt_at: Option<(Instant, u32)>,
+    /// A loss found while waiting for consumers, handled on the next tick.
+    pending_loss: Option<String>,
     view: watch::Receiver<ProgramView>,
     bus: FrameBus,
     stats: ProgramStats,
@@ -351,7 +466,7 @@ impl Loop {
                 Some(false) => {}
             }
             let view = self.view.borrow().clone();
-            let Some(project) = view.project.as_deref() else {
+            let Some(project) = view.project.clone() else {
                 clock = None;
                 self.sleep(IDLE_POLL);
                 continue;
@@ -359,17 +474,24 @@ impl Loop {
             let profile = &project.project.settings.output_profile;
             let rate = Rate::from_fps(profile.frame_rate);
             let size = Size::new(profile.width, profile.height);
+            if let Some(why) = self.pending_loss.take() {
+                self.enter_lost(&why, &view, project.revision);
+            }
+            // Without a device the bus keeps the last frame, and the encoder repeats it (D12).
+            // The clock keeps running, so the gap shows in `renderLateFrames`.
+            // A rebuild can take a while: the next pass reads the scene again before drawing.
+            if self.compositor.is_none() {
+                self.recover(size);
+                continue;
+            }
             let tick = match clock {
                 Some(tick) if tick.rate == rate && tick.size == size => tick,
-                _ => {
-                    self.compositor.resize(size);
-                    Clock {
-                        rate,
-                        size,
-                        start: Instant::now(),
-                        next: 0,
-                    }
-                }
+                _ => Clock {
+                    rate,
+                    size,
+                    start: Instant::now(),
+                    next: 0,
+                },
             };
 
             let deadline = tick.start + rate.frame_time(tick.next);
@@ -380,37 +502,14 @@ impl Loop {
                 continue;
             }
 
-            self.compositor.update_textures(project.revision);
-            self.compositor.update_live(&project.project, view.scene());
-            *self.stats.live.lock().unwrap_or_else(PoisonError::into_inner) = self.compositor.live_sources();
-            let list = match view.scene() {
-                Some(scene) => layout(&project.project, scene, size, &self.compositor.media_sizes()),
-                None => DrawList {
-                    background: Background::None,
-                    items: Vec::new(),
-                },
+            let drawn = catch_unwind(AssertUnwindSafe(|| self.draw_tick(&view, &project, size, tick.next)));
+            let lost = match drawn {
+                Ok(Ok(())) => None,
+                Ok(Err(why)) => Some(why),
+                Err(panic) => Some(self.loss_after_panic(panic)),
             };
-            self.check_sources(&list, project.revision);
-            self.compositor.request_preview(self.bus.preview_width());
-            match self.compositor.submit(&list, tick.next) {
-                Ok(frame) => {
-                    self.failing = false;
-                    if let Some(frame) = frame {
-                        self.stats.counters.frames.fetch_add(1, Ordering::Relaxed);
-                        self.bus.publish(Some(Arc::new(frame)));
-                    }
-                    if self.bus.preview_width() > 0
-                        && let Some(preview) = self.compositor.take_preview()
-                    {
-                        self.bus.publish_preview(Some(Arc::new(preview)));
-                    }
-                }
-                Err(error) => {
-                    if !self.failing {
-                        tracing::error!(%error, "Program Output frame failed");
-                    }
-                    self.failing = true;
-                }
+            if let Some(why) = lost {
+                self.enter_lost(&why, &view, project.revision);
             }
 
             // The frame whose period has started; ticks before it are late and skipped.
@@ -424,76 +523,193 @@ impl Loop {
         }
     }
 
-    /// Starts loading pictures and reports sources that cannot draw.
-    fn check_sources(&mut self, list: &DrawList<'_>, revision: u64) {
-        if let Background::Image { asset: Some(asset), .. } = &list.background
-            && self.compositor.texture_status(asset) == TextureStatus::Missing
-        {
-            // A background has no source to report on; Studio uploads every digest anyway.
-            tracing::trace!(asset = %asset.id, "background picture is not here yet");
+    /// Draws one frame and publishes it. `Err` says why the device cannot be used any more.
+    fn draw_tick(&mut self, view: &ProgramView, project: &LoadedProject, size: Size, seq: u64) -> Result<(), String> {
+        let Some(compositor) = self.compositor.as_deref_mut() else {
+            return Ok(());
+        };
+        if let Some(why) = compositor.device_problem() {
+            return Err(why);
         }
-        for item in &list.items {
-            let element = item.element;
-            let (source_id, problem) = match &element.kind {
-                ElementKind::Image(image) => {
-                    let problem = match item.asset {
-                        None => Some((
-                            source_error_code::ASSET_MISSING,
-                            "the image source has no asset".to_owned(),
-                        )),
-                        Some(asset) => match self.compositor.texture_status(asset) {
-                            TextureStatus::Ready | TextureStatus::Loading => None,
-                            TextureStatus::Missing => Some((
-                                source_error_code::ASSET_MISSING,
-                                format!("the file of asset {} is not in the Bridge cache", asset.id),
-                            )),
-                            TextureStatus::Unsupported => Some((
-                                source_error_code::UNSUPPORTED,
-                                format!("asset {} is not a stored file", asset.id),
-                            )),
-                            TextureStatus::Failed(error) => Some((source_error_code::DECODE_FAILED, error)),
-                        },
-                    };
-                    (&image.source_id, problem)
+        if compositor.logical() != size {
+            compositor.resize(size);
+        }
+        compositor.update_textures(project.revision);
+        compositor.update_live(&project.project, view.scene());
+        // The new compositor holds the sessions now: the old subscriptions may go.
+        self.held.clear();
+        *self.stats.live.lock().unwrap_or_else(PoisonError::into_inner) = compositor.live_sources();
+        let list = match view.scene() {
+            Some(scene) => layout(&project.project, scene, size, &compositor.media_sizes()),
+            None => DrawList {
+                background: Background::None,
+                items: Vec::new(),
+            },
+        };
+        check_sources(compositor, &mut self.reports, &list, project.revision);
+        compositor.request_preview(self.bus.preview_width());
+        match compositor.submit(&list, seq) {
+            Ok(frame) => {
+                // A readback after a removal holds stale or zero pixels: it must not go out.
+                if let Some(why) = compositor.device_problem() {
+                    return Err(why);
                 }
-                ElementKind::Screen(SourceBacked { source_id, .. })
-                | ElementKind::Camera(SourceBacked { source_id, .. }) => {
-                    let problem = match self.compositor.live_report(source_id) {
-                        Some(LiveReport::Failed(error)) => Some((error.code, error.message)),
-                        Some(LiveReport::Drawing) => {
-                            self.reports.drawing(source_id);
-                            None
-                        }
-                        Some(LiveReport::Waiting) | None => None,
-                    };
-                    (source_id, problem)
+                self.failing = false;
+                if let Some(frame) = frame {
+                    self.stats.counters.frames.fetch_add(1, Ordering::Relaxed);
+                    self.bus.publish(Some(Arc::new(frame)));
                 }
-                ElementKind::Browser(source) | ElementKind::Animation(source) => (
-                    &source.source_id,
-                    Some((
-                        source_error_code::UNSUPPORTED,
-                        "Program Output does not draw this source yet".to_owned(),
-                    )),
-                ),
-                _ => continue,
-            };
-            match problem {
-                Some((code, message)) => self.reports.failed(
-                    SourceError {
-                        source_id: source_id.clone(),
-                        element_id: Some(element.id.to_string()),
-                        asset_id: item.asset.map(|asset| asset.id.to_string()),
-                        code: code.to_owned(),
-                        message,
-                    },
-                    revision,
-                ),
-                None => {
-                    if self.compositor.texture_status_ready(item.asset) {
-                        self.reports.drawing(source_id);
-                    }
+                if self.bus.preview_width() > 0
+                    && let Some(preview) = compositor.take_preview()
+                {
+                    self.bus.publish_preview(Some(Arc::new(preview)));
                 }
             }
+            Err(error) => {
+                if let Some(why) = compositor.device_problem() {
+                    return Err(why);
+                }
+                if !self.failing {
+                    tracing::error!(%error, "Program Output frame failed");
+                }
+                self.failing = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Why a panic in a GPU call means the device is gone. wgpu panics in `poll` when waiting
+    /// reports a lost device. A debug build without a device problem panics on: that is a bug.
+    fn loss_after_panic(&self, panic: Box<dyn Any + Send>) -> String {
+        let problem = self.compositor.as_deref().and_then(|compositor| {
+            catch_unwind(AssertUnwindSafe(|| compositor.device_problem()))
+                .ok()
+                .flatten()
+        });
+        if let Some(why) = problem {
+            return why;
+        }
+        if cfg!(debug_assertions) {
+            resume_unwind(panic);
+        }
+        format!("a GPU call panicked: {}", panic_message(panic.as_ref()))
+    }
+
+    /// The device is lost: tells Studio, lets the compositor go, and starts the rebuild (D12).
+    fn enter_lost(&mut self, why: &str, view: &ProgramView, revision: u64) {
+        let now = Instant::now();
+        self.stats.counters.lost.store(true, Ordering::Relaxed);
+        if let Some(compositor) = self.compositor.take() {
+            let live: Vec<SourceId> = compositor.live_sources().into_iter().map(|(id, _)| id).collect();
+            self.report_lost(view, revision, &live);
+            if let Ok(subscriptions) = catch_unwind(AssertUnwindSafe(move || compositor.abandon())) {
+                self.held.extend(subscriptions);
+            } else {
+                tracing::warn!("letting go of the lost compositor panicked");
+            }
+        }
+        if let Some(rebuild) = self.rebuild.as_mut()
+            && catch_unwind(AssertUnwindSafe(|| rebuild.lost())).is_err()
+        {
+            tracing::warn!("preparing the rebuild panicked");
+        }
+        let attempt = match self.rebuilt_at {
+            Some((at, attempt)) if now.saturating_duration_since(at) < LOST_AGAIN => attempt,
+            _ => 0,
+        };
+        let next_try = if attempt == 0 { now } else { now + self.delay(attempt) };
+        if self.rebuild.is_some() {
+            tracing::error!(%why, "Program Output lost its GPU device; repeating the last frame while it is rebuilt");
+        } else {
+            tracing::error!(%why, "Program Output lost its GPU device and cannot rebuild it");
+        }
+        self.recovery = Some(Recovery {
+            since: now,
+            attempt,
+            next_try,
+        });
+    }
+
+    /// Tries to rebuild the compositor when it is due.
+    fn recover(&mut self, size: Size) {
+        let Some(mut recovery) = self.recovery else {
+            return;
+        };
+        if self.rebuild.is_none() {
+            self.sleep(Duration::from_secs(1));
+            return;
+        }
+        let now = Instant::now();
+        if now < recovery.next_try {
+            self.sleep(recovery.next_try - now);
+            return;
+        }
+        recovery.attempt += 1;
+        let attempt = recovery.attempt;
+        let built = self.rebuild.as_mut().map(|rebuild| {
+            catch_unwind(AssertUnwindSafe(|| rebuild.rebuild(size, attempt)))
+                .unwrap_or_else(|panic| Err(RenderError::Device(panic_message(panic.as_ref()))))
+        });
+        match built {
+            Some(Ok(compositor)) => {
+                let info = compositor.info();
+                tracing::info!(
+                    adapter = %info.adapter,
+                    backend = %info.backend,
+                    after_ms = recovery.since.elapsed().as_millis(),
+                    attempt,
+                    "Program Output is back on a new GPU device"
+                );
+                self.compositor = Some(Box::new(compositor));
+                self.recovery = None;
+                self.rebuilt_at = Some((Instant::now(), attempt));
+                self.failing = false;
+                self.stats.counters.resets.fetch_add(1, Ordering::Relaxed);
+                self.stats.counters.lost.store(false, Ordering::Relaxed);
+            }
+            Some(Err(error)) => {
+                let delay = self.delay(attempt);
+                tracing::warn!(%error, attempt, next_in_ms = delay.as_millis(), "the GPU device could not be rebuilt yet");
+                recovery.next_try = now + delay;
+                self.recovery = Some(recovery);
+            }
+            None => {}
+        }
+    }
+
+    /// The wait after `attempt` failed tries.
+    fn delay(&self, attempt: u32) -> Duration {
+        let index = usize::try_from(attempt.saturating_sub(1))
+            .unwrap_or(usize::MAX)
+            .min(self.delays.len() - 1);
+        self.delays[index]
+    }
+
+    /// `source.error` `device_lost` for the live sources the Program scene shows. Each comes back
+    /// with `source.recovered` once it draws on the new device.
+    fn report_lost(&mut self, view: &ProgramView, revision: u64, live: &[SourceId]) {
+        let Some(scene) = view.scene() else {
+            return;
+        };
+        for element in scene.elements.iter().filter(|element| element.visibility) {
+            let (ElementKind::Screen(SourceBacked { source_id, .. })
+            | ElementKind::Camera(SourceBacked { source_id, .. })) = &element.kind
+            else {
+                continue;
+            };
+            if !live.contains(source_id) {
+                continue;
+            }
+            self.reports.failed(
+                SourceError {
+                    source_id: source_id.clone(),
+                    element_id: Some(element.id.to_string()),
+                    asset_id: None,
+                    code: source_error_code::DEVICE_LOST.to_owned(),
+                    message: "the GPU was reset; the source returns with the renderer".to_owned(),
+                },
+                revision,
+            );
         }
     }
 
@@ -504,9 +720,7 @@ impl Loop {
         if state.consumers == 0 && !state.shutdown && was_drawing {
             drop(state);
             // Nobody to draw for: drop frames in flight and stale ones on the bus.
-            if let Err(error) = self.compositor.flush() {
-                tracing::warn!(%error, "Program Output flush failed");
-            }
+            self.flush();
             self.bus.publish(None);
             tracing::debug!("Program Output sleeps: no consumers");
             state = demand.lock();
@@ -516,6 +730,21 @@ impl Loop {
             state = demand.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
         (!state.shutdown).then_some(slept)
+    }
+
+    /// Waits for the frames in flight, unless the device is gone.
+    fn flush(&mut self) {
+        let Some(compositor) = self.compositor.as_deref_mut() else {
+            return;
+        };
+        if compositor.device_problem().is_some() {
+            return;
+        }
+        match catch_unwind(AssertUnwindSafe(|| compositor.flush())) {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "Program Output flush failed"),
+            Err(panic) => self.pending_loss = Some(self.loss_after_panic(panic)),
+        }
     }
 
     /// Sleeps up to `duration`. `false` when demand or shutdown changed meanwhile.
@@ -532,5 +761,87 @@ impl Loop {
             .unwrap_or_else(PoisonError::into_inner);
         drop(state);
         timeout.timed_out()
+    }
+}
+
+/// The text of a panic payload.
+fn panic_message(panic: &(dyn Any + Send)) -> String {
+    panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+        .unwrap_or_else(|| "no message".to_owned())
+}
+
+/// Starts loading pictures and reports sources that cannot draw.
+fn check_sources(compositor: &mut Compositor, reports: &mut SourceReports, list: &DrawList<'_>, revision: u64) {
+    if let Background::Image { asset: Some(asset), .. } = &list.background
+        && compositor.texture_status(asset) == TextureStatus::Missing
+    {
+        // A background has no source to report on; Studio uploads every digest anyway.
+        tracing::trace!(asset = %asset.id, "background picture is not here yet");
+    }
+    for item in &list.items {
+        let element = item.element;
+        let (source_id, problem) = match &element.kind {
+            ElementKind::Image(image) => {
+                let problem = match item.asset {
+                    None => Some((
+                        source_error_code::ASSET_MISSING,
+                        "the image source has no asset".to_owned(),
+                    )),
+                    Some(asset) => match compositor.texture_status(asset) {
+                        TextureStatus::Ready | TextureStatus::Loading => None,
+                        TextureStatus::Missing => Some((
+                            source_error_code::ASSET_MISSING,
+                            format!("the file of asset {} is not in the Bridge cache", asset.id),
+                        )),
+                        TextureStatus::Unsupported => Some((
+                            source_error_code::UNSUPPORTED,
+                            format!("asset {} is not a stored file", asset.id),
+                        )),
+                        TextureStatus::Failed(error) => Some((source_error_code::DECODE_FAILED, error)),
+                    },
+                };
+                (&image.source_id, problem)
+            }
+            ElementKind::Screen(SourceBacked { source_id, .. })
+            | ElementKind::Camera(SourceBacked { source_id, .. }) => {
+                let problem = match compositor.live_report(source_id) {
+                    Some(LiveReport::Failed(error)) => Some((error.code, error.message)),
+                    Some(LiveReport::Drawing) => {
+                        reports.drawing(source_id);
+                        None
+                    }
+                    Some(LiveReport::Waiting) | None => None,
+                };
+                (source_id, problem)
+            }
+            ElementKind::Browser(source) | ElementKind::Animation(source) => (
+                &source.source_id,
+                Some((
+                    source_error_code::UNSUPPORTED,
+                    "Program Output does not draw this source yet".to_owned(),
+                )),
+            ),
+            _ => continue,
+        };
+        match problem {
+            Some((code, message)) => reports.failed(
+                SourceError {
+                    source_id: source_id.clone(),
+                    element_id: Some(element.id.to_string()),
+                    asset_id: item.asset.map(|asset| asset.id.to_string()),
+                    code: code.to_owned(),
+                    message,
+                },
+                revision,
+            ),
+            None => {
+                if compositor.texture_status_ready(item.asset) {
+                    reports.drawing(source_id);
+                }
+            }
+        }
     }
 }

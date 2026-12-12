@@ -14,6 +14,7 @@ pub mod layout;
 mod live;
 pub mod order;
 pub mod program;
+mod recovery;
 mod shared_texture;
 mod text;
 pub mod textures;
@@ -21,8 +22,12 @@ mod yuv;
 
 pub use color::Rgba;
 pub use geometry::{Affine, Rect, Size};
-pub use gpu::{Compositor, Frame, Gpu, RenderError, frame_size};
+pub use gpu::{Compositor, DeviceHealth, DeviceLossTrigger, Frame, Gpu, RenderError, SoftwareAdapter, frame_size};
 pub use layout::{Background, Content, DrawItem, DrawList, MediaSizes, MetadataSizes, layout};
 pub use live::camera_request;
-pub use program::{FrameBus, FrameSubscription, PreviewSubscription, ProgramRenderer, ProgramStats, SourceEvent};
+pub use program::{
+    FrameBus, FrameSubscription, PreviewSubscription, ProgramHooks, ProgramRenderer, ProgramStats, RECOVERY_DELAYS,
+    Rebuild, SourceEvent,
+};
+pub use recovery::RendererSetup;
 pub use textures::{AssetDir, TextureStatus};
