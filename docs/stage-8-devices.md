@@ -460,7 +460,18 @@ Zmiany względem planu:
 
 ### F. Lista audio w Studio (0,25 dnia)
 
-- [ ] Studio: `programMicDeviceId` i wyjście odsłuchu wybierane z listy Bridge w trybie połączonym. Dźwięk nadal `anullsrc` do etapu 9.
+- [x] Studio: `programMicDeviceId` i wyjście odsłuchu wybierane z listy Bridge w trybie połączonym. Dźwięk nadal `anullsrc` do etapu 9.
+
+Zmiany względem planu:
+
+- Pola `programMicDeviceId` nie ma w dokumencie. Mikrofon programu to źródło `audio` na kanale miksera. W trybie połączonym wybór mikrofonu w mikserze pokazuje listę `audio_input` z Bridge i zapisuje identyfikator punktu końcowego MMDevice w `deviceId`. Wiersz w opcjach zostaje wyłączony, tak jak kamera po kroku E.
+- Wyjście odsłuchu jest w dokumencie: `settings.audio.monitorDeviceId`. Brak pola to wyjście systemowe. W etapie 9 odsłuch gra Bridge, bo tam jest miks, a Bridge dostaje tylko dokument. Bridge pomija nieznane pola, więc kod Bridge się nie zmienia. Pole dochodzi do `bridge-project` w etapie 9.
+- Do etapu 9 dźwięk gra przeglądarka. Studio otwiera mikrofon i wyjście przeglądarki o tej samej nazwie co urządzenie Bridge. Bez pasującej nazwy kanał nie ma poziomu, a odsłuch gra na wyjściu systemowym.
+- Mikrofon wybrany bez Bridge jest dopasowywany po nazwie, jak kamera (D8). Nazwa MMDevice to ta sama nazwa, którą podaje przeglądarka. Wpis „Domyślne” z Chrome dopasowuje się po nazwie za myślnikiem, a bez niej do urządzenia z `isDefault`. Nazwa źródła się nie zmienia.
+- Lista audio z Bridge jest używana tylko wtedy, gdy Bridge ją zgłasza. Bridge bez listy audio (Linux) zostawia wybór z przeglądarki, więc nie ma osobnego napisu o pustej liście.
+- Przeglądarka nadal prosi o dostęp do mikrofonu także w trybie połączonym, bo bez nazw nie da się znaleźć urządzenia o tej samej nazwie.
+- Napisy o mikrofonie (brak w Bridge, kilka o tej samej nazwie, brak w przeglądarce, potrzebny Bridge) są w inspektorze kanału.
+- Do sprawdzenia na Windows: dwa takie same mikrofony USB, zmiana wyjścia odsłuchu w trakcie, dopasowanie po połączeniu.
 
 ### G. Przeniesione z etapu 7 (2,5 dnia)
 
