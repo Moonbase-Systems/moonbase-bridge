@@ -3,17 +3,45 @@
 //! [`MixPlan`] turns the loaded document and the Program scene into what the mixer plays, in the
 //! order of Studio's Web Audio graph (`docs/stage-9-audio.md`, D8): sources → trim → effects → fader
 //! → pan → mute → program and monitor sends. It is a pure function, so routing is tested without
-//! devices or threads. DSP, the mixer thread, and `PcmBus` follow in later steps.
+//! devices or threads.
+//!
+//! The mixer (step D) runs on its own threads. It makes 10 ms blocks at 48 kHz from the media
+//! clock, reads each source through a drift compensator (a PI controller steering `rubato`), mixes
+//! the channels in a graph built off the real-time thread, and writes the program into a
+//! [`PcmBus`] for the encoder. DSP effects follow in step C.
 
 mod block;
-#[expect(dead_code, reason = "the mixer engine uses it in the next commit")]
+mod control;
 mod drift;
+mod effects;
+mod engine;
+#[cfg(test)]
+mod engine_tests;
 mod gain;
+mod graph;
+mod mixer;
+mod pan;
+mod pcm;
 mod plan;
+mod ramp;
 mod routing;
+#[cfg(test)]
+mod test_alloc;
+#[cfg(test)]
+mod testing;
+
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: test_alloc::CountingAllocator = test_alloc::CountingAllocator;
 
 pub use block::{BLOCK_FRAMES, BLOCK_NS, CHANNELS, SAMPLE_RATE};
+pub use effects::Effect;
 pub use gain::db_to_gain;
+pub use mixer::{AudioSourceEvent, MixStats, Mixer, MixerConfig, SourceMixStats};
+pub use pcm::{
+    AUDIO_PATH_DELAY_FRAMES, IDLE_KEEP_FRAMES, PCM_CAPACITY_FRAMES, PcmBus, PcmRead, PcmSubscription,
+    program_reserve_frames, samples_for_tick,
+};
 pub use plan::{
     BROWSER_TAB_DEVICE_ID, Chain, ChannelPlan, EffectParams, EffectPlan, MasterPlan, MixPlan, OverlayBusPlan,
     PlanIssue, SYSTEM_DEVICE_ID, SourceInput, SourcePlan,
