@@ -7,11 +7,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bridge_contract::ProjectBlob;
+use bridge_audio::{Mixer, MixerConfig, PcmBus};
+use bridge_contract::{ProjectBlob, SceneId};
 use bridge_encoder::{FfmpegConfig, FfmpegOutput, Telemetry, candidates, locate, probe_encoders};
+use bridge_platform::{
+    AudioManager, FakeAudioSessions, FakeScript, FakeSignal, MediaClock, test_tone_key, test_tone_script,
+};
 use bridge_render::{Compositor, FrameBus, Gpu, ProgramRenderer, Size};
 use bridge_session::{LoadedProject, Output, OutputCommand, OutputEvent, ProgramView, Reporter, StreamSettings};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio::sync::watch;
 use tokio::time::timeout;
@@ -286,4 +290,243 @@ async fn grab_center(ffmpeg: &std::path::Path, url: &str, key: &str, width: u32,
         tokio::time::sleep(Duration::from_millis(400)).await;
     }
     panic!("no program frame from RTMP: {last}");
+}
+
+const BLACK_SCENE: &str = "00000000-0000-4000-8000-000000000002";
+const WHITE_SCENE: &str = "00000000-0000-4000-8000-000000000003";
+
+/// A 320x180, 30 fps document with a black and a white scene and nothing in them.
+fn flash_project() -> Arc<LoadedProject> {
+    let mut document: Value = serde_json::from_str(include_str!(
+        "../../bridge-project/tests/fixtures/studio/elements-all.json"
+    ))
+    .expect("fixture");
+    let project = &mut document["project"];
+    project["settings"]["outputProfile"]["width"] = json!(320);
+    project["settings"]["outputProfile"]["height"] = json!(180);
+    project["settings"]["outputProfile"]["frameRate"] = json!(30);
+    let scene = |id: &str, color: &str| {
+        json!({
+            "id": id,
+            "name": color,
+            "settings": { "defaultTransitionId": null },
+            "groups": [],
+            "background": { "kind": "color", "color": color },
+            "elements": [],
+        })
+    };
+    project["scenes"] = json!([scene(BLACK_SCENE, "#000000"), scene(WHITE_SCENE, "#ffffff")]);
+    let Value::Object(map) = document else { unreachable!() };
+    let project = bridge_project::parse(&ProjectBlob(map)).expect("project").project;
+    Arc::new(LoadedProject {
+        revision: 1,
+        project,
+        issues: Vec::new(),
+    })
+}
+
+/// `(pts_time, value)` pairs of a `metadata=mode=print` or `ametadata=mode=print` file.
+fn read_prints(path: &std::path::Path) -> Vec<(f64, f64)> {
+    let text = std::fs::read_to_string(path).expect("print file");
+    let mut at = 0.0;
+    let mut values = Vec::new();
+    for line in text.lines() {
+        if let Some(time) = line.split("pts_time:").nth(1) {
+            at = time.trim().parse().expect("pts_time");
+        } else if let Some((_, value)) = line.split_once('=') {
+            values.push((at, value.trim().parse().expect("value")));
+        }
+    }
+    values
+}
+
+/// Times at which `values` rise above `high` after having been at or below `low`.
+fn rising_edges(values: &[(f64, f64)], low: f64, high: f64) -> Vec<f64> {
+    let mut armed = false;
+    let mut edges = Vec::new();
+    for &(at, value) in values {
+        if value <= low {
+            armed = true;
+        } else if value > high && armed {
+            armed = false;
+            edges.push(at);
+        }
+    }
+    edges
+}
+
+/// Runs `ffmpeg` with `args` in `dir`, so the filters' file names stay relative.
+async fn ffmpeg_in(ffmpeg: &std::path::Path, dir: &std::path::Path, args: &[&str]) {
+    let output = timeout(
+        Duration::from_secs(60),
+        Command::new(ffmpeg).current_dir(dir).args(args).output(),
+    )
+    .await
+    .expect("ffmpeg in time")
+    .expect("ffmpeg");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// The picture and the sound of one stream stay together (D12). A white flash and a tone burst
+/// are made at the same media-clock moment, twice. The test records the stream, finds both
+/// edges, and prints how far the sound is from the picture. The bounds are loose on purpose:
+/// the renderer, the readback and the AAC priming add up to more than a frame, and step K tunes
+/// them. Exact lockstep of the sample count is proven by `tests/output.rs`.
+#[tokio::test]
+#[ignore = "needs a GPU, ffmpeg and an RTMP server; run with `just e2e-rtmp`"]
+async fn publishes_program_audio_with_the_picture() {
+    const KEY: &str = "e2e-av";
+    const SECOND: u64 = 1_000_000_000;
+    const FLASH: u64 = SECOND / 2;
+
+    let ffmpeg = locate(None).expect("ffmpeg on PATH");
+    let encoders = probe_encoders(&ffmpeg, candidates(), Duration::from_secs(5)).await;
+    assert!(!encoders.is_empty(), "no working encoder");
+    let url = std::env::var("MOONBASE_E2E_RTMP").unwrap_or_else(|_| "rtmp://127.0.0.1:1935/live".to_owned());
+
+    let project = flash_project();
+    let view = |scene: &str| ProgramView {
+        project: Some(Arc::clone(&project)),
+        scene_id: Some(SceneId::from(scene)),
+    };
+    let (view_tx, view_rx) = watch::channel(view(BLACK_SCENE));
+
+    // The tone sounds in two windows only: the gaps cover everything else. They are set before
+    // the stream starts, so the times are fixed up front.
+    let fake = FakeAudioSessions::real_time();
+    let key = test_tone_key();
+    fake.script(
+        key.clone(),
+        FakeScript {
+            signal: FakeSignal::Sine {
+                hz: 1000.0,
+                amplitude: 0.5,
+            },
+            ..test_tone_script()
+        },
+    );
+    let sessions = AudioManager::spawn(Box::new(fake.clone())).expect("sessions");
+    let pcm = PcmBus::new();
+    let mixer = Mixer::spawn(MixerConfig {
+        view: view_tx.subscribe(),
+        sessions: Arc::new(sessions),
+        pcm: pcm.clone(),
+        events: None,
+        test_tone: Some(key.clone()),
+    })
+    .expect("mixer");
+    let t1 = MediaClock::now_ns() + 9 * SECOND;
+    let t2 = t1 + 4 * SECOND;
+    fake.gap(&key, 0, t1);
+    fake.gap(&key, t1 + FLASH, t2);
+    fake.gap(&key, t2 + FLASH, u64::MAX);
+
+    let gpu = Gpu::new().expect("GPU adapter");
+    let bus = FrameBus::new();
+    let renderer = ProgramRenderer::spawn(Compositor::new(gpu, Size::new(320.0, 180.0)), view_rx, bus.clone())
+        .expect("render thread");
+    let (reporter, mut reports) = Reporter::channel();
+    let (telemetry_tx, _telemetry) = watch::channel(Telemetry::default());
+    let config = FfmpegConfig::new(Some(ffmpeg.clone()), encoders)
+        .with_program(bus)
+        .with_audio(pcm);
+    let mut output = FfmpegOutput::new(config, reporter, telemetry_tx, None);
+    let mut stream = settings_key(&url, 320, 180, 30.0, KEY);
+    stream.keyframe_interval_sec = 1.0;
+    output.command(OutputCommand::Start(stream));
+    let first = timeout(Duration::from_secs(15), reports.recv())
+        .await
+        .expect("report in time");
+    assert_eq!(first, Some(OutputEvent::Live));
+
+    if std::env::var("MOONBASE_E2E_PROBE").as_deref() != Ok("0") {
+        let streams = probe_streams(&url, KEY).await;
+        let audio = streams.iter().find(|s| s["codec_type"] == "audio").expect("audio");
+        assert_eq!(audio["codec_name"], "aac");
+        assert_eq!(audio["sample_rate"], "48000");
+        assert_eq!(audio["channels"], 2);
+    }
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let seconds = (t2 + 3 * SECOND).saturating_sub(MediaClock::now_ns()) / SECOND + 1;
+    let record = Command::new(&ffmpeg)
+        .current_dir(dir.path())
+        .args(["-v", "error", "-rw_timeout", "5000000", "-i"])
+        .arg(format!("{url}/{KEY}"))
+        .args(["-t", &seconds.to_string(), "-c", "copy", "-f", "matroska", "av.mkv"])
+        .output();
+    let recording = tokio::spawn(record);
+    for (at, scene) in [
+        (t1, WHITE_SCENE),
+        (t1 + FLASH, BLACK_SCENE),
+        (t2, WHITE_SCENE),
+        (t2 + FLASH, BLACK_SCENE),
+    ] {
+        tokio::time::sleep(Duration::from_nanos(at.saturating_sub(MediaClock::now_ns()))).await;
+        view_tx.send_replace(view(scene));
+    }
+    let recorded = timeout(Duration::from_secs(seconds + 20), recording)
+        .await
+        .expect("the recording ends")
+        .expect("task")
+        .expect("ffmpeg");
+    assert!(
+        recorded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&recorded.stderr)
+    );
+
+    ffmpeg_in(
+        &ffmpeg,
+        dir.path(),
+        &[
+            "-v",
+            "error",
+            "-i",
+            "av.mkv",
+            "-an",
+            "-vf",
+            "signalstats,metadata=mode=print:key=lavfi.signalstats.YAVG:file=video.txt",
+            "-f",
+            "null",
+            "-",
+        ],
+    )
+    .await;
+    ffmpeg_in(
+        &ffmpeg,
+        dir.path(),
+        &[
+            "-v",
+            "error",
+            "-i",
+            "av.mkv",
+            "-vn",
+            "-af",
+            "asetnsamples=n=48:p=0,astats=metadata=1:reset=1,ametadata=mode=print:key=lavfi.astats.Overall.Peak_level:file=audio.txt",
+            "-f",
+            "null",
+            "-",
+        ],
+    )
+    .await;
+    let video_edges = rising_edges(&read_prints(&dir.path().join("video.txt")), 126.0, 126.0);
+    let audio_edges = rising_edges(&read_prints(&dir.path().join("audio.txt")), -40.0, -20.0);
+    assert_eq!(video_edges.len(), 2, "picture flashes at {video_edges:?}");
+    assert_eq!(audio_edges.len(), 2, "tone bursts at {audio_edges:?}");
+    let offsets: Vec<f64> = audio_edges.iter().zip(&video_edges).map(|(a, v)| a - v).collect();
+    // Baseline for step K: positive means the sound is late.
+    eprintln!(
+        "audio minus picture: {:+.3} s and {:+.3} s (flashes at {video_edges:?}, bursts at {audio_edges:?})",
+        offsets[0], offsets[1]
+    );
+    assert!(offsets.iter().all(|offset| offset.abs() <= 0.100), "{offsets:?}");
+    assert!((offsets[1] - offsets[0]).abs() <= 0.050, "{offsets:?}");
+
+    output.command(OutputCommand::Stop);
+    let stopped = timeout(Duration::from_secs(10), reports.recv())
+        .await
+        .expect("stop in time");
+    assert_eq!(stopped, Some(OutputEvent::Stopped));
+    drop((renderer, mixer));
 }
