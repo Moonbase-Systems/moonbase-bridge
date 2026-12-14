@@ -203,7 +203,7 @@ Jeden wątek z runtime tokio `current_thread`, jednym proxy `ashpd::desktop::scr
 
 ## Kontrakt
 
-Zalecane jako dodatki do 1.5, jeśli 1.5 nie wyszło jeszcze z `dev`. W przeciwnym razie 1.6 (pytanie 3).
+Zalecane jako dodatek do 1.7: wersja 1.6 niesie dźwięk (etap 9), patrz pytanie 3.
 
 - `hello.rs`: `FEATURE_SCREEN_PICK = "screen_pick"`.
 - Komenda `ClientFrame::ScreenPick { id, payload: ScreenPick { target: display | window } }`, `"screen.pick"`, ważna w każdym stanie sesji.
@@ -317,11 +317,20 @@ ffmpeg -re -f lavfi -i testsrc2=size=1280x720:rate=30 -pix_fmt yuyv422 -f v4l2 /
 
 - `device_busy` (kamera otwarta w innym programie), `permission_denied` (`chmod 600 /dev/videoN`), odłączenie i ponowne podłączenie, nowa kamera na liście w ciągu 2–3 s, podgląd w Studio.
 
+## Dźwięk (etap 9)
+
+Kod dopiero po zamknięciu etapu 9 na Windows. Tu tylko decyzje z D17 z [stage-9-audio.md](./stage-9-audio.md).
+
+- Wejścia i lista: PipeWire. Węzły `Audio/Source`, `deviceId` z `node.name` (stały między restartami). Lista z rejestru.
+- Dźwięk systemu: monitor domyślnego ujścia (`stream.capture.sink = true`). Przechwytywanie pomija węzeł odsłuchu Bridge. Do sprawdzenia, czy da się to bez własnego ujścia.
+- Odsłuch: strumień PipeWire z `target.object`.
+- Reszta bez zmian: łącze TCP do `ffmpeg`, kompensator dryfu i `bridge-audio`.
+
 ## Otwarte pytania z zaleceniami
 
 1. **Token w dokumencie czy w Bridge?** Zalecenie: Bridge (rozdział „Decyzje”). Wymaga zgody operatora, bo zmienia text kroku H.
 2. **Czy jest Linux z pulpitem do sprawdzenia?** Jeśli nie, H kończy się jako „zbudowane i przetestowane bez urządzeń”, a niesprawdzone punkty trafiają do „Do sprawdzenia”, jak przy Windows.
-3. **`screen.pick` w 1.5 czy 1.6?** Zalecenie: 1.5, jeśli nie wyszło z `dev`. Studio używa go tylko przy cesze.
+3. **`screen.pick` w 1.5 czy 1.7?** Wersja 1.6 to dźwięk (etap 9), więc `screen.pick` idzie do 1.7. Studio używa go tylko przy cesze.
 4. **Lista audio na Linuksie w H?** Zalecenie: nie, do etapu 9 razem z miksem. Krok F już obsługuje pustą listę.
 5. **Kamery bez linku by-id?** Zalecenie: pozwolić na `/dev/videoN` i zapisać w kontrakcie. Inaczej v4l2loopback, najprostszy test, nie zadziała.
 6. **Binarka wymaga `libpipewire`.** Zalecenie: take, Bridge na Linuksie to aplikacja pulpitu. Zapisać w README i notach wydania.
@@ -329,6 +338,6 @@ ffmpeg -re -f lavfi -i testsrc2=size=1280x720:rate=30 -pix_fmt yuyv422 -f v4l2 /
 
 ## Poza zakresem
 
-- Lista audio na Linuksie (PipeWire), etap 9.
+- Lista audio na Linuksie (PipeWire): sekcja „Dźwięk (etap 9)”.
 - DMA-BUF z PipeWire do Vulkana.
 - Test portalu z atrapą D-Bus.

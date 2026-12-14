@@ -37,7 +37,7 @@ Program state and RTMP state are separate:
 | `bridge-project` | any | Serde model of `ProjectFile`, read-only. Tested on fixtures Studio generates |
 | `bridge-session` | any | Session and RTMP machines as plain data: commands and output reports in, state and effects out |
 | `bridge-server` | any | Axum HTTP and WebSocket on `127.0.0.1`. No command logic |
-| `bridge-platform` | per OS | Device list per operating system, polled every 2 s (`DeviceWatcher`). Screen, window, and camera capture and the `SourceManager` follow in stage 8 |
+| `bridge-platform` | per OS | Device list per operating system, polled every 2 s (`DeviceWatcher`). Screen, window, and camera capture and the `SourceManager` follow in stage 8, audio capture sessions and WASAPI in stage 9 |
 | `bridge-render` | any (GPU) | `wgpu` compositor that produces the Program Output: layout from the project, off-screen render, frame readback, `FrameBus`, MJPEG preview |
 | `bridge-encoder` | any | `ffmpeg` child process behind the `Output` port: command line, `-progress` parser, failure reasons, encoder probe |
 | `moonbase-bridge` | any | Executable: CLI, logging, signal handling, wiring, `runtime.stats` sampler. Picks the output: `ffmpeg`, or simulated with `--simulate-output` |
@@ -46,7 +46,7 @@ Planned as the work in Linear progresses:
 
 | Crate | Platform | Purpose |
 | --- | --- | --- |
-| `bridge-audio` | any | Program mix and the DSP chain |
+| `bridge-audio` | any | Program mix: mix plan from the document, DSP chain, mixer thread on the media clock, drift compensation, meters, `PcmBus` for the encoder |
 
 ## Platform boundary
 
@@ -89,7 +89,7 @@ Studio ──command──► bridge-server ──► SessionApp ──► Sessi
                                           ▼               ▼
                                        Output        Publisher (events to every tab)
                               (FfmpegOutput, or      watch<LoadedProject> (render, mix)
-                               simulated)            watch<Program scene>  (render)
+                               simulated)            watch<Program scene>  (render, mix)
                                     │                watch<SessionState> (stats sampler)
                                     ▼ telemetry (pid, -progress)
                               runtime.stats sampler ──► Publisher
@@ -103,6 +103,20 @@ ProgramRenderer ──► FrameBus (newest frame) ──┬──► frame write
 
 `ProgramRenderer` reads the loaded project and the Program scene, draws on its own thread, and publishes the newest frame. The frame writer inside `FfmpegOutput` owns the stream clock (ADR-011).
 
+## Program mix
+
+From stage 9 Bridge mixes the program sound itself, in the order of Studio's WebAudio graph: sources, trim, effects, fader, pan, mute, then the program and monitor sends. `bridge-audio` plans the mix from the loaded project and the Program scene (not the editor scene), and a mixer thread computes it in 10 ms blocks on the media clock.
+
+```
+audio sessions (bridge-platform: WASAPI input/loopback; bridge-encoder: file decoder)
+  → ring + drift compensator → mixer thread (bridge-audio, 10 ms blocks on MediaClock) ← MixPlan(ProgramView)
+     ├→ PcmBus → frame writer → ffmpeg tcp://127.0.0.1
+     ├→ monitor output (WASAPI render)
+     └→ meters → audio.levels (lossy, 15 Hz)
+```
+
+`bridge-audio` depends on `bridge-contract`, `bridge-project`, `bridge-session`, and later on `bridge-platform`. It never depends on `bridge-encoder` or `bridge-render`: the encoder will depend on it, and the file decoder plugs in through a trait. Studio keeps the triggers, limits, and cooldowns of overlay sounds, and Bridge plays the voices Studio starts.
+
 Commands and output reports change the session under one mutex and publish their events before it is released. A new tab subscribes to events before it reads the snapshot, so an output report that lands during the handshake is not lost.
 
 ## Failure isolation
@@ -113,6 +127,7 @@ Commands and output reports change the session under one mutex and publish their
 | One source disappears | A source error is reported. The rest of the program keeps drawing. The capture session reopens when the device returns |
 | GPU device lost (driver reset) | The renderer and the display and window capture sessions are recreated; cameras keep running. The frame writer repeats the last frame meanwhile, so RTMP stays up |
 | Source preview is slow | Preview frames are dropped. Program Output never waits for a preview |
-| Microphone lost | The picture continues |
+| Microphone lost | The channel is silent, `source.error` is reported, and the session reopens. Picture and RTMP continue |
+| Monitor output lost | Retried every 2 s. The program is not affected |
 | `ffmpeg` exits | RTMP state becomes `error`. Bridge and the program stay up |
 | AI stops | Manual switching and RTMP continue |

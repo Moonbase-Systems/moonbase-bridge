@@ -230,7 +230,7 @@ Kandydaci:
 
 ### D8. Graf miksu jak w Studio
 
-`MixPlan` to czysta funkcja `(ProgramView, ustawienia) → plan`. Wejście daje `ProgramView` z `bridge-session/src/driver.rs:136-149`. Plan zawiera:
+`MixPlan` to czysta funkcja `(ProgramView, ustawienia) → plan`. Wejście daje `ProgramView` z `bridge-session/src/driver.rs:130-146`. Plan zawiera:
 
 - kanały w kolejności dokumentu: źródła, trim, efekty, fader, panorama, mute i dwie wysyłki;
 - master: efekty, `volume`, mute;
@@ -396,10 +396,10 @@ Kolejność idzie „od końca do końca”, jak w etapach 6 i 7. Najpierw ton t
 
 ### A. Kontrakt 1.6 i dokumenty (0,5 dnia)
 
-- [ ] `contract.md` i typy według D15, `CONTRACT_VERSION` 1.6 (`bridge-contract/src/version.rs:39`), cechy w `hello.rs:35-47`, `RuntimeStats.audio` (`event.rs:102`), `just schema`. Przykłady: `audio-levels.json`, `overlay-voice-start.json`, `overlay-voice-ended.json`, `runtime-stats-audio.json`. Studio: `pnpm bridge:types`.
-- [ ] `bridge-project`: `settings.audio.monitorDeviceId`, `audioMixer.overlay` (szyna i `sounds`). Testy na `audio-mixer.json` i fixturze z nakładkami.
-- [ ] `architecture.md`: `bridge-audio` w tabeli crate'ów i przepływ dźwięku. ADR-002 (WASAPI przez `windows`, `rubato`, `rtrb`), ADR-003 (PCM przez TCP), ADR-011 (koniec `anullsrc`).
-- [ ] `linux-plan.md`: punkty z D17.
+- [x] `contract.md` i typy według D15, `CONTRACT_VERSION` 1.6 (`bridge-contract/src/version.rs:39`), cechy w `hello.rs:35-47`, `RuntimeStats.audio` (`event.rs:102`), `just schema`. Przykłady: `audio-levels.json`, `overlay-voice-start.json`, `overlay-voice-ended.json`, `runtime-stats-audio.json`. Studio: `pnpm bridge:types`.
+- [x] `bridge-project`: `settings.audio.monitorDeviceId`, `audioMixer.overlay` (szyna i `sounds`). Testy na `audio-mixer.json` i fixturze z nakładkami.
+- [x] `architecture.md`: `bridge-audio` w tabeli crate'ów i przepływ dźwięku. ADR-002 (WASAPI przez `windows`, `rubato`, `rtrb`), ADR-003 (PCM przez TCP), ADR-011 (koniec `anullsrc`).
+- [x] `linux-plan.md`: punkty z D17.
 
 ### B. `bridge-audio`: plan miksu z dokumentu (0,75 dnia)
 
