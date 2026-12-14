@@ -165,7 +165,7 @@ Bridge to Studio. No `id`.
 
 `overlay.voice.ended` says why a voice stopped. `reason` is `ended` (the end was reached), `stopped` (`overlay.voice.stop`, a second start with the same `instanceId`, or the document was unloaded), or `failed`. A `failed` voice carries `code`, a `source.error` code such as `asset_missing` or `decode_failed`. Added in 1.6.
 
-`runtime.stats.audio` is `{ filledMs, droppedMs, programDelayMs, sources }`. `filledMs` is the silence the writer added because the mix was late, and `droppedMs` the audio it dropped because the mix ran ahead, both since `stream.start`. `programDelayMs` is how far the mix runs behind real time. `sources` lists `{ sourceId, driftPpm, bufferMs }` for each audio source. The field is `null` while Bridge does not mix. A 1.5 Bridge omits it. Added in 1.6.
+`runtime.stats.audio` is `{ filledMs, droppedMs, programDelayMs, sources }`. `filledMs` is the silence the writer added because the mix was late, and `droppedMs` the audio it dropped because the mix ran ahead. Both count from the moment the publication is `live`, for each `ffmpeg` run, like `encoderSkippedFrames`: a reconnect starts them at 0. `programDelayMs` is how far the mix runs behind real time. `sources` lists `{ sourceId, driftPpm, bufferMs }` for each audio source. The field is `null` while Bridge does not mix. A 1.5 Bridge omits it. Added in 1.6.
 
 `projectId` and `projectName` name the loaded project. A tab with another project open does not send it while the session is `running` or `stopping`: it waits for the stream to stop, so a reload or a second tab never replaces a program on air.
 
