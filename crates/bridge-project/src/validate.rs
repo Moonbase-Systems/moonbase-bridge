@@ -92,6 +92,14 @@ pub(crate) fn check(project: &mut Project) -> Result<Vec<ProjectIssue>, ParseErr
             }
         }
     }
+    for sound in &project.audio_mixer.overlay.sounds {
+        if project.asset(&sound.asset_id).is_none() {
+            issues.push(ProjectIssue {
+                location: format!("overlay sound {}", sound.id),
+                missing: MissingRef::Asset(sound.asset_id.clone()),
+            });
+        }
+    }
     Ok(issues)
 }
 

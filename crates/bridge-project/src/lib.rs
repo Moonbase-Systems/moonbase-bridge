@@ -33,7 +33,7 @@ use serde_json::Value;
 pub use asset::{Asset, AssetKind, AssetLocation, AssetMetadata, Availability, RemoteUrl, StorageKey};
 pub use audio::{
     AudioChannel, AudioEffect, AudioEffectKind, AudioMixer, Compressor, EqBand, EqFilter, HighPass, Limiter, MasterBus,
-    Monitoring, NoiseGate,
+    Monitoring, NoiseGate, OverlayBus, OverlaySound,
 };
 pub use effect::{
     Blur, ChromaKey, ColorCorrection, EffectKind, ElementEffect, Mask, MaskMode, Outline, Shadow, Sharpen,
@@ -48,7 +48,7 @@ pub use element_settings::{
     VerticalAlign, VideoSettings, VisualFit,
 };
 pub use error::{IdKind, ParseError};
-pub use ids::{AssetId, ChannelId, EffectId, ElementId, GroupId, ProjectId, TransitionId};
+pub use ids::{AssetId, ChannelId, EffectId, ElementId, GroupId, OverlaySoundId, ProjectId, TransitionId};
 pub use project::Project;
 pub use rate::Rate;
 pub use scene::{ColorBackground, ImageBackground, Scene, SceneBackground, SceneGroup, SceneSettings};

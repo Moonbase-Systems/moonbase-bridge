@@ -60,6 +60,11 @@ document_id! {
 }
 
 document_id! {
+    /// `audioMixer.overlay.sounds[].id`.
+    OverlaySoundId
+}
+
+document_id! {
     /// Transition id.
     TransitionId
 }

@@ -4,18 +4,95 @@ use bridge_contract::SourceId;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-use crate::ids::{ChannelId, EffectId};
+use crate::ids::{AssetId, ChannelId, EffectId, OverlaySoundId};
 use crate::tagged::{nested, tagged_union};
 
 /// `project.audioMixer`.
 ///
-/// The overlay sound bus and user presets are not read until Bridge plays overlay sounds.
+/// User presets are not read: Studio applies them to channels.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct AudioMixer {
     /// Master bus.
     pub master: MasterBus,
     /// Channels in mixer order.
     pub channels: Vec<AudioChannel>,
+    /// Overlay sound bus. Absent reads as Studio's default.
+    #[serde(default)]
+    pub overlay: OverlayBus,
+}
+
+/// `audioMixer.overlay`.
+///
+/// Triggers, instance limits, cooldown, and the scene policy stay in Studio.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OverlayBus {
+    /// Fader in dB, −60 to 12.
+    pub fader_db: f64,
+    /// Muted.
+    pub muted: bool,
+    /// Solo.
+    pub solo: bool,
+    /// Where the bus goes.
+    pub monitoring: Monitoring,
+    /// Effects in order.
+    pub effects: Vec<AudioEffect>,
+    /// Sounds Studio can start.
+    pub sounds: Vec<OverlaySound>,
+}
+
+impl Default for OverlayBus {
+    /// Studio's `createDefaultOverlayBus`.
+    fn default() -> Self {
+        Self {
+            fader_db: 0.0,
+            muted: false,
+            solo: false,
+            monitoring: Monitoring::Off,
+            effects: Vec::new(),
+            sounds: Vec::new(),
+        }
+    }
+}
+
+/// `audioMixer.overlay.sounds[]`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlaySound {
+    /// Sound id.
+    pub id: OverlaySoundId,
+    /// Name in the list.
+    pub name: String,
+    /// Audio asset the sound plays.
+    pub asset_id: AssetId,
+    /// Gain in dB, −24 to 12.
+    #[serde(default)]
+    pub volume_db: f64,
+    /// Muted.
+    #[serde(default)]
+    pub muted: bool,
+    /// A disabled sound is not triggered. Studio decides, Bridge only keeps it.
+    #[serde(default = "enabled_default")]
+    pub enabled: bool,
+    /// Play again from `start_time_sec` at the end.
+    #[serde(default, rename = "loop")]
+    pub looping: bool,
+    /// Where in the file the sound starts, in seconds.
+    #[serde(default)]
+    pub start_time_sec: f64,
+    /// Where in the file the sound ends, in seconds. `None` plays to the end.
+    pub end_time_sec: Option<f64>,
+    /// Playback speed, 0.25 to 4.
+    #[serde(default = "playback_rate_default")]
+    pub playback_rate: f64,
+}
+
+const fn enabled_default() -> bool {
+    true
+}
+
+const fn playback_rate_default() -> f64 {
+    1.0
 }
 
 /// `audioMixer.master`.
@@ -62,10 +139,11 @@ pub struct AudioChannel {
 }
 
 /// `channel.monitoring`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Monitoring {
     /// Program mix only.
+    #[default]
     Off,
     /// Monitor only, not in the program mix.
     Monitor,

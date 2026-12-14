@@ -14,9 +14,16 @@
         "frameRate": 30,
         "originPresetId": "youtube-1080p"
       },
+      "capture": {
+        "frameRate": 30
+      },
+      "preview": {
+        "frameRate": null
+      },
       "audio": {
         "sampleRate": 48000,
-        "channels": 2
+        "channels": 2,
+        "monitorDeviceId": "speakers-1"
       },
       "output": {},
       "preferences": {}
@@ -122,7 +129,24 @@
         "deviceId": "mic-2"
       }
     ],
-    "assets": [],
+    "assets": [
+      {
+        "id": "00000000-0000-4000-8000-000000000016",
+        "name": "sting.mp3",
+        "type": "audio",
+        "location": {
+          "kind": "storageKey",
+          "key": "assets/sting.mp3"
+        },
+        "availability": "available",
+        "metadata": {
+          "mimeType": "audio/mpeg",
+          "byteSize": 40960,
+          "durationMs": 2500,
+          "sha256": "7374696e672e6d70330000000000000000000000000000000000000000000000"
+        }
+      }
+    ],
     "audioMixer": {
       "master": {
         "volume": 0.8,
@@ -240,10 +264,10 @@
       ],
       "presets": [],
       "overlay": {
-        "faderDb": 0,
+        "faderDb": -3,
         "muted": false,
-        "solo": false,
-        "monitoring": "off",
+        "solo": true,
+        "monitoring": "monitor-and-output",
         "effects": [
           {
             "name": "Compressor",
@@ -262,7 +286,23 @@
         ],
         "maxInstances": 16,
         "sceneChangePolicy": "continue",
-        "sounds": [],
+        "sounds": [
+          {
+            "id": "00000000-0000-4000-8000-000000000017",
+            "name": "Sting",
+            "assetId": "00000000-0000-4000-8000-000000000016",
+            "volumeDb": -6,
+            "muted": false,
+            "enabled": true,
+            "loop": true,
+            "startTimeSec": 0.5,
+            "endTimeSec": 2,
+            "playbackRate": 1.25,
+            "maxInstances": 4,
+            "cooldownMs": 0,
+            "restartPolicy": "allow"
+          }
+        ],
         "triggers": []
       }
     },
