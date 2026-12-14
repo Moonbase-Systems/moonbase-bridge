@@ -1,0 +1,209 @@
+//! The state of the mixer thread: due blocks from the media clock, input compensators, the
+//! graph, and the push into the `PcmBus`.
+//!
+//! [`MixerCore::run_due`] is the only real-time entry point. It allocates nothing, takes no lock
+//! and logs nothing. New graphs and inputs arrive through an `rtrb` queue and the old ones leave
+//! through another, so they are built and freed on the control thread.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use crate::block::{BLOCK_FRAMES, BLOCK_NS, CHANNELS, InputBlock, MAX_CATCH_UP, MAX_INPUTS};
+use crate::drift::DriftCompensator;
+use crate::graph::MixGraph;
+use crate::pcm::PcmProducer;
+
+/// Capacity of both queues.
+pub(crate) const QUEUE_CAPACITY: usize = 64;
+
+/// From the control thread to the mixer.
+#[derive(Debug)]
+pub(crate) enum Command {
+    /// The graph to play, or none.
+    Graph(Option<Box<MixGraph>>),
+    /// The compensator of a session slot, or none.
+    Input {
+        slot: usize,
+        input: Option<Box<DriftCompensator>>,
+    },
+}
+
+/// From the mixer back to the control thread, to be freed there.
+#[derive(Debug)]
+#[expect(dead_code, reason = "held only so that it is dropped on the control thread")]
+pub(crate) enum Garbage {
+    Graph(Box<MixGraph>),
+    Input(Box<DriftCompensator>),
+}
+
+/// What the mixer counts and the control thread reads.
+#[derive(Debug, Default)]
+pub(crate) struct MixCounters {
+    pub(crate) blocks: AtomicU64,
+    pub(crate) late_blocks: AtomicU64,
+    pub(crate) pcm_overflow_frames: AtomicU64,
+    pub(crate) panics: AtomicU64,
+    /// The mixer lost its graph after a panic: the control thread builds and sends it again.
+    pub(crate) rebuild: AtomicBool,
+}
+
+pub(crate) struct MixerCore {
+    commands: rtrb::Consumer<Command>,
+    garbage: rtrb::Producer<Garbage>,
+    graph: Option<Box<MixGraph>>,
+    inputs: Vec<Option<Box<DriftCompensator>>>,
+    blocks: Vec<InputBlock>,
+    program: Vec<f32>,
+    monitor: Vec<f32>,
+    pcm: PcmProducer,
+    start_ns: Option<u64>,
+    produced: u64,
+    counters: Arc<MixCounters>,
+    /// Makes the next `run_due` panic, for the test of the panic guard.
+    #[cfg(test)]
+    pub(crate) panic_next: bool,
+    /// Every block of the program, when a test wants to look at the sound.
+    #[cfg(test)]
+    pub(crate) tap: Option<Vec<f32>>,
+}
+
+impl std::fmt::Debug for MixerCore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MixerCore")
+            .field("produced", &self.produced)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MixerCore {
+    pub(crate) fn new(
+        commands: rtrb::Consumer<Command>,
+        garbage: rtrb::Producer<Garbage>,
+        pcm: PcmProducer,
+        counters: Arc<MixCounters>,
+    ) -> Self {
+        Self {
+            commands,
+            garbage,
+            graph: None,
+            inputs: (0..MAX_INPUTS).map(|_| None).collect(),
+            blocks: vec![InputBlock::EMPTY; MAX_INPUTS],
+            program: vec![0.0; BLOCK_FRAMES * CHANNELS],
+            monitor: vec![0.0; BLOCK_FRAMES * CHANNELS],
+            pcm,
+            start_ns: None,
+            produced: 0,
+            counters,
+            #[cfg(test)]
+            panic_next: false,
+            #[cfg(test)]
+            tap: None,
+        }
+    }
+
+    /// Makes every block that is due at `now_ns` on the media clock. A late wake-up changes when
+    /// blocks are made, not how many.
+    pub(crate) fn run_due(&mut self, now_ns: u64) {
+        #[cfg(test)]
+        assert!(!std::mem::take(&mut self.panic_next), "a test makes the mixer panic");
+        self.drain_commands();
+        let start = *self.start_ns.get_or_insert(now_ns);
+        let due = now_ns.saturating_sub(start) / BLOCK_NS;
+        if due.saturating_sub(self.produced) > MAX_CATCH_UP {
+            // Far behind: the missing blocks are not made. The writer fills them with silence.
+            self.counters
+                .late_blocks
+                .fetch_add(due - self.produced - 1, Ordering::Relaxed);
+            self.produced = due - 1;
+        }
+        while self.produced < due {
+            let block_end = start + (self.produced + 1) * BLOCK_NS;
+            self.make_block(block_end);
+            self.produced += 1;
+            self.counters.blocks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Commands waiting for the next `run_due`.
+    #[cfg(test)]
+    pub(crate) fn queued_commands(&self) -> usize {
+        self.commands.slots()
+    }
+
+    /// The nominal end of the next block on the media clock. Zero before the first `run_due`.
+    pub(crate) fn next_due_ns(&self) -> u64 {
+        self.start_ns.map_or(0, |start| start + (self.produced + 1) * BLOCK_NS)
+    }
+
+    fn make_block(&mut self, block_end_ns: u64) {
+        for (input, block) in self.inputs.iter_mut().zip(&mut self.blocks) {
+            match input {
+                Some(compensator) => {
+                    compensator.render(block_end_ns, &mut block.samples);
+                    block.channels = compensator.channels();
+                }
+                None => block.channels = 0,
+            }
+        }
+        match self.graph.as_mut() {
+            Some(graph) => graph.process(&self.blocks, &mut self.program, &mut self.monitor),
+            None => self.program.fill(0.0),
+        }
+        #[cfg(test)]
+        if let Some(tap) = self.tap.as_mut() {
+            tap.extend_from_slice(&self.program);
+        }
+        let lost = self.pcm.push(&self.program);
+        if lost > 0 {
+            self.counters
+                .pcm_overflow_frames
+                .fetch_add(lost as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Applies what the control thread queued, as long as the garbage queue has room for what
+    /// that replaces.
+    fn drain_commands(&mut self) {
+        while self.garbage.slots() > 0 {
+            let Ok(command) = self.commands.pop() else {
+                return;
+            };
+            match command {
+                Command::Graph(Some(mut new)) => {
+                    if let Some(old) = self.graph.as_mut() {
+                        new.adopt(old);
+                    }
+                    if let Some(old) = self.graph.replace(new) {
+                        let _ = self.garbage.push(Garbage::Graph(old));
+                    }
+                }
+                Command::Graph(None) => {
+                    if let Some(old) = self.graph.take() {
+                        let _ = self.garbage.push(Garbage::Graph(old));
+                    }
+                }
+                Command::Input { slot, input } => {
+                    if let Some(place) = self.inputs.get_mut(slot)
+                        && let Some(old) = std::mem::replace(place, input)
+                    {
+                        let _ = self.garbage.push(Garbage::Input(old));
+                    }
+                }
+            }
+        }
+    }
+
+    /// After a caught panic: every compensator starts again, the graph goes to the garbage, and
+    /// the control thread is asked to send it again from the mix plan (D14).
+    pub(crate) fn recover_after_panic(&mut self) {
+        for input in self.inputs.iter_mut().flatten() {
+            input.reset();
+        }
+        if let Some(old) = self.graph.take() {
+            // Dropped here when the queue is full. This path is rare, and not real-time.
+            let _ = self.garbage.push(Garbage::Graph(old));
+        }
+        self.counters.rebuild.store(true, Ordering::Relaxed);
+    }
+}

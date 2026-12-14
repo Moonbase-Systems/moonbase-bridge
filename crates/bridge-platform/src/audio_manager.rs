@@ -42,6 +42,9 @@ struct Inner {
     factory: Box<dyn AudioSessionFactory>,
     linger: Duration,
     retry: Duration,
+    /// Where `acquire` and a dropped subscription take "now" from: the system clock, or the clock
+    /// a test passes to [`AudioManager::with_clock`].
+    clock: Box<dyn Fn() -> Instant + Send + Sync>,
     wake: Condvar,
     stop: AtomicBool,
 }
@@ -95,12 +98,24 @@ impl AudioManager {
 
     /// A manager without a thread. Tests call [`AudioManager::sweep`] with the time they choose.
     pub fn manual(factory: Box<dyn AudioSessionFactory>, linger: Duration, retry: Duration) -> Self {
+        Self::with_clock(factory, linger, retry, Box::new(Instant::now))
+    }
+
+    /// Like [`AudioManager::manual`], but `clock` is the time `acquire` and dropped subscriptions
+    /// stamp. A test that sweeps on a virtual clock passes the same clock here.
+    pub fn with_clock(
+        factory: Box<dyn AudioSessionFactory>,
+        linger: Duration,
+        retry: Duration,
+        clock: Box<dyn Fn() -> Instant + Send + Sync>,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 entries: Mutex::new(HashMap::new()),
                 factory,
                 linger,
                 retry,
+                clock,
                 wake: Condvar::new(),
                 stop: AtomicBool::new(false),
             }),
@@ -120,7 +135,7 @@ impl AudioManager {
                     sink,
                     live,
                     session: None,
-                    next_open: Some(Instant::now()),
+                    next_open: Some((self.inner.clock)()),
                     opening: false,
                 }
             });
@@ -238,7 +253,7 @@ impl Drop for AudioSubscription {
         if let Some(entry) = entries.get_mut(&self.key) {
             entry.refs = entry.refs.saturating_sub(1);
             if entry.refs == 0 {
-                entry.idle_since = Some(Instant::now());
+                entry.idle_since = Some((self.inner.clock)());
             }
         }
     }

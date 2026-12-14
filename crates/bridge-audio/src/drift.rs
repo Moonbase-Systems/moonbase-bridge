@@ -122,6 +122,8 @@ pub(crate) struct DriftCompensator {
     raw_ms: f64,
     level_alpha: f64,
     primed: bool,
+    /// The next block fades in: a source that starts (or starts again) must not click.
+    fade_in: bool,
     seen_discontinuities: u64,
     stats: Arc<InputStats>,
 }
@@ -163,6 +165,7 @@ impl DriftCompensator {
             raw_ms: TARGET_MS,
             level_alpha: 1.0 - (-BLOCK_S / LEVEL_TAU_S).exp(),
             primed: false,
+            fade_in: false,
             seen_discontinuities,
             stats,
         })
@@ -210,6 +213,7 @@ impl DriftCompensator {
             self.pi.reset();
             self.level_ms = TARGET_MS;
             self.primed = true;
+            self.fade_in = true;
             avail = self.reader.available_frames();
             need = self.resampler.input_frames_next();
         } else if avail > self.frames_for_ms(OVERFLOW_MS) {
@@ -237,6 +241,16 @@ impl DriftCompensator {
             // The sizes are right by construction, so this does not happen.
             self.silent(out);
             return;
+        }
+        if self.fade_in {
+            self.fade_in = false;
+            let mut gain = 0.0_f32;
+            for frame in out.chunks_exact_mut(channels) {
+                for sample in frame {
+                    *sample *= gain;
+                }
+                gain += 1.0 / 480.0;
+            }
         }
         self.steer(block_end_ns);
     }

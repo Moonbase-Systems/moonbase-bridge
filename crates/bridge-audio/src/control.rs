@@ -1,0 +1,383 @@
+//! The "audio-control" thread's state: sessions, slots, graph building, source reports, and
+//! everything that logs.
+//!
+//! The mixer thread never waits for it. Every pass looks at the Program view, opens and releases
+//! sessions, builds a new graph when the view changed, and sends the result to the mixer.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use bridge_contract::{SourceError, SourceId, SourceRecovered, source_error_code};
+use bridge_platform::{AudioKey, AudioManager, AudioSubscription, LiveStatus};
+use bridge_project::{AssetId, ChannelId, Project};
+use bridge_session::ProgramView;
+use tokio::sync::mpsc;
+
+use crate::block::MAX_INPUTS;
+use crate::drift::{DriftCompensator, InputStats};
+use crate::engine::{Command, Garbage, MixCounters};
+use crate::graph::build_graph;
+use crate::mixer::{AudioSourceEvent, MixStats};
+use crate::pcm::PcmBus;
+use crate::plan::{MixPlan, SourceInput};
+
+/// Why a source cannot be given a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KeyProblem {
+    /// This Bridge cannot play it.
+    Unsupported(&'static str),
+    /// The file of the asset is not in the document or not in the cache.
+    AssetMissing(AssetId),
+}
+
+/// The session key of a source.
+pub(crate) fn audio_key(input: &SourceInput, project: &Project) -> Result<AudioKey, KeyProblem> {
+    match input {
+        SourceInput::Device(id) => Ok(AudioKey::Input { endpoint: id.0.clone() }),
+        SourceInput::System => Ok(AudioKey::System),
+        SourceInput::File(asset) => project
+            .asset(asset)
+            .and_then(|found| found.sha256())
+            .map(|sha256| AudioKey::File {
+                sha256: sha256.to_owned(),
+            })
+            .ok_or_else(|| KeyProblem::AssetMissing(asset.clone())),
+        SourceInput::BrowserTab => Err(KeyProblem::Unsupported(
+            "Bridge does not render browser sources, so their tab audio is silent",
+        )),
+    }
+}
+
+/// Sends each source problem once per cause and document revision, and its recovery (D7, D14).
+#[derive(Debug, Default)]
+pub(crate) struct AudioReports {
+    events: Option<mpsc::UnboundedSender<AudioSourceEvent>>,
+    reported: HashMap<SourceId, (String, u64)>,
+}
+
+impl AudioReports {
+    pub(crate) fn new(events: Option<mpsc::UnboundedSender<AudioSourceEvent>>) -> Self {
+        Self {
+            events,
+            reported: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn failed(&mut self, error: SourceError, revision: u64) {
+        let cause = (error.code.clone(), revision);
+        if self.reported.get(&error.source_id) == Some(&cause) {
+            return;
+        }
+        tracing::warn!(source = %error.source_id, code = %error.code, "{}", error.message);
+        self.reported.insert(error.source_id.clone(), cause);
+        self.send(AudioSourceEvent::Error(error));
+    }
+
+    pub(crate) fn recovered(&mut self, source_id: &SourceId) {
+        if self.reported.remove(source_id).is_some() {
+            tracing::info!(source = %source_id, "audio source plays again");
+            self.send(AudioSourceEvent::Recovered(SourceRecovered {
+                source_id: source_id.clone(),
+            }));
+        }
+    }
+
+    fn send(&self, event: AudioSourceEvent) {
+        if let Some(events) = &self.events {
+            let _ = events.send(event);
+        }
+    }
+}
+
+/// A session the mixer reads, and the slot its compensator sits in.
+struct Hold {
+    slot: usize,
+    subscription: AudioSubscription,
+    stats: Arc<InputStats>,
+}
+
+/// One source of the current plan.
+struct SourceRef {
+    source_id: SourceId,
+    /// `Some` while the source has no key because its asset is missing.
+    asset_id: Option<String>,
+    key: Option<AudioKey>,
+}
+
+pub(crate) struct Control {
+    manager: Arc<AudioManager>,
+    commands: rtrb::Producer<Command>,
+    pending: VecDeque<Command>,
+    garbage: rtrb::Consumer<Garbage>,
+    counters: Arc<MixCounters>,
+    pcm: PcmBus,
+    holds: HashMap<AudioKey, Hold>,
+    free_slots: Vec<usize>,
+    sources: Vec<SourceRef>,
+    graph_channels: Vec<ChannelId>,
+    revision: u64,
+    reports: AudioReports,
+    stats: MixStats,
+    logged_effects: bool,
+    logged_slots_full: bool,
+    logged_resampler: HashSet<AudioKey>,
+    issues_logged_for: Option<u64>,
+    seen_panics: u64,
+}
+
+impl std::fmt::Debug for Control {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Control")
+            .field("holds", &self.holds.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Control {
+    pub(crate) fn new(
+        manager: Arc<AudioManager>,
+        commands: rtrb::Producer<Command>,
+        garbage: rtrb::Consumer<Garbage>,
+        counters: Arc<MixCounters>,
+        pcm: PcmBus,
+        reports: AudioReports,
+        stats: MixStats,
+    ) -> Self {
+        Self {
+            manager,
+            commands,
+            pending: VecDeque::new(),
+            garbage,
+            counters,
+            pcm,
+            holds: HashMap::new(),
+            free_slots: (0..MAX_INPUTS).rev().collect(),
+            sources: Vec::new(),
+            graph_channels: Vec::new(),
+            revision: 0,
+            reports,
+            stats,
+            logged_effects: false,
+            logged_slots_full: false,
+            logged_resampler: HashSet::new(),
+            issues_logged_for: None,
+            seen_panics: 0,
+        }
+    }
+
+    /// One pass. The thread calls it every 50 ms and whenever the view changed; tests call it with
+    /// virtual time.
+    pub(crate) fn tick(&mut self, view: &ProgramView, view_changed: bool) {
+        while let Ok(item) = self.garbage.pop() {
+            drop(item);
+        }
+        let panics = self.counters.panics.load(Ordering::Relaxed);
+        if panics > self.seen_panics {
+            self.seen_panics = panics;
+            tracing::error!("the mixer panicked and restarts from the mix plan");
+        }
+        let forced = self.counters.rebuild.swap(false, Ordering::Relaxed);
+        if forced {
+            // The mixer has no graph any more, so nothing is carried over.
+            self.graph_channels.clear();
+        }
+        if view_changed || forced {
+            self.rebuild(view);
+        }
+        self.attach_readers();
+        self.report_status();
+        self.flush_commands();
+        self.pcm.trim_idle();
+        self.publish_stats();
+    }
+
+    fn rebuild(&mut self, view: &ProgramView) {
+        let plan = MixPlan::from_view(view);
+        self.revision = view.project.as_ref().map_or(0, |loaded| loaded.revision);
+        if let Some(plan) = &plan {
+            self.log_plan(plan);
+        }
+        let wanted = self.collect_sources(view, plan.as_ref());
+        self.acquire_missing(&wanted);
+        let slot_of: HashMap<SourceId, usize> = self
+            .sources
+            .iter()
+            .filter_map(|source| {
+                let hold = self.holds.get(source.key.as_ref()?)?;
+                Some((source.source_id.clone(), hold.slot))
+            })
+            .collect();
+        let graph = plan.map(|plan| Box::new(build_graph(&plan, &slot_of, &self.graph_channels)));
+        self.graph_channels = graph.as_ref().map(|graph| graph.channel_ids()).unwrap_or_default();
+        self.pending.push_back(Command::Graph(graph));
+        // Only now release sessions the new graph no longer reads.
+        let stale: Vec<AudioKey> = self.holds.keys().filter(|key| !wanted.contains(key)).cloned().collect();
+        for key in stale {
+            if let Some(hold) = self.holds.remove(&key) {
+                self.pending.push_back(Command::Input {
+                    slot: hold.slot,
+                    input: None,
+                });
+                self.free_slots.push(hold.slot);
+                // Dropping the subscription starts the linger countdown.
+            }
+        }
+    }
+
+    fn log_plan(&mut self, plan: &MixPlan) {
+        if self.issues_logged_for != Some(self.revision) {
+            self.issues_logged_for = Some(self.revision);
+            for issue in &plan.issues {
+                tracing::warn!(?issue, "the mix plan leaves something out");
+            }
+        }
+        let has_effects = plan.channels.iter().any(|channel| !channel.effects.is_empty())
+            || !plan.master.effects.is_empty()
+            || !plan.overlay.effects.is_empty();
+        if has_effects && !self.logged_effects {
+            self.logged_effects = true;
+            tracing::warn!("audio effects are not applied yet; channels play without them (stage 9 step C)");
+        }
+    }
+
+    /// Fills `self.sources` from the plan and returns the keys the plan needs, once each.
+    fn collect_sources(&mut self, view: &ProgramView, plan: Option<&MixPlan>) -> Vec<AudioKey> {
+        self.sources.clear();
+        let mut wanted: Vec<AudioKey> = Vec::new();
+        let (Some(plan), Some(loaded)) = (plan, view.project.as_ref()) else {
+            return wanted;
+        };
+        for source in plan.channels.iter().flat_map(|channel| &channel.sources) {
+            match audio_key(&source.input, &loaded.project) {
+                Ok(key) => {
+                    if !wanted.contains(&key) {
+                        wanted.push(key.clone());
+                    }
+                    self.sources.push(SourceRef {
+                        source_id: source.source_id.clone(),
+                        asset_id: None,
+                        key: Some(key),
+                    });
+                }
+                Err(problem) => {
+                    let (code, message, asset_id) = match problem {
+                        KeyProblem::Unsupported(message) => (source_error_code::UNSUPPORTED, message.to_owned(), None),
+                        KeyProblem::AssetMissing(asset) => (
+                            source_error_code::ASSET_MISSING,
+                            "the audio file of this source is not in the project".to_owned(),
+                            Some(asset.to_string()),
+                        ),
+                    };
+                    self.reports.failed(
+                        SourceError {
+                            source_id: source.source_id.clone(),
+                            element_id: None,
+                            asset_id: asset_id.clone(),
+                            code: code.to_owned(),
+                            message,
+                        },
+                        self.revision,
+                    );
+                    self.sources.push(SourceRef {
+                        source_id: source.source_id.clone(),
+                        asset_id,
+                        key: None,
+                    });
+                }
+            }
+        }
+        wanted
+    }
+
+    fn acquire_missing(&mut self, wanted: &[AudioKey]) {
+        for key in wanted {
+            if self.holds.contains_key(key) {
+                continue;
+            }
+            let Some(slot) = self.free_slots.pop() else {
+                if !self.logged_slots_full {
+                    self.logged_slots_full = true;
+                    tracing::warn!(slots = MAX_INPUTS, "too many audio sources; the rest play silence");
+                }
+                continue;
+            };
+            self.holds.insert(
+                key.clone(),
+                Hold {
+                    slot,
+                    subscription: self.manager.acquire(key.clone()),
+                    stats: Arc::new(InputStats::default()),
+                },
+            );
+        }
+    }
+
+    /// Gives the mixer the compensator of every session that opened since the last pass.
+    fn attach_readers(&mut self) {
+        for (key, hold) in &self.holds {
+            let Some(reader) = hold.subscription.live().take_reader() else {
+                continue;
+            };
+            match DriftCompensator::new(reader, Arc::clone(&hold.stats)) {
+                Ok(compensator) => self.pending.push_back(Command::Input {
+                    slot: hold.slot,
+                    input: Some(Box::new(compensator)),
+                }),
+                Err(error) => {
+                    if self.logged_resampler.insert(key.clone()) {
+                        tracing::warn!(?key, %error, "cannot convert the sample rate of an audio source; it plays silence");
+                    }
+                }
+            }
+        }
+    }
+
+    fn report_status(&mut self) {
+        for (key, hold) in &self.holds {
+            let status = hold.subscription.live().status.borrow().clone();
+            for source in self.sources.iter().filter(|source| source.key.as_ref() == Some(key)) {
+                match &status {
+                    LiveStatus::Failed(error) => self.reports.failed(
+                        SourceError {
+                            source_id: source.source_id.clone(),
+                            element_id: None,
+                            asset_id: source.asset_id.clone(),
+                            code: error.code.to_owned(),
+                            message: error.message.clone(),
+                        },
+                        self.revision,
+                    ),
+                    LiveStatus::Live => self.reports.recovered(&source.source_id),
+                    LiveStatus::Starting => {}
+                }
+            }
+        }
+    }
+
+    fn flush_commands(&mut self) {
+        while let Some(command) = self.pending.pop_front() {
+            if let Err(rtrb::PushError::Full(command)) = self.commands.push(command) {
+                self.pending.push_front(command);
+                return;
+            }
+        }
+    }
+
+    fn publish_stats(&self) {
+        let sources = self
+            .sources
+            .iter()
+            .filter_map(|source| {
+                let hold = self.holds.get(source.key.as_ref()?)?;
+                Some((source.source_id.clone(), Arc::clone(&hold.stats)))
+            })
+            .collect();
+        *self
+            .stats
+            .sources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = sources;
+    }
+}

@@ -1,0 +1,650 @@
+//! The mixer on a virtual clock: sessions, control, mixer core and a writer like step E's, all
+//! driven from one loop, so minutes of audio run in milliseconds.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use bridge_contract::{SourceId, source_error_code};
+use bridge_platform::{AudioFormat, AudioKey, AudioManager, FakeAudioSessions, FakeScript, LiveError};
+use bridge_project::Rate;
+use bridge_session::ProgramView;
+use pretty_assertions::assert_eq;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use crate::control::{AudioReports, Control};
+use crate::engine::{MixCounters, MixerCore, QUEUE_CAPACITY};
+use crate::mixer::{AudioSourceEvent, MixStats, run_guarded};
+use crate::pcm::{PcmBus, PcmSubscription, program_reserve_frames, samples_for_tick};
+use crate::test_alloc::assert_no_alloc;
+use crate::testing::{HOST_SOURCE, empty, fixture, mixer, view};
+
+/// The media clock when the harness starts.
+const START_NS: u64 = 1_000_000_000;
+const MS: u64 = 1_000_000;
+const SECOND: u64 = 1_000_000_000;
+
+fn mic(name: &str) -> AudioKey {
+    AudioKey::Input {
+        endpoint: name.to_owned(),
+    }
+}
+
+/// The step E writer of a 30 fps stream.
+struct Writer {
+    subscription: PcmSubscription,
+    rate: Rate,
+    start_ns: u64,
+    tick: u64,
+    next_ns: u64,
+    filled: u64,
+    dropped: u64,
+}
+
+struct Harness {
+    fake: FakeAudioSessions,
+    manager: Arc<AudioManager>,
+    control: Control,
+    core: MixerCore,
+    bus: PcmBus,
+    stats: MixStats,
+    events: mpsc::UnboundedReceiver<AudioSourceEvent>,
+    doc: Value,
+    revision: u64,
+    view: ProgramView,
+    view_changed: bool,
+    now: u64,
+    next_wake: u64,
+    next_control: u64,
+    writer: Option<Writer>,
+    clock: Arc<AtomicU64>,
+    base: Instant,
+    jitter: Option<u64>,
+}
+
+impl Harness {
+    /// The fixture with the guest channel unmuted.
+    fn new() -> Self {
+        let mut doc = fixture();
+        mixer(&mut doc)["channels"][1]["muted"] = json!(false);
+        Self::with_doc(doc)
+    }
+
+    fn with_doc(doc: Value) -> Self {
+        let fake = FakeAudioSessions::manual();
+        let base = Instant::now();
+        let clock = Arc::new(AtomicU64::new(0));
+        let manager = Arc::new(AudioManager::with_clock(
+            Box::new(fake.clone()),
+            Duration::from_secs(10),
+            Duration::from_secs(2),
+            Box::new({
+                let clock = Arc::clone(&clock);
+                move || base + Duration::from_nanos(clock.load(Ordering::Relaxed))
+            }),
+        ));
+        let bus = PcmBus::new();
+        let stats = MixStats::default();
+        let counters: Arc<MixCounters> = Arc::clone(&stats.counters);
+        let (command_tx, command_rx) = rtrb::RingBuffer::new(QUEUE_CAPACITY);
+        let (garbage_tx, garbage_rx) = rtrb::RingBuffer::new(QUEUE_CAPACITY);
+        let producer = bus.take_producer().expect("producer");
+        let mut core = MixerCore::new(command_rx, garbage_tx, producer, Arc::clone(&counters));
+        core.tap = Some(Vec::new());
+        let (events_tx, events) = mpsc::unbounded_channel();
+        let control = Control::new(
+            Arc::clone(&manager),
+            command_tx,
+            garbage_rx,
+            counters,
+            bus.clone(),
+            AudioReports::new(Some(events_tx)),
+            stats.clone(),
+        );
+        core.run_due(START_NS);
+        Self {
+            fake,
+            manager,
+            control,
+            core,
+            bus,
+            stats,
+            events,
+            view: view(&doc, 1),
+            doc,
+            revision: 1,
+            view_changed: true,
+            now: START_NS,
+            next_wake: START_NS + 10 * MS,
+            next_control: START_NS,
+            writer: None,
+            clock,
+            base,
+            jitter: None,
+        }
+    }
+
+    fn interval(&mut self) -> u64 {
+        match &mut self.jitter {
+            // 1 to 25 ms from a small generator.
+            Some(state) => {
+                *state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (1 + (*state >> 33) % 25) * MS
+            }
+            None => 10 * MS,
+        }
+    }
+
+    /// Changes the document, as `project.update` does, and bumps the revision.
+    fn edit(&mut self, change: impl FnOnce(&mut Value)) {
+        change(&mut self.doc);
+        self.revision += 1;
+        self.view = view(&self.doc, self.revision);
+        self.view_changed = true;
+    }
+
+    fn start_writer(&mut self) {
+        let rate = Rate { num: 30, den: 1 };
+        let subscription = self
+            .bus
+            .subscribe(program_reserve_frames(rate), samples_for_tick(rate, 0))
+            .expect("subscription");
+        self.writer = Some(Writer {
+            subscription,
+            rate,
+            start_ns: self.now,
+            tick: 0,
+            next_ns: self.now,
+            filled: 0,
+            dropped: 0,
+        });
+    }
+
+    fn filled(&self) -> u64 {
+        self.writer.as_ref().map_or(0, |writer| writer.filled)
+    }
+
+    fn dropped(&self) -> u64 {
+        self.writer.as_ref().map_or(0, |writer| writer.dropped)
+    }
+
+    /// Runs the loop until the virtual time `until`: device pumps, sweeps, control passes every
+    /// 50 ms, mixer wake-ups and writer ticks, in time order.
+    fn run_until(&mut self, until: u64) {
+        loop {
+            let writer_next = self.writer.as_ref().map_or(u64::MAX, |writer| writer.next_ns);
+            let next = self
+                .next_wake
+                .min(self.next_control)
+                .min(writer_next)
+                .min(until)
+                .max(self.now);
+            self.now = next;
+            self.clock.store(next - START_NS, Ordering::Relaxed);
+            self.fake.pump(next);
+            self.manager.sweep(self.base + Duration::from_nanos(next - START_NS));
+            if next >= self.next_control {
+                let changed = std::mem::take(&mut self.view_changed);
+                self.control.tick(&self.view, changed);
+                self.next_control = next + 50 * MS;
+            }
+            if next >= self.next_wake {
+                run_guarded(&mut self.core, &self.stats.counters, next);
+                self.next_wake = next + self.interval();
+            }
+            if let Some(writer) = self.writer.as_mut() {
+                while writer.next_ns <= next {
+                    let frames = samples_for_tick(writer.rate, writer.tick);
+                    let mut out = vec![0.0; frames * 2];
+                    let read = writer.subscription.read(&mut out);
+                    writer.filled += read.filled as u64;
+                    writer.dropped += read.dropped as u64;
+                    writer.tick += 1;
+                    writer.next_ns = writer.start_ns
+                        + u64::try_from(
+                            u128::from(writer.tick) * 1_000_000_000 * u128::from(writer.rate.den)
+                                / u128::from(writer.rate.num),
+                        )
+                        .expect("fits");
+                }
+            }
+            if next >= until {
+                return;
+            }
+        }
+    }
+
+    fn run(&mut self, seconds: f64) {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a short test duration"
+        )]
+        let ns = (seconds * 1e9) as u64;
+        self.run_until(self.now + ns);
+    }
+
+    /// The program of `from` to `to` seconds after the start, interleaved stereo.
+    fn program(&self, from: f64, to: f64) -> &[f32] {
+        let tap = self.core.tap.as_ref().expect("tap");
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "block numbers")]
+        let (first, last) = (
+            (from * 100.0).round() as usize * 960,
+            ((to * 100.0).round() as usize * 960).min(tap.len()),
+        );
+        &tap[first..last]
+    }
+
+    fn events(&mut self) -> Vec<AudioSourceEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = self.events.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    fn input_stats(&self, source: &str) -> Arc<crate::drift::InputStats> {
+        let sources = self.stats.sources.lock().expect("sources");
+        let (_, stats) = sources
+            .iter()
+            .find(|(id, _)| id == &SourceId::from(source))
+            .expect("stats of the source");
+        Arc::clone(stats)
+    }
+
+    /// Seconds after the start of the first block from `from` on that has sound.
+    fn sound_returns_at(&self, from: f64) -> Option<f64> {
+        let tap = self.core.tap.as_ref()?;
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "block numbers")]
+        let first = (from * 100.0).round() as usize;
+        tap.as_chunks::<960>()
+            .0
+            .iter()
+            .enumerate()
+            .skip(first)
+            .find(|(_, block)| block.iter().any(|sample| *sample != 0.0))
+            .map(|(index, _)| f64::from(u32::try_from(index).expect("block number")) / 100.0)
+    }
+}
+
+fn silent(samples: &[f32]) -> bool {
+    samples.iter().all(|sample| *sample == 0.0)
+}
+
+fn left(samples: &[f32]) -> impl Iterator<Item = f32> + '_ {
+    samples.iter().copied().step_by(2)
+}
+
+fn right(samples: &[f32]) -> impl Iterator<Item = f32> + '_ {
+    samples.iter().copied().skip(1).step_by(2)
+}
+
+fn rms(channel: impl Iterator<Item = f32>) -> f64 {
+    let (sum, count) = channel.fold((0.0_f64, 0_u32), |(sum, count), sample| {
+        (f64::from(sample).mul_add(f64::from(sample), sum), count + 1)
+    });
+    (sum / f64::from(count)).sqrt()
+}
+
+fn assert_close(value: f64, expected: f64, relative: f64) {
+    assert!(
+        (value / expected - 1.0).abs() <= relative,
+        "{value} is not {expected} within {relative}"
+    );
+}
+
+fn device_lost() -> LiveError {
+    LiveError {
+        code: source_error_code::DEVICE_LOST,
+        message: "the microphone was unplugged".to_owned(),
+    }
+}
+
+#[test]
+fn blocks_follow_the_clock_not_the_wake_ups() {
+    let mut harness = Harness::new();
+    harness.run(1.0);
+    harness.start_writer();
+    harness.jitter = Some(7);
+    harness.run(59.0);
+    // One last wake-up on the minute, as the thread's next one would be.
+    run_guarded(&mut harness.core, &harness.stats.counters, harness.now);
+    assert_eq!(harness.stats.blocks(), 6000);
+    assert_eq!(harness.stats.late_blocks(), 0);
+    assert_eq!((harness.filled(), harness.dropped()), (0, 0));
+    assert_eq!(harness.stats.pcm_overflow_frames(), 0);
+}
+
+#[test]
+fn a_long_stall_skips_and_counts_late_blocks() {
+    let mut harness = Harness::new();
+    harness.run(2.0);
+    let before = harness.stats.blocks();
+    assert_eq!(before, 200);
+    // The mixer thread does not run for 500 ms.
+    harness.next_wake = harness.now + 500 * MS;
+    harness.run(0.5);
+    harness.run(0.1);
+    // 50 blocks were due; only the newest was made.
+    assert_eq!(harness.stats.late_blocks(), 49);
+    assert_eq!(harness.stats.blocks() + harness.stats.late_blocks(), 260);
+}
+
+#[test]
+fn two_sources_from_one_session_open_it_once() {
+    let mut doc = fixture();
+    let channels = &mut mixer(&mut doc)["channels"];
+    channels[0]["pan"] = json!(-1);
+    channels[1].as_object_mut().expect("channel").extend(
+        [
+            ("muted", json!(false)),
+            ("pan", json!(1)),
+            ("faderDb", json!(0)),
+            ("trimDb", json!(0)),
+        ]
+        .map(|(key, value)| (key.to_owned(), value)),
+    );
+    doc["project"]["sources"][1]["deviceId"] = json!("mic-1");
+    let mut harness = Harness::with_doc(doc);
+    harness.run(3.0);
+    assert_eq!(harness.fake.opens(), 1);
+    let program = harness.program(1.0, 3.0);
+    // The master volume of the fixture is 0.8.
+    assert_close(rms(left(program)), 0.353_55 * 0.8, 0.02);
+    assert_close(rms(right(program)), 0.353_55 * 0.8, 0.02);
+}
+
+#[test]
+fn a_source_that_disappears_is_silent_and_comes_back() {
+    let mut harness = Harness::with_doc(fixture());
+    harness.run(1.0);
+    harness.start_writer();
+    harness.run(4.0);
+    assert!(!silent(harness.program(4.0, 5.0)), "the mic plays");
+    assert_eq!(harness.events(), vec![]);
+    harness.fake.fail(&mic("mic-1"), &device_lost());
+    harness.run(5.0);
+    assert!(silent(harness.program(5.05, 7.0)), "silent while the device is gone");
+    let back = harness.sound_returns_at(7.0).expect("the sound returns");
+    assert!(back <= 7.1, "back at {back} s");
+    let events = harness.events();
+    assert_eq!(events.len(), 2, "{events:?}");
+    match (&events[0], &events[1]) {
+        (AudioSourceEvent::Error(error), AudioSourceEvent::Recovered(recovered)) => {
+            assert_eq!(error.code, source_error_code::DEVICE_LOST);
+            assert_eq!(error.source_id, SourceId::from(HOST_SOURCE));
+            assert_eq!(recovered.source_id, SourceId::from(HOST_SOURCE));
+        }
+        other => panic!("unexpected events {other:?}"),
+    }
+    assert_eq!(harness.filled(), 0, "the program kept flowing");
+    assert_eq!(harness.fake.opens(), 3, "mic-1 once more");
+}
+
+#[test]
+fn a_gap_in_packets_is_silence_without_an_error() {
+    let mut harness = Harness::with_doc(fixture());
+    harness
+        .fake
+        .gap(&mic("mic-1"), START_NS + 4 * SECOND, START_NS + 5 * SECOND);
+    harness.run(8.0);
+    assert!(silent(harness.program(4.1, 5.0)));
+    let back = harness.sound_returns_at(5.0).expect("the sound returns");
+    assert!(back <= 5.1, "back at {back} s");
+    assert_eq!(harness.events(), vec![]);
+    assert_eq!(harness.fake.opens(), 2, "no reopen for a gap");
+}
+
+#[test]
+fn a_document_change_during_play_has_no_gap() {
+    let mut harness = Harness::with_doc(fixture());
+    harness.run(1.0);
+    harness.start_writer();
+    harness.run(9.0);
+    harness.edit(|doc| {
+        let mixer = mixer(doc);
+        mixer["channels"][0]["faderDb"] = json!(-6);
+        let mut channel = mixer["channels"][1].clone();
+        channel["id"] = json!("new-channel");
+        channel["sourceIds"] = json!(["new-source"]);
+        channel["global"] = json!(true);
+        channel["muted"] = json!(false);
+        mixer["channels"].as_array_mut().expect("channels").push(channel);
+        doc["project"]["sources"].as_array_mut().expect("sources").push(json!({
+            "id": "new-source",
+            "name": "Third mic",
+            "type": "audio",
+            "deviceId": "mic-3",
+        }));
+    });
+    harness.run(5.0);
+    assert_eq!((harness.filled(), harness.dropped()), (0, 0));
+    assert_eq!(harness.fake.opens(), 3);
+    let around = harness.program(9.5, 11.0);
+    let jump = left(around)
+        .zip(left(around).skip(1))
+        .map(|(a, b)| (b - a).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(jump < 0.05, "a jump of {jump} between two samples");
+    // The new channel plays and the fader of the host went down.
+    assert!(!silent(harness.program(12.0, 13.0)));
+    assert_eq!(harness.input_stats(HOST_SOURCE).underruns(), 0);
+    assert_eq!(harness.input_stats(HOST_SOURCE).overflows(), 0);
+}
+
+#[test]
+fn changing_a_source_device_opens_the_new_one_and_closes_the_old_after_the_linger_time() {
+    let mut harness = Harness::new();
+    harness.run(3.0);
+    assert_eq!(harness.fake.opens(), 2);
+    harness.edit(|doc| doc["project"]["sources"][0]["deviceId"] = json!("mic-4"));
+    harness.run(1.0);
+    assert_eq!(harness.fake.opens(), 3);
+    harness.run(8.0);
+    assert_eq!(harness.fake.closes(), 0, "inside the linger time");
+    harness.run(2.0);
+    assert_eq!(harness.fake.closes(), 1);
+    assert!(!silent(harness.program(13.0, 14.0)), "the new device plays");
+}
+
+#[test]
+fn unloading_the_document_keeps_silent_blocks_flowing() {
+    let mut harness = Harness::new();
+    harness.run(1.0);
+    harness.start_writer();
+    harness.run(2.0);
+    assert!(!silent(harness.program(2.0, 3.0)));
+    harness.view = ProgramView::default();
+    harness.view_changed = true;
+    harness.run(1.0);
+    let blocks = harness.stats.blocks();
+    assert!(silent(harness.program(3.2, 4.0)));
+    harness.run(9.0);
+    assert_eq!(harness.fake.closes(), 0, "inside the linger time");
+    harness.run(2.0);
+    assert_eq!(harness.fake.closes(), 2);
+    assert!(harness.stats.blocks() > blocks + 1000);
+    assert_eq!(harness.filled(), 0);
+}
+
+#[test]
+fn a_browser_tab_source_reports_unsupported_once_per_revision() {
+    let mut harness = Harness::new();
+    harness.edit(|doc| doc["project"]["sources"][0]["deviceId"] = json!("moonbase:browser-tab"));
+    harness.run(3.0);
+    let events = harness.events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(matches!(&events[0], AudioSourceEvent::Error(error)
+        if error.code == source_error_code::UNSUPPORTED && error.source_id == SourceId::from(HOST_SOURCE)));
+    harness.run(3.0);
+    assert_eq!(harness.events(), vec![], "not again for the same revision");
+    assert_eq!(harness.fake.opens(), 1, "only the guest mic opens");
+    harness.edit(|doc| mixer(doc)["master"]["volume"] = json!(0.5));
+    harness.run(1.0);
+    assert_eq!(harness.events().len(), 1, "once more for the new revision");
+}
+
+#[test]
+fn a_file_without_sha256_reports_asset_missing() {
+    let mut harness = Harness::new();
+    harness.edit(|doc| {
+        let project = &mut doc["project"];
+        project["assets"].as_array_mut().expect("assets").push(json!({
+            "id": "audio-asset",
+            "name": "intro.wav",
+            "type": "audio",
+            "location": { "kind": "storageKey", "key": "assets/intro.wav" },
+            "availability": "available",
+            "metadata": { "mimeType": "audio/wav" },
+        }));
+        let source = project["sources"][0].as_object_mut().expect("source");
+        source.remove("deviceId");
+        source.insert("assetId".to_owned(), json!("audio-asset"));
+    });
+    harness.run(2.0);
+    let events = harness.events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    match &events[0] {
+        AudioSourceEvent::Error(error) => {
+            assert_eq!(error.code, source_error_code::ASSET_MISSING);
+            assert_eq!(error.asset_id.as_deref(), Some("audio-asset"));
+        }
+        other @ AudioSourceEvent::Recovered(_) => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn no_audio_sources_mean_no_sessions_and_no_events() {
+    let mut harness = Harness::with_doc(empty());
+    harness.run(1.0);
+    harness.start_writer();
+    harness.run(9.0);
+    assert_eq!(harness.fake.opens(), 0);
+    assert_eq!(harness.events(), vec![]);
+    assert_eq!(harness.stats.blocks(), 1000);
+    assert!(silent(harness.program(0.0, 10.0)));
+    assert_eq!((harness.filled(), harness.dropped()), (0, 0));
+    assert!(harness.stats.sources().is_empty());
+}
+
+#[test]
+fn a_panic_in_the_mixer_restarts_from_the_plan() {
+    let mut harness = Harness::with_doc(fixture());
+    harness.run(3.0);
+    assert!(!silent(harness.program(2.0, 3.0)));
+    harness.core.panic_next = true;
+    harness.run(0.02);
+    assert_eq!(harness.stats.panics(), 1);
+    harness.run(2.0);
+    assert!(
+        harness.sound_returns_at(3.1).is_some_and(|at| at < 3.4),
+        "the sine returns after the next control pass"
+    );
+    assert_eq!(harness.stats.panics(), 1);
+    assert!(!silent(harness.program(4.0, 5.0)));
+}
+
+#[test]
+fn the_mix_does_not_allocate() {
+    let mut doc = fixture();
+    mixer(&mut doc)["channels"][1]["muted"] = json!(false);
+    let mut harness = Harness::with_doc(doc);
+    harness.core.tap = None;
+    harness.fake.script(
+        mic("mic-2"),
+        FakeScript {
+            format: AudioFormat::new(44_100, 2).expect("format"),
+            ..FakeScript::default()
+        },
+    );
+    harness.run(3.0);
+    // Queue a graph and an input replacement, and keep the mixer from taking them yet.
+    harness.fake.fail(&mic("mic-2"), &device_lost());
+    harness.edit(|doc| mixer(doc)["channels"][0]["faderDb"] = json!(-3));
+    let mut time = harness.now;
+    let mut queued = false;
+    while !queued {
+        time += 10 * MS;
+        harness.now = time;
+        harness.clock.store(time - START_NS, Ordering::Relaxed);
+        harness.fake.pump(time);
+        harness
+            .manager
+            .sweep(harness.base + Duration::from_nanos(time - START_NS));
+        let changed = std::mem::take(&mut harness.view_changed);
+        harness.control.tick(&harness.view, changed);
+        // The new reader of mic-2 comes 2 s after the failure.
+        queued = harness.fake.opens() == 3 && time > harness.next_control;
+        harness.next_control = time;
+        assert!(time <= START_NS + 20 * SECOND, "the session did not reopen");
+    }
+    harness.control.tick(&harness.view, false);
+    assert!(harness.core.queued_commands() >= 2, "a graph and an input wait");
+    let first = harness.core.next_due_ns();
+    let mut time = first.max(time);
+    for _ in 0..1000 {
+        time += 10 * MS;
+        harness.fake.pump(time);
+        assert_no_alloc(|| harness.core.run_due(time));
+    }
+    assert_eq!(
+        harness.core.queued_commands(),
+        0,
+        "the mixer took them inside the window"
+    );
+    assert!(harness.stats.blocks() > 1000);
+    assert_eq!(harness.stats.panics(), 0);
+}
+
+#[test]
+fn mixer_threads_start_and_stop() {
+    use crate::mixer::{Mixer, MixerConfig};
+
+    let fake = FakeAudioSessions::real_time();
+    let sessions = Arc::new(AudioManager::spawn(Box::new(fake)).expect("sessions"));
+    let bus = PcmBus::new();
+    let (view_tx, view_rx) = tokio::sync::watch::channel(view(&fixture(), 1));
+    let mixer = Mixer::spawn(MixerConfig {
+        view: view_rx,
+        sessions,
+        pcm: bus.clone(),
+        events: None,
+    })
+    .expect("mixer");
+    assert!(bus.mixer_running());
+    assert!(
+        Mixer::spawn(MixerConfig {
+            view: view_tx.subscribe(),
+            sessions: Arc::new(AudioManager::manual(
+                Box::new(FakeAudioSessions::manual()),
+                Duration::ZERO,
+                Duration::ZERO
+            )),
+            pcm: bus.clone(),
+            events: None,
+        })
+        .is_err(),
+        "one mixer per bus"
+    );
+    let mut subscription = bus.subscribe(960, 480).expect("subscription");
+    let started = Instant::now();
+    while mixer.stats().blocks() < 40 && started.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(mixer.stats().blocks() >= 40, "{} blocks", mixer.stats().blocks());
+    assert!(subscription.available_frames() >= 20 * 480);
+    let mut out = vec![0.0; 480 * 2];
+    assert_eq!(subscription.read(&mut out).filled, 0);
+    let stopping = Instant::now();
+    drop(mixer);
+    assert!(
+        stopping.elapsed() < Duration::from_secs(1),
+        "stopping took {:?}",
+        stopping.elapsed()
+    );
+    assert!(!bus.mixer_running());
+    drop(view_tx);
+}
