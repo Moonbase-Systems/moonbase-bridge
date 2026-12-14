@@ -306,8 +306,8 @@ fn read_audio(scenario: &str, addr: &str, first: &mpsc::Receiver<()>, audio: &Au
             Ok(count) => {
                 rest.extend_from_slice(&buffer[..count]);
                 let whole = rest.len() / 8 * 8;
-                for sample in rest[..whole].chunks_exact(4) {
-                    let value = f32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
+                for sample in rest[..whole].as_chunks::<4>().0 {
+                    let value = f32::from_le_bytes(*sample);
                     peak = peak.max(value.abs());
                 }
                 audio.frames.fetch_add((whole / 8) as u64, Ordering::SeqCst);

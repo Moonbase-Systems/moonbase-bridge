@@ -153,18 +153,7 @@ impl Control {
         pcm: PcmBus,
         reports: AudioReports,
         stats: MixStats,
-        test_tone: Option<AudioKey>,
     ) -> Self {
-        let mut free_slots: Vec<usize> = (0..MAX_INPUTS).rev().collect();
-        let tone = test_tone.map(|key| {
-            free_slots.retain(|&slot| slot != MAX_INPUTS - 1);
-            ToneHold {
-                slot: MAX_INPUTS - 1,
-                subscription: manager.acquire(key),
-                stats: Arc::new(InputStats::default()),
-                logged: false,
-            }
-        });
         Self {
             manager,
             commands,
@@ -173,8 +162,8 @@ impl Control {
             counters,
             pcm,
             holds: HashMap::new(),
-            tone,
-            free_slots,
+            tone: None,
+            free_slots: (0..MAX_INPUTS).rev().collect(),
             sources: Vec::new(),
             graph_channels: Vec::new(),
             revision: 0,
@@ -186,6 +175,20 @@ impl Control {
             issues_logged_for: None,
             seen_panics: 0,
         }
+    }
+
+    /// Plays the diagnostic tone from `key` in the last slot, which no document source gets.
+    pub(crate) fn with_test_tone(mut self, key: Option<AudioKey>) -> Self {
+        if let Some(key) = key {
+            self.free_slots.retain(|&slot| slot != MAX_INPUTS - 1);
+            self.tone = Some(ToneHold {
+                slot: MAX_INPUTS - 1,
+                subscription: self.manager.acquire(key),
+                stats: Arc::new(InputStats::default()),
+                logged: false,
+            });
+        }
+        self
     }
 
     /// One pass. The thread calls it every 50 ms and whenever the view changed; tests call it with
