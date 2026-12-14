@@ -304,7 +304,7 @@ Kandydaci:
 
 **Wybór: TCP.**
 
-- Bridge słucha na `127.0.0.1:0`, a `ffmpeg` łączy się jako klient: `-thread_queue_size 1024 -f f32le -ar 48000 -ac 2 -i tcp://127.0.0.1:{port}`. To zastępuje `-re -f lavfi -i anullsrc` w `args.rs:108-113`. Wejście obrazu też dostaje `-thread_queue_size 1024`.
+- Bridge słucha na `127.0.0.1:0`, a `ffmpeg` łączy się jako klient: `-thread_queue_size 1024 -probesize 32 -f f32le -ar 48000 -ac 2 -i tcp://127.0.0.1:{port}`. To zastępuje `-re -f lavfi -i anullsrc` w `args.rs:108-113`. Wejście obrazu też dostaje `-thread_queue_size 1024`.
 - Bridge przyjmuje dokładnie jedno połączenie, w ciągu 5 s od startu procesu (dłużej to `spawn_failed`), i zamyka gniazdo nasłuchujące. `TCP_NODELAY`.
 - Nasłuch na loopbacku nie wywołuje zapory Windows, take jak port 9473.
 - Nazwany potok zostaje zapasem, gdy pomiar w kroku E pokaże problem.
@@ -435,16 +435,37 @@ Od kroku D dokument z źródłami `audio` daje jeden `source.error` `unsupported
 
 ### E. PCM do `ffmpeg` (1 dzień, po D)
 
-- [ ] `args.rs`: wejście `tcp://` z `-thread_queue_size` zamiast `anullsrc` (D12). Snapshot argumentów.
-- [ ] `process.rs`: gniazdo nasłuchujące, jedno połączenie, pisarz z dźwiękiem przed obrazem, `s(n)` z `Rate`, cisza przy braku próbek, wyrzucanie nadmiaru, pomijanie obu przy pominiętym tiku, zamknięcie gniazda przy stopie. `Telemetry` z `filledMs` i `droppedMs`.
-- [ ] `FfmpegConfig::with_audio(PcmBus)` obok `with_program` (`output.rs:59-63`), wpięcie w `main.rs:300-313`.
-- [ ] Atrapa `fake-ffmpeg`: łączy się z `tcp://`, czyta próbki, raportuje ich liczbę. Scenariusze `slowaudio` (nie czyta dźwięku) i `report` z liczbą próbek na klatkę.
-- [ ] Testy:
-  - stosunek próbek do klatek równy dokładnie `48000·den/num` po 10 000 tików, także przy 29,97;
+- [x] `args.rs`: wejście `tcp://` z `-thread_queue_size` i `-probesize 32` zamiast `anullsrc` (D12). Snapshot argumentów. Wejście PCM ma zawsze 48 kHz i 2 kanały, a wyjście zostaje przy `-ar` i `-ac` zadania.
+- [x] `process.rs`: gniazdo nasłuchujące, jedno połączenie, zadanie `pump` przy gnieździe, pisarz z dźwiękiem przed obrazem, `s(n)` z `Rate` liczone po klatkach zapisanych, cisza przy braku próbek, wyrzucanie nadmiaru, pomijanie obu przy pominiętym tiku, zamknięcie gniazda przy stopie. `Telemetry.audio` z klatkami dopełnionymi, wyrzuconymi i czekającymi w magistrali.
+- [x] `FfmpegConfig::with_audio(PcmBus)` obok `with_program`, wpięcie w `main.rs`. `runtime.stats.audio` z pisarza i z miksera.
+- [x] Atrapa `fake-ffmpeg`: łączy się z `tcp://` po pierwszej klatce, jak `ffmpeg`, czyta próbki i raportuje ich liczbę, szczyt i EOF. Scenariusze `slowaudio` (czyta dźwięk w połowie tempa), `noaudio` (nie łączy się) i `slowreport`.
+- [x] Testy:
+  - suma próbek po 10 000 klatkach 29,97 to dokładnie `⌊n·48000·den/num⌋` (test czysty, bo 10 000 tików trwa 5,5 min);
+  - 3 s z atrapą przy 30 i 29,97 kl./s: liczba próbek to `s(v)` albo `s(v+1)`;
   - mikser zatrzymany: strumień trwa, `filledMs` rośnie;
-  - pominięte tiki pomijają oba strumienie.
-- [ ] Test e2e w WSL (`just e2e-rtmp`, prawdziwy `ffmpeg`, lavapipe): atrapa źródła daje błysk w obrazie i ton w tej samej chwili `MediaClock`. `ffprobe` widzi AAC, a przesunięcie błysku względem tonu jest mniejsze niż 1 klatka.
+  - pominięte tiki pomijają oba strumienie;
+  - ffmpeg nie otwiera wejścia dźwięku: `spawn_failed`;
+  - wznowienie po błędzie zwalnia magistralę i otwiera nowe połączenie.
+- [x] Test e2e w WSL (`publishes_program_audio_with_the_picture`, prawdziwy `ffmpeg`, lavapipe): dwa błyski w obrazie i dwa tony w tych samych chwilach `MediaClock`. `ffprobe` widzi AAC, 48 kHz, 2 kanały. Dźwięk jest 22 ms i 12 ms za obrazem. Granice testu to 100 ms i 50 ms. Cel < 1 klatki zostaje przy kroku K.
 - [ ] **Mini kamień milowy:** ton testowy (`--audio-test-tone`, tylko diagnostyka) z obrazem programu w VLC na Windows. `speed` 1,0. Pięć razy „Na program” bez przerwy w dźwięku.
+
+#### Zmiany względem planu
+
+- **E1. Dźwięk nie może pójść do gniazda przed pierwszą klatką.** `ffmpeg` otwiera wejścia po kolei i łączy się z TCP dopiero po przeczytaniu pierwszej klatki. Pisarz kolejkuje więc dźwięk każdego tiku, przed klatką, w ograniczonym kanale (32 tiki). Zadanie `pump` przyjmuje połączenie i opróżnia kolejkę. Kolejność z D12 („najpierw dźwięk”) zachodzi w kolejce.
+- **E2. `s(n)` liczy się po klatkach zapisanych, nie po numerze tiku.** Czas obrazu w `ffmpeg` to liczba klatek. Pominięty tik przesunąłby wzór 1601/1602 i suma rozjechałaby się z `⌊klatki·48000·den/num⌋`. Dźwięk pominiętych tików jest czytany z magistrali i wyrzucany bez liczenia.
+- **E3. `filledMs` i `droppedMs` liczą się od `live`, osobno dla każdego procesu `ffmpeg`.** Telemetria zeruje się przy każdym uruchomieniu, tak jak `encoderSkippedFrames`. Przed `live` pisarz przesuwa zegar zamiast pomijać tiki, więc magistrala przepełnia się z założenia i tych strat się nie liczy. Zdanie w `contract.md`.
+- **E4. `Telemetry` ma klatki, nie milisekundy.** `stats.rs` przelicza je przez `SAMPLE_RATE`.
+- **E5. Test 10 000 tików w czasie rzeczywistym odpada** (5,5 min przy 30 kl./s). Suma jest w czystym teście z kroku D. Krok E dodaje czysty test pominięć i dwa przebiegi po 3 s z atrapą.
+- **E6. „Próbek na klatkę” nie da się zaobserwować deterministycznie.** Atrapa raportuje sumy, a test sprawdza `audio_frames ∈ {s(v), s(v+1)}`. Plus jeden to przerwanie między dźwiękiem a klatką ostatniego tiku.
+- **E7. Test e2e „przesunięcie < 1 klatki” jest nierealny w WSL.** Renderer podejmuje zmianę sceny w następnym ticku (0–33 ms), odczyt ma 3 bufory (2 tiki), pisarz ma fazę (0–33 ms), blok ma 10 ms, kompensator dokłada 10 ms po przerwie, a AAC dodaje 1024 próbki (21 ms). Test ma granice 100 ms i 50 ms i drukuje oba przesunięcia jako punkt wyjścia dla kroku K.
+- **E8. `--audio-test-tone` wymagał dodatku do API kroku D:** `MixerConfig.test_tone`. Ton idzie do programu po masterze, w ostatnim slocie, niezależnie od dokumentu, routingu i wyciszeń. Inaczej „Na program” przy kanale nie-`global` ucinałoby ton i nie badało toru.
+- **E9. Błąd wejścia PCM wyglądałby jak `connection_refused`** (na Windows komunikat to „Error number -138”). Reguła `error opening input file tcp://` daje `spawn_failed`.
+- **E10. `supervise` przerywał pisarza bez czekania na niego** przy wyjściu procesu i przy limicie czasu. Następny przebieg mógł zastać `PcmBus` jeszcze zajętą. Teraz każda gałąź czeka na pisarza.
+- **E11. `-probesize 32` na wejściu PCM.** Z domyślną sondą `ffmpeg` czyta około sekundy dźwięku, zanim przeczyta drugą klatkę. Pisarz wysyła dźwięk dopiero z klatkami, więc oba czekały na siebie i strumień nie startował (wykryte w teście e2e, atrapa tego nie pokazała). Format jest podany w wierszu poleceń, więc sonda nie jest potrzebna. Poprawka to osobny commit.
+- **E12. Bufor wysyłania gniazda to 64 KB.** Domyślne bufory pętli zwrotnej to megabajty (około 18 s dźwięku), więc `ffmpeg`, który czyta za wolno, nie powodowałby pominięć tików przez długi czas. Dźwięk to 384 KB/s, więc 64 KB to 170 ms.
+- **E13. `slowaudio` czyta w połowie tempa, nie wcale.** Pisarz, który zablokował się na kolejce dźwięku, nie dochodzi do liczenia pominięć. `ffmpeg`, który nie czyta dźwięku, zatrzymałby też obraz, a to jest to samo zatrzymanie co przy stdin. Test sprawdza więc wolny odczyt.
+- **E14. `supervise` dostaje zadania w jednej strukturze (`Tasks`)**, bo osiem argumentów przekraczało limit clippy.
+- **E15. Gałąź `NotConnected` kończy się `spawn_failed` po 5 s** od startu zadania `pump`, a nie od startu procesu. Różnica to ułamek sekundy.
 
 ### F. Mikrofony na Windows (1,5 dnia, po D)
 
