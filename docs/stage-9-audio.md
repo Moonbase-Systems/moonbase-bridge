@@ -132,18 +132,20 @@ pub enum AudioKey {
     File { sha256: String },
 }
 
-/// Strona czytelnika: wątek urządzenia pisze, mikser czyta.
+/// Strona czytelnika. Klonuje się, bo kilka subskrypcji dzieli jedną sesję.
 pub struct AudioLive {
-    /// Format urządzenia: częstotliwość i liczba kanałów.
-    pub format: watch::Receiver<AudioFormat>,
+    /// Format ostatniego otwarcia. `None` do pierwszego otwarcia.
+    pub format: watch::Receiver<Option<AudioFormat>>,
     /// Ten sam status co źródła obrazu.
     pub status: watch::Receiver<LiveStatus>,
-    /// Pierścień SPSC próbek f32 (przeplot) i znaczniki czasu `MediaClock` co pakiet.
-    pub reader: AudioReader,
+    // Pierścień SPSC próbek f32 (przeplot) i znaczniki czasu `MediaClock` co pakiet.
+    // `take_reader()` oddaje czytelnika najnowszego pierścienia dokładnie raz.
 }
 ```
 
-`SourceManager` z etapu 8 jest związany z klatkami. Uogólnianie go przed terminem jest ryzykowne. Menedżer audio ma te same zasady (RAII, linger 10 s, `RETRY`, `RECOVERY_DELAYS`) i używa tych samych stałych. Ma osobny kod, około 250 linii, z testami na atrapie sesji. Uogólnienie obu idzie do „Poza etapem”.
+Pierścień jest SPSC, a każde otwarcie sesji tworzy nowy, być może w innym formacie. Dlatego czytelnik nie jest polem: `AudioLive::take_reader()` oddaje go raz, a wątek sterujący miksera zakłada na nim kompensator dryfu. Sesja nazywa się `AudioSession`, a jej fabryka `AudioSessionFactory`.
+
+`SourceManager` z etapu 8 jest związany z klatkami. Uogólnianie go przed terminem jest ryzykowne. Menedżer audio ma te same zasady (RAII, linger 10 s, `RETRY`) i używa tych samych stałych. `RECOVERY_DELAYS` nie dotyczy dźwięku: ma tylko utratę urządzenia GPU, a dźwięk nie używa GPU. Ma osobny kod, około 250 linii, z testami na atrapie sesji. Uogólnienie obu idzie do „Poza etapem”.
 
 ### D2. Format wewnętrzny: 48 kHz, f32, stereo, blok 10 ms
 
@@ -158,11 +160,11 @@ pub struct AudioLive {
 - **Dryf urządzeń.**
   - Zegar karty dźwiękowej różni się od QPC o ±50–200 ppm. Przy 100 ppm to 360 ms na godzinę.
   - Każde źródło ma pierścień z docelowym zapasem 30 ms.
-  - Mikser czyta z niego przez resampler asynchroniczny `rubato`. Stosunek to stosunek formatów razy korekta z regulatora PI na poziomie zapasu, ograniczona do ±1000 ppm i zmieniana płynnie (`set_resample_ratio_relative`).
+  - Mikser czyta z niego przez resampler asynchroniczny `rubato` 5.1: `Async::<f32>::new_sinc(…, FixedAsync::Output)` z sinc o długości 64 i interpolacją liniową. Bufory to adaptery `audioadapter` (`InterleavedSlice`). Stosunek to stosunek formatów razy korekta z regulatora PI na poziomie zapasu, ograniczona do ±1000 ppm i zmieniana płynnie (`Adjustable::set_resample_ratio_relative(…, true)`).
   - Ten sam resampler zamienia 44,1 kHz urządzenia na 48 kHz. Nie używamy `AUTOCONVERTPCM` WASAPI: jedna ścieżka konwersji, ta sama później na Linuksie.
 - **Odsłuch** ma ten sam kompensator, odwrotnie: mikser pisze w tempie QPC, a urządzenie czyta w swoim.
 - **Pliki** (D7) nie dryfują. Dekoder pisze w tempie zapotrzebowania miksera, a pełny potok zatrzymuje `ffmpeg`, jak przy wideo.
-- `rubato` (MIT) i `rtrb` (MIT lub Apache-2.0) przechodzą `deny.toml`. Zależności `rubato` (`realfft`, `rustfft`, `num-*`, `primal-check`, `transpose`) to MIT lub Apache. Krok D sprawdza to `just deny` przy dodaniu.
+- `rubato` 5.1.1 (MIT lub Apache-2.0, bez funkcji `fft_resampler`) i `rtrb` 0.4.1 (MIT lub Apache-2.0) przechodzą `deny.toml` bez wyjątków. Ich zależności (`audioadapter*`, `windowfunctions`, `num-*`) to MIT lub Apache. Sprawdza to `just deny`.
 
 ### D4. Mikrofony na Windows: WASAPI przez crate `windows`
 
@@ -266,7 +268,7 @@ ADR-002 już to rozstrzyga: `fundsp` odpadł. Bridge ma własny kod, mały i tes
   - Bufory są przydzielone przy budowie grafu.
   - Nowy graf przychodzi kolejką `rtrb`, a stary wraca drugą kolejką do zwolnienia poza wątkiem.
   - Liczniki to atomiki, a logi pisze wątek sterujący.
-  - W testach debug `process` jest owinięty w `assert_no_alloc` (BSD-2-Clause).
+  - W testach `process` jest owinięty w `assert_no_alloc` z `bridge-audio`: własny licznik alokacji (`GlobalAlloc` nad `System`, flaga i licznik w `thread_local`), tylko pod `cfg(test)`. Crate `assert_no_alloc` ma licencję BSD-1-Clause, której `deny.toml` nie dopuszcza, więc go nie używamy i `deny.toml` zostaje bez wyjątku.
 - **Złote liczby.**
   - Bramka i limiter: Studio dokłada do `pnpm bridge:fixtures` plik `audio-dynamics.json` z `stepGate` i `stepLimiter` na sygnałach testowych (skok, impulsy, sinus z obwiednią). Tolerancja to 1e-6, poza granicą `hold` (±1 próbka).
   - Biquad: wzory z „Spisu” plus odpowiedź z Chrome. Mała strona `scripts/audio-goldens.html` w Studio, uruchamiana ręcznie w Chrome, zapisuje `getFrequencyResponse` w 48 punktach (`EQ_CURVE_POINTS`) dla kilkunastu ustawień. Plik trafia do `crates/bridge-audio/tests/goldens/`. Tolerancja 0,05 dB.
@@ -414,20 +416,22 @@ Kolejność idzie „od końca do końca”, jak w etapach 6 i 7. Najpierw ton t
 - [ ] Kompresor: port jądra Chromium, a gdy nie zmieści się w dniu, zapas z D9. Redukcja w dB.
 - [ ] Łańcuch: kolejność, pominięcie wyłączonych, przenikanie 20 ms przy zmianie, wymiana grafu bez alokacji na wątku miksera (`rtrb` w obie strony).
 - [ ] Studio: poprawka `vca.gain.value = 0` w `build-effect.ts:121` z testem. `audio-dynamics.json` w `pnpm bridge:fixtures`. `scripts/audio-goldens.html` (biquad, kompresor) uruchomione raz w Chrome, wynik w `crates/bridge-audio/tests/goldens/`.
-- [ ] Testy z tolerancjami z D9 i `assert_no_alloc` wokół `process` w debug.
+- [ ] Testy z tolerancjami z D9 i `assert_no_alloc` (własny licznik alokacji z kroku D) wokół `process` w debug.
 
 ### D. Silnik miksu (1,5 dnia)
 
-- [ ] Wątek miksera: blok 10 ms, liczenie należnych bloków z `MediaClock`, MMCSS na Windows (D3).
-- [ ] `AudioKey`, `AudioLive`, menedżer sesji audio w `bridge-platform` (D1, D5). Atrapa sesji: sinus, cisza, przerwa, dryf.
-- [ ] Kompensator dryfu: pierścień, regulator PI, `rubato` asynchroniczny. `just deny` po dodaniu.
-- [ ] `PcmBus` z subskrypcją, która budzi mikser, jak `FrameBus`. Zapas docelowy z D13.
-- [ ] Testy na wirtualnym zegarze, szybciej niż w czasie rzeczywistym:
+- [x] Wątek miksera: blok 10 ms, liczenie należnych bloków z `MediaClock`, MMCSS na Windows (D3). MMCSS to na razie punkt zaczepienia `pro_audio_thread()`, który nic nie robi. Krok F go wypełnia.
+- [x] `AudioKey`, `AudioLive`, menedżer sesji audio w `bridge-platform` (D1, D5). Atrapa sesji: sinus, cisza, przerwa, dryf.
+- [x] Kompensator dryfu: pierścień, regulator PI, `rubato` asynchroniczny. `just deny` po dodaniu przechodzi bez wyjątków.
+- [x] `PcmBus` z subskrypcją. Nie budzi miksera: mikser działa zawsze (sesje są otwarte, a mierniki i odsłuch potrzebują miksu), a pisarz kroku E czyta magistralę na własnym ticku. Zapas docelowy z D13 (`program_reserve_frames`).
+- [x] Testy na wirtualnym zegarze, szybciej niż w czasie rzeczywistym:
   - godzina z dryfem +200 i −200 ppm: zapas w granicach ±5 ms, zero przerw;
   - źródło 44,1 kHz;
   - źródło znika i wraca;
   - dwa źródła z jednej sesji;
   - zmiana dokumentu w trakcie bez przerwy w `PcmBus`.
+
+Od kroku D dokument z źródłami `audio` daje jeden `source.error` `unsupported` na źródło, bo `system_audio_sessions()` nie otwiera niczego aż do kroku F. Studio pokazuje błędy źródeł tylko dla ekranów i `asset_missing`, więc nic się nie zmienia na ekranie. Bez źródeł audio Bridge działa jak przedtem. Mikser nie wpina się jeszcze w `ffmpeg`.
 
 ### E. PCM do `ffmpeg` (1 dzień, po D)
 

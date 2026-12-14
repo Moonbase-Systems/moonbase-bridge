@@ -37,8 +37,8 @@ Program state and RTMP state are separate:
 | `bridge-project` | any | Serde model of `ProjectFile`, read-only. Tested on fixtures Studio generates |
 | `bridge-session` | any | Session and RTMP machines as plain data: commands and output reports in, state and effects out |
 | `bridge-server` | any | Axum HTTP and WebSocket on `127.0.0.1`. No command logic |
-| `bridge-platform` | per OS | Device list per operating system, polled every 2 s (`DeviceWatcher`). Screen, window, and camera capture and the `SourceManager` follow in stage 8, audio capture sessions and WASAPI in stage 9 |
-| `bridge-audio` | any | Program mix. Today the mix plan: channels, gains, routing, and effect chains from the document and the Program scene. DSP, the mixer thread, drift compensation, meters, and `PcmBus` for the encoder follow in stage 9 |
+| `bridge-platform` | per OS | Device list per operating system, polled every 2 s (`DeviceWatcher`). Screen, window, and camera capture and the `SourceManager` follow in stage 8. Audio: `AudioManager` shares one capture session per `AudioKey`, a session writes an SPSC ring (`AudioLive`), and `FakeAudioSessions` plays a sine, silence, gaps, and drift for tests. WASAPI follows in stage 9 step F |
+| `bridge-audio` | any | Program mix: the mix plan (channels, gains, routing, effect chains from the document and the Program scene), the mixer thread with ramps and Web Audio panning, drift compensation per source, and `PcmBus` for the encoder. Effects, meters, monitor, and files follow in stage 9 |
 | `bridge-render` | any (GPU) | `wgpu` compositor that produces the Program Output: layout from the project, off-screen render, frame readback, `FrameBus`, MJPEG preview |
 | `bridge-encoder` | any | `ffmpeg` child process behind the `Output` port: command line, `-progress` parser, failure reasons, encoder probe |
 | `moonbase-bridge` | any | Executable: CLI, logging, signal handling, wiring, `runtime.stats` sampler. Picks the output: `ffmpeg`, or simulated with `--simulate-output` |
@@ -110,7 +110,9 @@ audio sessions (bridge-platform: WASAPI input/loopback; bridge-encoder: file dec
      └→ meters → audio.levels (lossy, 15 Hz)
 ```
 
-`bridge-audio` depends on `bridge-contract`, `bridge-project`, `bridge-session`, and later on `bridge-platform`. It never depends on `bridge-encoder` or `bridge-render`: the encoder will depend on it, and the file decoder plugs in through a trait. Studio keeps the triggers, limits, and cooldowns of overlay sounds, and Bridge plays the voices Studio starts.
+The mixer runs two threads of its own, `audio-mix` and `audio-control`, next to `audio-sessions` of the `AudioManager`. `audio-mix` is real time: it takes the blocks that are due from `MediaClock`, reads each source through its drift compensator, and pushes the program into `PcmBus`. It allocates nothing, takes no lock, and logs nothing. `audio-control` looks at the Program view every 50 ms, opens and releases sessions, builds the mix graph, and sends it to the mixer through an `rtrb` queue. The old graph comes back through a second queue and is freed there. The compensator holds each ring at a 30 ms reserve with a PI controller steering an asynchronous `rubato` resampler by at most 1000 ppm, and the same resampler converts 44.1 kHz to 48 kHz. The frame writer of step E reads `PcmBus` on its own tick and never waits for the mixer: an empty bus is silence.
+
+`bridge-audio` depends on `bridge-contract`, `bridge-project`, `bridge-session`, and `bridge-platform`. It never depends on `bridge-encoder` or `bridge-render`: the encoder will depend on it, and the file decoder plugs in through a trait. Studio keeps the triggers, limits, and cooldowns of overlay sounds, and Bridge plays the voices Studio starts.
 
 Commands and output reports change the session under one mutex and publish their events before it is released. A new tab subscribes to events before it reads the snapshot, so an output report that lands during the handshake is not lost.
 
