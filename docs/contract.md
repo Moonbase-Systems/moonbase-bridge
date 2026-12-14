@@ -2,7 +2,7 @@
 
 The types live in `bridge-contract`. `schema/` is generated from them (`just schema`) and is what Studio turns into TypeScript. This document is the conversation those types describe. The decisions are in [ADR-006](./decisions.md).
 
-`CONTRACT_VERSION` is `1.5`. The rules below are binding from `1.0` on. `1.1` added `capabilities.projectFormatVersions` and `session.state.programSceneId`. `1.2` added the error codes `stream_not_configured` and `output_failed` and fills `capabilities.encoders`. A new error code is a minor change: Studio treats a code it does not know as a generic failure. `1.3` added `session.state.projectId` and `projectName`. `1.4` added `capabilities.renderer`, the features `program_preview` and `asset_upload`, `source.error.assetId`, the `runtime.stats` fields `renderFps`, `renderLateFrames`, and `encoderSkippedFrames`, and the HTTP endpoints `/assets` and `/program.mjpeg`. `1.5` added `Device.video` and `Device.formats`, the command `windows.list` with the event `windows.listed`, the `source.error` codes `device_busy`, `permission_denied`, and `window_ambiguous`, `capabilities.renderer.adapters`, the features `screen_capture`, `window_capture`, `camera_capture`, and `source_preview`, the `runtime.stats` fields `sources` and `previews`, and the HTTP endpoint `/sources/{sourceId}.mjpeg`.
+`CONTRACT_VERSION` is `1.6`. The rules below are binding from `1.0` on. `1.1` added `capabilities.projectFormatVersions` and `session.state.programSceneId`. `1.2` added the error codes `stream_not_configured` and `output_failed` and fills `capabilities.encoders`. A new error code is a minor change: Studio treats a code it does not know as a generic failure. `1.3` added `session.state.projectId` and `projectName`. `1.4` added `capabilities.renderer`, the features `program_preview` and `asset_upload`, `source.error.assetId`, the `runtime.stats` fields `renderFps`, `renderLateFrames`, and `encoderSkippedFrames`, and the HTTP endpoints `/assets` and `/program.mjpeg`. `1.5` added `Device.video` and `Device.formats`, the command `windows.list` with the event `windows.listed`, the `source.error` codes `device_busy`, `permission_denied`, and `window_ambiguous`, `capabilities.renderer.adapters`, the features `screen_capture`, `window_capture`, `camera_capture`, and `source_preview`, the `runtime.stats` fields `sources` and `previews`, and the HTTP endpoint `/sources/{sourceId}.mjpeg`. `1.6` added the features `audio_mix`, `audio_monitor`, `system_audio`, and `overlay_sounds`, the event `audio.levels`, the commands `overlay.voice.start`, `overlay.voice.stop`, `overlay.voice.gain` with the event `overlay.voice.ended`, and the `runtime.stats` field `audio`.
 
 ## Frame
 
@@ -72,7 +72,7 @@ sequenceDiagram
 
 Bridge does not accept any other command before `hello`. The answer is `error` with `handshake_required` and the command's `id`.
 
-`os` and `arch` are the strings from `std::env::consts` (`windows`, `linux`, `x86_64`, `aarch64`). `capabilities.devicePlatform` is `media_foundation`, `v4l2`, or `none`. `encoders` lists the H.264 encoders that passed a test encode on this machine, most preferred first. It is empty when `ffmpeg` is missing. `features` lists flags added in a minor version: `program_preview` (`GET /program.mjpeg` works), `asset_upload` (`/assets` works), `screen_capture` (a `screen` source with `captureTarget: display` draws), `window_capture` (`windows.list` answers and a `screen` source with `captureTarget: window` draws), `camera_capture` (a `camera` source draws), and `source_preview` (`GET /sources/{sourceId}.mjpeg` works). Studio uses an endpoint only when its flag is present. `simulated_output` means Bridge runs with `--simulate-output`: `stream.start` goes through every RTMP state, but nothing is published. `projectFormatVersions` lists the project `formatVersion` values Bridge reads, for example `[4]`. A 1.0 Bridge omits it. `renderer` is `{ adapter, backend, software }` for the GPU adapter that draws the Program Output, or `null` when Bridge has none. `software: true` means WARP or lavapipe, which may not keep up with the frame rate. A 1.3 Bridge omits it. `renderer.adapters` lists every adapter Bridge sees as `{ name, backend, software, selected }`; the one drawing the Program Output has `selected: true`. The `--gpu` flag picks another. A 1.4 Bridge omits it, which reads as an empty list.
+`os` and `arch` are the strings from `std::env::consts` (`windows`, `linux`, `x86_64`, `aarch64`). `capabilities.devicePlatform` is `media_foundation`, `v4l2`, or `none`. `encoders` lists the H.264 encoders that passed a test encode on this machine, most preferred first. It is empty when `ffmpeg` is missing. `features` lists flags added in a minor version: `program_preview` (`GET /program.mjpeg` works), `asset_upload` (`/assets` works), `screen_capture` (a `screen` source with `captureTarget: display` draws), `window_capture` (`windows.list` answers and a `screen` source with `captureTarget: window` draws), `camera_capture` (a `camera` source draws), `source_preview` (`GET /sources/{sourceId}.mjpeg` works), `audio_mix` (the program carries Bridge's mix and `audio.levels` is sent), `audio_monitor` (Bridge plays the monitor output), `system_audio` (an `audio` source with `deviceId: "system"` plays), and `overlay_sounds` (the `overlay.voice.*` commands play overlay sounds). Bridge advertises each flag only once the code behind it runs. Studio uses an endpoint only when its flag is present. `simulated_output` means Bridge runs with `--simulate-output`: `stream.start` goes through every RTMP state, but nothing is published. `projectFormatVersions` lists the project `formatVersion` values Bridge reads, for example `[4]`. A 1.0 Bridge omits it. `renderer` is `{ adapter, backend, software }` for the GPU adapter that draws the Program Output, or `null` when Bridge has none. `software: true` means WARP or lavapipe, which may not keep up with the frame rate. A 1.3 Bridge omits it. `renderer.adapters` lists every adapter Bridge sees as `{ name, backend, software, selected }`; the one drawing the Program Output has `selected: true`. The `--gpu` flag picks another. A 1.4 Bridge omits it, which reads as an empty list.
 
 `GET /health` returns `contract`, `bridgeVersion`, `os`, and `arch` (the `HealthResponse` type). It does not open a session.
 
@@ -100,6 +100,9 @@ Studio to Bridge. Each row is one `type`. The payload is the object inside `payl
 | `stream.resume` | `{}` | Publish again after pause, or retry after an RTMP error, with the settings frozen at `stream.start`. |
 | `devices.list` | `{ kinds? }` | `ack`, then a `devices.changed` event. Omitted `kinds` means every kind. |
 | `windows.list` | `{}` | `ack`, then a `windows.listed` event. Studio sends it when the operator opens the window picker. Windows change too often for `devices.changed`. |
+| `overlay.voice.start` | `{ instanceId, assetId, volumeDb, muted, loop, playbackRate, startTimeSec, endTimeSec? }` | Play an overlay sound on the overlay bus. An `assetId` that is not in the loaded document is `invalid_payload`. A file that is not in the Bridge cache is `ack`, then `overlay.voice.ended` with `failed` and `asset_missing`. A second start with the same `instanceId` ends the old voice with `stopped`. Without `overlay_sounds` the answer is `not_supported`. Added in 1.6. |
+| `overlay.voice.stop` | `{ instanceId }` | Stop a voice. An unknown instance is `ack` and changes nothing. Added in 1.6. |
+| `overlay.voice.gain` | `{ instanceId, volumeDb, muted }` | Change the gain of a voice. An unknown instance is `ack` and changes nothing. Added in 1.6. |
 
 ## Answers
 
@@ -135,10 +138,12 @@ Bridge to Studio. No `id`.
 | `session.state` | `{ state, revision?, programSceneId?, projectId?, projectName?, error? }` |
 | `rtmp.state` | `{ state, since, error? }` |
 | `devices.changed` | `{ devices }` |
-| `runtime.stats` | `{ at, fps, bitrateKbps, speed, droppedFrames, cpuPercent, memoryBytes, renderFps, renderLateFrames, encoderSkippedFrames, sources, previews }` |
+| `runtime.stats` | `{ at, fps, bitrateKbps, speed, droppedFrames, cpuPercent, memoryBytes, renderFps, renderLateFrames, encoderSkippedFrames, sources, previews, audio }` |
 | `source.error` | `{ sourceId, elementId?, assetId?, code, message }` |
 | `source.recovered` | `{ sourceId }` |
 | `windows.listed` | `{ windows }` |
+| `audio.levels` | `{ channels, master, overlay, reductions }` |
+| `overlay.voice.ended` | `{ instanceId, reason, code? }` |
 
 `since` and `at` are RFC 3339 strings.
 
@@ -155,6 +160,12 @@ Bridge to Studio. No `id`.
 `runtime.stats` is sent once a second while the session is `running` or `stopping`. It is not part of the snapshot. `cpuPercent` and `memoryBytes` cover Bridge and `ffmpeg` together; `cpuPercent` is a share of the whole machine (0–100). While paused or after an RTMP error the `ffmpeg` fields are `null`. `renderFps` is the rate the Program Output drew in the last second, `renderLateFrames` counts render ticks the GPU missed since the renderer started, and `encoderSkippedFrames` counts frames `ffmpeg` did not take in time since `stream.start`. A 1.3 Bridge omits the three fields, which Studio reads as `null`.
 
 `sources` lists the live sources Bridge captures now, one `{ sourceId, path, reason?, fps, ageMs }` each, and is empty when there are none. `path` is `gpu` when the frame stays on the GPU in a texture shared with the renderer, or `cpu` when it is copied through memory. `reason` says why it is `cpu`: `other_adapter` (the display is on another card than the renderer), `not_dx12`, `share_failed`, `gpu_path_disabled`, or `device_memory` (the device delivers through memory anyway, as USB cameras do). A newer Bridge may add reasons. `fps` is what the source delivered in the last second. `ageMs` is the age of its newest frame, so a growing value means the device stopped. `previews` is `{ open, encodeMs, droppedFrames, requestedFps, actualFps, sourceFps, frameDeliveryMs, previewWidth, previewStatus }` for the source previews, or `null` while none is open. The four rates and the width are `null` until there is something to measure. `previewStatus` is `streaming`, `starved`, or `behind`. A 1.5 Bridge omits the newer fields. Program Output never waits for a preview: a slow encoder drops preview frames, counted in `droppedFrames`. A 1.4 Bridge omits both fields, which Studio reads as an empty list and `null`.
+
+`audio.levels` carries the meters of the program mix. Bridge sends it only with `audio_mix`, up to 15 times a second, only while a document is loaded, and never in the snapshot. It is lossy: Bridge skips it when the queue of a socket is half full, so a slow tab never loses `rtmp.state`. A reading is `{ peakDb, rmsDb }`. It is taken after mute on `(L+R)/2`. RMS covers the last 2048 samples. Peak is the maximum since the previous event. The floor is −60 dB. `channels` is `{ channelId, peakDb, rmsDb }` in mixer order, `master` and `overlay` are readings, and `reductions` is `{ effectId, db }` for each compressor, with `db` at most 0. Added in 1.6.
+
+`overlay.voice.ended` says why a voice stopped. `reason` is `ended` (the end was reached), `stopped` (`overlay.voice.stop`, a second start with the same `instanceId`, or the document was unloaded), or `failed`. A `failed` voice carries `code`, a `source.error` code such as `asset_missing` or `decode_failed`. Added in 1.6.
+
+`runtime.stats.audio` is `{ filledMs, droppedMs, programDelayMs, sources }`. `filledMs` is the silence the writer added because the mix was late, and `droppedMs` the audio it dropped because the mix ran ahead, both since `stream.start`. `programDelayMs` is how far the mix runs behind real time. `sources` lists `{ sourceId, driftPpm, bufferMs }` for each audio source. The field is `null` while Bridge does not mix. A 1.5 Bridge omits it. Added in 1.6.
 
 `projectId` and `projectName` name the loaded project. A tab with another project open does not send it while the session is `running` or `stopping`: it waits for the stream to stop, so a reload or a second tab never replaces a program on air.
 
@@ -174,10 +185,10 @@ Bridge to Studio. No `id`.
 | --- | --- |
 | `asset_missing` | The file of `assetId` is not in the Bridge cache. Studio sends it with `PUT /assets/{sha256}`. |
 | `decode_failed` | The file is there, but Bridge cannot decode it. |
-| `unsupported` | This Bridge does not draw the source or element type yet. |
-| `device_lost` | A device the source uses disappeared: a display, camera, or window. The element stays empty until it returns. |
-| `device_busy` | Another program holds the camera. |
-| `permission_denied` | The operating system does not let Bridge use the device, for example the Windows camera privacy setting. |
+| `unsupported` | This Bridge does not draw the source or element type yet. Also a `moonbase:browser-tab` audio source. |
+| `device_lost` | A device the source uses disappeared: a display, camera, window, or microphone. The element stays empty (a channel stays silent) until it returns. |
+| `device_busy` | Another program holds the camera, or holds the microphone in exclusive mode. |
+| `permission_denied` | The operating system does not let Bridge use the device, for example the Windows camera or microphone privacy setting. |
 | `window_ambiguous` | Several windows match the saved one and none is certain. Studio asks the operator to pick again. |
 
 A newer Bridge may add codes. Studio shows an unknown code as a generic source failure. Bridge sends `source.error` once per source and cause, not every frame. `source.recovered` follows when the source draws again, for example after the missing file arrives.
@@ -189,6 +200,7 @@ Bridge reads `ProjectFile` and never writes it. The model is `bridge-project`.
 - Unknown fields are ignored at every level. Studio adds fields faster than Bridge.
 - An unknown `type` of an element, source, effect, or transition, or an unknown background `kind`, is kept as an unknown entry. Bridge skips it when drawing and logs it once. The document is accepted.
 - A known `type` with a bad field rejects the whole document with `invalid_project`, in every session state. Studio validates with Zod before sending, so this is a Studio bug.
+- Bridge reads `settings.audio.monitorDeviceId` and `audioMixer.overlay` (fader, mute, solo, monitoring, effects, sounds). Triggers, limits, and policies of overlay sounds stay in Studio.
 - Bridge also rejects a duplicate scene, source, asset, or element id. A project without scenes is valid: a new Studio project has none. A reference to a missing source, asset, or channel is a warning in the log. The element is drawn as a missing source.
 
 A rejected document is a rejected command. The session and the loaded project stay as they were. When Bridge accepts a document and later fails to open what it needs (an asset, a device), the answer is `ack`, the session stays as it is, and the failure arrives as `source.error` for that source.
@@ -272,6 +284,7 @@ Valid commands per session state:
 | `stream.pause`, `stream.resume` | `running` |
 | `devices.list` | every state |
 | `windows.list` | every state |
+| `overlay.voice.start`, `overlay.voice.stop`, `overlay.voice.gain` | `ready`, `running`, `stopping` (a document is loaded) |
 
 Anything else is `invalid_state`. `stream.pause`, `stream.resume`, and `program.setScene` do not change the session.
 

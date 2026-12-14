@@ -8,10 +8,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::command::ProgramSetScene;
-use crate::command::{DevicesList, ProjectUpdate, SessionLoad};
+use crate::command::{
+    DevicesList, OverlayVoiceGain, OverlayVoiceStart, OverlayVoiceStop, ProgramSetScene, ProjectUpdate, SessionLoad,
+};
 use crate::error::{ErrorCode, ErrorPayload};
-use crate::event::{DevicesChanged, RuntimeStats, SourceError, SourceRecovered, WindowsListed};
+use crate::event::{
+    AudioLevels, DevicesChanged, OverlayVoiceEnded, RuntimeStats, SourceError, SourceRecovered, WindowsListed,
+};
 use crate::hello::{BridgeHello, ClientHello};
 use crate::ids::RequestId;
 use crate::state::{RtmpStatePayload, SessionStatePayload};
@@ -40,6 +43,9 @@ pub const CLIENT_COMMANDS: &[&str] = &[
     "stream.resume",
     "devices.list",
     "windows.list",
+    "overlay.voice.start",
+    "overlay.voice.stop",
+    "overlay.voice.gain",
 ];
 
 /// Payload of a command that takes no parameters.
@@ -101,6 +107,15 @@ pub enum ClientFrame {
     /// Ask for the windows that can be captured. The list arrives as `windows.listed`. Added in 1.5.
     #[serde(rename = "windows.list")]
     WindowsList { id: RequestId, payload: Empty },
+    /// Play an overlay sound on the overlay bus. Added in 1.6.
+    #[serde(rename = "overlay.voice.start")]
+    OverlayVoiceStart { id: RequestId, payload: OverlayVoiceStart },
+    /// Stop an overlay voice. Added in 1.6.
+    #[serde(rename = "overlay.voice.stop")]
+    OverlayVoiceStop { id: RequestId, payload: OverlayVoiceStop },
+    /// Change the gain of an overlay voice. Added in 1.6.
+    #[serde(rename = "overlay.voice.gain")]
+    OverlayVoiceGain { id: RequestId, payload: OverlayVoiceGain },
 }
 
 /// A frame Bridge sends.
@@ -145,6 +160,12 @@ pub enum ServerFrame {
     /// Windows that can be captured, after `windows.list`. Added in 1.5.
     #[serde(rename = "windows.listed")]
     WindowsListed { payload: WindowsListed },
+    /// Meters of the program mix, up to 15 per second, lossy, not in the snapshot. Added in 1.6.
+    #[serde(rename = "audio.levels")]
+    AudioLevels { payload: AudioLevels },
+    /// An overlay voice stopped playing. Added in 1.6.
+    #[serde(rename = "overlay.voice.ended")]
+    OverlayVoiceEnded { payload: OverlayVoiceEnded },
 }
 
 /// Failure of [`parse_client_frame`].

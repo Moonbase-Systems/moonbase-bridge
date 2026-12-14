@@ -45,6 +45,14 @@ pub const FEATURE_WINDOW_CAPTURE: &str = "window_capture";
 pub const FEATURE_CAMERA_CAPTURE: &str = "camera_capture";
 /// `capabilities.features` value: `GET /sources/{sourceId}.mjpeg` serves one source. Added in 1.5.
 pub const FEATURE_SOURCE_PREVIEW: &str = "source_preview";
+/// `capabilities.features` value: the program carries Bridge's mix and `audio.levels` is sent. Added in 1.6.
+pub const FEATURE_AUDIO_MIX: &str = "audio_mix";
+/// `capabilities.features` value: Bridge plays the monitor output. Added in 1.6.
+pub const FEATURE_AUDIO_MONITOR: &str = "audio_monitor";
+/// `capabilities.features` value: an `audio` source with `deviceId: "system"` plays. Added in 1.6.
+pub const FEATURE_SYSTEM_AUDIO: &str = "system_audio";
+/// `capabilities.features` value: `overlay.voice.*` commands play overlay sounds. Added in 1.6.
+pub const FEATURE_OVERLAY_SOUNDS: &str = "overlay_sounds";
 
 /// A GPU adapter Bridge can render with. Added in 1.5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

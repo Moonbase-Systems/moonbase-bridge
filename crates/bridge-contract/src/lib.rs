@@ -21,12 +21,16 @@ mod ids;
 mod state;
 mod version;
 
-pub use command::{DevicesList, ProgramSetScene, ProjectBlob, ProjectUpdate, SessionLoad};
+pub use command::{
+    DevicesList, OverlayVoiceGain, OverlayVoiceStart, OverlayVoiceStop, ProgramSetScene, ProjectBlob, ProjectUpdate,
+    SessionLoad,
+};
 pub use device::{Device, DeviceKind, VideoMode, WindowInfo};
 pub use error::{ErrorCode, ErrorPayload};
 pub use event::{
-    AssetList, CapturePath, DevicesChanged, Measured, PreviewStats, RuntimeStats, SourceError, SourceRecovered,
-    SourceStats, WindowsListed, capture_path_reason, source_error_code,
+    AssetList, AudioLevels, AudioSourceStats, AudioStats, CapturePath, ChannelLevel, DevicesChanged, EffectReduction,
+    LevelReading, Measured, OverlayVoiceEnded, PreviewStats, RuntimeStats, SourceError, SourceRecovered, SourceStats,
+    VoiceEndReason, WindowsListed, capture_path_reason, source_error_code,
 };
 pub use frame::{
     CLIENT_COMMANDS, CLOSE_CONTRACT_MISMATCH, ClientFrame, ClientFrameError, Empty, MAX_FRAME_BYTES, RawFrame,
@@ -34,8 +38,9 @@ pub use frame::{
 };
 pub use hello::{
     AdapterInfo, BridgeHello, Capabilities, ClientHello, ClientInfo, DevicePlatform, EncoderInfo, FEATURE_ASSET_UPLOAD,
-    FEATURE_CAMERA_CAPTURE, FEATURE_PROGRAM_PREVIEW, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW,
-    FEATURE_WINDOW_CAPTURE, HealthResponse, RendererInfo,
+    FEATURE_AUDIO_MIX, FEATURE_AUDIO_MONITOR, FEATURE_CAMERA_CAPTURE, FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW,
+    FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO, FEATURE_WINDOW_CAPTURE, HealthResponse,
+    RendererInfo,
 };
 pub use ids::{DeviceId, RequestId, SceneId, SourceId};
 pub use state::{RtmpState, RtmpStatePayload, SessionState, SessionStatePayload};

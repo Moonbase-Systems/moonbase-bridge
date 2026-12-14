@@ -131,6 +131,106 @@ pub struct RuntimeStats {
     /// Source previews served over HTTP. `null` while none is open. Added in 1.5.
     #[serde(default)]
     pub previews: Measured<PreviewStats>,
+    /// Program mix. `null` while Bridge does not mix. Added in 1.6.
+    #[serde(default)]
+    pub audio: Measured<AudioStats>,
+}
+
+/// One meter reading in dB, floored at −60. Added in 1.6.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LevelReading {
+    /// Highest absolute sample since the previous `audio.levels`, in dB.
+    pub peak_db: f64,
+    /// RMS of the last 2048 samples, in dB.
+    pub rms_db: f64,
+}
+
+/// One channel in `audio.levels`. Added in 1.6.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelLevel {
+    /// Mixer channel the reading is about.
+    pub channel_id: String,
+    /// Highest absolute sample since the previous `audio.levels`, in dB.
+    pub peak_db: f64,
+    /// RMS of the last 2048 samples, in dB.
+    pub rms_db: f64,
+}
+
+/// Gain reduction of one compressor, in dB (≤ 0, as `DynamicsCompressorNode.reduction`). Added in 1.6.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EffectReduction {
+    /// Effect the reduction belongs to.
+    pub effect_id: String,
+    /// Reduction in dB.
+    pub db: f64,
+}
+
+/// Body of `audio.levels`. Added in 1.6.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioLevels {
+    /// Channels in mixer order.
+    pub channels: Vec<ChannelLevel>,
+    /// The program after the master chain.
+    pub master: LevelReading,
+    /// The overlay bus.
+    pub overlay: LevelReading,
+    /// Compressor reductions.
+    pub reductions: Vec<EffectReduction>,
+}
+
+/// Why an overlay voice ended. Added in 1.6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceEndReason {
+    /// The end of the sound was reached.
+    Ended,
+    /// `overlay.voice.stop`, a second start with the same id, or the document unloaded.
+    Stopped,
+    /// The voice could not play. `code` says why.
+    Failed,
+}
+
+/// Body of `overlay.voice.ended`. Added in 1.6.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayVoiceEnded {
+    /// Voice that ended.
+    pub instance_id: String,
+    /// Why it ended.
+    pub reason: VoiceEndReason,
+    /// For `failed`: a `source_error_code` value (`asset_missing`, `decode_failed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+/// Program mix in `runtime.stats`. Added in 1.6.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioStats {
+    /// Silence the writer filled because the mix was late, since `stream.start`.
+    pub filled_ms: u64,
+    /// Samples dropped because the mix ran ahead, since `stream.start`.
+    pub dropped_ms: u64,
+    /// Delay of the program mix behind real time.
+    pub program_delay_ms: f64,
+    /// Audio sources the mixer reads.
+    pub sources: Vec<AudioSourceStats>,
+}
+
+/// One audio source in [`AudioStats`]. Added in 1.6.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioSourceStats {
+    /// Source the numbers are about.
+    pub source_id: SourceId,
+    /// Clock drift of the device against `MediaClock`, in parts per million.
+    pub drift_ppm: f64,
+    /// Samples buffered for the source, in milliseconds.
+    pub buffer_ms: f64,
 }
 
 /// How frames of a live source reach the renderer. Added in 1.5.
@@ -311,6 +411,7 @@ mod tests {
             encoder_skipped_frames: Measured(None),
             sources: Vec::new(),
             previews: Measured(None),
+            audio: Measured(None),
         };
         let value = serde_json::to_value(&stats).expect("serialize stats");
         assert_eq!(
@@ -328,6 +429,7 @@ mod tests {
                 "encoderSkippedFrames": null,
                 "sources": [],
                 "previews": null,
+                "audio": null,
             })
         );
     }
@@ -348,6 +450,7 @@ mod tests {
         assert_eq!(stats.encoder_skipped_frames, Measured(None));
         assert!(stats.sources.is_empty());
         assert_eq!(stats.previews, Measured(None));
+        assert_eq!(stats.audio, Measured(None));
     }
 
     #[test]

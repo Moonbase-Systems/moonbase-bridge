@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use bridge_contract::{
     CONTRACT_VERSION, Capabilities, ClientFrame, ClientHello, ClientInfo, DevicePlatform, DevicesList, Empty,
-    ErrorCode, ProgramSetScene, ProjectBlob, ProjectUpdate, RtmpState, SceneId, ServerFrame, SessionLoad, SessionState,
-    WindowInfo,
+    ErrorCode, OverlayVoiceGain, OverlayVoiceStart, OverlayVoiceStop, ProgramSetScene, ProjectBlob, ProjectUpdate,
+    RtmpState, SceneId, ServerFrame, SessionLoad, SessionState, WindowInfo,
 };
 use bridge_server::{Config, Server};
 use bridge_session::{Clock, NoOutput, ProgramView, SessionApp, SimulatedOutput};
@@ -296,6 +296,60 @@ async fn load_update_and_reject_over_the_socket() {
         ServerFrame::WindowsListed { payload } => assert!(payload.windows.is_empty()),
         other => panic!("expected windows.listed, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn overlay_voices_are_not_supported_yet() {
+    let running = start(true).await;
+    let (mut studio, _) = Client::open(&running).await;
+    studio.command(load(1, document())).await;
+    studio.session().await;
+
+    let id = studio
+        .send(|id| ClientFrame::OverlayVoiceStart {
+            id,
+            payload: OverlayVoiceStart {
+                instance_id: "voice-1".to_owned(),
+                asset_id: "asset-sting".to_owned(),
+                volume_db: -6.0,
+                muted: false,
+                looping: false,
+                playback_rate: 1.0,
+                start_time_sec: 0.0,
+                end_time_sec: None,
+            },
+        })
+        .await;
+    studio.expect_error(&id, ErrorCode::NotSupported).await;
+    let id = studio
+        .send(|id| ClientFrame::OverlayVoiceGain {
+            id,
+            payload: OverlayVoiceGain {
+                instance_id: "voice-1".to_owned(),
+                volume_db: -12.0,
+                muted: false,
+            },
+        })
+        .await;
+    studio.expect_error(&id, ErrorCode::NotSupported).await;
+    let id = studio
+        .send(|id| ClientFrame::OverlayVoiceStop {
+            id,
+            payload: OverlayVoiceStop {
+                instance_id: "voice-1".to_owned(),
+            },
+        })
+        .await;
+    studio.expect_error(&id, ErrorCode::NotSupported).await;
+
+    // The socket stays open.
+    let id = studio
+        .send(|id| ClientFrame::DevicesList {
+            id,
+            payload: DevicesList { kinds: None },
+        })
+        .await;
+    studio.expect_ack(&id).await;
 }
 
 #[tokio::test]
