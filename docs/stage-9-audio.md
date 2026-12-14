@@ -403,8 +403,8 @@ Kolejność idzie „od końca do końca”, jak w etapach 6 i 7. Najpierw ton t
 
 ### B. `bridge-audio`: plan miksu z dokumentu (0,75 dnia)
 
-- [ ] Crate `bridge-audio`. `MixPlan` jako czysta funkcja z `ProgramView`: kanały, źródła, gainy w liniowej skali, trasowanie (`routeChannel`, `routeOverlayBus`, solo, `global`, `audioVisual` w scenie programu), master, szyna nakładek, odsłuch (D8).
-- [ ] Testy: tabela trasowania przepisana z `audio-routing.spec.ts`, scena programu zamiast edytora, kanał `global`, ukryty `audioVisual`, mute przed wysyłkami, nieznany efekt pominięty, źródło spoza kanału ignorowane.
+- [x] Crate `bridge-audio`. `MixPlan` jako czysta funkcja z `ProgramView`: kanały, źródła, gainy w liniowej skali, trasowanie (`routeChannel`, `routeOverlayBus`, solo, `global`, `audioVisual` w scenie programu), master, szyna nakładek, odsłuch (D8).
+- [x] Testy: tabela trasowania przepisana z `audio-routing.spec.ts`, scena programu zamiast edytora, kanał `global`, ukryty `audioVisual`, mute przed wysyłkami, nieznany efekt pominięty, źródło spoza kanału ignorowane.
 
 ### C. DSP na buforach i złote liczby (2 dni, równolegle z D)
 
