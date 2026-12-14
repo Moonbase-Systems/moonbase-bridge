@@ -38,15 +38,10 @@ Program state and RTMP state are separate:
 | `bridge-session` | any | Session and RTMP machines as plain data: commands and output reports in, state and effects out |
 | `bridge-server` | any | Axum HTTP and WebSocket on `127.0.0.1`. No command logic |
 | `bridge-platform` | per OS | Device list per operating system, polled every 2 s (`DeviceWatcher`). Screen, window, and camera capture and the `SourceManager` follow in stage 8, audio capture sessions and WASAPI in stage 9 |
+| `bridge-audio` | any | Program mix. Today the mix plan: channels, gains, routing, and effect chains from the document and the Program scene. DSP, the mixer thread, drift compensation, meters, and `PcmBus` for the encoder follow in stage 9 |
 | `bridge-render` | any (GPU) | `wgpu` compositor that produces the Program Output: layout from the project, off-screen render, frame readback, `FrameBus`, MJPEG preview |
 | `bridge-encoder` | any | `ffmpeg` child process behind the `Output` port: command line, `-progress` parser, failure reasons, encoder probe |
 | `moonbase-bridge` | any | Executable: CLI, logging, signal handling, wiring, `runtime.stats` sampler. Picks the output: `ffmpeg`, or simulated with `--simulate-output` |
-
-Planned as the work in Linear progresses:
-
-| Crate | Platform | Purpose |
-| --- | --- | --- |
-| `bridge-audio` | any | Program mix: mix plan from the document, DSP chain, mixer thread on the media clock, drift compensation, meters, `PcmBus` for the encoder |
 
 ## Platform boundary
 
