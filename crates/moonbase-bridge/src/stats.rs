@@ -313,6 +313,7 @@ mod tests {
                 ..EncoderProgress::default()
             }),
             skipped_frames: Some(3),
+            audio: None,
         };
         let stats = Sampler::new(None, None).sample(&telemetry, "2026-12-04T12:00:00Z".to_owned());
         assert_eq!(stats.fps, Measured(Some(29.9)));

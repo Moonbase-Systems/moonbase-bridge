@@ -2,7 +2,8 @@
 //!
 //! The pure parts (command line, `-progress` parser, failure classification, encoder choice)
 //! are tested without a process. [`FfmpegOutput`] runs them behind the session's `Output` port.
-//! Stage 6 publishes a test pattern. Stage 7 replaces it with raw frames on stdin.
+//! Stage 6 publishes a test pattern. Stage 7 replaces it with raw frames on stdin. Stage 9 sends the
+//! program mix as f32le PCM over one loopback TCP connection.
 //!
 //! The same child process decodes video files for Program Output: [`VideoSessions`] adds them to
 //! the source manager's sessions.
@@ -28,10 +29,10 @@ pub use decode::{
 pub use encoders::{EncoderSpec, LIBX264, Pick, candidates, candidates_for, info, pick, spec};
 pub use locate::{EXE_NAME, locate};
 pub use output::{
-    CONNECT_TIMEOUT, FfmpegConfig, FfmpegOutput, RENDER_UNAVAILABLE, STOP_GRACE, ShutdownSignal, ShutdownTrigger,
-    shutdown_pair,
+    CONNECT_TIMEOUT, FfmpegConfig, FfmpegOutput, PCM_ACCEPT_TIMEOUT, RENDER_UNAVAILABLE, STOP_GRACE, ShutdownSignal,
+    ShutdownTrigger, shutdown_pair,
 };
 pub use probe::{probe_encoders, version};
-pub use process::Telemetry;
+pub use process::{AudioTelemetry, Telemetry};
 pub use progress::{EncoderProgress, ProgressParser};
 pub use target::{MASK, Target};

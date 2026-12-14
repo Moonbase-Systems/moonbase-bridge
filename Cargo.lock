@@ -315,6 +315,7 @@ dependencies = [
 name = "bridge-encoder"
 version = "0.1.0"
 dependencies = [
+ "bridge-audio",
  "bridge-contract",
  "bridge-platform",
  "bridge-project",

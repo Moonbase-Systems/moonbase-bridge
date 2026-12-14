@@ -71,11 +71,17 @@ const REFUSED: [&str; 5] = [
     "cannot open connection",
 ];
 
+/// `ffmpeg` could not open Bridge's PCM input. On Windows the cause is only "Error number -138",
+/// so the line that names the input decides, before "connection refused" can match.
+const PCM_INPUT: [&str; 1] = ["error opening input file tcp://"];
+
 /// The reason for an exit nobody asked for, from the last lines of stderr.
 pub fn classify(stderr: &[String]) -> FailureReason {
     let text = stderr.join("\n").to_lowercase();
     let any = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
-    if any(&ENCODER) {
+    if any(&PCM_INPUT) {
+        FailureReason::SpawnFailed
+    } else if any(&ENCODER) {
         FailureReason::EncoderFailed
     } else if any(&AUTH) {
         FailureReason::AuthFailed
@@ -137,6 +143,24 @@ mod tests {
         for (lines, expected) in cases {
             assert_eq!(reason(lines), expected, "{lines:?}");
         }
+    }
+
+    #[test]
+    fn a_failed_pcm_input_is_a_spawn_failure() {
+        assert_eq!(
+            reason(&[
+                "[in#1 @ 000001c5] Error opening input: Error number -138 occurred",
+                "Error opening input file tcp://127.0.0.1:9.",
+            ]),
+            FailureReason::SpawnFailed
+        );
+        assert_eq!(
+            reason(&[
+                "[tcp @ 0x1] Connection to tcp://127.0.0.1:1935 failed: Connection refused",
+                "[out#0/flv @ 0x1] Error opening output rtmp://127.0.0.1:1935/live/****: Connection refused",
+            ]),
+            FailureReason::ConnectionRefused
+        );
     }
 
     #[test]

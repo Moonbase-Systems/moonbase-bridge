@@ -13,13 +13,18 @@
 //! | `hang` | live, ignores `q` |
 //! | `slowread` | with `-i pipe:0`: takes one frame per 100 ms |
 //! | `report` | with `-i pipe:0`: on EOF writes what it saw of the stream to a file |
+//! | `slowreport` | `slowread` and `report` |
+//! | `slowaudio` | with `-i tcp://ADDR`: reads the audio at about half its speed |
+//! | `noaudio` | with `-i tcp://ADDR`: never opens the audio input |
 //!
 //! `report` writes `fake-ffmpeg-{last segment}.report` into the temporary directory: the frames
 //! read, the longest gap between two frames in milliseconds, and the black frames after the first
-//! picture.
+//! picture. With a PCM input it adds `audio_connected`, `audio_frames` (8-byte f32 stereo
+//! frames), `audio_peak` and `audio_eof`.
 //!
 //! With `-f rawvideo … -s WxH … -i pipe:0` it reads raw RGBA frames from stdin instead of
-//! waiting for `q`, reports the frames read as `frame=`, and ends cleanly on EOF.
+//! waiting for `q`, reports the frames read as `frame=`, and ends cleanly on EOF. Like `ffmpeg`
+//! it opens `-i tcp://ADDR` (f32le, 48 kHz, stereo) only after it has read the first frame.
 //!
 //! ## Decoding
 //!
@@ -39,13 +44,37 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const SCENARIOS: [&str; 8] = ["live", "slow", "refuse", "auth", "drop", "hang", "slowread", "report"];
+const SCENARIOS: [&str; 11] = [
+    "live",
+    "slow",
+    "refuse",
+    "auth",
+    "drop",
+    "hang",
+    "slowread",
+    "report",
+    "slowreport",
+    "slowaudio",
+    "noaudio",
+];
+
+/// What the audio thread saw of the PCM input.
+#[derive(Default)]
+struct AudioSeen {
+    connected: AtomicBool,
+    frames: AtomicU64,
+    /// The peak sample as `f32` bits.
+    peak: AtomicU32,
+    eof: AtomicBool,
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -89,7 +118,12 @@ fn main() -> ExitCode {
         .any(|arg| arg == "pipe:0")
         .then(|| frame_bytes(&args))
         .flatten();
-    publish(scenario, &target, raw)
+    let audio_addr = args
+        .windows(2)
+        .filter(|pair| pair[0] == "-i")
+        .find_map(|pair| pair[1].strip_prefix("tcp://"))
+        .map(str::to_owned);
+    publish(scenario, &target, raw, audio_addr)
 }
 
 /// The file of a probe (`-i FILE` last) or of a decode (`pipe:1` last).
@@ -203,29 +237,46 @@ impl Seen {
 }
 
 /// Reads frames until EOF, counting them. With `report`, writes what it saw there at the end.
+/// `first` is signalled after the first frame: `ffmpeg` opens its other inputs only then.
+#[expect(clippy::too_many_arguments, reason = "a test tool")]
 fn read_frames(
     frame_bytes: usize,
     slow: bool,
     report: Option<&std::path::Path>,
     frames: &AtomicU64,
     quit: &AtomicBool,
+    first: &mpsc::Sender<()>,
+    audio: &AudioSeen,
+    wait_for_audio: bool,
 ) {
     let mut buffer = vec![0_u8; frame_bytes];
     let mut stdin = std::io::stdin().lock();
     let mut seen = Seen::default();
     while stdin.read_exact(&mut buffer).is_ok() {
-        frames.fetch_add(1, Ordering::SeqCst);
+        if frames.fetch_add(1, Ordering::SeqCst) == 0 {
+            let _ = first.send(());
+        }
         seen.frame(&buffer);
         if slow {
             thread::sleep(Duration::from_millis(100));
         }
     }
     if let Some(path) = report {
+        if wait_for_audio {
+            let until = Instant::now() + Duration::from_secs(1);
+            while !audio.eof.load(Ordering::SeqCst) && Instant::now() < until {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
         let text = format!(
-            "frames={}\nmax_gap_ms={}\nblack_after_picture={}\n",
+            "frames={}\nmax_gap_ms={}\nblack_after_picture={}\naudio_connected={}\naudio_frames={}\naudio_peak={:.6}\naudio_eof={}\n",
             frames.load(Ordering::SeqCst),
             seen.max_gap.as_millis(),
             seen.black_after_picture,
+            u8::from(audio.connected.load(Ordering::SeqCst)),
+            audio.frames.load(Ordering::SeqCst),
+            f32::from_bits(audio.peak.load(Ordering::SeqCst)),
+            u8::from(audio.eof.load(Ordering::SeqCst)),
         );
         if let Err(error) = std::fs::write(path, text) {
             eprintln!("cannot write the report: {error}");
@@ -234,7 +285,45 @@ fn read_frames(
     quit.store(true, Ordering::SeqCst);
 }
 
-fn publish(scenario: &str, target: &str, raw: Option<usize>) -> ExitCode {
+/// Connects to the PCM listener after the first frame and reads f32le stereo frames until EOF.
+/// `slowaudio` reads about half as fast as the audio plays; `noaudio` never connects.
+fn read_audio(scenario: &str, addr: &str, first: &mpsc::Receiver<()>, audio: &AudioSeen, quit: &AtomicBool) {
+    if first.recv().is_err() || scenario == "noaudio" {
+        return;
+    }
+    let Ok(mut stream) = TcpStream::connect(addr) else {
+        return;
+    };
+    audio.connected.store(true, Ordering::SeqCst);
+    let slow = scenario == "slowaudio";
+    let mut buffer = [0_u8; 8192];
+    // Bytes of a frame that arrived split across two reads.
+    let mut rest: Vec<u8> = Vec::new();
+    let mut peak = 0.0_f32;
+    while !quit.load(Ordering::SeqCst) {
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => {
+                rest.extend_from_slice(&buffer[..count]);
+                let whole = rest.len() / 8 * 8;
+                for sample in rest[..whole].chunks_exact(4) {
+                    let value = f32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
+                    peak = peak.max(value.abs());
+                }
+                audio.frames.fetch_add((whole / 8) as u64, Ordering::SeqCst);
+                audio.peak.store(peak.to_bits(), Ordering::SeqCst);
+                rest.drain(..whole);
+            }
+        }
+        if slow {
+            // 1024 frames of audio per 43 ms of reading.
+            thread::sleep(Duration::from_millis(43));
+        }
+    }
+    audio.eof.store(true, Ordering::SeqCst);
+}
+
+fn publish(scenario: &str, target: &str, raw: Option<usize>, audio_addr: Option<String>) -> ExitCode {
     match scenario {
         "refuse" => {
             thread::sleep(Duration::from_millis(50));
@@ -255,12 +344,30 @@ fn publish(scenario: &str, target: &str, raw: Option<usize>) -> ExitCode {
     if let Some(frame_bytes) = raw {
         let quit = Arc::clone(&quit);
         let read = Arc::clone(&read);
-        let slow = scenario == "slowread";
-        let report = (scenario == "report").then(|| {
+        let slow = scenario == "slowread" || scenario == "slowreport";
+        let report = (scenario == "report" || scenario == "slowreport").then(|| {
             let name = target.rsplit('/').next().unwrap_or_default();
             std::env::temp_dir().join(format!("fake-ffmpeg-{name}.report"))
         });
-        thread::spawn(move || read_frames(frame_bytes, slow, report.as_deref(), &read, &quit));
+        let seen = Arc::new(AudioSeen::default());
+        let (first_tx, first_rx) = mpsc::channel();
+        let wait_for_audio = audio_addr.is_some() && scenario != "noaudio";
+        if let Some(addr) = audio_addr {
+            let (quit, seen, scenario) = (Arc::clone(&quit), Arc::clone(&seen), scenario.to_owned());
+            thread::spawn(move || read_audio(&scenario, &addr, &first_rx, &seen, &quit));
+        }
+        thread::spawn(move || {
+            read_frames(
+                frame_bytes,
+                slow,
+                report.as_deref(),
+                &read,
+                &quit,
+                &first_tx,
+                &seen,
+                wait_for_audio,
+            );
+        });
     } else if scenario != "hang" {
         let quit = Arc::clone(&quit);
         thread::spawn(move || {
