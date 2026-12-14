@@ -309,6 +309,17 @@ impl<O: Output> Shared<O> {
             });
             return Ok(());
         }
+        if let ClientFrame::OverlayVoiceStart { .. }
+        | ClientFrame::OverlayVoiceStop { .. }
+        | ClientFrame::OverlayVoiceGain { .. } = frame
+        {
+            // Step J of stage 9 replaces this with the mixer's overlay voices, behind `overlay_sounds`.
+            return Err(ErrorPayload {
+                code: ErrorCode::NotSupported,
+                message: "this Bridge does not play overlay sounds yet".to_owned(),
+                details: None,
+            });
+        }
         let Some(command) = Command::from_frame(frame) else {
             return Err(ErrorPayload {
                 code: ErrorCode::Internal,

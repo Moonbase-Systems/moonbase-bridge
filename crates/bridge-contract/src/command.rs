@@ -110,3 +110,47 @@ mod tests {
         assert!(value.get("base_revision").is_none());
     }
 }
+
+/// Body of `overlay.voice.start`. Added in 1.6.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayVoiceStart {
+    /// Studio's id for this voice, unique while it plays.
+    pub instance_id: String,
+    /// Asset id from the loaded document (an audio asset with `sha256`).
+    pub asset_id: String,
+    /// Gain in dB, −24…12.
+    pub volume_db: f64,
+    /// Silences the voice without stopping it.
+    pub muted: bool,
+    /// Play again from `startTimeSec` when the end is reached.
+    #[serde(rename = "loop")]
+    pub looping: bool,
+    /// Playback speed, 0.25…4.
+    pub playback_rate: f64,
+    /// Where in the file the voice starts, in seconds.
+    pub start_time_sec: f64,
+    /// Where in the file the voice ends, in seconds. Absent plays to the end of the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_time_sec: Option<f64>,
+}
+
+/// Body of `overlay.voice.stop`. Added in 1.6.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayVoiceStop {
+    /// Voice to stop.
+    pub instance_id: String,
+}
+
+/// Body of `overlay.voice.gain`. Added in 1.6.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayVoiceGain {
+    /// Voice to change.
+    pub instance_id: String,
+    /// Gain in dB, −24…12.
+    pub volume_db: f64,
+    /// Silences the voice without stopping it.
+    pub muted: bool,
+}

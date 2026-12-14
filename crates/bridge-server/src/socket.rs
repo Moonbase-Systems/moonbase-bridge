@@ -413,7 +413,10 @@ fn request_id(frame: &ClientFrame) -> &RequestId {
         | ClientFrame::StreamPause { id, .. }
         | ClientFrame::StreamResume { id, .. }
         | ClientFrame::DevicesList { id, .. }
-        | ClientFrame::WindowsList { id, .. } => id,
+        | ClientFrame::WindowsList { id, .. }
+        | ClientFrame::OverlayVoiceStart { id, .. }
+        | ClientFrame::OverlayVoiceStop { id, .. }
+        | ClientFrame::OverlayVoiceGain { id, .. } => id,
     }
 }
 
@@ -429,6 +432,9 @@ fn command_name(frame: &ClientFrame) -> &'static str {
         ClientFrame::StreamResume { .. } => "stream.resume",
         ClientFrame::DevicesList { .. } => "devices.list",
         ClientFrame::WindowsList { .. } => "windows.list",
+        ClientFrame::OverlayVoiceStart { .. } => "overlay.voice.start",
+        ClientFrame::OverlayVoiceStop { .. } => "overlay.voice.stop",
+        ClientFrame::OverlayVoiceGain { .. } => "overlay.voice.gain",
     }
 }
 

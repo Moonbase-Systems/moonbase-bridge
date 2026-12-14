@@ -220,6 +220,7 @@ impl Sampler {
             encoder_skipped_frames: Measured(telemetry.skipped_frames),
             sources: self.source_stats(),
             previews: Measured(self.previews.as_mut().and_then(PreviewSampler::sample)),
+            audio: Measured(None),
         }
     }
 
