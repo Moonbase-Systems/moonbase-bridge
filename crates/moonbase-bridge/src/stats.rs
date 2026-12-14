@@ -8,8 +8,10 @@ use std::time::{Duration, Instant};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use bridge_audio::{MixStats, SAMPLE_RATE};
 use bridge_contract::{
-    CapturePath, Measured, PreviewStats, RuntimeStats, ServerFrame, SessionState, SourceId, SourceStats,
+    AudioSourceStats, AudioStats, CapturePath, Measured, PreviewStats, RuntimeStats, ServerFrame, SessionState,
+    SourceId, SourceStats,
 };
 use bridge_encoder::Telemetry;
 use bridge_platform::{CpuReason, MediaClock};
@@ -28,11 +30,12 @@ pub(crate) fn spawn(
     session: watch::Receiver<SessionState>,
     telemetry: watch::Receiver<Telemetry>,
     render: Option<ProgramStats>,
+    mix: Option<MixStats>,
     previews: Option<Arc<PreviewMeter>>,
     clock: Clock,
 ) {
     tokio::spawn(async move {
-        let mut sampler = Sampler::new(render, previews);
+        let mut sampler = Sampler::new(render, mix, previews);
         let mut interval = tokio::time::interval(PERIOD);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -53,6 +56,8 @@ struct Sampler {
     bridge: Pid,
     cores: f32,
     render: Option<RenderSampler>,
+    /// The program mixer, `None` when it did not start.
+    mix: Option<MixStats>,
     /// Newest frame number and when it was seen, per source, for frames per second.
     sources: HashMap<SourceId, (Instant, u64)>,
     previews: Option<PreviewSampler>,
@@ -166,7 +171,7 @@ impl RenderSampler {
 }
 
 impl Sampler {
-    fn new(render: Option<ProgramStats>, previews: Option<Arc<PreviewMeter>>) -> Self {
+    fn new(render: Option<ProgramStats>, mix: Option<MixStats>, previews: Option<Arc<PreviewMeter>>) -> Self {
         #[expect(clippy::cast_precision_loss, reason = "core counts are small")]
         let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get) as f32;
         Self {
@@ -176,6 +181,7 @@ impl Sampler {
             bridge: Pid::from_u32(std::process::id()),
             cores,
             render: render.map(|stats| RenderSampler { stats, last: None }),
+            mix,
             sources: HashMap::new(),
             previews: previews.map(|meter| PreviewSampler {
                 meter,
@@ -220,8 +226,33 @@ impl Sampler {
             encoder_skipped_frames: Measured(telemetry.skipped_frames),
             sources: self.source_stats(),
             previews: Measured(self.previews.as_mut().and_then(PreviewSampler::sample)),
-            audio: Measured(None),
+            audio: Measured(self.audio_stats(telemetry)),
         }
+    }
+
+    /// The program mix as the writer sent it to `ffmpeg` in this run, and the mixer's sources.
+    /// `None` without a mixer.
+    #[expect(clippy::cast_precision_loss, reason = "frame counts stay far below 2^52")]
+    fn audio_stats(&self, telemetry: &Telemetry) -> Option<AudioStats> {
+        let mix = self.mix.as_ref()?;
+        let pcm = telemetry.audio.unwrap_or_default();
+        let ms = |frames: u64| frames * 1000 / u64::from(SAMPLE_RATE);
+        let mut sources: Vec<AudioSourceStats> = mix
+            .sources()
+            .into_iter()
+            .map(|source| AudioSourceStats {
+                source_id: source.source_id,
+                drift_ppm: source.drift_ppm,
+                buffer_ms: source.buffer_ms,
+            })
+            .collect();
+        sources.sort_by(|a, b| a.source_id.0.cmp(&b.source_id.0));
+        Some(AudioStats {
+            filled_ms: ms(pcm.filled_frames),
+            dropped_ms: ms(pcm.dropped_frames),
+            program_delay_ms: pcm.queued_frames as f64 * 1000.0 / f64::from(SAMPLE_RATE),
+            sources,
+        })
     }
 
     /// One entry per live source the Program scene shows.
@@ -279,21 +310,21 @@ fn reason_text(reason: CpuReason) -> String {
 
 #[cfg(test)]
 mod tests {
-    use bridge_encoder::EncoderProgress;
+    use bridge_encoder::{AudioTelemetry, EncoderProgress};
 
     use super::*;
 
     #[test]
     fn previews_are_null_until_one_is_open_or_encoded() {
         let meter = Arc::new(PreviewMeter::default());
-        let mut sampler = Sampler::new(None, Some(Arc::clone(&meter)));
+        let mut sampler = Sampler::new(None, None, Some(Arc::clone(&meter)));
         let stats = sampler.sample(&Telemetry::default(), "2026-12-09T12:00:00Z".to_owned());
         assert_eq!(stats.previews, Measured(None));
     }
 
     #[test]
     fn without_ffmpeg_only_the_process_is_measured() {
-        let stats = Sampler::new(None, None).sample(&Telemetry::default(), "2026-12-04T12:00:00Z".to_owned());
+        let stats = Sampler::new(None, None, None).sample(&Telemetry::default(), "2026-12-04T12:00:00Z".to_owned());
         assert_eq!(stats.fps, Measured(None));
         assert_eq!(stats.bitrate_kbps, Measured(None));
         assert!(stats.memory_bytes.0.is_some_and(|bytes| bytes > 0));
@@ -315,7 +346,7 @@ mod tests {
             skipped_frames: Some(3),
             audio: None,
         };
-        let stats = Sampler::new(None, None).sample(&telemetry, "2026-12-04T12:00:00Z".to_owned());
+        let stats = Sampler::new(None, None, None).sample(&telemetry, "2026-12-04T12:00:00Z".to_owned());
         assert_eq!(stats.fps, Measured(Some(29.9)));
         assert_eq!(stats.dropped_frames, Measured(Some(0)));
         assert_eq!(stats.encoder_skipped_frames, Measured(Some(3)));
@@ -323,11 +354,43 @@ mod tests {
 
     #[test]
     fn render_counters_need_two_samples_for_fps() {
-        let mut sampler = Sampler::new(Some(ProgramStats::default()), None);
+        let mut sampler = Sampler::new(Some(ProgramStats::default()), None, None);
         let first = sampler.sample(&Telemetry::default(), "2026-12-04T12:00:00Z".to_owned());
         assert_eq!(first.render_fps, Measured(None));
         assert_eq!(first.render_late_frames, Measured(Some(0)));
         let second = sampler.sample(&Telemetry::default(), "2026-12-04T12:00:01Z".to_owned());
         assert_eq!(second.render_fps, Measured(Some(0.0)));
+    }
+
+    #[test]
+    fn audio_is_null_without_a_mixer() {
+        let telemetry = Telemetry {
+            audio: Some(AudioTelemetry::default()),
+            ..Telemetry::default()
+        };
+        let stats = Sampler::new(None, None, None).sample(&telemetry, "2026-12-14T12:00:00Z".to_owned());
+        assert_eq!(stats.audio, Measured(None));
+    }
+
+    #[test]
+    fn audio_comes_from_the_writer_and_the_mixer() {
+        let telemetry = Telemetry {
+            audio: Some(AudioTelemetry {
+                filled_frames: 96_000,
+                dropped_frames: 4_800,
+                queued_frames: 1_760,
+            }),
+            ..Telemetry::default()
+        };
+        let stats =
+            Sampler::new(None, Some(MixStats::default()), None).sample(&telemetry, "2026-12-14T12:00:00Z".to_owned());
+        let audio = stats.audio.0.expect("audio");
+        assert_eq!((audio.filled_ms, audio.dropped_ms), (2000, 100));
+        assert!(
+            (audio.program_delay_ms - 36.667).abs() < 0.001,
+            "{}",
+            audio.program_delay_ms
+        );
+        assert_eq!(audio.sources, vec![]);
     }
 }
