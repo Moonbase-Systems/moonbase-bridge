@@ -390,6 +390,13 @@ impl Reported {
     }
 }
 
+/// A whole number from the report.
+fn count(seen: &std::collections::HashMap<String, f64>, key: &str) -> u64 {
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a frame count")]
+    let value = seen[key] as u64;
+    value
+}
+
 fn audio_config(pcm: &PcmBus) -> FfmpegConfig {
     let mut config = config().with_program(FrameBus::new()).with_audio(pcm.clone());
     config.stop_grace = Duration::from_secs(3);
@@ -404,10 +411,9 @@ async fn audio_keeps_in_step(fps: f64, rate: Rate) {
     tokio::time::sleep(Duration::from_secs(3)).await;
     let audio = stream.h.telemetry.borrow().audio.expect("audio telemetry");
     let seen = stream.stop().await;
-    assert_eq!(seen["audio_connected"], 1.0);
-    assert_eq!(seen["audio_eof"], 1.0);
-    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a frame count")]
-    let (video, audio_frames) = (seen["frames"] as u64, seen["audio_frames"] as u64);
+    assert_eq!(count(&seen, "audio_connected"), 1);
+    assert_eq!(count(&seen, "audio_eof"), 1);
+    let (video, audio_frames) = (count(&seen, "frames"), count(&seen, "audio_frames"));
     assert!(video > 60, "{video} frames");
     assert!(
         [s(rate, video), s(rate, video + 1)].contains(&audio_frames),
@@ -453,9 +459,8 @@ async fn a_stopped_mixer_fills_silence_and_the_stream_goes_on() {
     let seen = stream.stop().await;
     assert!(audio.filled_frames >= 72_000, "{audio:?}");
     assert!(rose >= 50, "{rose} frames in 2 s");
-    assert_eq!(seen["audio_peak"], 0.0);
-    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a frame count")]
-    let (video, audio_frames) = (seen["frames"] as u64, seen["audio_frames"] as u64);
+    assert!(seen["audio_peak"] < 1e-9, "peak {}", seen["audio_peak"]);
+    let (video, audio_frames) = (count(&seen, "frames"), count(&seen, "audio_frames"));
     let rate = Rate { num: 30, den: 1 };
     assert!([s(rate, video), s(rate, video + 1)].contains(&audio_frames));
 }
@@ -469,8 +474,7 @@ async fn skipped_ticks_skip_their_audio() {
     let skipped = stream.h.telemetry.borrow().skipped_frames.expect("skipped");
     let seen = stream.stop().await;
     assert!(skipped > 10, "{skipped} skipped ticks");
-    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a frame count")]
-    let (video, audio_frames) = (seen["frames"] as u64, seen["audio_frames"] as u64);
+    let (video, audio_frames) = (count(&seen, "frames"), count(&seen, "audio_frames"));
     assert!((15..=45).contains(&video), "{video} frames");
     let rate = Rate { num: 30, den: 1 };
     assert!(

@@ -152,8 +152,8 @@ impl Mixer {
             pcm,
             AudioReports::new(events),
             stats.clone(),
-            test_tone,
-        );
+        )
+        .with_test_tone(test_tone);
         let stop = Arc::new(AtomicBool::new(false));
         let mix = {
             let stop = Arc::clone(&stop);

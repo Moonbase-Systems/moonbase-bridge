@@ -160,7 +160,7 @@ pub(crate) async fn run(
     };
     // The socket is bound before `ffmpeg` starts, so its port is in the command line.
     let listener = if job.input == Input::RawPipe && pcm.is_some() {
-        match bind_pcm_listener().await {
+        match bind_pcm_listener() {
             Ok(listener) => {
                 job.pcm_port = listener.local_addr().ok().map(|address| address.port());
                 Some(listener)
@@ -214,25 +214,7 @@ pub(crate) async fn run(
         audio: pcm.is_some().then(AudioTelemetry::default),
     });
 
-    let (audio, pump) = match (listener, &pcm) {
-        (Some(listener), Some(bus)) => {
-            let (queue, queue_rx) = mpsc::channel::<Vec<u8>>(PCM_QUEUE_TICKS);
-            let pump = tokio::spawn(pump(listener, queue_rx, timing.pcm_accept));
-            let subscription = bus.subscribe(program_reserve_frames(job.rate), samples_for_tick(job.rate, 0));
-            if subscription.is_none() {
-                tracing::warn!("another stream still holds the program mix; this run sends silence");
-            }
-            let out = AudioOut {
-                pcm: subscription,
-                queue,
-                scratch: Vec::new(),
-                rate: job.rate,
-                counts: AudioTelemetry::default(),
-            };
-            (Some(out), Some(pump))
-        }
-        _ => (None, None),
-    };
+    let (audio, pump) = start_audio(listener, pcm.as_ref(), &job, timing.pcm_accept);
     let writer = match (job.input, frames) {
         (Input::RawPipe, Some(frames)) => child.stdin.take().map(|stdin| {
             let writer = FrameWriter {
@@ -262,6 +244,32 @@ pub(crate) async fn run(
     result
 }
 
+/// Starts the pump on the listener and subscribes to the bus: the audio half of the frame writer.
+fn start_audio(
+    listener: Option<TcpListener>,
+    pcm: Option<&PcmBus>,
+    job: &EncoderJob,
+    accept: Duration,
+) -> (Option<AudioOut>, Option<JoinHandle<PumpEnd>>) {
+    let (Some(listener), Some(bus)) = (listener, pcm) else {
+        return (None, None);
+    };
+    let (queue, queue_rx) = mpsc::channel::<Vec<u8>>(PCM_QUEUE_TICKS);
+    let pump = tokio::spawn(pump(listener, queue_rx, accept));
+    let subscription = bus.subscribe(program_reserve_frames(job.rate), samples_for_tick(job.rate, 0));
+    if subscription.is_none() {
+        tracing::warn!("another stream still holds the program mix; this run sends silence");
+    }
+    let out = AudioOut {
+        pcm: subscription,
+        queue,
+        scratch: Vec::new(),
+        rate: job.rate,
+        counts: AudioTelemetry::default(),
+    };
+    (Some(out), Some(pump))
+}
+
 /// The tasks the run started next to the process.
 struct Tasks {
     writer: Option<JoinHandle<()>>,
@@ -271,7 +279,7 @@ struct Tasks {
 /// A listener on a free loopback port. Its accepted socket inherits a small send buffer: the
 /// audio is 384 kB/s, so 64 kB is 170 ms, and a reader that stalls turns into skipped ticks soon
 /// instead of after megabytes of queued sound.
-async fn bind_pcm_listener() -> io::Result<TcpListener> {
+fn bind_pcm_listener() -> io::Result<TcpListener> {
     let socket = TcpSocket::new_v4()?;
     socket.set_send_buffer_size(PCM_SEND_BUFFER)?;
     socket.bind((Ipv4Addr::LOCALHOST, 0).into())?;
@@ -311,19 +319,14 @@ async fn pump_end(pump: &mut Option<JoinHandle<PumpEnd>>) -> PumpEnd {
     end
 }
 
-async fn supervise(
+/// Logs the stderr of `ffmpeg` and keeps its last lines in `tail`.
+fn spawn_stderr_reader(
     child: &mut Child,
     job: &EncoderJob,
-    timing: Timing,
-    events: &mpsc::UnboundedSender<RunEvent>,
-    mut stop: oneshot::Receiver<()>,
-    telemetry: &watch::Sender<Telemetry>,
-    tasks: Tasks,
-) -> io::Result<()> {
-    let Tasks { writer, mut pump } = tasks;
-    let tail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL)));
-    let stderr_task = child.stderr.take().map(|stderr| {
-        let tail = Arc::clone(&tail);
+    tail: &Arc<Mutex<VecDeque<String>>>,
+) -> Option<JoinHandle<()>> {
+    child.stderr.take().map(|stderr| {
+        let tail = Arc::clone(tail);
         let target = job.target.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
@@ -337,9 +340,12 @@ async fn supervise(
                 tail.push_back(line);
             }
         })
-    });
+    })
+}
 
-    let (blocks_tx, mut blocks) = mpsc::unbounded_channel();
+/// The `-progress` blocks `ffmpeg` writes to stdout.
+fn spawn_progress_reader(child: &mut Child) -> mpsc::UnboundedReceiver<EncoderProgress> {
+    let (blocks_tx, blocks) = mpsc::unbounded_channel();
     if let Some(stdout) = child.stdout.take() {
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -353,6 +359,22 @@ async fn supervise(
             }
         });
     }
+    blocks
+}
+
+async fn supervise(
+    child: &mut Child,
+    job: &EncoderJob,
+    timing: Timing,
+    events: &mpsc::UnboundedSender<RunEvent>,
+    mut stop: oneshot::Receiver<()>,
+    telemetry: &watch::Sender<Telemetry>,
+    tasks: Tasks,
+) -> io::Result<()> {
+    let Tasks { writer, mut pump } = tasks;
+    let tail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL)));
+    let stderr_task = spawn_stderr_reader(child, job, &tail);
+    let mut blocks = spawn_progress_reader(child);
 
     let mut stdin = child.stdin.take();
     let deadline = tokio::time::sleep(timing.connect_timeout);
@@ -509,14 +531,13 @@ impl AudioOut {
             self.scratch.resize(samples, 0.0);
         }
         let out = &mut self.scratch[..samples];
-        let read = match self.pcm.as_mut() {
-            Some(subscription) => subscription.read(out),
-            None => {
-                out.fill(0.0);
-                PcmRead {
-                    filled: samples / 2,
-                    dropped: 0,
-                }
+        let read = if let Some(subscription) = self.pcm.as_mut() {
+            subscription.read(out)
+        } else {
+            out.fill(0.0);
+            PcmRead {
+                filled: samples / 2,
+                dropped: 0,
             }
         };
         if count {
@@ -655,7 +676,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_pump_takes_one_connection_and_closes_it_at_the_end() {
-        let listener = bind_pcm_listener().await.expect("listener");
+        let listener = bind_pcm_listener().expect("listener");
         let port = listener.local_addr().expect("address").port();
         let (queue, rx) = mpsc::channel(8);
         let pump = tokio::spawn(pump(listener, rx, Duration::from_secs(5)));
@@ -676,7 +697,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_pump_gives_up_without_a_connection() {
-        let listener = bind_pcm_listener().await.expect("listener");
+        let listener = bind_pcm_listener().expect("listener");
         let (_queue, rx) = mpsc::channel(8);
         let started = tokio::time::Instant::now();
         let end = pump(listener, rx, Duration::from_millis(100)).await;

@@ -367,6 +367,59 @@ async fn ffmpeg_in(ffmpeg: &std::path::Path, dir: &std::path::Path, args: &[&str
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
+/// A mixer that plays only a 1 kHz tone from a fake session, silent in the `gaps`.
+fn tone_mixer(view: watch::Receiver<ProgramView>, gaps: [(u64, u64); 3]) -> (Mixer, PcmBus) {
+    let fake = FakeAudioSessions::real_time();
+    let key = test_tone_key();
+    fake.script(
+        key.clone(),
+        FakeScript {
+            signal: FakeSignal::Sine {
+                hz: 1000.0,
+                amplitude: 0.5,
+            },
+            ..test_tone_script()
+        },
+    );
+    let sessions = AudioManager::spawn(Box::new(fake.clone())).expect("sessions");
+    let pcm = PcmBus::new();
+    let mixer = Mixer::spawn(MixerConfig {
+        view,
+        sessions: Arc::new(sessions),
+        pcm: pcm.clone(),
+        events: None,
+        test_tone: Some(key.clone()),
+    })
+    .expect("mixer");
+    for (from, to) in gaps {
+        fake.gap(&key, from, to);
+    }
+    (mixer, pcm)
+}
+
+/// The times of the flashes in the picture and of the tone bursts in the sound of `av.mkv`.
+async fn flash_edges(ffmpeg: &std::path::Path, dir: &std::path::Path) -> (Vec<f64>, Vec<f64>) {
+    let video = "signalstats,metadata=mode=print:key=lavfi.signalstats.YAVG:file=video.txt";
+    let audio = "asetnsamples=n=48:p=0,astats=metadata=1:reset=1,\
+                 ametadata=mode=print:key=lavfi.astats.Overall.Peak_level:file=audio.txt";
+    ffmpeg_in(
+        ffmpeg,
+        dir,
+        &["-v", "error", "-i", "av.mkv", "-an", "-vf", video, "-f", "null", "-"],
+    )
+    .await;
+    ffmpeg_in(
+        ffmpeg,
+        dir,
+        &["-v", "error", "-i", "av.mkv", "-vn", "-af", audio, "-f", "null", "-"],
+    )
+    .await;
+    (
+        rising_edges(&read_prints(&dir.join("video.txt")), 126.0, 126.0),
+        rising_edges(&read_prints(&dir.join("audio.txt")), -40.0, -20.0),
+    )
+}
+
 /// The picture and the sound of one stream stay together (D12). A white flash and a tone burst
 /// are made at the same media-clock moment, twice. The test records the stream, finds both
 /// edges, and prints how far the sound is from the picture. The bounds are loose on purpose:
@@ -393,33 +446,9 @@ async fn publishes_program_audio_with_the_picture() {
 
     // The tone sounds in two windows only: the gaps cover everything else. They are set before
     // the stream starts, so the times are fixed up front.
-    let fake = FakeAudioSessions::real_time();
-    let key = test_tone_key();
-    fake.script(
-        key.clone(),
-        FakeScript {
-            signal: FakeSignal::Sine {
-                hz: 1000.0,
-                amplitude: 0.5,
-            },
-            ..test_tone_script()
-        },
-    );
-    let sessions = AudioManager::spawn(Box::new(fake.clone())).expect("sessions");
-    let pcm = PcmBus::new();
-    let mixer = Mixer::spawn(MixerConfig {
-        view: view_tx.subscribe(),
-        sessions: Arc::new(sessions),
-        pcm: pcm.clone(),
-        events: None,
-        test_tone: Some(key.clone()),
-    })
-    .expect("mixer");
     let t1 = MediaClock::now_ns() + 9 * SECOND;
     let t2 = t1 + 4 * SECOND;
-    fake.gap(&key, 0, t1);
-    fake.gap(&key, t1 + FLASH, t2);
-    fake.gap(&key, t2 + FLASH, u64::MAX);
+    let (mixer, pcm) = tone_mixer(view_tx.subscribe(), [(0, t1), (t1 + FLASH, t2), (t2 + FLASH, u64::MAX)]);
 
     let gpu = Gpu::new().expect("GPU adapter");
     let bus = FrameBus::new();
@@ -476,42 +505,7 @@ async fn publishes_program_audio_with_the_picture() {
         String::from_utf8_lossy(&recorded.stderr)
     );
 
-    ffmpeg_in(
-        &ffmpeg,
-        dir.path(),
-        &[
-            "-v",
-            "error",
-            "-i",
-            "av.mkv",
-            "-an",
-            "-vf",
-            "signalstats,metadata=mode=print:key=lavfi.signalstats.YAVG:file=video.txt",
-            "-f",
-            "null",
-            "-",
-        ],
-    )
-    .await;
-    ffmpeg_in(
-        &ffmpeg,
-        dir.path(),
-        &[
-            "-v",
-            "error",
-            "-i",
-            "av.mkv",
-            "-vn",
-            "-af",
-            "asetnsamples=n=48:p=0,astats=metadata=1:reset=1,ametadata=mode=print:key=lavfi.astats.Overall.Peak_level:file=audio.txt",
-            "-f",
-            "null",
-            "-",
-        ],
-    )
-    .await;
-    let video_edges = rising_edges(&read_prints(&dir.path().join("video.txt")), 126.0, 126.0);
-    let audio_edges = rising_edges(&read_prints(&dir.path().join("audio.txt")), -40.0, -20.0);
+    let (video_edges, audio_edges) = flash_edges(&ffmpeg, dir.path()).await;
     assert_eq!(video_edges.len(), 2, "picture flashes at {video_edges:?}");
     assert_eq!(audio_edges.len(), 2, "tone bursts at {audio_edges:?}");
     let offsets: Vec<f64> = audio_edges.iter().zip(&video_edges).map(|(a, v)| a - v).collect();

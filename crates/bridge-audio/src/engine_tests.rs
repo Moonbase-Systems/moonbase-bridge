@@ -122,8 +122,8 @@ impl Harness {
             bus.clone(),
             AudioReports::new(Some(events_tx)),
             stats.clone(),
-            test_tone,
-        );
+        )
+        .with_test_tone(test_tone);
         core.run_due(START_NS);
         Self {
             fake,

@@ -176,7 +176,7 @@ impl MixerCore {
             return;
         }
         let stereo = block.channels > 1;
-        for (index, frame) in self.program.chunks_exact_mut(CHANNELS).enumerate() {
+        for (index, frame) in self.program.as_chunks_mut::<CHANNELS>().0.iter_mut().enumerate() {
             let (left, right) = if stereo {
                 (block.samples[index * 2], block.samples[index * 2 + 1])
             } else {

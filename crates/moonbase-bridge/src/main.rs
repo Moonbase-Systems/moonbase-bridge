@@ -114,6 +114,15 @@ struct AudioSetup {
     test_tone: bool,
 }
 
+impl AudioSetup {
+    fn new(test_tone: bool) -> Self {
+        Self {
+            pcm: PcmBus::new(),
+            test_tone,
+        }
+    }
+}
+
 /// The session with its output, and the renderer that draws its Program scene.
 struct App {
     session: Session,
@@ -349,11 +358,7 @@ async fn main() -> Result<()> {
     let source_previews = hub.as_ref().map(|hub| Hub::source(hub, &meter));
     let mut encoders = Vec::new();
     let mut trigger: Option<ShutdownTrigger> = None;
-    let pcm = PcmBus::new();
-    let audio = AudioSetup {
-        pcm: pcm.clone(),
-        test_tone: cli.audio_test_tone,
-    };
+    let audio = AudioSetup::new(cli.audio_test_tone);
     let choice = if simulate {
         features.push(FEATURE_SIMULATED_OUTPUT.to_owned());
         OutputChoice::Simulated
@@ -369,7 +374,7 @@ async fn main() -> Result<()> {
             // it cannot start (`render_unavailable`) instead of publishing a test pattern.
             config.input = Input::RawPipe;
             if let Some(render) = &render {
-                config = config.with_program(render.bus.clone()).with_audio(pcm.clone());
+                config = config.with_program(render.bus.clone()).with_audio(audio.pcm.clone());
             }
         }
         OutputChoice::Ffmpeg {
