@@ -5,10 +5,14 @@
 //! → pan → mute → program and monitor sends. It is a pure function, so routing is tested without
 //! devices or threads. DSP, the mixer thread, and `PcmBus` follow in later steps.
 
+mod block;
+#[expect(dead_code, reason = "the mixer engine uses it in the next commit")]
+mod drift;
 mod gain;
 mod plan;
 mod routing;
 
+pub use block::{BLOCK_FRAMES, BLOCK_NS, CHANNELS, SAMPLE_RATE};
 pub use gain::db_to_gain;
 pub use plan::{
     BROWSER_TAB_DEVICE_ID, Chain, ChannelPlan, EffectParams, EffectPlan, MasterPlan, MixPlan, OverlayBusPlan,

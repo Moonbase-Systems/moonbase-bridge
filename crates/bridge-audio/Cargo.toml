@@ -14,7 +14,12 @@ workspace = true
 [dependencies]
 bridge-contract.workspace = true
 bridge-project.workspace = true
+bridge-platform.workspace = true
 bridge-session.workspace = true
+rtrb.workspace = true
+rubato.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
 
 [dev-dependencies]
 pretty_assertions.workspace = true
