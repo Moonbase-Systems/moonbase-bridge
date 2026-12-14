@@ -14,6 +14,12 @@
         "frameRate": 29.97,
         "originPresetId": null
       },
+      "capture": {
+        "frameRate": 30
+      },
+      "preview": {
+        "frameRate": null
+      },
       "audio": {
         "sampleRate": 48000,
         "channels": 2

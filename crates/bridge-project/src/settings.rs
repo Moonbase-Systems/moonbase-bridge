@@ -1,5 +1,6 @@
 //! `project.settings`.
 
+use bridge_contract::DeviceId;
 use serde::Deserialize;
 use serde::Deserializer;
 
@@ -104,6 +105,8 @@ pub struct AudioSettings {
     pub sample_rate: f64,
     /// Channel count.
     pub channels: u32,
+    /// Monitor output id (`audio_output` from `devices.changed`). `None` follows the system default.
+    pub monitor_device_id: Option<DeviceId>,
 }
 
 /// `settings.output`: where and how the program is published.

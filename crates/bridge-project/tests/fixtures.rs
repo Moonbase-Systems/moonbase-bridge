@@ -8,10 +8,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use bridge_contract::{ErrorCode, ErrorPayload, ProjectBlob, SourceId};
+use bridge_contract::{DeviceId, ErrorCode, ErrorPayload, ProjectBlob, SourceId};
 use bridge_project::{
     AUTO_ENCODER, AudioEffectKind, CaptureTarget, DEFAULT_AUDIO_BITRATE_KBPS, EffectKind, ElementKind, FitMode, IdKind,
-    MissingRef, ParseError, SceneBackground, SourceKind, StreamService, StreamVideoSettings, TransitionKind, parse,
+    MissingRef, Monitoring, OverlayBus, ParseError, SceneBackground, SourceKind, StreamService, StreamVideoSettings,
+    TransitionKind, parse,
 };
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
@@ -487,4 +488,81 @@ fn a_window_source_keeps_its_title() {
         screen.display_id.as_deref(),
         Some("window:chrome.exe:Chrome_WidgetWin_1:0x1A2B3C")
     );
+}
+
+#[test]
+fn reads_the_overlay_bus_and_the_monitor_device() {
+    let project = parse(&blob(load("audio-mixer.json"))).expect("audio-mixer").project;
+    let bus = &project.audio_mixer.overlay;
+    assert!((bus.fader_db - -3.0).abs() < f64::EPSILON);
+    assert!(bus.solo);
+    assert!(!bus.muted);
+    assert_eq!(bus.monitoring, Monitoring::MonitorAndOutput);
+    assert_eq!(bus.effects.len(), 1);
+    assert!(matches!(bus.effects[0].kind, AudioEffectKind::Compressor(_)));
+
+    let sound = &bus.sounds[0];
+    assert_eq!(sound.name, "Sting");
+    assert!((sound.volume_db - -6.0).abs() < f64::EPSILON);
+    assert!(sound.looping);
+    assert!(sound.enabled);
+    assert!(!sound.muted);
+    assert!((sound.start_time_sec - 0.5).abs() < f64::EPSILON);
+    assert_eq!(sound.end_time_sec, Some(2.0));
+    assert!((sound.playback_rate - 1.25).abs() < f64::EPSILON);
+    assert!(project.asset(&sound.asset_id).is_some());
+
+    assert_eq!(
+        project.settings.audio.monitor_device_id,
+        Some(DeviceId::from("speakers-1"))
+    );
+}
+
+#[test]
+fn a_document_without_the_overlay_bus_reads_the_studio_default() {
+    let mut doc = load("empty.json");
+    doc["project"]["audioMixer"]
+        .as_object_mut()
+        .expect("audioMixer")
+        .remove("overlay");
+    let project = parse(&blob(doc)).expect("accepted").project;
+    assert_eq!(project.audio_mixer.overlay, OverlayBus::default());
+    assert_eq!(project.settings.audio.monitor_device_id, None);
+}
+
+#[test]
+fn an_overlay_sound_takes_the_studio_defaults() {
+    let mut doc = load("audio-mixer.json");
+    let asset = doc["project"]["assets"][0]["id"].clone();
+    doc["project"]["audioMixer"]["overlay"]["sounds"] = json!([{ "id": "s-1", "name": "Bare", "assetId": asset }]);
+    let project = parse(&blob(doc)).expect("accepted").project;
+    let sound = &project.audio_mixer.overlay.sounds[0];
+    assert!(sound.enabled);
+    assert!(!sound.looping);
+    assert!(!sound.muted);
+    assert!((sound.playback_rate - 1.0).abs() < f64::EPSILON);
+    assert!(sound.volume_db.abs() < f64::EPSILON);
+    assert!(sound.start_time_sec.abs() < f64::EPSILON);
+    assert_eq!(sound.end_time_sec, None);
+}
+
+#[test]
+fn an_unknown_overlay_monitoring_is_kept() {
+    let mut doc = load("audio-mixer.json");
+    doc["project"]["audioMixer"]["overlay"]["monitoring"] = json!("sidechain");
+    let project = parse(&blob(doc)).expect("accepted").project;
+    assert_eq!(project.audio_mixer.overlay.monitoring, Monitoring::Unknown);
+}
+
+#[test]
+fn an_overlay_sound_with_a_missing_asset_is_an_issue() {
+    let mut doc = load("audio-mixer.json");
+    doc["project"]["audioMixer"]["overlay"]["sounds"][0]["assetId"] = json!("gone");
+    let parsed = parse(&blob(doc)).expect("accepted");
+    assert_eq!(parsed.issues.len(), 1);
+    assert_eq!(
+        parsed.issues[0].missing,
+        MissingRef::Asset(bridge_project::AssetId::from("gone"))
+    );
+    assert!(parsed.issues[0].location.starts_with("overlay sound"));
 }
