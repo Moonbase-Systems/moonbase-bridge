@@ -60,6 +60,10 @@ const PCM_RATE: &str = "48000";
 const PCM_CHANNELS: &str = "2";
 /// Packets `ffmpeg` may queue per input before it blocks the reader.
 const THREAD_QUEUE: &str = "1024";
+/// Bytes `ffmpeg` may read to probe the PCM input. The format is given, so none are needed. With
+/// the default it wants about a second of sound before it reads the second video frame, but the
+/// writer sends a tick of sound per frame it writes, so the two would wait for each other.
+const PCM_PROBE_BYTES: &str = "32";
 
 /// The arguments after `ffmpeg`. The last one is the address with the key.
 pub fn build_args(job: &EncoderJob) -> Vec<String> {
@@ -120,6 +124,8 @@ fn with_output(job: &EncoderJob, output: String) -> Vec<String> {
                     [
                         "-thread_queue_size",
                         THREAD_QUEUE,
+                        "-probesize",
+                        PCM_PROBE_BYTES,
                         "-f",
                         "f32le",
                         "-ar",
@@ -255,7 +261,7 @@ mod tests {
             build_args(&job).join(" "),
             "-hide_banner -loglevel warning -nostats -progress pipe:1 -stats_period 1 \
              -thread_queue_size 1024 -f rawvideo -pix_fmt rgba -s 1920x1080 -framerate 30000/1001 -i pipe:0 \
-             -thread_queue_size 1024 -f f32le -ar 48000 -ac 2 -i tcp://127.0.0.1:50123 \
+             -thread_queue_size 1024 -probesize 32 -f f32le -ar 48000 -ac 2 -i tcp://127.0.0.1:50123 \
              -map 0:v -map 1:a \
              -c:v libx264 -preset veryfast -tune zerolatency -profile:v high -pix_fmt yuv420p -sc_threshold 0 \
              -b:v 4500k -maxrate 4500k -bufsize 9000k -g 60 -keyint_min 60 \
@@ -274,7 +280,7 @@ mod tests {
         job.channels = 1;
         let args = build_args(&job).join(" ");
         assert!(
-            args.contains("-f f32le -ar 48000 -ac 2 -i tcp://127.0.0.1:50123"),
+            args.contains("-probesize 32 -f f32le -ar 48000 -ac 2 -i tcp://127.0.0.1:50123"),
             "{args}"
         );
         assert!(args.contains("-c:a aac -b:a 160k -ar 44100 -ac 1"), "{args}");
