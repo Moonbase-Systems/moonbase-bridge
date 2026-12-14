@@ -172,6 +172,69 @@ fn ns_for_frames(frames: u64, device_rate: f64) -> u64 {
     ns
 }
 
+/// Endpoint id of the diagnostic tone (`--audio-test-tone`). No device has it.
+pub const TEST_TONE_ENDPOINT: &str = "moonbase:test-tone";
+/// Frequency of the diagnostic tone.
+pub const TEST_TONE_HZ: f64 = 1000.0;
+/// Peak level of the diagnostic tone: -12 dBFS peak, -15.05 dBFS RMS.
+pub const TEST_TONE_AMPLITUDE: f32 = 0.25;
+
+/// The session key of the diagnostic tone.
+pub fn test_tone_key() -> AudioKey {
+    AudioKey::Input {
+        endpoint: TEST_TONE_ENDPOINT.to_owned(),
+    }
+}
+
+/// 48 kHz stereo, a sine of [`TEST_TONE_HZ`] at [`TEST_TONE_AMPLITUDE`], 0 ppm, 10 ms packets, no
+/// open error.
+pub fn test_tone_script() -> FakeScript {
+    FakeScript {
+        format: AudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+        },
+        signal: FakeSignal::Sine {
+            hz: TEST_TONE_HZ,
+            amplitude: TEST_TONE_AMPLITUDE,
+        },
+        drift_ppm: 0.0,
+        packet_ms: 10,
+        open_error: None,
+    }
+}
+
+/// Opens the test tone from a real-time fake, and every other key from `inner`.
+pub struct TestToneSessions {
+    tone: FakeAudioSessions,
+    inner: Box<dyn AudioSessionFactory>,
+}
+
+impl TestToneSessions {
+    /// The tone on top of `inner`.
+    pub fn new(inner: Box<dyn AudioSessionFactory>) -> Self {
+        let tone = FakeAudioSessions::real_time();
+        tone.script(test_tone_key(), test_tone_script());
+        Self { tone, inner }
+    }
+}
+
+impl std::fmt::Debug for TestToneSessions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("TestToneSessions").finish_non_exhaustive()
+    }
+}
+
+impl AudioSessionFactory for TestToneSessions {
+    fn open(&self, key: &AudioKey, sink: AudioSink) -> Result<Box<dyn AudioSession>, LiveError> {
+        if key == &test_tone_key() {
+            self.tone.open(key, sink)
+        } else {
+            self.inner.open(key, sink)
+        }
+    }
+}
+
 type Running = Arc<Mutex<FakeAudio>>;
 
 #[derive(Default)]
@@ -339,7 +402,7 @@ impl AudioSessionFactory for FakeAudioSessions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio_manager::AudioManager;
+    use crate::audio_manager::{AudioManager, NoAudioSessions};
     use std::time::Instant;
 
     fn mic() -> AudioKey {
@@ -400,5 +463,16 @@ mod tests {
         // 2 s of audio minus 0.5 s of gap.
         assert_eq!(total, 72_000);
         assert_eq!(*subscription.live().status.borrow(), LiveStatus::Live);
+    }
+
+    #[test]
+    fn test_tone_sessions_route_only_the_tone_key() {
+        let sessions = TestToneSessions::new(Box::new(NoAudioSessions));
+        assert!(sessions.open(&test_tone_key(), AudioSink::new().0).is_ok());
+        let error = sessions
+            .open(&mic(), AudioSink::new().0)
+            .err()
+            .expect("the inner factory refuses");
+        assert_eq!(error.code, bridge_contract::source_error_code::UNSUPPORTED);
     }
 }

@@ -97,6 +97,14 @@ struct Hold {
     stats: Arc<InputStats>,
 }
 
+/// The diagnostic tone: a session in the last slot that no document names.
+struct ToneHold {
+    slot: usize,
+    subscription: AudioSubscription,
+    stats: Arc<InputStats>,
+    logged: bool,
+}
+
 /// One source of the current plan.
 struct SourceRef {
     source_id: SourceId,
@@ -113,6 +121,7 @@ pub(crate) struct Control {
     counters: Arc<MixCounters>,
     pcm: PcmBus,
     holds: HashMap<AudioKey, Hold>,
+    tone: Option<ToneHold>,
     free_slots: Vec<usize>,
     sources: Vec<SourceRef>,
     graph_channels: Vec<ChannelId>,
@@ -144,7 +153,18 @@ impl Control {
         pcm: PcmBus,
         reports: AudioReports,
         stats: MixStats,
+        test_tone: Option<AudioKey>,
     ) -> Self {
+        let mut free_slots: Vec<usize> = (0..MAX_INPUTS).rev().collect();
+        let tone = test_tone.map(|key| {
+            free_slots.retain(|&slot| slot != MAX_INPUTS - 1);
+            ToneHold {
+                slot: MAX_INPUTS - 1,
+                subscription: manager.acquire(key),
+                stats: Arc::new(InputStats::default()),
+                logged: false,
+            }
+        });
         Self {
             manager,
             commands,
@@ -153,7 +173,8 @@ impl Control {
             counters,
             pcm,
             holds: HashMap::new(),
-            free_slots: (0..MAX_INPUTS).rev().collect(),
+            tone,
+            free_slots,
             sources: Vec::new(),
             graph_channels: Vec::new(),
             revision: 0,
@@ -191,6 +212,12 @@ impl Control {
         self.flush_commands();
         self.pcm.trim_idle();
         self.publish_stats();
+    }
+
+    /// Whether "too many audio sources" was logged, for tests.
+    #[cfg(test)]
+    pub(crate) fn slots_full_logged(&self) -> bool {
+        self.logged_slots_full
     }
 
     fn rebuild(&mut self, view: &ProgramView) {
@@ -316,6 +343,17 @@ impl Control {
 
     /// Gives the mixer the compensator of every session that opened since the last pass.
     fn attach_readers(&mut self) {
+        if let Some(tone) = &self.tone
+            && let Some(reader) = tone.subscription.live().take_reader()
+        {
+            match DriftCompensator::new(reader, Arc::clone(&tone.stats)) {
+                Ok(compensator) => self.pending.push_back(Command::Input {
+                    slot: tone.slot,
+                    input: Some(Box::new(compensator)),
+                }),
+                Err(error) => tracing::warn!(%error, "cannot convert the sample rate of the test tone"),
+            }
+        }
         for (key, hold) in &self.holds {
             let Some(reader) = hold.subscription.live().take_reader() else {
                 continue;
@@ -335,6 +373,13 @@ impl Control {
     }
 
     fn report_status(&mut self) {
+        if let Some(tone) = self.tone.as_mut()
+            && let LiveStatus::Failed(error) = &*tone.subscription.live().status.borrow()
+            && !tone.logged
+        {
+            tone.logged = true;
+            tracing::warn!("the test tone failed: {}", error.message);
+        }
         for (key, hold) in &self.holds {
             let status = hold.subscription.live().status.borrow().clone();
             for source in self.sources.iter().filter(|source| source.key.as_ref() == Some(key)) {

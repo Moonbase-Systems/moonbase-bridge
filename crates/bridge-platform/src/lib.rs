@@ -27,7 +27,10 @@ mod windows;
 
 use bridge_contract::DevicePlatform;
 
-pub use audio_fake::{FakeAudio, FakeAudioSessions, FakeScript, FakeSignal};
+pub use audio_fake::{
+    FakeAudio, FakeAudioSessions, FakeScript, FakeSignal, TEST_TONE_AMPLITUDE, TEST_TONE_ENDPOINT, TEST_TONE_HZ,
+    TestToneSessions, test_tone_key, test_tone_script,
+};
 pub use audio_live::{AudioFormat, AudioKey, AudioLive, AudioReader, AudioSink, AudioWriter, RING_MS};
 pub use audio_manager::{AudioManager, AudioSession, AudioSessionFactory, AudioSubscription, NoAudioSessions};
 pub use audio_thread::{AudioThreadPriority, pro_audio_thread};
