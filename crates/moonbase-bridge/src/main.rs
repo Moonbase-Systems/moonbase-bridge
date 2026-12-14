@@ -24,7 +24,7 @@ use bridge_contract::{
     ServerFrame,
 };
 use bridge_encoder::{FfmpegConfig, FfmpegOutput, Input, ShutdownTrigger, Telemetry, VideoSessions, shutdown_pair};
-use bridge_platform::{AudioManager, DeviceWatcher, GpuShareSlot, SourceManager};
+use bridge_platform::{AudioManager, DeviceWatcher, GpuShareSlot, SourceManager, TestToneSessions, test_tone_key};
 use bridge_render::{
     AssetDir, Compositor, FrameBus, PreviewSubscription, ProgramHooks, ProgramRenderer, RendererSetup, Size,
     SoftwareAdapter, SourceEvent,
@@ -107,6 +107,13 @@ fn forward_source_events(
     (events, audio_events)
 }
 
+/// What the program mix needs from `main`.
+struct AudioSetup {
+    pcm: PcmBus,
+    /// `--audio-test-tone`.
+    test_tone: bool,
+}
+
 /// The session with its output, and the renderer that draws its Program scene.
 struct App {
     session: Session,
@@ -131,7 +138,7 @@ impl App {
         devices: Option<DeviceWatcher>,
         previews: Option<&Arc<Hub>>,
         meter: Option<Arc<PreviewMeter>>,
-        pcm: PcmBus,
+        audio: AudioSetup,
     ) -> Self {
         let clock: Clock = Arc::new(rfc3339_now);
         let device_list = devices.as_ref().map(DeviceWatcher::devices);
@@ -163,7 +170,7 @@ impl App {
             hub.set_program(program.clone());
         }
         let (events, audio_events) = forward_source_events(publisher.clone());
-        let mixer = start_mixer(program.clone(), pcm, audio_events);
+        let mixer = start_mixer(program.clone(), audio.pcm, audio_events, audio.test_tone);
         let renderer = render.and_then(|render| {
             let hooks = ProgramHooks {
                 events: Some(events),
@@ -179,7 +186,8 @@ impl App {
             Session::Ffmpeg(app) => app.session_state(),
         };
         let render_stats = renderer.as_ref().map(|renderer| renderer.stats().clone());
-        stats::spawn(publisher, state, telemetry, render_stats, meter, clock);
+        let mix_stats = mixer.as_ref().map(|mixer| mixer.stats().clone());
+        stats::spawn(publisher, state, telemetry, render_stats, mix_stats, meter, clock);
         Self {
             session,
             _renderer: renderer,
@@ -205,14 +213,21 @@ impl bridge_server::Application for App {
     }
 }
 
-/// The program mix (stage 9). It runs with or without audio sources; nothing reaches `ffmpeg`
-/// until the frame writer subscribes to `pcm` (step E).
+/// The program mix (stage 9). It runs with or without audio sources; the frame writer of each
+/// `ffmpeg` run subscribes to `pcm`. With `test_tone` the mix carries a 1 kHz tone from a fake
+/// session, whatever the document says.
 fn start_mixer(
     view: watch::Receiver<ProgramView>,
     pcm: PcmBus,
     events: mpsc::UnboundedSender<AudioSourceEvent>,
+    test_tone: bool,
 ) -> Option<Mixer> {
-    let sessions = AudioManager::spawn(bridge_platform::system_audio_sessions())
+    let mut factory = bridge_platform::system_audio_sessions();
+    if test_tone {
+        factory = Box::new(TestToneSessions::new(factory));
+        tracing::warn!("the program mix carries a 1 kHz test tone at -12 dBFS (--audio-test-tone)");
+    }
+    let sessions = AudioManager::spawn(factory)
         .inspect_err(|error| tracing::error!(%error, "cannot start the audio sessions; the program mix stays silent"))
         .ok()?;
     Mixer::spawn(MixerConfig {
@@ -220,7 +235,7 @@ fn start_mixer(
         sessions: Arc::new(sessions),
         pcm,
         events: Some(events),
-        test_tone: None,
+        test_tone: test_tone.then(test_tone_key),
     })
     .inspect_err(|error| tracing::error!(%error, "cannot start the mixer; the program mix stays silent"))
     .ok()
@@ -335,6 +350,10 @@ async fn main() -> Result<()> {
     let mut encoders = Vec::new();
     let mut trigger: Option<ShutdownTrigger> = None;
     let pcm = PcmBus::new();
+    let audio = AudioSetup {
+        pcm: pcm.clone(),
+        test_tone: cli.audio_test_tone,
+    };
     let choice = if simulate {
         features.push(FEATURE_SIMULATED_OUTPUT.to_owned());
         OutputChoice::Simulated
@@ -350,7 +369,7 @@ async fn main() -> Result<()> {
             // it cannot start (`render_unavailable`) instead of publishing a test pattern.
             config.input = Input::RawPipe;
             if let Some(render) = &render {
-                config = config.with_program(render.bus.clone());
+                config = config.with_program(render.bus.clone()).with_audio(pcm.clone());
             }
         }
         OutputChoice::Ffmpeg {
@@ -380,7 +399,7 @@ async fn main() -> Result<()> {
                 renderer: renderer_info.clone(),
             },
         },
-        move |publisher| App::new(publisher, choice, render, devices, hub.as_ref(), Some(meter), pcm),
+        move |publisher| App::new(publisher, choice, render, devices, hub.as_ref(), Some(meter), audio),
     )
     .await?;
     let addr = server.local_addr();

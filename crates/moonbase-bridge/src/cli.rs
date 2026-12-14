@@ -50,6 +50,12 @@ pub(crate) struct Cli {
     #[arg(long, env = "MOONBASE_BRIDGE_TEST_PATTERN")]
     pub(crate) test_pattern: bool,
 
+    /// Adds a 1 kHz tone at -12 dBFS to the program mix, without any device.
+    ///
+    /// Diagnostics: checks the audio path to ffmpeg and RTMP.
+    #[arg(long, env = "MOONBASE_BRIDGE_AUDIO_TEST_TONE")]
+    pub(crate) audio_test_tone: bool,
+
     /// Most source previews (`/sources/{id}.mjpeg`) open at once. Another one gets `503`.
     #[arg(long, env = "MOONBASE_BRIDGE_MAX_PREVIEWS", default_value_t = crate::previews::DEFAULT_MAX)]
     pub(crate) max_previews: usize,
@@ -94,6 +100,7 @@ mod tests {
         assert_eq!(cli.log_filter, "info");
         assert_eq!(cli.port, DEFAULT_PORT);
         assert!(!cli.simulate_output);
+        assert!(!cli.audio_test_tone);
         assert_eq!(cli.capture_path, CapturePathChoice::Auto);
         assert_eq!(cli.ffmpeg, None);
         assert_eq!(
@@ -137,6 +144,12 @@ mod tests {
     fn simulate_output_flag() {
         let cli = Cli::try_parse_from(["moonbase-bridge", "--simulate-output"]).unwrap();
         assert!(cli.simulate_output);
+    }
+
+    #[test]
+    fn audio_test_tone_flag() {
+        let cli = Cli::try_parse_from(["moonbase-bridge", "--audio-test-tone"]).unwrap();
+        assert!(cli.audio_test_tone);
     }
 
     #[test]
