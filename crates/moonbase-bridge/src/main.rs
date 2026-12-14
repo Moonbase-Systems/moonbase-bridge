@@ -17,13 +17,14 @@ use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use bridge_audio::{AudioSourceEvent, Mixer, MixerConfig, PcmBus};
 use bridge_contract::{
     CONTRACT_VERSION, Capabilities, Device, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_CAMERA_CAPTURE,
     FEATURE_PROGRAM_PREVIEW, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_WINDOW_CAPTURE, RendererInfo,
     ServerFrame,
 };
 use bridge_encoder::{FfmpegConfig, FfmpegOutput, Input, ShutdownTrigger, Telemetry, VideoSessions, shutdown_pair};
-use bridge_platform::{DeviceWatcher, GpuShareSlot, SourceManager};
+use bridge_platform::{AudioManager, DeviceWatcher, GpuShareSlot, SourceManager};
 use bridge_render::{
     AssetDir, Compositor, FrameBus, PreviewSubscription, ProgramHooks, ProgramRenderer, RendererSetup, Size,
     SoftwareAdapter, SourceEvent,
@@ -31,7 +32,7 @@ use bridge_render::{
 use bridge_server::{
     AssetStore, Config, PreviewMeter, PreviewPixels, PreviewSource, PreviewWatch, ProgramPreview, Publisher, Server,
 };
-use bridge_session::{Clock, Output, SessionApp, SimulatedOutput};
+use bridge_session::{Clock, Output, ProgramView, SessionApp, SimulatedOutput};
 use clap::Parser;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -78,19 +79,32 @@ struct Render {
     setup: RendererSetup,
 }
 
-/// Sends the renderer's source reports to every Studio connection.
-fn forward_source_events(publisher: Publisher) -> mpsc::UnboundedSender<SourceEvent> {
+/// Sends the source reports of the renderer and of the audio mixer to every Studio connection.
+fn forward_source_events(
+    publisher: Publisher,
+) -> (
+    mpsc::UnboundedSender<SourceEvent>,
+    mpsc::UnboundedSender<AudioSourceEvent>,
+) {
     let (events, mut receiver) = mpsc::unbounded_channel();
+    let (audio_events, mut audio_receiver) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        while let Some(event) = receiver.recv().await {
-            let frame = match event {
-                SourceEvent::Error(payload) => ServerFrame::SourceError { payload },
-                SourceEvent::Recovered(payload) => ServerFrame::SourceRecovered { payload },
+        loop {
+            let frame = tokio::select! {
+                Some(event) = receiver.recv() => match event {
+                    SourceEvent::Error(payload) => ServerFrame::SourceError { payload },
+                    SourceEvent::Recovered(payload) => ServerFrame::SourceRecovered { payload },
+                },
+                Some(event) = audio_receiver.recv() => match event {
+                    AudioSourceEvent::Error(payload) => ServerFrame::SourceError { payload },
+                    AudioSourceEvent::Recovered(payload) => ServerFrame::SourceRecovered { payload },
+                },
+                else => break,
             };
             publisher.publish(&frame);
         }
     });
-    events
+    (events, audio_events)
 }
 
 /// The session with its output, and the renderer that draws its Program scene.
@@ -98,6 +112,8 @@ struct App {
     session: Session,
     /// Dropping it stops the render thread.
     _renderer: Option<ProgramRenderer>,
+    /// Dropping it stops the mixer threads.
+    _mixer: Option<Mixer>,
     /// Dropping it stops the device polling thread.
     _devices: Option<DeviceWatcher>,
 }
@@ -115,6 +131,7 @@ impl App {
         devices: Option<DeviceWatcher>,
         previews: Option<&Arc<Hub>>,
         meter: Option<Arc<PreviewMeter>>,
+        pcm: PcmBus,
     ) -> Self {
         let clock: Clock = Arc::new(rfc3339_now);
         let device_list = devices.as_ref().map(DeviceWatcher::devices);
@@ -145,7 +162,8 @@ impl App {
         if let Some(hub) = previews {
             hub.set_program(program.clone());
         }
-        let events = forward_source_events(publisher.clone());
+        let (events, audio_events) = forward_source_events(publisher.clone());
+        let mixer = start_mixer(program.clone(), pcm, audio_events);
         let renderer = render.and_then(|render| {
             let hooks = ProgramHooks {
                 events: Some(events),
@@ -165,6 +183,7 @@ impl App {
         Self {
             session,
             _renderer: renderer,
+            _mixer: mixer,
             _devices: devices,
         }
     }
@@ -184,6 +203,26 @@ impl bridge_server::Application for App {
             Session::Ffmpeg(app) => app.handle(command).await,
         }
     }
+}
+
+/// The program mix (stage 9). It runs with or without audio sources; nothing reaches `ffmpeg`
+/// until the frame writer subscribes to `pcm` (step E).
+fn start_mixer(
+    view: watch::Receiver<ProgramView>,
+    pcm: PcmBus,
+    events: mpsc::UnboundedSender<AudioSourceEvent>,
+) -> Option<Mixer> {
+    let sessions = AudioManager::spawn(bridge_platform::system_audio_sessions())
+        .inspect_err(|error| tracing::error!(%error, "cannot start the audio sessions; the program mix stays silent"))
+        .ok()?;
+    Mixer::spawn(MixerConfig {
+        view,
+        sessions: Arc::new(sessions),
+        pcm,
+        events: Some(events),
+    })
+    .inspect_err(|error| tracing::error!(%error, "cannot start the mixer; the program mix stays silent"))
+    .ok()
 }
 
 /// Opens the GPU for Program Output. `None` leaves Bridge without a renderer.
@@ -294,6 +333,7 @@ async fn main() -> Result<()> {
     let source_previews = hub.as_ref().map(|hub| Hub::source(hub, &meter));
     let mut encoders = Vec::new();
     let mut trigger: Option<ShutdownTrigger> = None;
+    let pcm = PcmBus::new();
     let choice = if simulate {
         features.push(FEATURE_SIMULATED_OUTPUT.to_owned());
         OutputChoice::Simulated
@@ -339,7 +379,7 @@ async fn main() -> Result<()> {
                 renderer: renderer_info.clone(),
             },
         },
-        move |publisher| App::new(publisher, choice, render, devices, hub.as_ref(), Some(meter)),
+        move |publisher| App::new(publisher, choice, render, devices, hub.as_ref(), Some(meter), pcm),
     )
     .await?;
     let addr = server.local_addr();

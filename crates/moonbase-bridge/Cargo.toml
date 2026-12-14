@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+bridge-audio.workspace = true
 bridge-contract.workspace = true
 bridge-encoder.workspace = true
 bridge-project.workspace = true

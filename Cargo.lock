@@ -1428,6 +1428,7 @@ name = "moonbase-bridge"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bridge-audio",
  "bridge-contract",
  "bridge-encoder",
  "bridge-platform",
