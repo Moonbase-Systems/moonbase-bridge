@@ -4,7 +4,14 @@
 //! code with tests on every system. The operating system sits behind [`DeviceBackend`]:
 //! Windows lists displays (`QueryDisplayConfig`), cameras (Media Foundation), and audio
 //! endpoints (`MMDevice`). Other systems get [`NoDevices`] until their backend lands.
+//!
+//! Audio capture (stage 9) follows the same shape: [`AudioManager`] shares one session per
+//! [`AudioKey`], and a session writes an SPSC ring the mixer reads ([`AudioLive`]).
 
+mod audio_fake;
+mod audio_live;
+mod audio_manager;
+mod audio_thread;
 mod camera;
 mod clock;
 mod frame;
@@ -20,6 +27,10 @@ mod windows;
 
 use bridge_contract::DevicePlatform;
 
+pub use audio_fake::{FakeAudio, FakeAudioSessions, FakeScript, FakeSignal};
+pub use audio_live::{AudioFormat, AudioKey, AudioLive, AudioReader, AudioSink, AudioWriter, RING_MS};
+pub use audio_manager::{AudioManager, AudioSession, AudioSessionFactory, AudioSubscription, NoAudioSessions};
+pub use audio_thread::{AudioThreadPriority, pro_audio_thread};
 pub use camera::{CameraFormat, CameraMode, CameraRequest, nv12_to_bgra, pick_mode, yuy2_to_bgra};
 pub use clock::MediaClock;
 pub use frame::{
@@ -107,4 +118,9 @@ impl SessionFactory for NoSessions {
             message: "this system cannot capture screens yet".to_owned(),
         })
     }
+}
+
+/// Opens audio capture sessions on this operating system. Step F adds WASAPI inputs on Windows.
+pub fn system_audio_sessions() -> Box<dyn AudioSessionFactory> {
+    Box::new(NoAudioSessions)
 }

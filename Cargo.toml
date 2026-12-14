@@ -34,6 +34,7 @@ libc = "0.2.191"
 jsonschema = { version = "0.63.1", default-features = false }
 pollster = "1.0.3"
 pretty_assertions = "1.4.1"
+rtrb = "0.4.1"
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
