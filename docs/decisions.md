@@ -24,8 +24,9 @@
 | Images and animations | `image` (PNG, GIF, animated WebP, APNG) |
 | Cameras | `windows` (Media Foundation `IMFSourceReader`) / `v4l` (V4L2, without libv4l) |
 | Screen capture | `windows-capture` (Windows.Graphics.Capture) / `ashpd` (ScreenCast portal) + `pipewire` |
-| Audio I/O | `cpal` (WASAPI / ALSA and PipeWire) |
-| Audio DSP | in-house: biquad EQ, compressor, limiter, noise gate |
+| Audio I/O | `windows` (WASAPI) / `pipewire` |
+| Audio resampling and rings | `rubato` (asynchronous resampler, drift), `rtrb` (SPSC rings, graph swap) |
+| Audio DSP | in-house, matching Web Audio: biquad, compressor (port of Chromium's kernel), limiter, noise gate |
 | Runtime numbers | `sysinfo` for CPU and memory, FFmpeg progress for FPS and bitrate |
 
 **Why:**
@@ -34,13 +35,14 @@
 - The same crates are used by large Rust desktop media projects. Cap, for example, uses `windows`, `windows-capture`, `cpal`, and `wgpu`.
 - `nokhwa` was rejected: it is lightly maintained, and Cap had to fork it.
 - `fundsp` was rejected: the four required effects are small and easier to test as plain code.
+- `cpal` was rejected for audio (stage 9): it opens devices by name, not by MMDevice endpoint id, its errors cannot tell busy from denied, and it has no process loopback or QPC timestamps.
 - Crates are added when a Linear task needs them, not ahead of time.
 
 ---
 
 ## ADR-003: FFmpeg as a child process
 
-**Decision:** Bridge starts `ffmpeg` as a child process through `tokio::process`. It writes raw video frames and PCM audio to stdin, and FFmpeg encodes, muxes, and publishes over RTMP. Bridge reads `-progress` output for FPS, bitrate, and speed. FFmpeg also decodes video files and network sources and returns raw frames over a pipe.
+**Decision:** Bridge starts `ffmpeg` as a child process through `tokio::process`. It writes raw video frames to stdin, and the program mix as f32le 48 kHz stereo PCM over one TCP connection on 127.0.0.1 that `ffmpeg` opens as its second input (`tcp://127.0.0.1:{port}`). FFmpeg encodes, muxes, and publishes over RTMP. Bridge reads `-progress` output for FPS, bitrate, and speed. FFmpeg also decodes video files and network sources and returns raw frames over a pipe.
 
 - On Windows, `ffmpeg.exe` ships inside the release package.
 - On Linux, `ffmpeg` comes from the system package manager.
@@ -49,7 +51,7 @@
   - Linux: NVENC or VAAPI.
 - At start Bridge test-encodes three frames with each candidate and lists only the ones that work. A build lists `h264_nvenc` without an NVIDIA card, so the encoder list alone proves nothing. The probe runs before the port opens; it takes about 0.1 s on Linux and 4 s on Windows when `ffmpeg.exe` loads from a WSL path.
 - Bridge finds `ffmpeg` through `--ffmpeg`, then next to its own executable, then `PATH`.
-- `stream.start` reports `live` once `ffmpeg -progress` shows bytes written to the output. No data within 10 s is `connect_timeout`. `stop` writes `q` to stdin (test pattern) or closes stdin (Program Output) and kills the process after 5 s.
+- `stream.start` reports `live` once `ffmpeg -progress` shows bytes written to the output. No data within 10 s is `connect_timeout`. `stop` writes `q` to stdin (test pattern) or closes stdin and the audio socket (Program Output) and kills the process after 5 s.
 - The child is tied to Bridge: a Job Object with kill-on-close on Windows, `PR_SET_PDEATHSIG` on Linux. A crashed Bridge does not leave `ffmpeg` publishing on the operator's key. On Windows the child starts with `CREATE_NO_WINDOW`, because a release Bridge has no console.
 - The Windows package ships a GPL build of FFmpeg (BtbN, pinned by SHA-256 in the `justfile`) as a separate program, with its `LICENSE.txt` and a link to the sources.
 
@@ -58,6 +60,7 @@
 - STU-31 requires runtime numbers to come from the process and from FFmpeg progress.
 - A crashing encoder ends a child process, not Bridge, so RTMP errors become a state instead of a crash.
 - The build stays a plain `cargo build` on every target.
+- PCM goes over TCP because it is the same code on Windows and Linux, `std::process` passes no extra handles on Windows, and the fake `ffmpeg` connects easily. A named pipe is the fallback if measurements in stage 9 show a problem.
 - Linking libav through `ffmpeg-next` was rejected: it needs per-target FFmpeg development libraries in CI and in every developer setup.
 
 ---
@@ -188,7 +191,7 @@ The `browser` source is a separate question. It needs an engine that renders a p
 - Blending follows the Studio preview in Pixi: sRGB values without linearization, premultiplied alpha, `normal`, `add`, `multiply`, and `screen` as fixed-function blend states. A group multiplies the opacity of its members, without an isolated layer.
 - Placement is a port of `composition-geometry.ts` and `composition-scene-sync.ts`: anchor as pivot, flip around the box center, crop as fractions, fit modes, and group members in `group.elementIds` order. A pure `layout()` function produces a draw list without the GPU. Studio exports the same layout for its fixtures (`*.layout.json`), and Bridge must match it within 0.01 px.
 - The renderer runs on its own OS thread and reads frames back through a ring of three mapped buffers, two frames behind. The newest frame is published on a `watch` channel (`FrameBus`). It sleeps when nobody consumes frames.
-- The encoder reads raw frames from stdin (`-f rawvideo -pix_fmt rgba`). A writer task owns the stream clock: it writes one frame per tick, repeats the last frame when the renderer is late, and skips a tick when `ffmpeg` does not take the frame in time. `ffmpeg` therefore gets a constant frame rate, and timestamps follow the frame count. Stop closes stdin. Audio is `anullsrc` until the program mix exists.
+- The encoder reads raw frames from stdin (`-f rawvideo -pix_fmt rgba`). A writer task owns the stream clock: it writes one frame per tick, repeats the last frame when the renderer is late, and skips a tick when `ffmpeg` does not take the frame in time. `ffmpeg` therefore gets a constant frame rate, and timestamps follow the frame count. Stop closes stdin. From stage 9 the writer also writes the program mix: per tick `s(n+1) − s(n)` samples, `s(n) = ⌊n·48000·den/num⌋`, audio before the frame. A skipped tick skips its audio, and missing samples are filled with silence. `--test-pattern` keeps `sine`.
 - A lost device (driver reset) is rebuilt on the renderer thread: at once, then after 1, 2, 5 and 10 s, on hardware first. The bus keeps the last frame meanwhile. `wgpu` is pinned to an exact version, because the detection relies on how it reports the loss: a callback, and a panic in `poll`.
 - `program.setScene` swaps the draw list on the next tick. The process, the pipe, and the clock do not change.
 - Studio keeps its own editor preview in Pixi. Bridge serves the Program picture as MJPEG (`GET /program.mjpeg`, 1–15 fps, up to 1280 px wide), scaled on the GPU and encoded on the CPU, for a Program monitor next to the editor.
