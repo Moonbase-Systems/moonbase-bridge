@@ -342,7 +342,7 @@ Najpierw ścieżka CPU, która sama wystarcza do zamknięcia etapu. Potem próba
   - `stride` większy niż `width * 4`.
 
   Wybór ścieżki jako czysta funkcja (ta sama karta i DX12, inna karta, Vulkan, błąd współdzielenia). Na Windows binarka testowa przechwytuje główny monitor przez 2 s obiema ścieżkami i porównuje piksel środka (± 2).
-- [ ] **Mini kamień milowy:** ekran w VLC, `speed` około 1, ścieżka `gpu` w „Pomiarze”. Pomiar obu ścieżek (czas CPU Bridge, spóźnione klatki) przy 1080p30 i 4K → 1080p. Wymuszenie ścieżki CPU flagą diagnostyczną `--capture-path cpu` daje ten sam obraz.
+- [x] **Mini kamień milowy:** ekran w VLC, `speed` około 1, ścieżka `gpu` w „Pomiarze”. Pomiar obu ścieżek (czas CPU Bridge, spóźnione klatki) przy 1080p30 i 4K → 1080p. Wymuszenie ścieżki CPU flagą diagnostyczną `--capture-path cpu` daje ten sam obraz.
 
 ### D. Studio: wybór ekranu i podgląd z Bridge (1,5 dnia)
 
@@ -551,8 +551,16 @@ Operator przesunął Linuksa na sam koniec 12 grudnia 2026, po dalszych etapach.
 
 ### M. Kamień milowy i domknięcie (0,5–1 dnia)
 
-- [ ] Sprawdzenie na Windows według listy niżej.
-- [ ] `plan.md`: punkty etapu 8 odhaczone, sekcja „Stan” w tym dokumencie.
+- [x] Sprawdzenie na Windows według listy niżej.
+- [x] `plan.md`: punkty etapu 8 odhaczone, sekcja „Stan” w tym dokumencie.
+
+## Stan
+
+Etap 8 zamknięty na Windows 14 grudnia 2026. Kroki A–G, I i J są zrobione, kamień milowy przeszedł. Gałąź `feature/devices-cameras` w obu repozytoriach, jeszcze bez PR.
+
+- Otwarte: krok H (Linux) przesunięty na koniec, po dalszych etapach. Plan w [linux-plan.md](./linux-plan.md).
+- Poza etapem: źródło „Przeglądarka” na Program Output czeka na decyzję o silniku (`plan.md`, punkt 10). Bridge zgłasza je jako `unsupported`.
+- Listy „Do sprawdzenia” przy krokach zostają jako sprawdzenia przy okazji (np. Windows 10, 150% DPI, dwa takie same mikrofony USB).
 
 ## Kamień milowy
 
@@ -571,6 +579,7 @@ Bridge na Windows (`just run-win`), MediaMTX w WSL, Studio w przeglądarce na ho
 
 ### Wyniki
 
+- Punkty 1–7, 9 i 10 sprawdzone ręcznie przez operatora na Windows 14 grudnia 2026, bez uwag.
 - Punkt 8 (12 grudnia 2026, RX 9070 XT): około 2 godzin `live` 1080p30 z ekranem, oknem, kamerą, animacją MP4 i otwartymi podglądami. `speed` 1,0, zero spóźnionych klatek. Próbki co 5 minut: uchwyty 1202–1212, pamięć prywatna 618–631 MB, bez wzrostu. CPU Bridge około 0,7 rdzenia. W logu brak błędów, tylko znane ostrzeżenia (źródło przeglądarki `unsupported`, brakujące assety starych elementów).
 
 ## Poza etapem

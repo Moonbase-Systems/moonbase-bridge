@@ -99,15 +99,17 @@ Zamknięty 8 grudnia 2026: kamień milowy na Windows (RX 9070 XT, D3D12, AMF) sp
 
 Szczegóły, decyzje i kolejność kroków: [stage-8-devices.md](./stage-8-devices.md).
 
-- [ ] Wideo z pliku przez `ffmpeg` jako dekoder (przeniesione z etapu 7).
-- [ ] Blur, maska alfa, obrys i cień tekstu w `bridge-render` (przeniesione z etapu 7).
-- [ ] Podgląd pojedynczego źródła z Bridge (kamera, ekran) jako tekstura w edytorze Pixi.
-- [ ] Najpierw Windows: lista kamer z Media Foundation, `deviceId` to symbolic link. Klatki do renderu.
-- [ ] Lista wejść i wyjść audio przez `cpal`.
-- [ ] Ekran: Windows.Graphics.Capture.
+Zamknięty na Windows 14 grudnia 2026: kamień milowy sprawdzony (RX 9070 XT), 2 godziny 1080p30 z ekranem, oknem i kamerą, `speed` 1,0, bez spóźnionych klatek, ze stałą pamięcią i liczbą uchwytów. Linux przesunięty na sam koniec, plan w [linux-plan.md](./linux-plan.md).
+
+- [x] Wideo z pliku przez `ffmpeg` jako dekoder (przeniesione z etapu 7).
+- [x] Blur, maska alfa, obrys i cień tekstu w `bridge-render` (przeniesione z etapu 7).
+- [x] Podgląd pojedynczego źródła z Bridge (kamera, ekran) jako tekstura w edytorze Pixi.
+- [x] Najpierw Windows: lista kamer z Media Foundation, `deviceId` to symbolic link. Klatki do renderu.
+- [x] Lista wejść i wyjść audio przez `cpal`.
+- [x] Ekran: Windows.Graphics.Capture.
 - [ ] Linux: V4L2 (`/dev/v4l/by-id/...`), portal ScreenCast + PipeWire z tokenem przywrócenia.
-- [ ] Studio: wybór `deviceId` kamery, `displayId`, `programMicDeviceId` z listy Bridge.
-- [ ] Utrata źródła to błąd źródła. Reszta programu rysuje się dalej.
+- [x] Studio: wybór `deviceId` kamery, `displayId`, okna i mikrofonu z listy Bridge.
+- [x] Utrata źródła to błąd źródła. Reszta programu rysuje się dalej.
 
 ## 9. Miks programu: `bridge-audio` (STU-29)
 
