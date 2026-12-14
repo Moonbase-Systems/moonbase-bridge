@@ -220,6 +220,7 @@ fn start_mixer(
         sessions: Arc::new(sessions),
         pcm,
         events: Some(events),
+        test_tone: None,
     })
     .inspect_err(|error| tracing::error!(%error, "cannot start the mixer; the program mix stays silent"))
     .ok()

@@ -6,13 +6,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bridge_contract::{SourceId, source_error_code};
-use bridge_platform::{AudioFormat, AudioKey, AudioManager, FakeAudioSessions, FakeScript, LiveError};
+use bridge_platform::{
+    AudioFormat, AudioKey, AudioManager, FakeAudioSessions, FakeScript, LiveError, test_tone_key, test_tone_script,
+};
 use bridge_project::Rate;
 use bridge_session::ProgramView;
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use crate::block::MAX_INPUTS;
 use crate::control::{AudioReports, Control};
 use crate::engine::{MixCounters, MixerCore, QUEUE_CAPACITY};
 use crate::mixer::{AudioSourceEvent, MixStats, run_guarded};
@@ -72,7 +75,19 @@ impl Harness {
     }
 
     fn with_doc(doc: Value) -> Self {
+        Self::build(doc, None)
+    }
+
+    /// The diagnostic tone on top of `doc`, played by a manual fake.
+    fn with_tone(doc: Value) -> Self {
+        Self::build(doc, Some(test_tone_key()))
+    }
+
+    fn build(doc: Value, test_tone: Option<AudioKey>) -> Self {
         let fake = FakeAudioSessions::manual();
+        if test_tone.is_some() {
+            fake.script(test_tone_key(), test_tone_script());
+        }
         let base = Instant::now();
         let clock = Arc::new(AtomicU64::new(0));
         let manager = Arc::new(AudioManager::with_clock(
@@ -90,7 +105,13 @@ impl Harness {
         let (command_tx, command_rx) = rtrb::RingBuffer::new(QUEUE_CAPACITY);
         let (garbage_tx, garbage_rx) = rtrb::RingBuffer::new(QUEUE_CAPACITY);
         let producer = bus.take_producer().expect("producer");
-        let mut core = MixerCore::new(command_rx, garbage_tx, producer, Arc::clone(&counters));
+        let mut core = MixerCore::new(
+            command_rx,
+            garbage_tx,
+            producer,
+            Arc::clone(&counters),
+            test_tone.as_ref().map(|_| MAX_INPUTS - 1),
+        );
         core.tap = Some(Vec::new());
         let (events_tx, events) = mpsc::unbounded_channel();
         let control = Control::new(
@@ -101,6 +122,7 @@ impl Harness {
             bus.clone(),
             AudioReports::new(Some(events_tx)),
             stats.clone(),
+            test_tone,
         );
         core.run_due(START_NS);
         Self {
@@ -599,6 +621,71 @@ fn the_mix_does_not_allocate() {
     assert_eq!(harness.stats.panics(), 0);
 }
 
+/// Sign changes of a channel.
+fn zero_crossings(channel: impl Iterator<Item = f32>) -> usize {
+    let samples: Vec<f32> = channel.collect();
+    samples
+        .windows(2)
+        .filter(|pair| (pair[0] < 0.0) != (pair[1] < 0.0))
+        .count()
+}
+
+/// The RMS of a sine at the test tone's amplitude, 0.25 / sqrt(2).
+const TONE_RMS: f64 = 0.176_78;
+
+#[test]
+fn the_test_tone_plays_without_a_document() {
+    let mut harness = Harness::with_tone(empty());
+    harness.view = ProgramView::default();
+    harness.run(1.0);
+    harness.start_writer();
+    harness.run(2.0);
+    let program = harness.program(2.0, 3.0);
+    assert_close(rms(left(program)), TONE_RMS, 0.01);
+    assert_close(rms(right(program)), TONE_RMS, 0.01);
+    assert!(zero_crossings(left(program)).abs_diff(2000) <= 2);
+    assert_eq!(harness.fake.opens(), 1);
+    assert_eq!(harness.events(), vec![]);
+    assert_eq!(harness.filled(), 0);
+}
+
+#[test]
+fn the_test_tone_ignores_routing_and_master_mute() {
+    let mut doc = fixture();
+    let mixer = mixer(&mut doc);
+    mixer["master"]["muted"] = json!(true);
+    for channel in mixer["channels"].as_array_mut().expect("channels") {
+        channel["muted"] = json!(true);
+    }
+    let mut harness = Harness::with_tone(doc);
+    harness.run(3.0);
+    let program = harness.program(2.0, 3.0);
+    assert_close(rms(left(program)), TONE_RMS, 0.01);
+    assert_close(rms(right(program)), TONE_RMS, 0.01);
+}
+
+#[test]
+fn the_test_tone_takes_the_last_slot() {
+    let mut doc = empty();
+    let ids: Vec<String> = (0..32).map(|number| format!("source-{number}")).collect();
+    doc["project"]["sources"] = Value::Array(
+        ids.iter()
+            .enumerate()
+            .map(|(number, id)| json!({"id": id, "name": id, "type": "audio", "deviceId": format!("mic-{number}")}))
+            .collect(),
+    );
+    let mut channel = fixture()["project"]["audioMixer"]["channels"][1].clone();
+    channel["id"] = json!("many");
+    channel["sourceIds"] = json!(ids);
+    channel["global"] = json!(true);
+    channel["muted"] = json!(false);
+    mixer(&mut doc)["channels"] = json!([channel]);
+    let mut harness = Harness::with_tone(doc);
+    harness.run(1.0);
+    assert_eq!(harness.fake.opens(), 32, "31 sources and the tone");
+    assert!(harness.control.slots_full_logged());
+}
+
 #[test]
 fn mixer_threads_start_and_stop() {
     use crate::mixer::{Mixer, MixerConfig};
@@ -612,6 +699,7 @@ fn mixer_threads_start_and_stop() {
         sessions,
         pcm: bus.clone(),
         events: None,
+        test_tone: None,
     })
     .expect("mixer");
     assert!(bus.mixer_running());
@@ -625,6 +713,7 @@ fn mixer_threads_start_and_stop() {
             )),
             pcm: bus.clone(),
             events: None,
+            test_tone: None,
         })
         .is_err(),
         "one mixer per bus"

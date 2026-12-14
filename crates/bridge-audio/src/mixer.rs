@@ -11,10 +11,11 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use bridge_contract::{SourceError, SourceId, SourceRecovered};
-use bridge_platform::{AudioManager, MediaClock, pro_audio_thread};
+use bridge_platform::{AudioKey, AudioManager, MediaClock, pro_audio_thread};
 use bridge_session::ProgramView;
 use tokio::sync::{mpsc, watch};
 
+use crate::block::MAX_INPUTS;
 use crate::control::{AudioReports, Control};
 use crate::drift::InputStats;
 use crate::engine::{MixCounters, MixerCore, QUEUE_CAPACITY};
@@ -45,6 +46,9 @@ pub struct MixerConfig {
     pub pcm: PcmBus,
     /// Where source problems go.
     pub events: Option<mpsc::UnboundedSender<AudioSourceEvent>>,
+    /// Diagnostic tone added to the program after the master, regardless of the document
+    /// (`--audio-test-tone`).
+    pub test_tone: Option<AudioKey>,
 }
 
 /// The sources with a session and how their rings do.
@@ -129,6 +133,7 @@ impl Mixer {
             sessions,
             pcm,
             events,
+            test_tone,
         } = config;
         let producer = pcm
             .take_producer()
@@ -137,7 +142,8 @@ impl Mixer {
         let counters = Arc::clone(&stats.counters);
         let (command_tx, command_rx) = rtrb::RingBuffer::new(QUEUE_CAPACITY);
         let (garbage_tx, garbage_rx) = rtrb::RingBuffer::new(QUEUE_CAPACITY);
-        let mut core = MixerCore::new(command_rx, garbage_tx, producer, Arc::clone(&counters));
+        let tone_slot = test_tone.as_ref().map(|_| MAX_INPUTS - 1);
+        let mut core = MixerCore::new(command_rx, garbage_tx, producer, Arc::clone(&counters), tone_slot);
         let mut control = Control::new(
             sessions,
             command_tx,
@@ -146,6 +152,7 @@ impl Mixer {
             pcm,
             AudioReports::new(events),
             stats.clone(),
+            test_tone,
         );
         let stop = Arc::new(AtomicBool::new(false));
         let mix = {

@@ -59,6 +59,8 @@ pub(crate) struct MixerCore {
     start_ns: Option<u64>,
     produced: u64,
     counters: Arc<MixCounters>,
+    /// The slot of the diagnostic tone, added to the program after the master.
+    tone_slot: Option<usize>,
     /// Makes the next `run_due` panic, for the test of the panic guard.
     #[cfg(test)]
     pub(crate) panic_next: bool,
@@ -82,6 +84,7 @@ impl MixerCore {
         garbage: rtrb::Producer<Garbage>,
         pcm: PcmProducer,
         counters: Arc<MixCounters>,
+        tone_slot: Option<usize>,
     ) -> Self {
         Self {
             commands,
@@ -95,6 +98,7 @@ impl MixerCore {
             start_ns: None,
             produced: 0,
             counters,
+            tone_slot,
             #[cfg(test)]
             panic_next: false,
             #[cfg(test)]
@@ -150,6 +154,7 @@ impl MixerCore {
             Some(graph) => graph.process(&self.blocks, &mut self.program, &mut self.monitor),
             None => self.program.fill(0.0),
         }
+        self.add_test_tone();
         #[cfg(test)]
         if let Some(tap) = self.tap.as_mut() {
             tap.extend_from_slice(&self.program);
@@ -159,6 +164,26 @@ impl MixerCore {
             self.counters
                 .pcm_overflow_frames
                 .fetch_add(lost as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Adds the diagnostic tone to the program, after the master, and clamps the sum.
+    fn add_test_tone(&mut self) {
+        let Some(block) = self.tone_slot.and_then(|slot| self.blocks.get(slot)) else {
+            return;
+        };
+        if block.channels == 0 {
+            return;
+        }
+        let stereo = block.channels > 1;
+        for (index, frame) in self.program.chunks_exact_mut(CHANNELS).enumerate() {
+            let (left, right) = if stereo {
+                (block.samples[index * 2], block.samples[index * 2 + 1])
+            } else {
+                (block.samples[index], block.samples[index])
+            };
+            frame[0] = (frame[0] + left).clamp(-1.0, 1.0);
+            frame[1] = (frame[1] + right).clamp(-1.0, 1.0);
         }
     }
 
