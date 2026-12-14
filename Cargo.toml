@@ -18,6 +18,7 @@ bridge-server = { path = "crates/bridge-server" }
 bridge-encoder = { path = "crates/bridge-encoder" }
 bridge-render = { path = "crates/bridge-render" }
 bridge-platform = { path = "crates/bridge-platform" }
+bridge-audio = { path = "crates/bridge-audio" }
 
 anyhow = "1.0.104"
 axum = { version = "0.8.9", features = ["json", "ws"] }
