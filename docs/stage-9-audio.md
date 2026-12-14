@@ -523,6 +523,8 @@ Bridge na Windows (`just run-win`), MediaMTX w WSL, Studio w przeglądarce na ho
 
 ## Otwarte pytania
 
+Operator przyjął wszystkie zalecenia 14 grudnia 2026. Kolejność pracy: ścieżka minimum A, B, D, E, F, potem biquady i bramka z C, jeśli zostanie czas, potem G, reszta C, H, I, J, K. Poprawka limitera w Studio idzie od razu.
+
 1. **Termin.** Kroki A–M to około 13 dni pracy. Do 18 grudnia zostało 5 dni roboczych (14–18 grudnia). Poprzednie etapy trwały dłużej niż plan.
    **Zalecenie:** na 18 grudnia ścieżka minimum A, B, D, E, F (około 5,25 dnia): mikrofon w strumieniu z gainami, panoramą, mute, solo, trasowaniem i ciszą przy braku dźwięku. Z kroku C tylko biquady i bramka (tanie, około 0,5 dnia), jeśli zostanie czas. Efekty spoza minimum są do tego czasu pomijane z logiem, a Studio w trybie połączonym ostrzega, że łańcuch nie gra. Potem G, reszta C, H, I, J, K.
 2. **Błąd limitera w Studio** (`1 + g`).
