@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::io;
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -10,9 +11,12 @@ use std::time::Duration;
 use bridge_contract::{ErrorCode, ErrorPayload};
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use bridge_audio::{PcmBus, PcmRead, PcmSubscription, SAMPLE_RATE, program_reserve_frames, samples_for_tick};
+use bridge_project::Rate;
 use bridge_render::{Frame, FrameSubscription};
 use tokio::task::JoinHandle;
 
@@ -25,6 +29,29 @@ use crate::progress::{EncoderProgress, ProgressParser};
 const STDERR_TAIL: usize = 30;
 /// How long to wait for the last stderr lines after the process ended.
 const STDERR_DRAIN: Duration = Duration::from_millis(500);
+/// Ticks of audio the writer may queue for the socket: about 1 s at 30 fps. It covers the frames
+/// before `ffmpeg` connects.
+const PCM_QUEUE_TICKS: usize = 32;
+/// How long the pump may take to write the queue out after the writer stopped.
+const PCM_DRAIN: Duration = Duration::from_millis(500);
+/// Send buffer of the audio socket, in bytes.
+const PCM_SEND_BUFFER: u32 = 64 * 1024;
+/// Frames of the program mix the bus holds at most, and so the most a skip can discard.
+const BUS_MAX_FRAMES: usize = SAMPLE_RATE as usize;
+/// Frames the writer discards per read when it throws away the audio of skipped ticks.
+const DISCARD_CHUNK_FRAMES: usize = 480;
+
+/// Program audio the frame writer sent to `ffmpeg` in this run. Counted only while the publication
+/// is up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AudioTelemetry {
+    /// Silence the writer sent because the mix was late.
+    pub filled_frames: u64,
+    /// Mix frames thrown away because the bus held more than the reserve allows.
+    pub dropped_frames: u64,
+    /// Frames waiting in the bus after the last tick: how far the stream's audio is behind the mix.
+    pub queued_frames: u64,
+}
 
 /// What the running encoder reports to the stats sampler.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -38,6 +65,8 @@ pub struct Telemetry {
     /// Ticks the frame writer skipped because `ffmpeg` did not take frames fast enough.
     /// `None` without a frame writer (test pattern).
     pub skipped_frames: Option<u64>,
+    /// `None` without PCM (test pattern, `anullsrc`).
+    pub audio: Option<AudioTelemetry>,
 }
 
 /// Limits for one run.
@@ -45,6 +74,23 @@ pub struct Telemetry {
 pub(crate) struct Timing {
     pub(crate) connect_timeout: Duration,
     pub(crate) stop_grace: Duration,
+    /// How long `ffmpeg` may take to open the PCM input after the first frame went out.
+    pub(crate) pcm_accept: Duration,
+}
+
+/// What a Program Output run reads.
+pub(crate) struct ProgramFeed {
+    pub(crate) frames: FrameSubscription,
+    pub(crate) pcm: Option<PcmBus>,
+}
+
+/// How the task that owns the PCM socket ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PumpEnd {
+    /// `ffmpeg` did not connect in time.
+    NotConnected,
+    /// The connection ended, or the queue did.
+    Closed,
 }
 
 /// What a run tells the output.
@@ -101,13 +147,38 @@ pub(crate) fn failure(
 /// time. A requested stop reports nothing and returns whether the process could be ended.
 pub(crate) async fn run(
     ffmpeg: &Path,
-    job: EncoderJob,
+    mut job: EncoderJob,
     timing: Timing,
     events: mpsc::UnboundedSender<RunEvent>,
     stop: oneshot::Receiver<()>,
     telemetry: watch::Sender<Telemetry>,
-    frames: Option<FrameSubscription>,
+    program: Option<ProgramFeed>,
 ) -> io::Result<()> {
+    let (frames, pcm) = match program {
+        Some(feed) => (Some(feed.frames), feed.pcm),
+        None => (None, None),
+    };
+    // The socket is bound before `ffmpeg` starts, so its port is in the command line.
+    let listener = if job.input == Input::RawPipe && pcm.is_some() {
+        match bind_pcm_listener().await {
+            Ok(listener) => {
+                job.pcm_port = listener.local_addr().ok().map(|address| address.port());
+                Some(listener)
+            }
+            Err(error) => {
+                let _ = events.send(RunEvent::Failed(failure(
+                    FailureReason::SpawnFailed,
+                    format!("cannot open the audio socket for ffmpeg: {error}"),
+                    Some(&job),
+                    None,
+                    Vec::new(),
+                )));
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
     let mut command = ffmpeg_command(ffmpeg);
     command
         .args(build_args(&job))
@@ -140,8 +211,28 @@ pub(crate) async fn run(
         encoder: Some(job.encoder.clone()),
         progress: None,
         skipped_frames: frames.as_ref().map(|_| 0),
+        audio: pcm.is_some().then(AudioTelemetry::default),
     });
 
+    let (audio, pump) = match (listener, &pcm) {
+        (Some(listener), Some(bus)) => {
+            let (queue, queue_rx) = mpsc::channel::<Vec<u8>>(PCM_QUEUE_TICKS);
+            let pump = tokio::spawn(pump(listener, queue_rx, timing.pcm_accept));
+            let subscription = bus.subscribe(program_reserve_frames(job.rate), samples_for_tick(job.rate, 0));
+            if subscription.is_none() {
+                tracing::warn!("another stream still holds the program mix; this run sends silence");
+            }
+            let out = AudioOut {
+                pcm: subscription,
+                queue,
+                scratch: Vec::new(),
+                rate: job.rate,
+                counts: AudioTelemetry::default(),
+            };
+            (Some(out), Some(pump))
+        }
+        _ => (None, None),
+    };
     let writer = match (job.input, frames) {
         (Input::RawPipe, Some(frames)) => child.stdin.take().map(|stdin| {
             let writer = FrameWriter {
@@ -151,14 +242,73 @@ pub(crate) async fn run(
                 height: job.height,
                 rate: job.rate,
                 telemetry: telemetry.clone(),
+                audio,
             };
             tokio::spawn(writer.run())
         }),
         _ => None,
     };
-    let result = supervise(&mut child, &job, timing, &events, stop, &telemetry, writer).await;
+    let result = supervise(
+        &mut child,
+        &job,
+        timing,
+        &events,
+        stop,
+        &telemetry,
+        Tasks { writer, pump },
+    )
+    .await;
     telemetry.send_replace(Telemetry::default());
     result
+}
+
+/// The tasks the run started next to the process.
+struct Tasks {
+    writer: Option<JoinHandle<()>>,
+    pump: Option<JoinHandle<PumpEnd>>,
+}
+
+/// A listener on a free loopback port. Its accepted socket inherits a small send buffer: the
+/// audio is 384 kB/s, so 64 kB is 170 ms, and a reader that stalls turns into skipped ticks soon
+/// instead of after megabytes of queued sound.
+async fn bind_pcm_listener() -> io::Result<TcpListener> {
+    let socket = TcpSocket::new_v4()?;
+    socket.set_send_buffer_size(PCM_SEND_BUFFER)?;
+    socket.bind((Ipv4Addr::LOCALHOST, 0).into())?;
+    socket.listen(1)
+}
+
+/// Owns the PCM socket: takes `ffmpeg`'s one connection and writes the queue to it.
+///
+/// `ffmpeg` opens its second input only after it has read the first video frame, so nothing may
+/// wait for this connection before that frame is written. The queue lets the frame writer run on.
+/// When the queue's sender is gone the socket is shut down, which is end of file for `ffmpeg`.
+async fn pump(listener: TcpListener, mut queue: mpsc::Receiver<Vec<u8>>, accept: Duration) -> PumpEnd {
+    let Ok(Ok((mut stream, _))) = tokio::time::timeout(accept, listener.accept()).await else {
+        return PumpEnd::NotConnected;
+    };
+    // Exactly one connection is taken.
+    drop(listener);
+    if let Err(error) = stream.set_nodelay(true) {
+        tracing::debug!(%error, "cannot set TCP_NODELAY on the audio socket");
+    }
+    while let Some(bytes) = queue.recv().await {
+        if stream.write_all(&bytes).await.is_err() {
+            return PumpEnd::Closed;
+        }
+    }
+    let _ = stream.shutdown().await;
+    PumpEnd::Closed
+}
+
+/// Waits for the pump to end, once. Pending when there is no pump.
+async fn pump_end(pump: &mut Option<JoinHandle<PumpEnd>>) -> PumpEnd {
+    let Some(handle) = pump.as_mut() else {
+        return std::future::pending().await;
+    };
+    let end = handle.await.unwrap_or(PumpEnd::Closed);
+    *pump = None;
+    end
 }
 
 async fn supervise(
@@ -168,8 +318,9 @@ async fn supervise(
     events: &mpsc::UnboundedSender<RunEvent>,
     mut stop: oneshot::Receiver<()>,
     telemetry: &watch::Sender<Telemetry>,
-    writer: Option<JoinHandle<()>>,
+    tasks: Tasks,
 ) -> io::Result<()> {
+    let Tasks { writer, mut pump } = tasks;
     let tail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL)));
     let stderr_task = child.stderr.take().map(|stderr| {
         let tail = Arc::clone(&tail);
@@ -213,16 +364,22 @@ async fn supervise(
             _ = &mut stop => {
                 if let Some(writer) = writer {
                     // `ffmpeg` reads frames from stdin: closing it is the end of the input.
+                    // Dropping the writer drops the audio queue, so the pump drains it and shuts
+                    // the socket down: end of input for the audio too.
                     writer.abort();
                     let _ = writer.await;
+                    if let Some(mut pump) = pump.take()
+                        && tokio::time::timeout(PCM_DRAIN, &mut pump).await.is_err()
+                    {
+                        pump.abort();
+                    }
                     return finish(child, timing.stop_grace).await;
                 }
                 return graceful_stop(child, stdin.take(), timing.stop_grace).await;
             }
             status = child.wait() => {
-                if let Some(writer) = &writer {
-                    writer.abort();
-                }
+                // Awaited, so the next run finds the audio bus free.
+                stop_tasks(writer, pump.take()).await;
                 let status = status.ok();
                 if let Some(task) = stderr_task {
                     let _ = tokio::time::timeout(STDERR_DRAIN, task).await;
@@ -249,10 +406,25 @@ async fn supervise(
                 }
                 telemetry.send_modify(|telemetry| telemetry.progress = Some(block));
             }
-            () = &mut deadline, if !live => {
-                if let Some(writer) = &writer {
-                    writer.abort();
+            end = pump_end(&mut pump) => {
+                if end == PumpEnd::NotConnected {
+                    stop_tasks(writer, None).await;
+                    let _ = child.kill().await;
+                    let stderr: Vec<String> = tail.lock().unwrap_or_else(PoisonError::into_inner).iter().cloned().collect();
+                    tracing::warn!(timeout = ?timing.pcm_accept, "ffmpeg did not open the audio input");
+                    let _ = events.send(RunEvent::Failed(failure(
+                        FailureReason::SpawnFailed,
+                        format!("ffmpeg did not open Bridge's audio input within {:?}", timing.pcm_accept),
+                        Some(job),
+                        None,
+                        stderr,
+                    )));
+                    return Ok(());
                 }
+                // The connection closed. If `ffmpeg` died, the exit branch reports it.
+            }
+            () = &mut deadline, if !live => {
+                stop_tasks(writer, pump.take()).await;
                 tracing::warn!(timeout = ?timing.connect_timeout, "ffmpeg did not connect in time");
                 let _ = child.kill().await;
                 let stderr: Vec<String> = tail.lock().unwrap_or_else(PoisonError::into_inner).iter().cloned().collect();
@@ -266,6 +438,18 @@ async fn supervise(
                 return Ok(());
             }
         }
+    }
+}
+
+/// Ends the frame writer and waits for it, and aborts the pump, so the sockets and the bus
+/// subscription are gone when this returns.
+async fn stop_tasks(writer: Option<JoinHandle<()>>, pump: Option<JoinHandle<PumpEnd>>) {
+    if let Some(writer) = writer {
+        writer.abort();
+        let _ = writer.await;
+    }
+    if let Some(pump) = pump {
+        pump.abort();
     }
 }
 
@@ -298,8 +482,87 @@ struct FrameWriter {
     frames: FrameSubscription,
     width: u32,
     height: u32,
-    rate: bridge_project::Rate,
+    rate: Rate,
     telemetry: watch::Sender<Telemetry>,
+    audio: Option<AudioOut>,
+}
+
+/// The audio half of the frame writer: reads the mix for each frame and queues it for the pump.
+struct AudioOut {
+    /// `None` when another stream holds the bus: the stream then carries silence.
+    pcm: Option<PcmSubscription>,
+    queue: mpsc::Sender<Vec<u8>>,
+    scratch: Vec<f32>,
+    rate: Rate,
+    counts: AudioTelemetry,
+}
+
+impl AudioOut {
+    /// Queues the audio of frame number `written`: `samples_for_tick(rate, written)` frames, so the
+    /// samples sent always equal `floor(frames * 48000 * den / num)` however many ticks were
+    /// skipped. Counts silence and drops only while `count` is set (the publication is up). Waits
+    /// when `ffmpeg` does not read the audio, which turns into skipped ticks. `Err` when the pump
+    /// is gone.
+    async fn send(&mut self, written: u64, count: bool) -> Result<(), ()> {
+        let samples = samples_for_tick(self.rate, written) * 2;
+        if self.scratch.len() < samples {
+            self.scratch.resize(samples, 0.0);
+        }
+        let out = &mut self.scratch[..samples];
+        let read = match self.pcm.as_mut() {
+            Some(subscription) => subscription.read(out),
+            None => {
+                out.fill(0.0);
+                PcmRead {
+                    filled: samples / 2,
+                    dropped: 0,
+                }
+            }
+        };
+        if count {
+            self.counts.filled_frames += read.filled as u64;
+            self.counts.dropped_frames += read.dropped as u64;
+        }
+        self.counts.queued_frames = self
+            .pcm
+            .as_ref()
+            .map_or(0, |subscription| subscription.available_frames() as u64);
+        let bytes = pcm_bytes(&self.scratch[..samples]);
+        self.queue.send(bytes).await.map_err(drop)
+    }
+
+    /// Throws away `frames` of the mix: the audio of ticks the writer skipped. Counts nothing.
+    fn discard(&mut self, mut frames: usize) {
+        let Some(subscription) = self.pcm.as_mut() else {
+            return;
+        };
+        let mut chunk = [0.0_f32; DISCARD_CHUNK_FRAMES * 2];
+        while frames > 0 {
+            let take = frames.min(DISCARD_CHUNK_FRAMES);
+            if subscription.read(&mut chunk[..take * 2]).filled > 0 {
+                // The bus is empty.
+                return;
+            }
+            frames -= take;
+        }
+    }
+}
+
+/// Audio frames of the ticks `from..to`, at most what the bus can hold.
+fn skipped_audio_frames(rate: Rate, from: u64, to: u64) -> usize {
+    let mut frames = 0;
+    for tick in from..to {
+        frames += samples_for_tick(rate, tick);
+        if frames >= BUS_MAX_FRAMES {
+            return BUS_MAX_FRAMES;
+        }
+    }
+    frames
+}
+
+/// Interleaved `f32` samples as little-endian bytes, the format of the `f32le` input.
+fn pcm_bytes(samples: &[f32]) -> Vec<u8> {
+    samples.iter().flat_map(|sample| sample.to_le_bytes()).collect()
 }
 
 impl FrameWriter {
@@ -309,6 +572,8 @@ impl FrameWriter {
         let mut start = tokio::time::Instant::now();
         let mut tick: u64 = 0;
         let mut skipped: u64 = 0;
+        // Frames written to `ffmpeg`: its video timestamps count these, so the audio does too.
+        let mut written: u64 = 0;
         let mut mismatch_logged = false;
         loop {
             tokio::time::sleep_until(start + self.rate.frame_time(tick)).await;
@@ -326,10 +591,21 @@ impl FrameWriter {
                 }
             }
             let bytes = last.as_ref().map_or(black.as_slice(), |frame| frame.data.as_slice());
+            // The audio of a frame goes first. It only reaches the queue here, so `ffmpeg`
+            // opening its audio input late cannot hold the first frame back.
+            let live = self.live();
+            if let Some(audio) = self.audio.as_mut() {
+                if audio.send(written, live).await.is_err() {
+                    return;
+                }
+                let counts = audio.counts;
+                self.telemetry.send_modify(|telemetry| telemetry.audio = Some(counts));
+            }
             if self.stdin.write_all(bytes).await.is_err() {
                 // `ffmpeg` is gone; the supervisor reports why.
                 return;
             }
+            written += 1;
 
             let now = tokio::time::Instant::now();
             let current = self.rate.frame_at(now.duration_since(start));
@@ -337,6 +613,9 @@ impl FrameWriter {
                 tick += 1;
             } else if self.live() {
                 skipped += current - (tick + 1);
+                if let Some(audio) = self.audio.as_mut() {
+                    audio.discard(skipped_audio_frames(self.rate, tick + 1, current));
+                }
                 tick = current;
                 self.telemetry
                     .send_modify(|telemetry| telemetry.skipped_frames = Some(skipped));
@@ -361,4 +640,67 @@ impl FrameWriter {
 /// Opaque black, for the ticks before the renderer's first frame.
 fn black_frame(width: u32, height: u32) -> Vec<u8> {
     [0, 0, 0, 255].repeat(width as usize * height as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpStream;
+
+    use super::*;
+
+    fn ntsc() -> Rate {
+        Rate { num: 30_000, den: 1001 }
+    }
+
+    #[tokio::test]
+    async fn the_pump_takes_one_connection_and_closes_it_at_the_end() {
+        let listener = bind_pcm_listener().await.expect("listener");
+        let port = listener.local_addr().expect("address").port();
+        let (queue, rx) = mpsc::channel(8);
+        let pump = tokio::spawn(pump(listener, rx, Duration::from_secs(5)));
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.expect("connect");
+        for _ in 0..3 {
+            queue.send(vec![7; 12_800]).await.expect("queue");
+        }
+        drop(queue);
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.expect("read");
+        assert_eq!(received.len(), 38_400);
+        assert!(
+            TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.is_err(),
+            "the listener is gone after the first connection"
+        );
+        assert_eq!(pump.await.expect("pump"), PumpEnd::Closed);
+    }
+
+    #[tokio::test]
+    async fn the_pump_gives_up_without_a_connection() {
+        let listener = bind_pcm_listener().await.expect("listener");
+        let (_queue, rx) = mpsc::channel(8);
+        let started = tokio::time::Instant::now();
+        let end = pump(listener, rx, Duration::from_millis(100)).await;
+        assert_eq!(end, PumpEnd::NotConnected);
+        assert!(started.elapsed() < Duration::from_millis(300));
+    }
+
+    #[test]
+    fn skipped_audio_follows_the_ticks() {
+        assert_eq!(skipped_audio_frames(Rate { num: 30, den: 1 }, 10, 13), 4800);
+        assert_eq!(skipped_audio_frames(ntsc(), 0, 3), 4804);
+        assert_eq!(skipped_audio_frames(Rate { num: 30, den: 1 }, 0, 1000), 48_000);
+    }
+
+    #[test]
+    fn audio_follows_the_frames_written_not_the_ticks() {
+        let rate = ntsc();
+        let written: u64 = 10_000;
+        // Every 7th tick is skipped, so frame `w` is sent on tick `w + w / 6 + 1`.
+        let by_frames: usize = (0..written).map(|frame| samples_for_tick(rate, frame)).sum();
+        let by_ticks: usize = (0..written)
+            .map(|frame| samples_for_tick(rate, frame + frame / 6 + 1))
+            .sum();
+        assert_eq!(by_frames, 16_016_000);
+        assert_ne!(by_ticks, by_frames, "indexing by tick would drift");
+    }
 }

@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use bridge_audio::PcmBus;
 use bridge_contract::{EncoderInfo, ErrorCode, ErrorPayload};
 use bridge_session::{Output, OutputCommand, OutputEvent, Reporter, StreamSettings};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -15,7 +16,7 @@ use tokio::task::JoinHandle;
 use crate::args::{EncoderJob, Input};
 use crate::classify::FailureReason;
 use crate::encoders::pick;
-use crate::process::{RunEvent, Telemetry, Timing, failure, run};
+use crate::process::{ProgramFeed, RunEvent, Telemetry, Timing, failure, run};
 use crate::target::Target;
 use bridge_project::Rate;
 use bridge_render::{FrameBus, Size, frame_size};
@@ -24,6 +25,8 @@ use bridge_render::{FrameBus, Size, frame_size};
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long `ffmpeg` may take to finish after `q`.
 pub const STOP_GRACE: Duration = Duration::from_secs(5);
+/// How long `ffmpeg` may take to open Bridge's PCM input after the first frame.
+pub const PCM_ACCEPT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How the output runs `ffmpeg`.
 #[derive(Debug, Clone)]
@@ -36,10 +39,15 @@ pub struct FfmpegConfig {
     pub input: Input,
     /// Program frames for [`Input::RawPipe`]. Without them that input cannot start.
     pub frames: Option<FrameBus>,
+    /// The program mix for [`Input::RawPipe`]. Without it the stream carries silence from
+    /// `anullsrc`.
+    pub audio: Option<PcmBus>,
     /// See [`CONNECT_TIMEOUT`].
     pub connect_timeout: Duration,
     /// See [`STOP_GRACE`].
     pub stop_grace: Duration,
+    /// See [`PCM_ACCEPT_TIMEOUT`].
+    pub pcm_accept_timeout: Duration,
 }
 
 impl FfmpegConfig {
@@ -50,8 +58,10 @@ impl FfmpegConfig {
             encoders,
             input: Input::TestPattern,
             frames: None,
+            audio: None,
             connect_timeout: CONNECT_TIMEOUT,
             stop_grace: STOP_GRACE,
+            pcm_accept_timeout: PCM_ACCEPT_TIMEOUT,
         }
     }
 
@@ -60,6 +70,13 @@ impl FfmpegConfig {
     pub fn with_program(mut self, frames: FrameBus) -> Self {
         self.input = Input::RawPipe;
         self.frames = Some(frames);
+        self
+    }
+
+    /// Sends the program mix to `ffmpeg` as its sound instead of silence.
+    #[must_use]
+    pub fn with_audio(mut self, pcm: PcmBus) -> Self {
+        self.audio = Some(pcm);
         self
     }
 
@@ -298,6 +315,7 @@ impl Actor {
             sample_rate: settings.sample_rate,
             channels: settings.channels,
             target: Target::new(&settings.url, &settings.stream_key),
+            pcm_port: None,
         };
 
         let generation = self.generation;
@@ -314,15 +332,19 @@ impl Actor {
         let timing = Timing {
             connect_timeout: self.config.connect_timeout,
             stop_grace: self.config.stop_grace,
+            pcm_accept: self.config.pcm_accept_timeout,
         };
         let telemetry = self.telemetry.clone();
         // Subscribing wakes the renderer, so frames are ready while `ffmpeg` starts.
-        let frames = match job.input {
-            Input::RawPipe => self.config.frames.as_ref().map(FrameBus::subscribe),
+        let program = match job.input {
+            Input::RawPipe => self.config.frames.as_ref().map(|bus| ProgramFeed {
+                frames: bus.subscribe(),
+                pcm: self.config.audio.clone(),
+            }),
             Input::TestPattern => None,
         };
         let task =
-            tokio::spawn(async move { run(&ffmpeg, job, timing, run_events_tx, stop_rx, telemetry, frames).await });
+            tokio::spawn(async move { run(&ffmpeg, job, timing, run_events_tx, stop_rx, telemetry, program).await });
         self.current = Some(Run { generation, stop, task });
     }
 

@@ -3,13 +3,16 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use bridge_audio::{Mixer, MixerConfig, PcmBus, samples_for_tick};
 use bridge_contract::ErrorCode;
 use bridge_encoder::{
     FfmpegConfig, FfmpegOutput, Input, LIBX264, RENDER_UNAVAILABLE, Telemetry, info, probe_encoders, shutdown_pair,
     spec,
 };
+use bridge_platform::{AudioManager, FakeAudioSessions, test_tone_key, test_tone_script};
+use bridge_project::Rate;
 use bridge_render::FrameBus;
-use bridge_session::{Output, OutputCommand, OutputEvent, Reporter, StreamSettings};
+use bridge_session::{Output, OutputCommand, OutputEvent, ProgramView, Reporter, StreamSettings};
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
@@ -320,4 +323,218 @@ async fn program_output_without_a_renderer_is_unavailable() {
     let h = harness_with(config);
     assert!(!h.output.available());
     assert_eq!(h.output.unavailable_reason(), Some(RENDER_UNAVAILABLE));
+}
+
+// Program audio: the mix reaches `fake-ffmpeg` over the loopback socket, frame by frame.
+
+/// A mixer that plays only the test tone, and its bus.
+async fn mixer_with_tone() -> (Mixer, PcmBus) {
+    let fake = FakeAudioSessions::real_time();
+    fake.script(test_tone_key(), test_tone_script());
+    let sessions = AudioManager::spawn(Box::new(fake)).expect("sessions");
+    let pcm = PcmBus::new();
+    let mixer = Mixer::spawn(MixerConfig {
+        view: watch::channel(ProgramView::default()).1,
+        sessions: std::sync::Arc::new(sessions),
+        pcm: pcm.clone(),
+        events: None,
+        test_tone: Some(test_tone_key()),
+    })
+    .expect("mixer");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    (mixer, pcm)
+}
+
+/// The audio frames of the first `video` frames: `floor(video * 48000 * den / num)`.
+fn s(rate: Rate, video: u64) -> u64 {
+    (0..video).map(|tick| samples_for_tick(rate, tick) as u64).sum()
+}
+
+/// A stream of the `report` family: the report file is named after the key.
+struct Reported {
+    h: Harness,
+    report: PathBuf,
+}
+
+impl Reported {
+    fn start(scenario: &str, fps: f64, config: FfmpegConfig) -> Self {
+        let mut h = harness_with(config);
+        let name = format!(
+            "audio-{scenario}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        );
+        let report = std::env::temp_dir().join(format!("fake-ffmpeg-{name}.report"));
+        h.output.command(OutputCommand::Start(StreamSettings {
+            frame_rate: fps,
+            url: format!("rtmp://fake/{scenario}"),
+            stream_key: name,
+            ..raw_settings(scenario)
+        }));
+        Self { h, report }
+    }
+
+    /// Stops the stream and returns what the fake saw.
+    async fn stop(mut self) -> std::collections::HashMap<String, f64> {
+        self.h.output.command(OutputCommand::Stop);
+        assert_eq!(self.h.report().await, OutputEvent::Stopped);
+        let text = std::fs::read_to_string(&self.report).expect("report");
+        let _ = std::fs::remove_file(&self.report);
+        text.lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(key, value)| (key.to_owned(), value.parse().expect("number")))
+            .collect()
+    }
+}
+
+fn audio_config(pcm: &PcmBus) -> FfmpegConfig {
+    let mut config = config().with_program(FrameBus::new()).with_audio(pcm.clone());
+    config.stop_grace = Duration::from_secs(3);
+    config
+}
+
+/// Runs a `report` stream for three seconds at `fps` and checks that the audio kept in step.
+async fn audio_keeps_in_step(fps: f64, rate: Rate) {
+    let (_mixer, pcm) = mixer_with_tone().await;
+    let mut stream = Reported::start("report", fps, audio_config(&pcm));
+    assert_eq!(stream.h.report().await, OutputEvent::Live);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let audio = stream.h.telemetry.borrow().audio.expect("audio telemetry");
+    let seen = stream.stop().await;
+    assert_eq!(seen["audio_connected"], 1.0);
+    assert_eq!(seen["audio_eof"], 1.0);
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a frame count")]
+    let (video, audio_frames) = (seen["frames"] as u64, seen["audio_frames"] as u64);
+    assert!(video > 60, "{video} frames");
+    assert!(
+        [s(rate, video), s(rate, video + 1)].contains(&audio_frames),
+        "{audio_frames} audio frames for {video} video frames"
+    );
+    assert!(
+        (0.24..=0.26).contains(&seen["audio_peak"]),
+        "peak {}",
+        seen["audio_peak"]
+    );
+    assert!(audio.filled_frames <= 3200, "{audio:?}");
+    assert!(audio.dropped_frames <= 3200, "{audio:?}");
+    assert!((960..=4000).contains(&audio.queued_frames), "{audio:?}");
+}
+
+#[tokio::test]
+async fn program_audio_reaches_ffmpeg_in_step_with_the_frames() {
+    audio_keeps_in_step(30.0, Rate { num: 30, den: 1 }).await;
+}
+
+#[tokio::test]
+async fn program_audio_at_29_97_follows_the_frame_count() {
+    audio_keeps_in_step(29.97, Rate { num: 30_000, den: 1001 }).await;
+}
+
+#[tokio::test]
+async fn a_stopped_mixer_fills_silence_and_the_stream_goes_on() {
+    let pcm = PcmBus::new();
+    let mut stream = Reported::start("report", 30.0, audio_config(&pcm));
+    assert_eq!(stream.h.report().await, OutputEvent::Live);
+    let frame = |h: &Harness| {
+        h.telemetry
+            .borrow()
+            .progress
+            .as_ref()
+            .and_then(|p| p.frame)
+            .unwrap_or(0)
+    };
+    let before = frame(&stream.h);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let audio = stream.h.telemetry.borrow().audio.expect("audio telemetry");
+    let rose = frame(&stream.h) - before;
+    let seen = stream.stop().await;
+    assert!(audio.filled_frames >= 72_000, "{audio:?}");
+    assert!(rose >= 50, "{rose} frames in 2 s");
+    assert_eq!(seen["audio_peak"], 0.0);
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a frame count")]
+    let (video, audio_frames) = (seen["frames"] as u64, seen["audio_frames"] as u64);
+    let rate = Rate { num: 30, den: 1 };
+    assert!([s(rate, video), s(rate, video + 1)].contains(&audio_frames));
+}
+
+#[tokio::test]
+async fn skipped_ticks_skip_their_audio() {
+    let (_mixer, pcm) = mixer_with_tone().await;
+    let mut stream = Reported::start("slowreport", 30.0, audio_config(&pcm));
+    assert_eq!(stream.h.report().await, OutputEvent::Live);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let skipped = stream.h.telemetry.borrow().skipped_frames.expect("skipped");
+    let seen = stream.stop().await;
+    assert!(skipped > 10, "{skipped} skipped ticks");
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a frame count")]
+    let (video, audio_frames) = (seen["frames"] as u64, seen["audio_frames"] as u64);
+    assert!((15..=45).contains(&video), "{video} frames");
+    let rate = Rate { num: 30, den: 1 };
+    assert!(
+        [s(rate, video), s(rate, video + 1)].contains(&audio_frames),
+        "{audio_frames} audio frames for {video} video frames"
+    );
+}
+
+#[tokio::test]
+async fn a_reader_that_takes_audio_slowly_makes_the_writer_skip() {
+    let (_mixer, pcm) = mixer_with_tone().await;
+    let mut h = harness_with(audio_config(&pcm));
+    h.output.command(OutputCommand::Start(raw_settings("slowaudio")));
+    assert_eq!(h.report().await, OutputEvent::Live);
+    timeout(
+        Duration::from_secs(10),
+        h.telemetry
+            .wait_for(|t| t.skipped_frames.is_some_and(|skipped| skipped > 5)),
+    )
+    .await
+    .expect("skipped ticks")
+    .expect("telemetry");
+    h.output.command(OutputCommand::Stop);
+    assert_eq!(h.report().await, OutputEvent::Stopped);
+}
+
+#[tokio::test]
+async fn ffmpeg_that_never_opens_the_audio_input_fails_as_spawn_failed() {
+    let pcm = PcmBus::new();
+    let mut config = audio_config(&pcm);
+    config.pcm_accept_timeout = Duration::from_secs(1);
+    let mut h = harness_with(config);
+    h.output.command(OutputCommand::Start(raw_settings("noaudio")));
+    loop {
+        match h.report().await {
+            OutputEvent::Live => {}
+            event => {
+                assert_eq!(Harness::failure_reason(&event), "spawn_failed");
+                break;
+            }
+        }
+    }
+    assert!(pcm.subscribe(1760, 1600).is_some(), "the failed run let the bus go");
+}
+
+#[tokio::test]
+async fn a_failed_run_resumes_with_a_new_audio_connection() {
+    let pcm = PcmBus::new();
+    let mut h = harness_with(audio_config(&pcm));
+    h.output.command(OutputCommand::Start(raw_settings("drop")));
+    assert_eq!(h.report().await, OutputEvent::Live);
+    assert_eq!(Harness::failure_reason(&h.report().await), "exited");
+    drop(pcm.subscribe(1760, 1600).expect("the dead run let the bus go"));
+
+    h.output.command(OutputCommand::Resume);
+    assert_eq!(h.report().await, OutputEvent::Live);
+    assert!(pcm.subscribe(1760, 1600).is_none(), "the second run holds the bus");
+    h.output.command(OutputCommand::Stop);
+    loop {
+        match h.report().await {
+            OutputEvent::Stopped => break,
+            OutputEvent::Failed(_) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(pcm.subscribe(1760, 1600).is_some());
 }
