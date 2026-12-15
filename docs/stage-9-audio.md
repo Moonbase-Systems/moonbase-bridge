@@ -513,7 +513,8 @@ Od kroku D dokument z źródłami `audio` daje jeden `source.error` `unsupported
 - [x] Testy na Windows (`just test-win`): mapowanie błędów, konwersja formatów. Bez urządzeń w CI.
 - [ ] **Mini kamień milowy:** mikrofon na kanale słychać w VLC. Fader, pan, mute i solo działają. Wyjęcie mikrofonu w `live`: obraz i RTMP trwają, `device_lost`, powrót sam.
   - Sprawdzone 15 grudnia 2026: operator słyszy mikrofon w strumieniu, a zmiana mikrofonu w trakcie `live` działa bez zerwania RTMP (log Bridge).
-  - Zostało: fader, pan i mute na słuch, wyjęcie mikrofonu w `live` i jego powrót. Solo czeka na krok H.
+  - Sprawdzone z operatorem 15 grudnia 2026, razem z krokami C i G („wszystko działa”): fader, pan, mute i efekty na strumieniu, mierniki z głosem, słuchawki, solo i nagranie lokalne w przeglądarce.
+  - Zostało: wyjęcie mikrofonu w `live` i jego powrót. Log Bridge z tego strumienia (niecałe 2 minuty) nie ma `device_lost`, więc utrata urządzenia nie jest potwierdzona. Jedno z wejść to wirtualne SteelSeries Sonar, które może nie znikać razem z mikrofonem USB. Solo w Bridge czeka na krok H.
 
 #### Zmiany względem planu
 
@@ -535,15 +536,12 @@ Od kroku D dokument z źródłami `audio` daje jeden `source.error` `unsupported
 - [x] Bridge: po handshake'u powtórzenie otwartych `source.error` (G2).
 - [x] Bridge ogłasza `audio_mix` (tylko Windows, bez `--test-pattern`, z rendererem albo `--simulate-output`).
 - [x] Sprawdzone na Windows bez operatora 15 grudnia 2026 (drugi Bridge na porcie 9573, wersja debug, dokument z pięcioma efektami na kanale i dwoma nieistniejącymi mikrofonami): `audio.levels` 15,0 na sekundę przez minutę strumienia, dwa `device_lost` powtórzone drugiemu połączeniu, sygnał testowy w RTMP −15,05 dB RMS bez przerw przez 20 s, `filled` 0, `dropped` 0, rezerwa 32–45 ms. Kanały były ciche, więc nie sprawdza to brzmienia efektów ani ruchu mierników.
-- [ ] **Sprawdzić ręcznie na Windows z operatorem** (wymaga mikrofonów, nic z tego nie sprawdzono na słuch ani w przeglądarce):
-  - mierniki ruszają się z głosem, mute zbija kanał i master;
-  - słuchawki, solo i wybór wyjścia działają jak przedtem;
-  - nagranie lokalne w trybie połączonym ma dźwięk mikrofonu;
-  - wyjęcie mikrofonu pokazuje notę „odłączony” i −60, a powrót ją czyści. Przeładowanie gniazda przy wyjętym mikrofonie pokazuje notę znowu;
+- [x] Sprawdzone z operatorem 15 grudnia 2026: mierniki ruszają się z głosem, a mute je zbija; słuchawki i solo działają jak przedtem; nagranie lokalne ma dźwięk mikrofonu.
+- [ ] Zostało do sprawdzenia:
+  - wyjęcie mikrofonu pokazuje notę „odłączony” i −60, a powrót ją czyści, także po przeładowaniu gniazda;
   - zatrzymanie Bridge przełącza mierniki na przeglądarkę w ciągu sekundy, a start wraca;
   - przeciąganie suwaka nie migocze miernikami;
   - dźwięk nakładki rusza miernikiem nakładek i pokazuje notę, a testy Overlay Lab przechodzą.
-- **Uwaga:** `audio_mix` jest ogłaszane, ale reszta kamienia milowego kroku F (fader, pan i mute na słuch, wyjęcie mikrofonu i powrót) nie jest sprawdzona, więc jej punkty zostają niezaznaczone. Gałąź nie jest wydana.
 
 #### Zmiany względem planu
 

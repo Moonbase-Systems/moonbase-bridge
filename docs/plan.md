@@ -113,8 +113,8 @@ Zamknięty na Windows 14 grudnia 2026: kamień milowy sprawdzony (RX 9070 XT), 2
 
 ## 9. Miks programu: `bridge-audio` (STU-29)
 
-- [ ] Kanały z dokumentu: głośność, mute, balans.
-- [ ] DSP: EQ, kompresor, limiter, bramka. Testy na buforach, bez urządzeń.
+- [x] Kanały z dokumentu: głośność, mute, balans.
+- [x] DSP: EQ, kompresor, limiter, bramka. Testy na buforach, bez urządzeń.
 - [ ] PCM do `ffmpeg` razem z obrazem. Utrata mikrofonu nie zatrzymuje obrazu.
 
 ## 10. Później w tym samym terminie
