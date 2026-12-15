@@ -6,6 +6,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod cli;
+mod levels;
 mod logging;
 mod previews;
 mod shutdown;
@@ -20,9 +21,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use bridge_audio::{AudioSourceEvent, Mixer, MixerConfig, PcmBus};
 use bridge_contract::{
-    CONTRACT_VERSION, Capabilities, Device, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_CAMERA_CAPTURE,
-    FEATURE_PROGRAM_PREVIEW, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_WINDOW_CAPTURE, RendererInfo,
-    ServerFrame,
+    CONTRACT_VERSION, Capabilities, Device, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_AUDIO_MIX,
+    FEATURE_CAMERA_CAPTURE, FEATURE_PROGRAM_PREVIEW, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW,
+    FEATURE_WINDOW_CAPTURE, RendererInfo, ServerFrame,
 };
 use bridge_encoder::{FfmpegConfig, FfmpegOutput, Input, ShutdownTrigger, Telemetry, VideoSessions, shutdown_pair};
 use bridge_platform::{AudioManager, DeviceWatcher, GpuShareSlot, SourceManager, TestToneSessions, test_tone_key};
@@ -114,15 +115,43 @@ fn forward_source_events(
 /// What the program mix needs from `main`.
 struct AudioSetup {
     pcm: PcmBus,
+    /// The capture sessions. `None` when they did not start, and then the program stays silent.
+    sessions: Option<Arc<AudioManager>>,
     /// `--audio-test-tone`.
     test_tone: bool,
+    /// Bridge advertises `audio_mix` and sends `audio.levels`.
+    announce: bool,
 }
 
 impl AudioSetup {
-    fn new(test_tone: bool) -> Self {
+    /// Starts the sessions now, because `audio_mix` is decided before the server binds.
+    ///
+    /// The program is the mix unless `--test-pattern` publishes a sine instead, and with a renderer
+    /// or a simulated output, because without one `with_audio` is not wired. Then Bridge
+    /// advertises `audio_mix` and sends `audio.levels`, on Windows only, where devices open.
+    fn new(cli: &Cli, has_renderer: bool, features: &mut Vec<String>) -> Self {
+        let test_tone = cli.audio_test_tone;
+        let mut factory = bridge_platform::system_audio_sessions();
+        if test_tone {
+            factory = Box::new(TestToneSessions::new(factory));
+            tracing::warn!("the program mix carries a 1 kHz test tone at -12 dBFS (--audio-test-tone)");
+        }
+        let sessions = AudioManager::spawn(factory)
+            .inspect_err(
+                |error| tracing::error!(%error, "cannot start the audio sessions; the program mix stays silent"),
+            )
+            .ok()
+            .map(Arc::new);
+        let carries_mix = !cli.test_pattern && (cli.simulate_output || has_renderer);
+        let announce = cfg!(windows) && carries_mix && sessions.is_some();
+        if announce {
+            features.push(FEATURE_AUDIO_MIX.to_owned());
+        }
         Self {
             pcm: PcmBus::new(),
+            sessions,
             test_tone,
+            announce,
         }
     }
 }
@@ -188,7 +217,11 @@ impl App {
         }
         let open_errors = OpenErrors::default();
         let (events, audio_events) = forward_source_events(publisher.clone(), open_errors.clone());
-        let mixer = start_mixer(program.clone(), audio.pcm, audio_events, audio.test_tone);
+        let announce = audio.announce;
+        let mixer = start_mixer(program.clone(), audio, audio_events);
+        if announce && let Some(mixer) = &mixer {
+            levels::spawn(publisher.clone(), mixer.stats().clone());
+        }
         let renderer_view = program.clone();
         let renderer = render.and_then(|render| {
             let hooks = ProgramHooks {
@@ -253,24 +286,15 @@ impl bridge_server::Application for App {
 /// session, whatever the document says.
 fn start_mixer(
     view: watch::Receiver<ProgramView>,
-    pcm: PcmBus,
+    audio: AudioSetup,
     events: mpsc::UnboundedSender<AudioSourceEvent>,
-    test_tone: bool,
 ) -> Option<Mixer> {
-    let mut factory = bridge_platform::system_audio_sessions();
-    if test_tone {
-        factory = Box::new(TestToneSessions::new(factory));
-        tracing::warn!("the program mix carries a 1 kHz test tone at -12 dBFS (--audio-test-tone)");
-    }
-    let sessions = AudioManager::spawn(factory)
-        .inspect_err(|error| tracing::error!(%error, "cannot start the audio sessions; the program mix stays silent"))
-        .ok()?;
     Mixer::spawn(MixerConfig {
         view,
-        sessions: Arc::new(sessions),
-        pcm,
+        sessions: audio.sessions?,
+        pcm: audio.pcm,
         events: Some(events),
-        test_tone: test_tone.then(test_tone_key),
+        test_tone: audio.test_tone.then(test_tone_key),
     })
     .inspect_err(|error| tracing::error!(%error, "cannot start the mixer; the program mix stays silent"))
     .ok()
@@ -384,7 +408,7 @@ async fn main() -> Result<()> {
     let source_previews = hub.as_ref().map(|hub| Hub::source(hub, &meter));
     let mut encoders = Vec::new();
     let mut trigger: Option<ShutdownTrigger> = None;
-    let audio = AudioSetup::new(cli.audio_test_tone);
+    let audio = AudioSetup::new(&cli, render.is_some(), &mut features);
     let choice = if simulate {
         features.push(FEATURE_SIMULATED_OUTPUT.to_owned());
         OutputChoice::Simulated
