@@ -219,7 +219,13 @@ fn sweep(inner: &Inner, now: Instant) {
         match result {
             Ok(session) => entry.session = Some(session),
             Err(error) => {
-                tracing::warn!(?key, code = error.code, "{}", error.message);
+                // A device that stays away fails every `retry`: one warning says it.
+                let repeated = matches!(sink.status(), LiveStatus::Failed(last) if last.code == error.code);
+                if repeated {
+                    tracing::debug!(?key, code = error.code, "still cannot open: {}", error.message);
+                } else {
+                    tracing::warn!(?key, code = error.code, "{}", error.message);
+                }
                 sink.set_status(LiveStatus::Failed(error));
                 entry.next_open = Some(now + inner.retry);
             }
