@@ -447,7 +447,10 @@ Od kroku D dokument z źródłami `audio` daje jeden `source.error` `unsupported
   - ffmpeg nie otwiera wejścia dźwięku: `spawn_failed`;
   - wznowienie po błędzie zwalnia magistralę i otwiera nowe połączenie.
 - [x] Test e2e w WSL (`publishes_program_audio_with_the_picture`, prawdziwy `ffmpeg`, lavapipe): dwa błyski w obrazie i dwa tony w tych samych chwilach `MediaClock`. `ffprobe` widzi AAC, 48 kHz, 2 kanały. Dźwięk jest 22 ms i 12 ms za obrazem. Granice testu to 100 ms i 50 ms. Cel < 1 klatki zostaje przy kroku K.
-- [ ] **Mini kamień milowy:** ton testowy (`--audio-test-tone`, tylko diagnostyka) z obrazem programu w VLC na Windows. `speed` 1,0. Pięć razy „Na program” bez przerwy w dźwięku.
+- [x] **Mini kamień milowy:** ton testowy (`--audio-test-tone`, tylko diagnostyka) z obrazem programu w VLC na Windows. `speed` 1,0. Pięć razy „Na program” bez przerwy w dźwięku.
+  - Wynik z 15 grudnia 2026 (RX 9070 XT, strumień nagrany z MediaMTX i sprawdzony w `ffmpeg`, nie na słuch w VLC): AAC 48 kHz stereo, RMS −15,05 dB (oczekiwane −15), pięć razy „Na program” bez ciszy.
+  - Pomiar wykrył błąd: spóźniony tik wyrzucał czekający dźwięk jako nadmiar, więc zapas spadał z 37 do około 10 ms i obciążenie dawało przerwy. Próg liczy teraz spóźnienie (`read_late`), a pominięty tik wyrzuca tylko swój dźwięk (`skip`).
+  - Po poprawce: zapas 36–53 ms, `filledMs` i `droppedMs` 0, bez przerw w 170 s nagrania przy minucie pełnego obciążenia procesora.
 
 #### Zmiany względem planu
 
