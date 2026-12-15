@@ -117,6 +117,22 @@ camera-win camera="0" seconds="15" width="1920" height="1080" fps="30":
     (cd "$dir" && ./camera.exe {{ camera }} {{ seconds }} {{ width }} {{ height }} {{ fps }})
     if [ -f "$dir/camera.png" ]; then mv "$dir/camera.png" camera.png; fi
 
+# List the audio inputs. With the number of one, also record it to audio.wav and print its drift against QPC and the packet spacing
+[linux]
+audio-win input="" seconds="30":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo xwin build --target {{ win_target }} -p bridge-platform --example audio
+    dir="$(just _win-dir)"
+    cp target/{{ win_target }}/debug/examples/audio.exe "$dir/"
+    if [ -z "{{ input }}" ]; then
+        (cd "$dir" && ./audio.exe)
+    else
+        rm -f "$dir/audio.wav"
+        (cd "$dir" && ./audio.exe {{ input }} {{ seconds }})
+        if [ -f "$dir/audio.wav" ]; then mv "$dir/audio.wav" audio.wav; fi
+    fi
+
 # Capture the main display for a few seconds and save the last frame as capture.png
 [linux]
 capture-win seconds="3":
