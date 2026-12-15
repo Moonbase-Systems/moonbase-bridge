@@ -5,12 +5,12 @@
 //! and, in tests, `audio-fake`.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use bridge_contract::{SourceError, SourceId, SourceRecovered};
+use bridge_contract::{AudioLevels, EffectReduction, SourceError, SourceId, SourceRecovered};
 use bridge_platform::{AudioKey, AudioManager, MediaClock, pro_audio_thread};
 use bridge_project::EffectId;
 use bridge_session::ProgramView;
@@ -21,6 +21,7 @@ use crate::control::{AudioReports, Control};
 use crate::drift::InputStats;
 use crate::engine::{MixCounters, MixerCore, QUEUE_CAPACITY};
 use crate::graph::ReductionMeter;
+use crate::meter::MeterBoard;
 use crate::pcm::PcmBus;
 use crate::plan::Chain;
 
@@ -65,6 +66,11 @@ pub struct MixStats {
     /// Where the compressors of the running graph publish their reduction. Only the control thread
     /// and readers lock it; the mixer only stores into the cells.
     pub(crate) reductions: Arc<Mutex<Vec<ReductionMeter>>>,
+    /// The level cells of the running graph. Like `reductions`, locked only by the control thread
+    /// and the reader, never by the mixer.
+    pub(crate) meters: Arc<Mutex<Option<MeterBoard>>>,
+    /// Blocks made when [`Self::take_levels`] last ran.
+    levels_at: Arc<AtomicU64>,
 }
 
 /// How one source's ring is doing.
@@ -124,6 +130,32 @@ impl MixStats {
                 db: f64::from(meter.cell.load()),
             })
             .collect()
+    }
+
+    /// The meters since the last call, which resets the peaks, so one caller only. `None` without
+    /// a document, and when the mixer made no block since the last call. The compressor
+    /// reductions are those of [`Self::reductions`] (the overlay bus has none until step J).
+    pub fn take_levels(&self) -> Option<AudioLevels> {
+        let blocks = self.blocks();
+        if self.levels_at.swap(blocks, Ordering::Relaxed) == blocks {
+            return None;
+        }
+        let mut levels = self
+            .meters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()?
+            .take();
+        levels.reductions = self
+            .reductions()
+            .into_iter()
+            .filter(|reduction| reduction.chain != Chain::Overlay)
+            .map(|reduction| EffectReduction {
+                effect_id: reduction.effect_id.to_string(),
+                db: reduction.db,
+            })
+            .collect();
+        Some(levels)
     }
 
     /// Drift and reserve of every source that has a session.

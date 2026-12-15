@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use bridge_contract::{SourceId, source_error_code};
+use bridge_contract::{AudioLevels, SourceId, source_error_code};
 use bridge_platform::{
     AudioFormat, AudioKey, AudioManager, FakeAudioSessions, FakeScript, LiveError, test_tone_key, test_tone_script,
 };
@@ -627,6 +627,10 @@ fn the_mix_does_not_allocate() {
     );
     assert!(harness.stats.blocks() > 1000);
     assert_eq!(harness.stats.panics(), 0);
+    assert!(
+        harness.stats.take_levels().is_some(),
+        "the meters ran inside the window"
+    );
 }
 
 #[test]
@@ -770,4 +774,131 @@ fn mixer_threads_start_and_stop() {
     );
     assert!(!bus.mixer_running());
     drop(view_tx);
+}
+
+const HOST_CHANNEL: &str = "00000000-0000-4000-8000-000000000005";
+const GUEST_CHANNEL: &str = "00000000-0000-4000-8000-000000000008";
+
+fn channel(levels: &AudioLevels, id: &str) -> (f64, f64) {
+    let found = levels
+        .channels
+        .iter()
+        .find(|level| level.channel_id == id)
+        .unwrap_or_else(|| panic!("no reading for {id}"));
+    (found.peak_db, found.rms_db)
+}
+
+fn assert_db(actual: (f64, f64), expected: (f64, f64), tolerance: f64) {
+    assert!(
+        (actual.0 - expected.0).abs() <= tolerance && (actual.1 - expected.1).abs() <= tolerance,
+        "{actual:?} is not {expected:?} within {tolerance} dB"
+    );
+}
+
+#[test]
+fn meters_read_channels_and_master_after_the_mute() {
+    let mut harness = Harness::with_doc(fixture());
+    harness.run(2.0);
+    let _ = harness.stats.take_levels();
+    harness.run(0.1);
+    let levels = harness.stats.take_levels().expect("levels");
+    assert_eq!(levels.channels.len(), 2, "channels in mixer order");
+    assert_eq!(levels.channels[0].channel_id, HOST_CHANNEL);
+    assert_db(channel(&levels, HOST_CHANNEL), (-9.03, -12.04), 0.1);
+    assert_db(channel(&levels, GUEST_CHANNEL), (-60.0, -60.0), 0.0);
+    assert_db((levels.master.peak_db, levels.master.rms_db), (-10.97, -13.98), 0.1);
+    assert_db((levels.overlay.peak_db, levels.overlay.rms_db), (-60.0, -60.0), 0.0);
+    assert!(levels.reductions.is_empty());
+}
+
+#[test]
+fn a_channel_outside_the_program_scene_keeps_its_meter_and_leaves_the_master() {
+    let mut harness = Harness::with_doc(fixture());
+    harness.edit(|doc| doc["project"]["scenes"][0]["elements"][0]["visibility"] = json!(false));
+    harness.run(2.0);
+    let _ = harness.stats.take_levels();
+    harness.run(0.1);
+    let levels = harness.stats.take_levels().expect("levels");
+    assert_db(channel(&levels, HOST_CHANNEL), (-9.03, -12.04), 0.1);
+    assert_db((levels.master.peak_db, levels.master.rms_db), (-60.0, -60.0), 0.0);
+}
+
+#[test]
+fn a_fader_drag_leaves_the_meter_steady() {
+    let mut harness = Harness::with_doc(fixture());
+    harness.run(2.0);
+    let _ = harness.stats.take_levels();
+    for step in 0..10 {
+        harness.edit(|doc| mixer(doc)["master"]["volume"] = json!(0.8 - f64::from(step) * 0.01));
+        harness.run(0.02);
+        let levels = harness.stats.take_levels().expect("levels");
+        let (_, rms) = channel(&levels, HOST_CHANNEL);
+        assert!((rms + 12.04).abs() < 0.2, "step {step}: host RMS {rms}");
+    }
+}
+
+#[test]
+fn a_lost_microphone_reads_silence_within_100_ms() {
+    let mut harness = Harness::with_doc(fixture());
+    harness.run(2.0);
+    harness.fake.fail(&mic("mic-1"), &device_lost());
+    harness.run(0.1);
+    let _ = harness.stats.take_levels();
+    harness.run(0.05);
+    let levels = harness.stats.take_levels().expect("levels");
+    assert_db(channel(&levels, HOST_CHANNEL), (-60.0, -60.0), 0.0);
+}
+
+#[test]
+fn levels_need_a_document_and_a_new_block() {
+    let mut harness = Harness::with_doc(fixture());
+    harness.run(1.0);
+    assert!(harness.stats.take_levels().is_some());
+    assert!(harness.stats.take_levels().is_none(), "no block since the last call");
+    harness.view = ProgramView::default();
+    harness.view_changed = true;
+    harness.run(1.0);
+    assert!(harness.stats.take_levels().is_none(), "no document");
+}
+
+#[test]
+fn levels_return_after_a_panic() {
+    let mut harness = Harness::with_doc(fixture());
+    harness.run(3.0);
+    harness.core.panic_next = true;
+    harness.run(0.02);
+    harness.run(2.0);
+    let _ = harness.stats.take_levels();
+    harness.run(0.1);
+    let levels = harness.stats.take_levels().expect("levels");
+    assert_db(channel(&levels, HOST_CHANNEL), (-9.03, -12.04), 0.1);
+}
+
+#[test]
+fn a_compressor_reports_its_reduction_with_the_levels() {
+    let mut doc = fixture_with_effects();
+    // A threshold and ratio that the sine of the fake microphone surely passes.
+    mixer(&mut doc)["channels"][0]["effects"][3]["parameters"]["thresholdDb"] = json!(-18);
+    mixer(&mut doc)["channels"][0]["effects"][3]["parameters"]["ratio"] = json!(3);
+    let mut harness = Harness::with_doc(doc);
+    harness.run(2.0);
+    let levels = harness.stats.take_levels().expect("levels");
+    assert_eq!(levels.reductions.len(), 1, "{:?}", levels.reductions);
+    assert_eq!(levels.reductions[0].effect_id, "00000000-0000-4000-8000-000000000012");
+    assert!(levels.reductions[0].db < -0.5, "{}", levels.reductions[0].db);
+    assert!(levels.reductions[0].db.is_finite());
+}
+
+#[test]
+fn a_silent_input_has_no_reduction() {
+    let mut harness = Harness::with_doc(fixture_with_effects());
+    harness.run(2.0);
+    let sounding = harness.stats.take_levels().expect("levels");
+    assert!(sounding.reductions[0].db < -0.5, "the sine is compressed first");
+    // The device is back 2 s after the failure, so the compressor hears silence for a while.
+    harness.fake.fail(&mic("mic-1"), &device_lost());
+    harness.run(1.5);
+    let levels = harness.stats.take_levels().expect("levels");
+    assert_eq!(levels.reductions.len(), 1);
+    assert!(levels.reductions[0].db > -0.05, "{}", levels.reductions[0].db);
 }

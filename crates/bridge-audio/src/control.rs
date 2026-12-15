@@ -18,6 +18,7 @@ use crate::block::MAX_INPUTS;
 use crate::drift::{DriftCompensator, InputStats};
 use crate::engine::{Command, Garbage, MixCounters};
 use crate::graph::{MixGraph, build_graph};
+use crate::meter::MeterBoard;
 use crate::mixer::{AudioSourceEvent, MixStats};
 use crate::pcm::PcmBus;
 use crate::plan::{MixPlan, SourceInput};
@@ -237,7 +238,26 @@ impl Control {
                 Some((source.source_id.clone(), hold.slot))
             })
             .collect();
-        let graph = plan.map(|plan| Box::new(build_graph(&plan, &slot_of, &self.graph_channels)));
+        let board = plan.as_ref().map(|plan| {
+            let previous = self
+                .stats
+                .meters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            MeterBoard::for_plan(plan, previous.as_ref())
+        });
+        let graph = plan.map(|plan| {
+            let mut graph = build_graph(&plan, &slot_of, &self.graph_channels);
+            if let Some(board) = &board {
+                graph.connect_meters(board);
+            }
+            Box::new(graph)
+        });
+        *self
+            .stats
+            .meters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = board;
         self.graph_channels = graph.as_ref().map(|graph| graph.channel_ids()).unwrap_or_default();
         self.publish_reductions(graph.as_deref());
         self.pending.push_back(Command::Graph(graph));
