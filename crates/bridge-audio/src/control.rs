@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 use crate::block::MAX_INPUTS;
 use crate::drift::{DriftCompensator, InputStats};
 use crate::engine::{Command, Garbage, MixCounters};
-use crate::graph::build_graph;
+use crate::graph::{MixGraph, build_graph};
 use crate::mixer::{AudioSourceEvent, MixStats};
 use crate::pcm::PcmBus;
 use crate::plan::{MixPlan, SourceInput};
@@ -128,7 +128,6 @@ pub(crate) struct Control {
     revision: u64,
     reports: AudioReports,
     stats: MixStats,
-    logged_effects: bool,
     logged_slots_full: bool,
     logged_resampler: HashSet<AudioKey>,
     issues_logged_for: Option<u64>,
@@ -169,7 +168,6 @@ impl Control {
             revision: 0,
             reports,
             stats,
-            logged_effects: false,
             logged_slots_full: false,
             logged_resampler: HashSet::new(),
             issues_logged_for: None,
@@ -241,6 +239,7 @@ impl Control {
             .collect();
         let graph = plan.map(|plan| Box::new(build_graph(&plan, &slot_of, &self.graph_channels)));
         self.graph_channels = graph.as_ref().map(|graph| graph.channel_ids()).unwrap_or_default();
+        self.publish_reductions(graph.as_deref());
         self.pending.push_back(Command::Graph(graph));
         // Only now release sessions the new graph no longer reads.
         let stale: Vec<AudioKey> = self.holds.keys().filter(|key| !wanted.contains(key)).cloned().collect();
@@ -256,19 +255,32 @@ impl Control {
         }
     }
 
+    /// Lists the compressors of the new graph for readers. A compressor that was in the old graph
+    /// starts at its last reading, so the number does not flash to 0.
+    fn publish_reductions(&self, graph: Option<&MixGraph>) {
+        let meters = graph.map(MixGraph::reductions).unwrap_or_default();
+        let mut list = self
+            .stats
+            .reductions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for meter in &meters {
+            if let Some(before) = list
+                .iter()
+                .find(|before| before.chain == meter.chain && before.effect_id == meter.effect_id)
+            {
+                meter.cell.store(before.cell.load());
+            }
+        }
+        *list = meters;
+    }
+
     fn log_plan(&mut self, plan: &MixPlan) {
         if self.issues_logged_for != Some(self.revision) {
             self.issues_logged_for = Some(self.revision);
             for issue in &plan.issues {
                 tracing::warn!(?issue, "the mix plan leaves something out");
             }
-        }
-        let has_effects = plan.channels.iter().any(|channel| !channel.effects.is_empty())
-            || !plan.master.effects.is_empty()
-            || !plan.overlay.effects.is_empty();
-        if has_effects && !self.logged_effects {
-            self.logged_effects = true;
-            tracing::warn!("audio effects are not applied yet; channels play without them (stage 9 step C)");
         }
     }
 

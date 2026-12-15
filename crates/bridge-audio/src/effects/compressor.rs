@@ -171,7 +171,7 @@ impl Curve {
 }
 
 /// The state that carries over from one graph to the next.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Run {
     detector: f32,
     gain: f32,
@@ -189,6 +189,23 @@ struct Run {
     curve: Curve,
     /// Threshold, knee and ratio the curve was made for, as bits.
     curve_key: [u32; 3],
+}
+
+impl Run {
+    /// `clone_from` without the allocation: the ring is copied in place.
+    fn copy_from(&mut self, old: &Self) {
+        self.detector = old.detector;
+        self.gain = old.gain;
+        self.meter = old.meter;
+        self.max_attack_diff = old.max_attack_diff;
+        self.ring.copy_from_slice(&old.ring[..]);
+        self.write = old.write;
+        self.divisions_left = old.divisions_left;
+        self.attack_frames = old.attack_frames;
+        self.release = old.release;
+        self.curve = old.curve;
+        self.curve_key = old.curve_key;
+    }
 }
 
 #[derive(Debug)]
@@ -397,7 +414,7 @@ impl Compressor {
         self.attack_s.start_at(&old.attack_s);
         self.release_s.start_at(&old.release_s);
         self.makeup.start_at(&old.makeup);
-        self.run.clone_from(&old.run);
+        self.run.copy_from(&old.run);
     }
 }
 

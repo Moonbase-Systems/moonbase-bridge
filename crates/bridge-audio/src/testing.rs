@@ -19,9 +19,24 @@ fn read(name: &str) -> Value {
     serde_json::from_str(&fs::read_to_string(path).expect("fixture")).expect("json")
 }
 
-/// The audio mixer document: a host mic `mic-1` and a muted guest mic `mic-2`.
-pub(crate) fn fixture() -> Value {
+/// The audio mixer document as Studio wrote it: a host mic `mic-1` and a muted guest mic
+/// `mic-2`, with five effects on the host channel, a limiter on the master and a compressor on
+/// the overlay bus.
+pub(crate) fn fixture_with_effects() -> Value {
     read("audio-mixer.json")
+}
+
+/// The same document without any effect, so tests of routing, gains and timing hear the plain
+/// mix, and filter tails do not break their exact-silence checks.
+pub(crate) fn fixture() -> Value {
+    let mut doc = fixture_with_effects();
+    let mixer = mixer(&mut doc);
+    for channel in mixer["channels"].as_array_mut().expect("channels") {
+        channel["effects"] = Value::Array(Vec::new());
+    }
+    mixer["master"]["effects"] = Value::Array(Vec::new());
+    mixer["overlay"]["effects"] = Value::Array(Vec::new());
+    doc
 }
 
 /// A document without audio sources.
