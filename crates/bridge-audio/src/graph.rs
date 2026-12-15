@@ -4,12 +4,14 @@
 //! `process` allocates nothing: every buffer is made in `build_graph`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use bridge_contract::SourceId;
 use bridge_project::{ChannelId, EffectId};
 
 use crate::block::{BLOCK_FRAMES, CHANNELS, InputBlock};
 use crate::effects::{EffectChain, ReductionCell, build_chain};
+use crate::meter::{Meter, MeterBoard};
 use crate::pan::{PanGains, pan_mono, pan_stereo};
 use crate::plan::{Chain, ChannelPlan, MixPlan};
 use crate::ramp::Ramp;
@@ -44,6 +46,8 @@ pub(crate) struct ChannelStrip {
     mute: Ramp,
     program_send: Ramp,
     monitor_send: Ramp,
+    /// Reads the stereo output after the pan and the mute.
+    meter: Meter,
     /// Channels of the last block after the effects. 0 before the first.
     width: usize,
     /// Mono or stereo sum of the inputs, `BLOCK_FRAMES * 2` long.
@@ -73,6 +77,7 @@ impl ChannelStrip {
             mute,
             program_send: Ramp::new(gain(plan.program_send)),
             monitor_send: Ramp::new(gain(plan.monitor_send)),
+            meter: Meter::new(),
             width: 0,
             sum: vec![0.0; BLOCK_FRAMES * CHANNELS],
             out: vec![0.0; BLOCK_FRAMES * CHANNELS],
@@ -88,6 +93,8 @@ impl ChannelStrip {
         self.program_send.start_at(old.program_send.current());
         self.monitor_send.start_at(old.monitor_send.current());
         self.effects.carry_from(&mut old.effects);
+        // The window and the cell move; nothing is allocated.
+        std::mem::swap(&mut self.meter, &mut old.meter);
         self.width = old.width;
     }
 
@@ -99,7 +106,8 @@ impl ChannelStrip {
         self.fader.apply(&mut self.sum[..BLOCK_FRAMES * width], width);
         self.pan_into(width);
         self.mute.apply(&mut self.out, CHANNELS);
-        // Step G: meter tap here (post-mute, pre-send), D10.
+        // The meter tap: post-mute, pre-send (D10).
+        self.meter.push(&self.out);
         // Step K: program delay line for syncOffsetMs > 0 here.
         self.program_send.add_scaled(&self.out, program, CHANNELS);
         self.monitor_send.add_scaled(&self.out, monitor, CHANNELS);
@@ -210,6 +218,8 @@ struct MasterStrip {
     effects: EffectChain,
     volume: Ramp,
     mute: Ramp,
+    /// Reads the program after the mute, before the clamp, as Studio's analyser does.
+    meter: Meter,
 }
 
 /// Every channel and the master.
@@ -232,6 +242,7 @@ pub(crate) fn build_graph(plan: &MixPlan, slot_of: &HashMap<SourceId, usize>, pr
             effects: build_chain(&plan.master.effects),
             volume: Ramp::new(gain(plan.master.volume)),
             mute: Ramp::new(gain(plan.master.mute)),
+            meter: Meter::new(),
         },
     }
 }
@@ -274,6 +285,17 @@ impl MixGraph {
         self.master.volume.start_at(old.master.volume.current());
         self.master.mute.start_at(old.master.mute.current());
         self.master.effects.carry_from(&mut old.master.effects);
+        std::mem::swap(&mut self.master.meter, &mut old.master.meter);
+    }
+
+    /// Points the meters at the cells of `board`. Off the mixer thread, before the graph is queued.
+    pub(crate) fn connect_meters(&mut self, board: &MeterBoard) {
+        for channel in &mut self.channels {
+            if let Some((_, cell)) = board.channels.iter().find(|(id, _)| *id == channel.id) {
+                channel.meter.connect(Arc::clone(cell));
+            }
+        }
+        self.master.meter.connect(Arc::clone(&board.master));
     }
 
     /// One block. `program` and `monitor` are `BLOCK_FRAMES` interleaved stereo frames, overwritten.
@@ -287,6 +309,7 @@ impl MixGraph {
         self.master.effects.process(program, CHANNELS);
         self.master.volume.apply(program, CHANNELS);
         self.master.mute.apply(program, CHANNELS);
+        self.master.meter.push(program);
         // Chrome's destination clips at full scale.
         for sample in program.iter_mut() {
             *sample = if sample.is_nan() { 0.0 } else { sample.clamp(-1.0, 1.0) };

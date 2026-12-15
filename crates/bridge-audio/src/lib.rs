@@ -21,6 +21,7 @@ mod engine;
 mod engine_tests;
 mod gain;
 mod graph;
+mod meter;
 mod mixer;
 mod pan;
 mod pcm;
