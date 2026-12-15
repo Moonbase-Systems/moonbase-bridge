@@ -31,7 +31,7 @@ Stan `moonbase-studio-web` na `feature/program-audio` z 14 grudnia 2026. Bridge 
 - Tylko źródła `audio` mogą wejść do kanału (`application/commands/mixer-commands.ts:89-90`). Jedno źródło należy najwyżej do jednego kanału (walidacja w `schemas/project-file.schema.ts:550-570`).
 - Wartości gainów: `trim.gain = dbToGain(trimDb)` i `fader.gain = dbToGain(faderDb)`, gdzie `dbToGain(db) = 10^(db/20)` (`models/audio.domain.ts:90`). Do tego `pan.pan = pan` i `mute.gain = muted ? 0 : 1`. Wszystkie są ustawiane od razu, bez rampy (`audio-engine.ts:340-343`).
 - Zakresy: trim −24…24 dB, fader −60…12 dB, pan −1…1 (`audio.domain.ts:25-34`). Fader −60 dB to 0,001, nie zero.
-- Liczba kanałów sygnału w kanale: mono, gdy wszystkie źródła są mono. W przeciwnym razie stereo (`GainNode` w trybie `max`). Panorama zawsze oddaje stereo.
+- Liczba kanałów sygnału w kanale: mono, gdy wszystkie źródła są mono. W przeciwnym razie stereo (`GainNode` w trybie `max`). Panorama zawsze oddaje stereo. **Wyjątek: kompresor.** Węzeł `DynamicsCompressorNode` ma zawsze dwa wyjścia, więc kanał mono z kompresorem dochodzi do panoramy jako stereo, a środek daje 0 dB, nie −3 dB (C2).
 - Panorama to `StereoPannerNode` według specyfikacji Web Audio:
   - wejście mono: `x = (pan + 1) / 2`, `L = in·cos(xπ/2)`, `R = in·sin(xπ/2)`. Środek daje −3 dB na każdą stronę;
   - wejście stereo, `pan ≤ 0`: `x = pan + 1`, `L = inL + inR·cos(xπ/2)`, `R = inR·sin(xπ/2)`;
@@ -82,7 +82,8 @@ Stan `moonbase-studio-web` na `feature/program-audio` z 14 grudnia 2026. Bridge 
   - `needed = peak > ceil ? ceil/peak : 1`;
   - spadek gainu natychmiastowy, powrót z `1 − e^(−1/(release·fs))`.
   - Zakresy: sufit −24…0 dB, zwolnienie 5…500 ms, lookahead 1…20 ms. Domyślnie −1 dB, 80 ms, 5 ms.
-  - **Błąd w Studio:** `vca` jest nowym `GainNode` z wartością 1, a detektor jest podłączony do `vca.gain` (`build-effect.ts:121, 132`). Web Audio dodaje sygnał do wartości parametru, więc gain to `1 + g`: +6 dB w spoczynku, a limiter nigdy nie schodzi poniżej 1×.
+  - **Błąd w Studio, poprawiony:** `vca` jest nowym `GainNode` z wartością 1, a detektor jest podłączony do `vca.gain` (`build-effect.ts`). Web Audio dodaje sygnał do wartości parametru, więc gain byłby `1 + g`: +6 dB w spoczynku, a limiter nigdy nie schodziłby poniżej 1×. Commit `73009e1` ustawił `vca.gain.value = 0`.
+  - **Drugi błąd w Studio, poprawiony w kroku C:** detektor nie miał `outputChannelCount`, więc przy stereo miał dwa wyjścia, a pisał tylko pierwsze. Parametr audio dostaje sygnał zmiksowany do mono jako `0,5·(L+R)`, więc gain wynosił `0,5·g`, czyli −6 dB na stereofonicznej magistrali. Teraz `{ outputChannelCount: [1] }` (commit `534a67b`), a Bridge stosuje `g`.
 
 **Mierniki** (`audio-engine.ts:562-615`, `audio.domain.ts:114-133`):
 
@@ -253,7 +254,7 @@ ADR-002 już to rozstrzyga: `fundsp` odpadł. Bridge ma własny kod, mały i tes
 
 - **Biquad** w f64 (stan i współczynniki), postać Direct Form I. Wzory z „Spisu”, w tym Q w dB dla górnoprzepustowego i shelfy bez Q. Bridge kopiuje zachowanie Web Audio, a nie poprawia go (pytanie 3).
 - **Bramka** to port workleta 1:1, z `hold` jako liczbą próbek bez zaokrąglania (take gra worklet; `stepGate` w TS zaokrągla).
-- **Limiter** jak w Studio, ale z gainem `g` zamiast `1 + g`. Studio poprawia swój błąd w kroku C (`vca.gain.value = 0`). Bez tego Bridge i Studio brzmią różnie, a limiter w Studio podnosi poziom o 6 dB.
+- **Limiter** jak w Studio, ale z gainem `g` zamiast `1 + g`. Studio poprawia swoje błędy (`vca.gain.value = 0` i `outputChannelCount: [1]`, patrz „Spis ze Studio”). Bez tego Bridge i Studio brzmią różnie.
 - **Kompresor** to port jądra kompresora Chromium (`DynamicsCompressorKernel`, BSD-3, nota licencyjna w nagłówku pliku):
   - krzywa z kolanem;
   - opóźnienie 6 ms;
@@ -270,9 +271,9 @@ ADR-002 już to rozstrzyga: `fundsp` odpadł. Bridge ma własny kod, mały i tes
   - Liczniki to atomiki, a logi pisze wątek sterujący.
   - W testach `process` jest owinięty w `assert_no_alloc` z `bridge-audio`: własny licznik alokacji (`GlobalAlloc` nad `System`, flaga i licznik w `thread_local`), tylko pod `cfg(test)`. Crate `assert_no_alloc` ma licencję BSD-1-Clause, której `deny.toml` nie dopuszcza, więc go nie używamy i `deny.toml` zostaje bez wyjątku.
 - **Złote liczby.**
-  - Bramka i limiter: Studio dokłada do `pnpm bridge:fixtures` plik `audio-dynamics.json` z `stepGate` i `stepLimiter` na sygnałach testowych (skok, impulsy, sinus z obwiednią). Tolerancja to 1e-6, poza granicą `hold` (±1 próbka).
+  - Bramka i limiter: Studio dokłada do `pnpm bridge:fixtures` plik `audio-dynamics.json` z `stepGate` i `stepLimiter` na sygnałach testowych (skok, impulsy, sinus z obwiednią). Tolerancja to 1e-6. `hold` w testach to zawsze całkowita liczba próbek, więc nie trzeba pozwalać na ±1 próbkę.
   - Biquad: wzory z „Spisu” plus odpowiedź z Chrome. Mała strona `scripts/audio-goldens.html` w Studio, uruchamiana ręcznie w Chrome, zapisuje `getFrequencyResponse` w 48 punktach (`EQ_CURVE_POINTS`) dla kilkunastu ustawień. Plik trafia do `crates/bridge-audio/tests/goldens/`. Tolerancja 0,05 dB.
-  - Kompresor: ta sama strona renderuje w `OfflineAudioContext` (48 kHz) sinus 1 kHz ze skokami −40 → −6 → −40 dBFS i paczkami dla 4 ustawień. Do porównania idzie RMS co 10 ms. Tolerancja ±0,5 dB w stanie ustalonym i ±1,5 dB w przejściach.
+  - Kompresor: ta sama strona renderuje w `OfflineAudioContext` (48 kHz) sinus 1 kHz ze skokami −40 → −6 → −40 dBFS i paczkami dla 4 ustawień. Do porównania idzie RMS co 10 ms. Tolerancja ±0,5 dB w stanie ustalonym i ±1,5 dB w przejściach była planem z góry. Port jest 1:1 tej samej wersji Chromium, więc test ma 0,1 dB na okno 10 ms (C9).
   - Panorama i mierniki: wzory dokładne, test do 1e-6.
 
 ### D10. Mierniki z Bridge
@@ -410,13 +411,44 @@ Kolejność idzie „od końca do końca”, jak w etapach 6 i 7. Najpierw ton t
 
 ### C. DSP na buforach i złote liczby (2 dni, równolegle z D)
 
-- [ ] Panorama (mono i stereo), gainy z rampą, miernik `(L+R)/2` z oknem 2048 (D10).
-- [ ] Biquad: `peaking`, `lowshelf`, `highshelf`, `notch`, `highpass` z Q w dB, wygładzanie parametrów 15 ms.
-- [ ] Bramka i limiter jako port workleta i `dynamics-envelope.ts`. Limiter z gainem `g`.
-- [ ] Kompresor: port jądra Chromium, a gdy nie zmieści się w dniu, zapas z D9. Redukcja w dB.
-- [ ] Łańcuch: kolejność, pominięcie wyłączonych, przenikanie 20 ms przy zmianie, wymiana grafu bez alokacji na wątku miksera (`rtrb` w obie strony).
-- [ ] Studio: poprawka `vca.gain.value = 0` w `build-effect.ts:121` z testem. `audio-dynamics.json` w `pnpm bridge:fixtures`. `scripts/audio-goldens.html` (biquad, kompresor) uruchomione raz w Chrome, wynik w `crates/bridge-audio/tests/goldens/`.
-- [ ] Testy z tolerancjami z D9 i `assert_no_alloc` (własny licznik alokacji z kroku D) wokół `process` w debug.
+- [x] Panorama (mono i stereo) i gainy z rampą: zrobione w kroku D. Miernik `(L+R)/2` z oknem 2048 (D10) przechodzi do kroku G, bo kod ma tam swoje miejsce (`graph.rs`: „Step G: meter tap here”).
+- [x] Biquad: `peaking`, `lowshelf`, `highshelf`, `notch`, `highpass` z Q w dB, wygładzanie parametrów 15 ms (`effects/biquad.rs`, `effects/smooth.rs`). Odpowiedź częstotliwościowa 16 ustawień zgadza się z `getFrequencyResponse` Chrome do 2e-5 dB.
+- [x] Bramka i limiter jako port workleta i `dynamics-envelope.ts` (`effects/gate.rs`, `effects/limiter.rs`). Limiter z gainem `g`. Zgodne ze `stepGate` i `stepLimiter` do 5e-10, a z workletami w Chrome do 1e-6 dB.
+- [x] Kompresor: port jądra Chromium, bez zapasu (`effects/compressor.rs`, nagłówek BSD-3). Redukcja w dB w atomiku, `MixStats::reductions()`. Zgodny z `DynamicsCompressorNode` w Chrome do 3e-5 dB na oknie 10 ms i do 4e-6 dB w redukcji.
+- [x] Łańcuch: kolejność, pominięcie wyłączonych (w `MixPlan`), przenikanie 20 ms przy zmianie, wymiana grafu bez alokacji na wątku miksera (`rtrb` w obie strony, stan kopiowany w `carry_from`).
+- [x] Studio: `vca.gain.value = 0` już było (`73009e1`). Poprawka `outputChannelCount: [1]` z testem. `audio-dynamics.json` w `pnpm bridge:fixtures`. `pnpm bridge:audio-goldens` uruchamia `scripts/audio-goldens.html` w Chrome bez głowy i zapisuje `biquad.json`, `compressor.json` i `worklets.json` w `crates/bridge-audio/tests/goldens/`.
+- [x] Testy z tolerancjami z D9 (ostrzejszymi, C9) i `assert_no_alloc` wokół `carry_from` i `process` podczas przenikania. Ten sam sprawdza `the_mix_does_not_allocate` na fixturze z efektami.
+
+**Jak powstały złote liczby.** `pnpm bridge:audio-goldens` w Studio podaje stronę z lokalnego serwera i otwiera ją w Chrome bez głowy na Windows (`chrome.exe --headless=new` z własnym profilem w `%TEMP%`, uruchamiany z WSL). Strona renderuje w `OfflineAudioContext` 48 kHz i odsyła wyniki do skryptu. Chrome `159.0.8154.59`, `HeadlessChrome/159.0.0.0`. Skrypt zamyka tylko procesy, w których wierszu poleceń jest nazwa jego tymczasowego profilu, i usuwa profil. Bez Chrome działa `--serve`: skrypt podaje adres do otwarcia w dowolnym Chromium.
+
+Największe odchylenia Bridge od złotych liczb:
+
+| Efekt | Odchylenie | Tolerancja testu |
+| --- | --- | --- |
+| biquad, 16 ustawień po 48 punktów | 1,9e-5 dB | 0,05 dB |
+| bramka (`stepGate`, gainy) | 5e-10 | 1e-6 |
+| limiter (`stepLimiter`, gainy) | 5e-10 | 1e-6 |
+| bramka (worklet w Chrome, RMS okien 10 ms) | 6e-7 dB | 0,05 dB |
+| limiter (worklet w Chrome, RMS okien 10 ms) | 8e-8 dB | 0,05 dB |
+| kompresor (Chrome, RMS okien 10 ms, 8 przebiegów) | 2,7e-5 dB | 0,1 dB |
+| kompresor (Chrome, `reduction`) | 3,2e-6 dB | 0,1 dB |
+
+#### Zmiany względem planu
+
+- **C1. Limiter w Studio tracił 6 dB na stereo.** Detektor bez `outputChannelCount` brał liczbę kanałów wejścia i pisał tylko pierwszy kanał, a Chrome miksuje wejście parametru do mono jako `0,5·(L+R)`. Magistrala mastera jest zawsze stereo, więc limiter mastera zawsze tracił 6 dB. `73009e1` tego nie naprawiło. Poprawka: `{ outputChannelCount: [1] }` w `build-effect.ts` z testem (`534a67b`). Złota liczba limitera w `worklets.json` powstała już z tą poprawką.
+- **C2. Kompresor Chrome zawsze oddaje stereo** (`DynamicsCompressor::Process` ma `CHECK_EQ(number_of_channels, 2u)`, a węzeł ma dwa wyjścia). „Mono, gdy wszystkie źródła są mono” nie dotyczy kanału z kompresorem: dochodzi do panoramy jako stereo, więc środek daje 0 dB zamiast −3 dB. Bridge kopiuje to, a `EffectChain::process` zwraca nową szerokość. Przy zmianie szerokości (dodany kompresor, urządzenie z mono na stereo) panorama przechodzi przez jeden blok z prawa mono do prawa stereo, żeby nie kliknąć.
+- **C3. Miernik poziomu przeszedł do kroku G** (patrz wyżej). Rampy panoramy i gainów były już w kroku D.
+- **C4. `vca.gain.value = 0` było już zrobione** (`73009e1`). Zostało drugie poprawienie limitera (C1).
+- **C5. `audio-dynamics.json` leży w `crates/bridge-audio/tests/goldens/`**, nie w `bridge-project/tests/fixtures/studio`. Ten katalog ma dokumenty projektu, a specyfikacja fixtur kasuje w nim każdy `.json`.
+- **C6. Istniejące testy musiały zmienić fixturę.** `testing::fixture()` ma teraz puste listy efektów (kanały, master, nakładki), a `fixture_with_effects()` zwraca plik taki, jaki zapisało Studio. Testy trasowania, gainów i czasu słyszą czysty miks, a filtry nie psują sprawdzeń dokładnej ciszy.
+- **C7. Szew efektów miał zły kształt.** `pub trait Effect` z `Box<dyn Effect>` nie niesie typowanego stanu ani zmiany szerokości. Nic poza crate'em z niego nie korzystało, więc zastąpiło go prywatne `enum Unit`, a `pub use effects::Effect` zniknęło.
+- **C8. Limiter przepuszcza pojedyncze szczyty.** Zwolnienie zaczyna się od razu, przed nadejściem opóźnionego szczytu: impuls 2,0 przy ustawieniach domyślnych wychodzi z 0,9584, powyżej sufitu 0,8913. Studio robi to samo, więc Bridge też, a testy nie sprawdzają `wyjście ≤ sufit`.
+- **C9. Tolerancje złotych liczb kompresora są ostrzejsze niż w D9.** Plan z góry dawał ±0,5 dB i ±1,5 dB, bo nie było pewności, że port będzie 1:1. Jest 1:1 tej samej wersji Chromium (`dynamics_compressor.cc` jest identyczny w tagu `159.0.8154.59`), a odchylenie to 3e-5 dB, więc test ma 0,1 dB. Chwilowe pęknięcie tego testu znaczyłoby błąd w porcie, nie powód do poszerzenia tolerancji.
+- **C10. Opóźnienie łańcucha.** Kompresor dodaje 6 ms, a limiter do 20 ms (lookahead), więc dźwięk jest później niż obraz. Krok K musi mierzyć przesunięcie z włączonymi efektami.
+- **C11. Zmiana kształtu filtra EQ to zmiana łańcucha.** Studio przełącza `type` na żywym węźle, co może kliknąć. W Bridge inny kształt filtra to inny rodzaj efektu, więc łańcuch przenika 20 ms, a zmiana częstotliwości, wzmocnienia i Q nie.
+- **C12. Licencja BSD-3, punkt 2.** Nagłówek `effects/compressor.rs` zawiera pełną notę, co wystarcza dla źródeł. Dla binarnych wydań nota musi trafić też do materiałów, które z nimi idą, a w repozytorium nie ma jeszcze pliku z notami. To zadanie pakowania, do zrobienia przed pierwszym wydaniem.
+- **C13. Test „dodanie kompresora nie robi skoku panoramy” sprawdza pierwsze 280 próbek, nie cały blok.** Nowy kompresor ma pustą linię opóźniającą 6 ms, więc przez 288 próbek jego wyjście to cisza, a potem nagle sygnał. W przenikaniu 20 ms ten skok ma wagę około 0,3 i wynosi mniej więcej 0,15 przy sygnale 0,5. Chrome i Studio robią to samo, a Bridge kopiuje kompresor 1:1, więc zostaje. Skok panoramy, którego dotyczył test, jest sprawdzony na próbkach przed nim.
+- **C14. Drobne różnice w kodzie.** `ReductionCell` i `upmix` leżą w `effects/compressor.rs`, nie w `effects/mod.rs`. Wielomian zwolnienia liczy się z `y1…y4` jak w Chromium, a nie jako suma współczynników razy `release_frames`: te same liczby. Przy kompresorze stan kopiuje `Run::copy_from`, bo `clone_from` z derive alokuje pierścień. Pierścień limitera zapisuje mono po obu stronach, więc przejście mono→stereo nie wymaga kopii. `db(0)` to −1000, jak w Chromium.
 
 ### D. Silnik miksu (1,5 dnia)
 
