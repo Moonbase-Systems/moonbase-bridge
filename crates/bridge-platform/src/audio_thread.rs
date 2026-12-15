@@ -1,13 +1,48 @@
 //! Real-time priority for audio threads (D3).
 
-/// The mixer thread's scheduling class, kept while it runs. Dropping it reverts the thread.
+use std::marker::PhantomData;
+
+/// An audio thread's scheduling class, kept while it runs. Dropping it reverts the thread. It is
+/// `!Send`: MMCSS must be given back on the thread that took it (F7).
 #[derive(Debug)]
 pub struct AudioThreadPriority {
-    _private: (),
+    #[cfg(windows)]
+    raised: Option<crate::windows::Mmcss>,
+    _thread: PhantomData<*const ()>,
 }
 
-/// Raises the calling thread to the MMCSS class "Pro Audio" (D3). Step F implements it with
-/// `AvSetMmThreadCharacteristicsW` on Windows; until then it does nothing.
+impl AudioThreadPriority {
+    /// Whether the thread really got the class. Always `false` off Windows.
+    pub fn is_raised(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.raised.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+}
+
+/// Raises the calling thread to the MMCSS class "Pro Audio" (D3) on Windows. Elsewhere, and when
+/// the system refuses, the thread keeps its priority.
 pub fn pro_audio_thread() -> AudioThreadPriority {
-    AudioThreadPriority { _private: () }
+    AudioThreadPriority {
+        #[cfg(windows)]
+        raised: crate::windows::Mmcss::pro_audio(),
+        _thread: PhantomData,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pro_audio_can_be_raised_and_given_back() {
+        let priority = pro_audio_thread();
+        // Printed, not asserted: a CI machine may lack MMCSS.
+        println!("MMCSS raised: {}", priority.is_raised());
+    }
 }

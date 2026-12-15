@@ -4,18 +4,22 @@
 #![allow(unsafe_code)]
 
 mod audio;
+mod audio_capture;
 mod camera;
 mod cameras;
 mod capture;
 mod displays;
+mod mmcss;
 mod preview_gpu;
 mod window_capture;
 mod window_list;
 
 use bridge_contract::{Device, DeviceKind};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
-use crate::{DeviceBackend, DeviceError};
+use crate::clock::stamp_age_ns;
+use crate::{DeviceBackend, DeviceError, MediaClock};
 
 /// Keeps COM initialized on this thread for as long as it lives.
 struct Com(bool);
@@ -111,5 +115,42 @@ fn wide(buffer: &[u16]) -> String {
     String::from_utf16_lossy(&buffer[..end])
 }
 
+pub(crate) use audio_capture::WasapiSessions;
 pub(crate) use capture::WindowsSessions;
+pub(crate) use mmcss::Mmcss;
 pub(crate) use window_list::list as list_windows;
+
+/// A QPC stamp in 100 ns units on the [`MediaClock`]. WGC frames (`SystemRelativeTime`) and WASAPI
+/// packets (`u64QPCPosition`) both carry such stamps, and `Instant` is QPC on Windows, so no
+/// drift is added. Without a counter, the stamp is "now".
+fn qpc_100ns_to_media_ns(stamp_100ns: i64) -> u64 {
+    let (mut frequency, mut counter) = (0_i64, 0_i64);
+    // SAFETY: both counters are valid for writes.
+    let known = unsafe { QueryPerformanceFrequency(&raw mut frequency) }.is_ok()
+        && unsafe { QueryPerformanceCounter(&raw mut counter) }.is_ok()
+        && frequency > 0;
+    if !known {
+        return MediaClock::now_ns();
+    }
+    let now_ns = i128::from(counter) * 1_000_000_000 / i128::from(frequency);
+    MediaClock::before_now(stamp_age_ns(now_ns, i128::from(stamp_100ns) * 100))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qpc_now_is_media_clock_now() {
+        let (mut frequency, mut counter) = (0_i64, 0_i64);
+        // SAFETY: both counters are valid for writes.
+        unsafe {
+            QueryPerformanceFrequency(&raw mut frequency).unwrap();
+            QueryPerformanceCounter(&raw mut counter).unwrap();
+        }
+        let stamp = i64::try_from(i128::from(counter) * 10_000_000 / i128::from(frequency)).unwrap();
+        let converted = qpc_100ns_to_media_ns(stamp);
+        let now = MediaClock::now_ns();
+        assert!(now.abs_diff(converted) < 1_000_000, "{converted} against {now}");
+    }
+}
