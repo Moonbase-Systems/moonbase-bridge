@@ -381,6 +381,8 @@ impl AudioSessionFactory for FakeAudioSessions {
             thread::Builder::new()
                 .name("audio-fake".to_owned())
                 .spawn(move || {
+                    // As a device thread: the test tone must not stutter where a microphone would not.
+                    let _priority = crate::pro_audio_thread();
                     while !stop.load(Ordering::Relaxed) {
                         lock(&audio).pump(MediaClock::now_ns());
                         thread::sleep(Duration::from_millis(10));
