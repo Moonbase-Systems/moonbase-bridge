@@ -24,8 +24,8 @@ pub use args::{EncoderJob, Input, build_args, redacted_args};
 pub use bridge_project::Rate;
 pub use classify::{FailureReason, classify};
 pub use decode::{
-    AudioFileSessions, OutputStream, PlayClock, ProbedInput, VideoSessions, align, decode_args, parse_input,
-    parse_output_stream,
+    AudioClips, AudioFileSessions, OutputStream, PlayClock, ProbedInput, VideoSessions, align, decode_args,
+    parse_input, parse_output_stream,
 };
 pub use encoders::{EncoderSpec, LIBX264, Pick, candidates, candidates_for, info, pick, spec};
 pub use locate::{EXE_NAME, locate};

@@ -10,11 +10,13 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use bridge_audio::{AudioClip, ClipLoader};
 use bridge_contract::source_error_code;
 use bridge_platform::{
     AudioFormat, AudioKey, AudioSession, AudioSessionFactory, AudioSink, AudioWriter, LiveError, LiveStatus, MediaClock,
@@ -32,6 +34,10 @@ const MAX_LATE_NS: u64 = 100_000_000;
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 /// Lines of `ffmpeg` errors kept for the report of a failed decode.
 const TAIL_LINES: usize = 20;
+/// The most a decoded clip may hold: 128 MiB of `f32`, about 5.8 minutes of stereo.
+const MAX_CLIP_BYTES: usize = 128 * 1024 * 1024;
+/// A clip decode that gives no new sound for this long is ended.
+const STALL: Duration = Duration::from_secs(30);
 
 /// Opens audio files itself and every other key with `inner`.
 pub struct AudioFileSessions {
@@ -62,14 +68,7 @@ impl AudioFileSessions {
                 "ffmpeg is not installed, so audio files are not played",
             ));
         };
-        // A digest names a file of the cache and nothing else.
-        let path = self.assets.join(sha256);
-        if sha256.is_empty() || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) || !path.is_file() {
-            return Err(failure(
-                source_error_code::ASSET_MISSING,
-                "the audio file is not in the Bridge cache",
-            ));
-        }
+        let path = asset_path(&self.assets, sha256)?;
         // A reopened source still says why it failed, which would close this session at once.
         sink.set_status(LiveStatus::Starting);
         let control = Arc::new(Control::default());
@@ -104,6 +103,18 @@ fn failure(code: &'static str, message: impl Into<String>) -> LiveError {
         code,
         message: message.into(),
     }
+}
+
+/// The file `{assets}/{sha256}`, when the digest names one. A digest is never a path.
+fn asset_path(assets: &Path, sha256: &str) -> Result<PathBuf, LiveError> {
+    let path = assets.join(sha256);
+    if sha256.is_empty() || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) || !path.is_file() {
+        return Err(failure(
+            source_error_code::ASSET_MISSING,
+            "the audio file is not in the Bridge cache",
+        ));
+    }
+    Ok(path)
 }
 
 /// The arguments that decode `path` to 48 kHz `f32` on stdout. Mono stays mono, stereo stays
@@ -454,6 +465,218 @@ fn read_errors(stderr: ChildStderr, tail: &Mutex<VecDeque<String>>, output: &mps
             tail.pop_front();
         }
         tail.push_back(text);
+    }
+}
+
+/// A running `ffmpeg` that `cancel` and the watchdog can end.
+type Shared = Arc<Mutex<Option<Child>>>;
+
+/// Decodes whole audio files for the overlay sounds: no loop, to the end of the file.
+///
+/// It stops at 128 MiB of samples and ends `ffmpeg` after 30 s without new sound. [`cancel`]
+/// ends the decodes in progress and every later one.
+///
+/// [`cancel`]: ClipLoader::cancel
+#[derive(Debug)]
+pub struct AudioClips {
+    ffmpeg: PathBuf,
+    assets: PathBuf,
+    max_bytes: usize,
+    stall: Duration,
+    cancelled: AtomicBool,
+    running: Mutex<Vec<Shared>>,
+}
+
+impl AudioClips {
+    /// Clips from the files `{assets}/{sha256}`, decoded with `ffmpeg`.
+    pub fn new(ffmpeg: PathBuf, assets: PathBuf) -> Self {
+        Self {
+            ffmpeg,
+            assets,
+            max_bytes: MAX_CLIP_BYTES,
+            stall: STALL,
+            cancelled: AtomicBool::new(false),
+            running: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Other limits than 128 MiB and 30 s, for tests.
+    #[must_use]
+    pub fn with_limits(mut self, max_bytes: usize, stall: Duration) -> Self {
+        self.max_bytes = max_bytes;
+        self.stall = stall;
+        self
+    }
+
+    fn decode(&self, path: &Path) -> Result<AudioClip, LiveError> {
+        let mut command = Command::new(&self.ffmpeg);
+        command
+            .args(audio_args(path, false))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        child_guard::prepare_std(&mut command);
+        let child: Shared = Arc::new(Mutex::new(None));
+        // The child is registered under the lock `cancel` takes, so a cancel cannot miss it.
+        let (mut stdout, stderr) = {
+            let mut running = lock(&self.running);
+            if self.cancelled.load(Ordering::SeqCst) {
+                return Err(failure(source_error_code::DECODE_FAILED, "the decode was cancelled"));
+            }
+            let mut spawned = command.spawn().map_err(|error| {
+                failure(
+                    source_error_code::DECODE_FAILED,
+                    format!("cannot start ffmpeg: {error}"),
+                )
+            })?;
+            child_guard::attach_std(&spawned);
+            let pipes = spawned.stdout.take().zip(spawned.stderr.take());
+            *lock(&child) = Some(spawned);
+            running.push(Arc::clone(&child));
+            pipes.ok_or_else(|| failure(source_error_code::DECODE_FAILED, "ffmpeg has no pipes"))?
+        };
+        let result = self.read(&child, &mut stdout, stderr);
+        // Whatever happened, no process is left, and nobody can cancel a finished decode.
+        let status = {
+            let mut slot = lock(&child);
+            if result.is_err()
+                && let Some(process) = slot.as_mut()
+            {
+                let _ = process.kill();
+            }
+            slot.take()
+        };
+        let clean = status.is_some_and(|mut process| process.wait().is_ok_and(|status| status.success()));
+        lock(&self.running).retain(|other| !Arc::ptr_eq(other, &child));
+        let (channels, samples, tail) = result?;
+        if self.cancelled.load(Ordering::SeqCst) {
+            return Err(failure(source_error_code::DECODE_FAILED, "the decode was cancelled"));
+        }
+        if !clean || samples.len() < usize::from(channels) {
+            let report = if tail.is_empty() {
+                "no sound in the file".to_owned()
+            } else {
+                tail
+            };
+            return Err(failure(
+                source_error_code::DECODE_FAILED,
+                format!("ffmpeg cannot decode the audio: {report}"),
+            ));
+        }
+        let whole = samples.len() / usize::from(channels) * usize::from(channels);
+        let mut samples = samples;
+        samples.truncate(whole);
+        Ok(AudioClip {
+            channels: usize::from(channels),
+            samples: samples.into(),
+        })
+    }
+
+    /// Reads the sound to its end. Returns the channels, the samples, and the last lines of
+    /// `ffmpeg`'s errors.
+    fn read(
+        &self,
+        child: &Shared,
+        stdout: &mut ChildStdout,
+        stderr: ChildStderr,
+    ) -> Result<(u16, Vec<f32>, String), LiveError> {
+        let tail = Arc::new(Mutex::new(VecDeque::new()));
+        let (sender, output) = mpsc::sync_channel(1);
+        let errors = {
+            let tail = Arc::clone(&tail);
+            thread::spawn(move || read_errors(stderr, &tail, &sender))
+        };
+        // The watchdog ends `ffmpeg` when it gives no sound for the stall time.
+        let progress = Arc::new(Mutex::new(Instant::now()));
+        let (done, watch) = mpsc::channel::<()>();
+        let watchdog = {
+            let (child, progress, stall) = (Arc::clone(child), Arc::clone(&progress), self.stall);
+            thread::spawn(move || {
+                let nap = (stall / 4).clamp(Duration::from_millis(5), Duration::from_millis(250));
+                while let Err(RecvTimeoutError::Timeout) = watch.recv_timeout(nap) {
+                    if lock(&progress).elapsed() >= stall {
+                        if let Some(process) = lock(&child).as_mut() {
+                            let _ = process.kill();
+                        }
+                        return;
+                    }
+                }
+            })
+        };
+        let mut samples: Vec<f32> = Vec::new();
+        let mut buffer = vec![0_u8; 64 * 1024];
+        // The bytes of a sample that a read ended in the middle of.
+        let mut rest: Vec<u8> = Vec::with_capacity(4);
+        let mut too_long = false;
+        loop {
+            let count = match stdout.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => count,
+            };
+            *lock(&progress) = Instant::now();
+            rest.extend_from_slice(&buffer[..count]);
+            let whole = rest.len() / 4 * 4;
+            if (samples.len() + whole / 4) * 4 > self.max_bytes {
+                too_long = true;
+                break;
+            }
+            samples.extend(
+                rest[..whole]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|raw| f32::from_le_bytes(*raw))
+                    // A file that decodes to NaN would silence the whole program.
+                    .map(|sample| if sample.is_finite() { sample } else { 0.0 }),
+            );
+            rest.drain(..whole);
+        }
+        let stalled = lock(&progress).elapsed() >= self.stall;
+        drop(done);
+        let _ = watchdog.join();
+        if too_long || stalled {
+            if let Some(process) = lock(child).as_mut() {
+                let _ = process.kill();
+            }
+            let _ = errors.join();
+            let message = if too_long {
+                format!(
+                    "the sound is longer than {} MiB of samples",
+                    self.max_bytes / (1024 * 1024)
+                )
+            } else {
+                "ffmpeg gave no sound for too long".to_owned()
+            };
+            return Err(failure(source_error_code::DECODE_FAILED, message));
+        }
+        // The stream ended: `ffmpeg` exits by itself, or it was killed and its pipe closed.
+        let channels = output.recv_timeout(START_TIMEOUT);
+        let _ = errors.join();
+        let report = lock(&tail).iter().cloned().collect::<Vec<_>>().join("\n");
+        match channels {
+            Ok(channels) => Ok((channels, samples, report)),
+            Err(_) => Err(failure(
+                source_error_code::DECODE_FAILED,
+                format!("ffmpeg cannot decode the audio: {report}"),
+            )),
+        }
+    }
+}
+
+impl ClipLoader for AudioClips {
+    fn load(&self, sha256: &str) -> Result<AudioClip, LiveError> {
+        let path = asset_path(&self.assets, sha256)?;
+        self.decode(&path)
+    }
+
+    fn cancel(&self) {
+        let running = lock(&self.running);
+        self.cancelled.store(true, Ordering::SeqCst);
+        for child in running.iter() {
+            if let Some(process) = lock(child).as_mut() {
+                let _ = process.kill();
+            }
+        }
     }
 }
 

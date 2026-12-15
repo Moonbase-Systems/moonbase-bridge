@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bridge_encoder::AudioFileSessions;
+use bridge_audio::ClipLoader;
+use bridge_encoder::{AudioClips, AudioFileSessions};
 use bridge_platform::{
     AudioKey, AudioManager, AudioSession, AudioSessionFactory, AudioSink, AudioSubscription, LiveError, LiveStatus,
 };
@@ -338,5 +339,136 @@ fn a_mono_sine_keeps_its_level_through_the_real_ffmpeg() {
     .sqrt();
     let wanted = 0.5 / std::f64::consts::SQRT_2;
     let difference = 20.0 * (rms / wanted).log10();
+    assert!(difference.abs() <= 0.1, "{difference} dB");
+}
+
+// --- Whole clips for the overlay sounds ---------------------------------------------------
+
+fn clips(bench: &Bench) -> AudioClips {
+    AudioClips::new(fake(), bench.dir.path().to_owned())
+}
+
+#[test]
+fn a_clip_is_read_to_its_end() {
+    let bench = bench();
+    bench.store('a', "fake-audio channels=1 samples=4800 level=0.5");
+    let clip = clips(&bench).load(&digest('a')).expect("clip");
+    assert_eq!((clip.channels, clip.samples.len()), (1, 4_800));
+    assert!(clip.samples.iter().all(|sample| (*sample - 0.5).abs() < 1e-6));
+    // Not looped: the arguments say so.
+    assert!(!bench.decodes('a')[0].contains("-stream_loop"));
+    bench.store('b', "fake-audio channels=2 samples=1000");
+    let clip = clips(&bench).load(&digest('b')).expect("clip");
+    assert_eq!((clip.channels, clip.samples.len()), (2, 2_000));
+}
+
+#[test]
+fn a_missing_file_and_a_digest_that_is_a_path_are_asset_missing() {
+    let bench = bench();
+    for name in [digest('a'), format!("../{}", digest('a')), String::new()] {
+        let error = clips(&bench).load(&name).expect_err("no clip");
+        assert_eq!(error.code, "asset_missing", "{name}");
+    }
+}
+
+#[test]
+fn a_clip_that_cannot_be_decoded_is_decode_failed_with_the_last_lines_of_ffmpeg() {
+    let bench = bench();
+    for text in [
+        "fake-audio samples=0 fail=1",
+        "fake-audio samples=0",
+        "fake-audio samples=10 fail=1",
+        "garbage",
+    ] {
+        bench.store('a', text);
+        let error = clips(&bench).load(&digest('a')).expect_err("no clip");
+        assert_eq!(error.code, "decode_failed", "{text}");
+        assert!(
+            error.message.starts_with("ffmpeg cannot decode the audio"),
+            "{}",
+            error.message
+        );
+    }
+    bench.store('a', "fake-audio samples=0 fail=1");
+    let error = clips(&bench).load(&digest('a')).expect_err("no clip");
+    assert!(error.message.contains("Invalid data found"), "{}", error.message);
+}
+
+#[test]
+fn a_clip_over_the_limit_is_decode_failed() {
+    let bench = bench();
+    // 2 000 000 frames of stereo is 16 MB; the limit is 1 MB.
+    bench.store('a', "fake-audio channels=2 samples=2000000");
+    let loader = clips(&bench).with_limits(1024 * 1024, Duration::from_secs(30));
+    let started = Instant::now();
+    let error = loader.load(&digest('a')).expect_err("no clip");
+    assert_eq!(error.code, "decode_failed");
+    assert!(error.message.contains("longer than"), "{}", error.message);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // A clip just under the limit loads.
+    bench.store('b', "fake-audio channels=2 samples=100000");
+    assert!(loader.load(&digest('b')).is_ok());
+}
+
+#[test]
+fn a_decode_without_new_sound_is_ended_after_the_stall_time() {
+    let bench = bench();
+    bench.store('a', "fake-audio hang=1");
+    let loader = clips(&bench).with_limits(1024 * 1024, Duration::from_millis(300));
+    let started = Instant::now();
+    let error = loader.load(&digest('a')).expect_err("no clip");
+    assert_eq!(error.code, "decode_failed");
+    assert!(started.elapsed() >= Duration::from_millis(300) && started.elapsed() < Duration::from_secs(3));
+    let alive = PathBuf::from(format!("{}.alive", bench.file('a').display()));
+    let before = beats(&alive);
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(beats(&alive), before, "the process is gone");
+}
+
+#[test]
+fn cancel_ends_a_running_decode_and_every_later_one() {
+    let bench = bench();
+    bench.store('a', "fake-audio hang=1");
+    bench.store('b', "fake-audio samples=480");
+    let loader = Arc::new(clips(&bench));
+    let running = {
+        let loader = Arc::clone(&loader);
+        let name = digest('a');
+        std::thread::spawn(move || loader.load(&name))
+    };
+    let alive = PathBuf::from(format!("{}.alive", bench.file('a').display()));
+    wait_for("the process to run", || beats(&alive) > 0);
+    let started = Instant::now();
+    loader.cancel();
+    let error = running.join().expect("thread").expect_err("no clip");
+    assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    assert_eq!(error.code, "decode_failed");
+    let before = beats(&alive);
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(beats(&alive), before, "the process is gone");
+    assert_eq!(loader.load(&digest('b')).expect_err("cancelled").code, "decode_failed");
+}
+
+#[test]
+#[expect(clippy::cast_precision_loss, reason = "a test signal")]
+fn the_real_ffmpeg_decodes_a_whole_clip_at_the_level_of_the_file() {
+    let Some(ffmpeg) = bridge_encoder::locate(None) else {
+        eprintln!("skipping: no ffmpeg");
+        return;
+    };
+    let bench = bench();
+    std::fs::write(bench.file('a'), wav(0.5, 1.0)).expect("wav");
+    let clip = AudioClips::new(ffmpeg, bench.dir.path().to_owned())
+        .load(&digest('a'))
+        .expect("clip");
+    assert_eq!(clip.channels, 1);
+    assert!(
+        clip.samples.len().abs_diff(48_000) <= 48,
+        "{} frames",
+        clip.samples.len()
+    );
+    let body = &clip.samples[4_800..4_800 + 19_200];
+    let rms = (body.iter().map(|sample| f64::from(*sample).powi(2)).sum::<f64>() / body.len() as f64).sqrt();
+    let difference = 20.0 * (rms / (0.5 / std::f64::consts::SQRT_2)).log10();
     assert!(difference.abs() <= 0.1, "{difference} dB");
 }

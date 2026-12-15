@@ -642,6 +642,59 @@ fn a_file_without_sha256_reports_asset_missing() {
     }
 }
 
+/// The host source reads the audio asset `audio-asset`, whose digest is in the document.
+fn file_source(harness: &mut Harness) -> AudioKey {
+    let sha256 = "ab".repeat(32);
+    harness.edit(|doc| {
+        let project = &mut doc["project"];
+        project["assets"].as_array_mut().expect("assets").push(json!({
+            "id": "audio-asset",
+            "name": "intro.wav",
+            "type": "audio",
+            "location": { "kind": "storageKey", "key": "assets/intro.wav" },
+            "availability": "available",
+            "metadata": { "mimeType": "audio/wav", "sha256": "ab".repeat(32) },
+        }));
+        let source = project["sources"][0].as_object_mut().expect("source");
+        source.remove("deviceId");
+        source.insert("assetId".to_owned(), json!("audio-asset"));
+    });
+    AudioKey::File { sha256 }
+}
+
+#[test]
+fn a_file_that_is_not_in_the_cache_reports_its_asset_and_recovers_when_it_arrives() {
+    let mut harness = Harness::new();
+    let key = file_source(&mut harness);
+    let missing = LiveError {
+        code: source_error_code::ASSET_MISSING,
+        message: "the audio file is not in the Bridge cache".to_owned(),
+    };
+    harness.fake.set_open_error(&key, Some(missing));
+    harness.run(1.0);
+    let events = harness.events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    match &events[0] {
+        AudioSourceEvent::Error(error) => {
+            assert_eq!(error.code, source_error_code::ASSET_MISSING);
+            assert_eq!(error.source_id, SourceId::from(HOST_SOURCE));
+            assert_eq!(
+                error.asset_id.as_deref(),
+                Some("audio-asset"),
+                "the file source names its asset"
+            );
+        }
+        other @ AudioSourceEvent::Recovered(_) => panic!("unexpected {other:?}"),
+    }
+    // The upload finishes: the next retry opens the session and the source recovers.
+    harness.fake.set_open_error(&key, None);
+    harness.run(4.0);
+    assert!(
+        matches!(harness.events().as_slice(), [AudioSourceEvent::Recovered(_)]),
+        "the source plays again"
+    );
+}
+
 #[test]
 fn no_audio_sources_mean_no_sessions_and_no_events() {
     let mut harness = Harness::with_doc(empty());

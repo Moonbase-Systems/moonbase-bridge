@@ -8,8 +8,10 @@
 //! feeds reports from the [`Output`] back into the session.
 
 mod driver;
+mod overlay;
 mod session;
 
 pub use driver::{Clock, NoOutput, Output, ProgramView, Reporter, SessionApp, SimulatedOutput, WindowLister};
 
+pub use overlay::{OverlayVoices, VoiceRequest};
 pub use session::{Command, Effect, LoadedProject, OutputCommand, OutputEvent, ProgramChange, Session, StreamSettings};

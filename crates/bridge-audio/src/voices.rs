@@ -10,9 +10,6 @@
 //!
 //! Nothing here allocates, locks or logs while a block is rendered.
 
-// The overlay desk of the next commit starts voices; until then only the tests do.
-#![cfg_attr(not(test), expect(dead_code, reason = "the overlay desk starts the voices"))]
-
 use std::sync::Arc;
 
 use crate::block::{BLOCK_FRAMES, CHANNELS, SAMPLE_RATE};
@@ -205,7 +202,6 @@ pub(crate) struct Finished {
     pub(crate) generation: u64,
     /// The mixer ended it (after a panic, or a start it could not place) instead of its end or a stop.
     pub(crate) aborted: bool,
-    #[expect(dead_code, reason = "held only so that it is dropped on the desk's thread")]
     pub(crate) voice: Box<Voice>,
 }
 

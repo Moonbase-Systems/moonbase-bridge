@@ -12,10 +12,11 @@ use bridge_contract::{
     ClientFrame, Device, DevicesChanged, ErrorCode, ErrorPayload, SceneId, ServerFrame, SessionState, WindowInfo,
     WindowsListed,
 };
-use bridge_project::Scene;
+use bridge_project::{AssetId, AssetKind, Scene};
 use bridge_server::{Application, Publisher, Snapshot};
 use tokio::sync::{mpsc, watch};
 
+use crate::overlay::{OverlayVoices, VoiceRequest};
 use crate::session::{Command, Effect, LoadedProject, OutputCommand, OutputEvent, ProgramChange, Session};
 
 /// Where the program goes: `ffmpeg` from stage 6, a simulation before that.
@@ -167,6 +168,8 @@ struct Shared<O> {
     devices: OnceLock<watch::Receiver<Vec<Device>>>,
     /// Lists windows for `windows.list`. Without it the list is empty.
     windows: OnceLock<WindowLister>,
+    /// Plays overlay sounds. Without it `overlay.voice.*` is `not_supported`.
+    overlay: OnceLock<Arc<dyn OverlayVoices>>,
 }
 
 /// Lists the windows Studio can pick (D4). Blocks for a few milliseconds, so it runs on a
@@ -207,6 +210,7 @@ impl<O: Output> SessionApp<O> {
             clock,
             devices: OnceLock::new(),
             windows: OnceLock::new(),
+            overlay: OnceLock::new(),
         });
 
         let weak = Arc::downgrade(&shared);
@@ -253,6 +257,12 @@ impl<O: Output> SessionApp<O> {
     pub fn with_windows(self, list: WindowLister) -> Self {
         let _ = self.shared.windows.set(list);
         self
+    }
+
+    /// Plays `overlay.voice.*` commands with `voices`. Call it once, right after
+    /// [`SessionApp::new`]. Without it Bridge answers them `not_supported`.
+    pub fn set_overlay(&self, voices: Arc<dyn OverlayVoices>) {
+        let _ = self.shared.overlay.set(voices);
     }
 
     /// The loaded document. Render and mix subscribe to this from later stages.
@@ -313,12 +323,7 @@ impl<O: Output> Shared<O> {
         | ClientFrame::OverlayVoiceStop { .. }
         | ClientFrame::OverlayVoiceGain { .. } = frame
         {
-            // Step J of stage 9 replaces this with the mixer's overlay voices, behind `overlay_sounds`.
-            return Err(ErrorPayload {
-                code: ErrorCode::NotSupported,
-                message: "this Bridge does not play overlay sounds yet".to_owned(),
-                details: None,
-            });
+            return self.overlay_voice(frame);
         }
         let Some(command) = Command::from_frame(frame) else {
             return Err(ErrorPayload {
@@ -340,6 +345,68 @@ impl<O: Output> Shared<O> {
                 Err(error)
             }
         }
+    }
+
+    /// `overlay.voice.*`. Studio keeps the triggers and limits, so the session only checks the
+    /// command against the document and hands it to the mixer.
+    fn overlay_voice(&self, frame: ClientFrame) -> Result<(), ErrorPayload> {
+        let fail = |code, message: &str| {
+            Err(ErrorPayload {
+                code,
+                message: message.to_owned(),
+                details: None,
+            })
+        };
+        let Some(voices) = self.overlay.get() else {
+            return fail(ErrorCode::NotSupported, "this Bridge does not play overlay sounds yet");
+        };
+        if !matches!(
+            *self.state.borrow(),
+            SessionState::Ready | SessionState::Running | SessionState::Stopping
+        ) {
+            return fail(ErrorCode::InvalidState, "no document is loaded");
+        }
+        match frame {
+            ClientFrame::OverlayVoiceStart { payload, .. } => {
+                let numbers = [
+                    Some(payload.volume_db),
+                    Some(payload.playback_rate),
+                    Some(payload.start_time_sec),
+                ]
+                .into_iter()
+                .chain([payload.end_time_sec]);
+                if !numbers.flatten().all(f64::is_finite) {
+                    return fail(ErrorCode::InvalidPayload, "a number of the voice is not finite");
+                }
+                let project = self.project.borrow().clone();
+                let asset = project
+                    .as_ref()
+                    .and_then(|loaded| loaded.project.asset(&AssetId::from(payload.asset_id.as_str())))
+                    .filter(|asset| asset.kind == AssetKind::Audio);
+                let Some(asset) = asset else {
+                    return fail(
+                        ErrorCode::InvalidPayload,
+                        "the asset is not an audio asset of the loaded document",
+                    );
+                };
+                voices.start(VoiceRequest {
+                    instance_id: payload.instance_id,
+                    sha256: asset.sha256().map(str::to_owned),
+                    volume_db: payload.volume_db,
+                    muted: payload.muted,
+                    looping: payload.looping,
+                    playback_rate: payload.playback_rate,
+                    start_time_sec: payload.start_time_sec,
+                    end_time_sec: payload.end_time_sec,
+                });
+            }
+            ClientFrame::OverlayVoiceStop { payload, .. } => voices.stop(&payload.instance_id),
+            ClientFrame::OverlayVoiceGain { payload, .. } => {
+                voices.gain(&payload.instance_id, payload.volume_db, payload.muted);
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn on_output(&self, event: OutputEvent) {

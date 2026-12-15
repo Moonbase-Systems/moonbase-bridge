@@ -109,7 +109,8 @@ struct ToneHold {
 /// One source of the current plan.
 struct SourceRef {
     source_id: SourceId,
-    /// `Some` while the source has no key because its asset is missing.
+    /// The asset of a file source: it has no key while the document has no digest, and the
+    /// session of its key may fail too.
     asset_id: Option<String>,
     key: Option<AudioKey>,
 }
@@ -346,9 +347,14 @@ impl Control {
                     if !wanted.contains(&key) {
                         wanted.push(key.clone());
                     }
+                    // A file source names its asset, so a failed session reports it too.
+                    let asset_id = match &source.input {
+                        SourceInput::File(asset) => Some(asset.to_string()),
+                        _ => None,
+                    };
                     self.sources.push(SourceRef {
                         source_id: source.source_id.clone(),
-                        asset_id: None,
+                        asset_id,
                         key: Some(key),
                     });
                 }

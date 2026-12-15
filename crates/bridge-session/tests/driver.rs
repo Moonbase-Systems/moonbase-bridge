@@ -2,8 +2,8 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bridge_contract::{
@@ -12,7 +12,7 @@ use bridge_contract::{
     RtmpState, SceneId, ServerFrame, SessionLoad, SessionState, WindowInfo,
 };
 use bridge_server::{Config, Server};
-use bridge_session::{Clock, NoOutput, ProgramView, SessionApp, SimulatedOutput};
+use bridge_session::{Clock, NoOutput, OverlayVoices, ProgramView, SessionApp, SimulatedOutput, VoiceRequest};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::net::TcpStream;
@@ -78,12 +78,53 @@ fn config() -> Config {
 }
 
 async fn start(simulate: bool) -> Running {
+    start_with(simulate, None).await
+}
+
+/// What the overlay port was asked.
+#[derive(Debug, Clone, PartialEq)]
+enum Call {
+    Start(VoiceRequest),
+    Stop(String),
+    Gain(String, f64, bool),
+}
+
+#[derive(Default)]
+struct Recorder(Mutex<Vec<Call>>);
+
+impl Recorder {
+    fn calls(&self) -> Vec<Call> {
+        self.0.lock().expect("calls").clone()
+    }
+}
+
+impl OverlayVoices for Recorder {
+    fn start(&self, voice: VoiceRequest) {
+        self.0.lock().expect("calls").push(Call::Start(voice));
+    }
+
+    fn stop(&self, instance_id: &str) {
+        self.0.lock().expect("calls").push(Call::Stop(instance_id.to_owned()));
+    }
+
+    fn gain(&self, instance_id: &str, volume_db: f64, muted: bool) {
+        self.0
+            .lock()
+            .expect("calls")
+            .push(Call::Gain(instance_id.to_owned(), volume_db, muted));
+    }
+}
+
+async fn start_with(simulate: bool, overlay: Option<Arc<Recorder>>) -> Running {
     let mut program = None;
     let (server, _) = if simulate {
         let (server, publisher) = Server::bind(config(), |publisher| {
             let app = SessionApp::new(publisher, test_clock(), |reporter| {
                 SimulatedOutput::new(reporter, Duration::from_millis(30))
             });
+            if let Some(overlay) = overlay {
+                app.set_overlay(overlay);
+            }
             program = Some(app.program());
             app
         })
@@ -298,48 +339,71 @@ async fn load_update_and_reject_over_the_socket() {
     }
 }
 
+fn voice_start(instance: &str, asset: &str) -> impl FnOnce(bridge_contract::RequestId) -> ClientFrame {
+    let payload = OverlayVoiceStart {
+        instance_id: instance.to_owned(),
+        asset_id: asset.to_owned(),
+        volume_db: -6.0,
+        muted: false,
+        looping: true,
+        playback_rate: 1.25,
+        start_time_sec: 0.5,
+        end_time_sec: Some(2.0),
+    };
+    move |id| ClientFrame::OverlayVoiceStart { id, payload }
+}
+
+fn voice_gain(instance: &str) -> impl FnOnce(bridge_contract::RequestId) -> ClientFrame {
+    let payload = OverlayVoiceGain {
+        instance_id: instance.to_owned(),
+        volume_db: -12.0,
+        muted: true,
+    };
+    move |id| ClientFrame::OverlayVoiceGain { id, payload }
+}
+
+fn voice_stop(instance: &str) -> impl FnOnce(bridge_contract::RequestId) -> ClientFrame {
+    let payload = OverlayVoiceStop {
+        instance_id: instance.to_owned(),
+    };
+    move |id| ClientFrame::OverlayVoiceStop { id, payload }
+}
+
+const STING: &str = "00000000-0000-4000-8000-000000000016";
+const STING_SHA: &str = "7374696e672e6d70330000000000000000000000000000000000000000000000";
+
+/// The mixer fixture with two more assets: a picture, and a sound without a digest.
+fn sound_document() -> Value {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../bridge-project/tests/fixtures/studio/audio-mixer.json");
+    let mut doc: Value = serde_json::from_str(&fs::read_to_string(path).expect("fixture")).expect("json");
+    let assets = doc["project"]["assets"].as_array_mut().expect("assets");
+    assets.push(serde_json::json!({
+        "id": "picture", "name": "p.png", "type": "image",
+        "location": { "kind": "storageKey", "key": "assets/p.png" },
+        "availability": "available",
+        "metadata": { "sha256": STING_SHA }
+    }));
+    assets.push(serde_json::json!({
+        "id": "no-digest", "name": "n.mp3", "type": "audio",
+        "location": { "kind": "storageKey", "key": "assets/n.mp3" },
+        "availability": "available"
+    }));
+    doc
+}
+
 #[tokio::test]
-async fn overlay_voices_are_not_supported_yet() {
+async fn without_a_mixer_overlay_voices_are_not_supported() {
     let running = start(true).await;
     let (mut studio, _) = Client::open(&running).await;
     studio.command(load(1, document())).await;
     studio.session().await;
 
-    let id = studio
-        .send(|id| ClientFrame::OverlayVoiceStart {
-            id,
-            payload: OverlayVoiceStart {
-                instance_id: "voice-1".to_owned(),
-                asset_id: "asset-sting".to_owned(),
-                volume_db: -6.0,
-                muted: false,
-                looping: false,
-                playback_rate: 1.0,
-                start_time_sec: 0.0,
-                end_time_sec: None,
-            },
-        })
-        .await;
+    let id = studio.send(voice_start("voice-1", "asset-sting")).await;
     studio.expect_error(&id, ErrorCode::NotSupported).await;
-    let id = studio
-        .send(|id| ClientFrame::OverlayVoiceGain {
-            id,
-            payload: OverlayVoiceGain {
-                instance_id: "voice-1".to_owned(),
-                volume_db: -12.0,
-                muted: false,
-            },
-        })
-        .await;
+    let id = studio.send(voice_gain("voice-1")).await;
     studio.expect_error(&id, ErrorCode::NotSupported).await;
-    let id = studio
-        .send(|id| ClientFrame::OverlayVoiceStop {
-            id,
-            payload: OverlayVoiceStop {
-                instance_id: "voice-1".to_owned(),
-            },
-        })
-        .await;
+    let id = studio.send(voice_stop("voice-1")).await;
     studio.expect_error(&id, ErrorCode::NotSupported).await;
 
     // The socket stays open.
@@ -350,6 +414,99 @@ async fn overlay_voices_are_not_supported_yet() {
         })
         .await;
     studio.expect_ack(&id).await;
+}
+
+#[tokio::test]
+async fn overlay_voices_need_a_loaded_document() {
+    let recorder = Arc::new(Recorder::default());
+    let running = start_with(true, Some(Arc::clone(&recorder))).await;
+    let (mut studio, _) = Client::open(&running).await;
+    for frame in [
+        Box::new(voice_start("voice-1", STING)) as Box<dyn FnOnce(_) -> ClientFrame + Send>,
+        Box::new(voice_gain("voice-1")),
+        Box::new(voice_stop("voice-1")),
+    ] {
+        let id = studio.send(frame).await;
+        studio.expect_error(&id, ErrorCode::InvalidState).await;
+    }
+    assert!(recorder.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_voice_must_name_an_audio_asset_of_the_document() {
+    let recorder = Arc::new(Recorder::default());
+    let running = start_with(true, Some(Arc::clone(&recorder))).await;
+    let (mut studio, _) = Client::open(&running).await;
+    studio.command(load(1, sound_document())).await;
+    studio.session().await;
+
+    for asset in ["not-in-the-document", "picture"] {
+        let id = studio.send(voice_start("voice-1", asset)).await;
+        studio.expect_error(&id, ErrorCode::InvalidPayload).await;
+    }
+    assert!(recorder.calls().is_empty(), "nothing reached the mixer");
+}
+
+#[tokio::test]
+async fn overlay_commands_reach_the_mixer_with_the_digest_of_the_asset() {
+    let recorder = Arc::new(Recorder::default());
+    let running = start_with(true, Some(Arc::clone(&recorder))).await;
+    let (mut studio, _) = Client::open(&running).await;
+    studio.command(load(1, sound_document())).await;
+    studio.session().await;
+
+    studio.command(voice_start("voice-1", STING)).await;
+    // An audio asset without a digest is acked: the voice ends as failed, from the mixer.
+    studio.command(voice_start("voice-2", "no-digest")).await;
+    // Unknown instances are acked and passed on, and the mixer ignores them.
+    studio.command(voice_gain("nobody")).await;
+    studio.command(voice_stop("nobody")).await;
+
+    assert_eq!(
+        recorder.calls(),
+        vec![
+            Call::Start(VoiceRequest {
+                instance_id: "voice-1".to_owned(),
+                sha256: Some(STING_SHA.to_owned()),
+                volume_db: -6.0,
+                muted: false,
+                looping: true,
+                playback_rate: 1.25,
+                start_time_sec: 0.5,
+                end_time_sec: Some(2.0),
+            }),
+            Call::Start(VoiceRequest {
+                instance_id: "voice-2".to_owned(),
+                sha256: None,
+                volume_db: -6.0,
+                muted: false,
+                looping: true,
+                playback_rate: 1.25,
+                start_time_sec: 0.5,
+                end_time_sec: Some(2.0),
+            }),
+            Call::Gain("nobody".to_owned(), -12.0, true),
+            Call::Stop("nobody".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn overlay_voices_work_while_the_stream_runs() {
+    let recorder = Arc::new(Recorder::default());
+    let running = start_with(true, Some(Arc::clone(&recorder))).await;
+    let (mut studio, _) = Client::open(&running).await;
+    let mut doc = sound_document();
+    doc["project"]["settings"]["output"]["destination"] =
+        serde_json::json!({ "service": "custom", "url": "rtmp://127.0.0.1:1935/live", "streamKey": "moonbase" });
+    studio.command(load(1, doc)).await;
+    studio.session().await;
+    studio.command(stream("start")).await;
+    assert_eq!(studio.session().await.state, SessionState::Running);
+    assert_eq!(studio.rtmp().await, RtmpState::Connecting);
+    assert_eq!(studio.rtmp().await, RtmpState::Live);
+    studio.command(voice_start("voice-1", STING)).await;
+    assert_eq!(recorder.calls().len(), 1);
 }
 
 #[tokio::test]

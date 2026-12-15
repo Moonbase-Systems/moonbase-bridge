@@ -24,6 +24,7 @@ mod graph;
 mod meter;
 mod mixer;
 mod monitor;
+mod overlay;
 mod pan;
 mod pcm;
 mod plan;
@@ -43,6 +44,7 @@ pub use block::{BLOCK_FRAMES, BLOCK_NS, CHANNELS, SAMPLE_RATE};
 pub use gain::db_to_gain;
 pub use mixer::{AudioSourceEvent, CompressorReduction, MixStats, Mixer, MixerConfig, SourceMixStats};
 pub use monitor::{MonitorConfig, MonitorStats};
+pub use overlay::{ClipLoader, OverlayConfig, OverlayDesk};
 pub use pcm::{
     AUDIO_PATH_DELAY_FRAMES, IDLE_KEEP_FRAMES, PCM_CAPACITY_FRAMES, PcmBus, PcmRead, PcmSubscription,
     program_reserve_frames, samples_for_tick,

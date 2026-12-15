@@ -10,7 +10,7 @@ mod probe;
 mod session;
 
 pub use args::decode_args;
-pub use audio::AudioFileSessions;
+pub use audio::{AudioClips, AudioFileSessions};
 pub use pace::{PlayClock, align};
 pub use probe::{OutputStream, ProbedInput, parse_input, parse_output_stream};
 pub use session::VideoSessions;
