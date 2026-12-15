@@ -23,4 +23,5 @@ logs
 
 # Frames the Windows examples save
 /camera.png
+/audio.wav
 /capture.png
