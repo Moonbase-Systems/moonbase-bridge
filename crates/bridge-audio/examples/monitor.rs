@@ -17,7 +17,9 @@
 //!
 //! What it checks (pass criteria of step H, `docs/stage-9-audio.md`), ignoring the first 2 s:
 //!
-//! - the tone is above -70 dBFS in every 100 ms window,
+//! - the tone is within 3 dB of its expected level in every 100 ms window. The expected level is
+//!   -50 dBFS plus the volume of the output and of this process's session on it, which are read
+//!   and never set: a loopback sits after both (`bridge_platform::tone_check`),
 //! - its frequency, from the slope of the phase of those windows, is 1000 ± 0.5 Hz,
 //! - no window is 20 dB below the median, and no phase jump above 0.2 rad between windows,
 //! - the monitor reports no underrun, overflow or dropped frame,
@@ -25,8 +27,9 @@
 //! - the program (`PcmBus`) is silent, because the channel only goes to the monitor,
 //! - a 300 ms gap in the source silences the tone, and it is back within 500 ms.
 //!
-//! The level is printed only: whether the loopback sits before or after the volume of the endpoint
-//! depends on the driver. It warns beyond ±1 dB of -50 dBFS and does not fail.
+//! When the output or this application is muted, or the volume puts the tone below -110 dBFS, or the
+//! volume changed during the run, the check ends with "cannot measure" and exit code 2: that is
+//! neither a pass nor a failure of the monitor. Exit codes: 0 passed, 1 failed, 2 cannot measure.
 
 #![allow(
     clippy::print_stdout,
@@ -46,9 +49,10 @@ use std::time::{Duration, Instant};
 
 use bridge_audio::{Mixer, MixerConfig, MonitorConfig, PcmBus};
 use bridge_contract::{MonitorState, MonitorStatePayload, ProjectBlob, SceneId};
+use bridge_platform::tone_check::{Expectation, Reading, expected_level, goertzel, level_matches, median, wrap};
 use bridge_platform::{
     AudioFormat, AudioKey, AudioManager, AudioSink, FakeAudioSessions, FakeScript, FakeSignal, LoopbackSource,
-    MediaClock, open_loopback, system_audio_outputs,
+    MediaClock, open_loopback, output_volume, system_audio_outputs,
 };
 use bridge_project::parse;
 use bridge_session::{LoadedProject, ProgramView};
@@ -67,6 +71,14 @@ const SETTLE_S: f64 = 2.0;
 const WINDOW_S: f64 = 0.1;
 
 type Failures = Vec<String>;
+
+/// How a run ended.
+enum Outcome {
+    Pass,
+    Fail,
+    /// The volume setting hides the tone, so the run says nothing about the monitor.
+    CannotMeasure(String),
+}
 
 /// A check, printed as PASS or FAIL.
 fn check(failures: &mut Failures, name: &str, ok: bool, detail: &str) {
@@ -136,41 +148,6 @@ fn document() -> Result<ProgramView, String> {
     })
 }
 
-/// One window of the analysis: the tone's amplitude in dBFS and its phase against 1 kHz.
-#[derive(Debug, Clone, Copy)]
-struct Reading {
-    db: f64,
-    phase: f64,
-}
-
-/// The projection of `window` on 1 kHz at `rate`: peak amplitude in dBFS, and phase.
-fn goertzel(window: &[f32], rate: f64) -> Reading {
-    let (mut re, mut im) = (0.0_f64, 0.0_f64);
-    let step = TAU * TONE_HZ / rate;
-    for (index, sample) in window.iter().enumerate() {
-        let angle = step * index as f64;
-        re += f64::from(*sample) * angle.cos();
-        im -= f64::from(*sample) * angle.sin();
-    }
-    let amplitude = 2.0 * re.hypot(im) / window.len() as f64;
-    Reading {
-        db: 20.0 * amplitude.max(1e-12).log10(),
-        phase: im.atan2(re),
-    }
-}
-
-/// `value` wrapped into -π..π.
-fn wrap(value: f64) -> f64 {
-    let wrapped = (value + std::f64::consts::PI).rem_euclid(TAU) - std::f64::consts::PI;
-    if wrapped.is_nan() { 0.0 } else { wrapped }
-}
-
-fn median(values: &[f64]) -> f64 {
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    sorted.get(sorted.len() / 2).copied().unwrap_or(f64::NAN)
-}
-
 /// Left channel of the loopback, cut into windows, and the arrival of its packets in buckets of
 /// 20 ms of wall time for the gap test.
 struct Recording {
@@ -212,7 +189,7 @@ impl Recording {
             if self.windows {
                 self.window.push(sample);
                 if self.window.len() == self.window_frames {
-                    self.readings.push(goertzel(&self.window, self.rate));
+                    self.readings.push(goertzel(&self.window, self.rate, TONE_HZ));
                     self.window.clear();
                 }
             }
@@ -268,8 +245,14 @@ fn main() -> ExitCode {
         .and_then(|value| value.parse().ok())
         .unwrap_or(60);
     match check_monitor(seconds.max(8)) {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::FAILURE,
+        Ok(Outcome::Pass) => ExitCode::SUCCESS,
+        Ok(Outcome::Fail) => ExitCode::FAILURE,
+        Ok(Outcome::CannotMeasure(reason)) => {
+            println!(
+                "CANNOT MEASURE: {reason}. This says nothing about the monitor; run again with the output audible."
+            );
+            ExitCode::from(2)
+        }
         Err(message) => {
             println!("FAIL setup: {message}");
             ExitCode::FAILURE
@@ -277,7 +260,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn check_monitor(seconds: u64) -> Result<bool, String> {
+fn check_monitor(seconds: u64) -> Result<Outcome, String> {
     let mut failures = Failures::new();
     println!("monitor check: {seconds} s of a 1 kHz tone at -50 dBFS, then a gap of 300 ms");
     let view = document()?;
@@ -333,9 +316,10 @@ fn check_monitor(seconds: u64) -> Result<bool, String> {
     }
     let Some(endpoint) = endpoint else {
         println!("FAIL the monitor did not play within 10 s (state {:?})", stats.state());
-        return Ok(false);
+        return Ok(Outcome::Fail);
     };
     println!("monitor plays on the endpoint {endpoint}");
+    let endpoint_id = endpoint.clone();
 
     // What the output plays, read back.
     let (sink, live) = AudioSink::new();
@@ -349,6 +333,25 @@ fn check_monitor(seconds: u64) -> Result<bool, String> {
     let started = Instant::now();
     let mut recording = Recording::new(format.sample_rate, started);
     let mut program_peak = 0.0_f32;
+
+    // The session of this process on the output exists once it has played. Read the volumes then,
+    // and stop at once when they hide the tone.
+    run_until(
+        started + Duration::from_millis(1500),
+        &mut reader,
+        &mut recording,
+        &mut program,
+        &mut program_peak,
+        &mut |_| (),
+    );
+    let pid = std::process::id();
+    let volume = output_volume(&endpoint_id, pid).map_err(|error| error.message)?;
+    println!("volume: {volume:?}");
+    let expected = match expected_level(-50.0, &volume) {
+        Expectation::Level(level) => level,
+        Expectation::CannotMeasure(reason) => return Ok(Outcome::CannotMeasure(reason)),
+    };
+    println!("expected level: {expected:.2} dBFS (-50 dBFS plus the volumes), window ±3 dB");
 
     // The main run. The reserve is read at 30 s and the smoothed level on the way.
     let mut reserve_at_30 = None;
@@ -393,19 +396,15 @@ fn check_monitor(seconds: u64) -> Result<bool, String> {
     );
     let levels: Vec<f64> = readings.iter().map(|reading| reading.db).collect();
     let lowest = levels.iter().copied().fold(f64::MAX, f64::min);
+    let highest = levels.iter().copied().fold(f64::MIN, f64::max);
     check(
         &mut failures,
-        "tone found in every window",
-        lowest > -70.0,
-        &format!("lowest window {lowest:.2} dBFS"),
+        "level in every window",
+        level_matches(lowest, expected) && level_matches(highest, expected),
+        &format!("windows from {lowest:.2} to {highest:.2} dBFS, expected {expected:.2} ± 3 dB"),
     );
+    println!("level: median {:.2} dBFS", median(&levels));
     let middle = median(&levels);
-    let level_note = if (middle + 50.0).abs() > 1.0 {
-        " (warning: more than 1 dB from -50 dBFS; the loopback may sit after the endpoint volume)"
-    } else {
-        ""
-    };
-    println!("level: median {middle:.2} dBFS, expected -50.00{level_note}");
     let gaps = levels.iter().filter(|level| **level < middle - 20.0).count();
     check(
         &mut failures,
@@ -574,11 +573,22 @@ fn check_monitor(seconds: u64) -> Result<bool, String> {
     );
     drop(view_tx);
     drop(mixer);
+    let after = output_volume(&endpoint_id, pid).map_err(|error| error.message)?;
+    let moved = match expected_level(-50.0, &after) {
+        Expectation::Level(level) => (level - expected).abs() > 0.5,
+        Expectation::CannotMeasure(_) => true,
+    };
+    if moved {
+        println!("volume at the end: {after:?}");
+        return Ok(Outcome::CannotMeasure(
+            "the volume or mute changed during the run".to_owned(),
+        ));
+    }
     if failures.is_empty() {
         println!("monitor check: all criteria passed");
-        Ok(true)
+        Ok(Outcome::Pass)
     } else {
         println!("monitor check: FAILED {failures:?}");
-        Ok(false)
+        Ok(Outcome::Fail)
     }
 }

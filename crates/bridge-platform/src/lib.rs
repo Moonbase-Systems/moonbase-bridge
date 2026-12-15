@@ -27,6 +27,7 @@ mod live;
 mod manager;
 mod preview;
 mod share;
+pub mod tone_check;
 mod video;
 mod window;
 #[cfg(windows)]
@@ -179,6 +180,24 @@ pub fn open_loopback(source: LoopbackSource, sink: AudioSink) -> Result<Box<dyn 
         Err(LiveError {
             code: bridge_contract::source_error_code::UNSUPPORTED,
             message: "this system cannot capture what an output plays yet".to_owned(),
+        })
+    }
+}
+
+/// Reads, and never sets, the volume and mute of the output `endpoint` and of the session of
+/// process `pid` on it. The hardware checks need them: a loopback sits after both. Off Windows the
+/// answer is unsupported.
+pub fn output_volume(endpoint: &str, pid: u32) -> Result<tone_check::OutputVolume, LiveError> {
+    #[cfg(windows)]
+    {
+        windows::read_output_volume(endpoint, pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (endpoint, pid);
+        Err(LiveError {
+            code: bridge_contract::source_error_code::UNSUPPORTED,
+            message: "this system cannot read the volume of an output yet".to_owned(),
         })
     }
 }
