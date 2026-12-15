@@ -24,7 +24,8 @@ use bridge_audio::{AudioSourceEvent, Mixer, MixerConfig, MonitorConfig, PcmBus};
 use bridge_contract::{
     CONTRACT_VERSION, Capabilities, Device, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_AUDIO_MIX,
     FEATURE_AUDIO_MONITOR, FEATURE_CAMERA_CAPTURE, FEATURE_PROGRAM_PREVIEW, FEATURE_SCREEN_CAPTURE,
-    FEATURE_SOURCE_PREVIEW, FEATURE_WINDOW_CAPTURE, MonitorStatePayload, RendererInfo, ServerFrame,
+    FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO, FEATURE_WINDOW_CAPTURE, MonitorStatePayload, RendererInfo,
+    ServerFrame,
 };
 use bridge_encoder::{FfmpegConfig, FfmpegOutput, Input, ShutdownTrigger, Telemetry, VideoSessions, shutdown_pair};
 use bridge_platform::{AudioManager, DeviceWatcher, GpuShareSlot, SourceManager, TestToneSessions, test_tone_key};
@@ -125,6 +126,8 @@ struct AudioSetup {
     announce: bool,
     /// Bridge plays the headphone monitor and advertises `audio_monitor`.
     monitor: bool,
+    /// What system audio reports: the endpoint it captures when process loopback is not available.
+    loopback: bridge_platform::LoopbackState,
 }
 
 impl AudioSetup {
@@ -133,11 +136,12 @@ impl AudioSetup {
     /// The program is the mix unless `--test-pattern` publishes a sine instead, and with a renderer
     /// or a simulated output, because without one `with_audio` is not wired. Then Bridge
     /// advertises `audio_mix` and sends `audio.levels`, on Windows only, where devices open. It
-    /// also advertises `audio_monitor` and plays the monitor, unless `--no-monitor`. No output has
+    /// also advertises `system_audio`, and `audio_monitor` with the monitor, unless `--no-monitor`. No output has
     /// to exist yet: one can be plugged in later.
     fn new(cli: &Cli, has_renderer: bool, features: &mut Vec<String>) -> Self {
         let test_tone = cli.audio_test_tone;
-        let mut factory = bridge_platform::system_audio_sessions();
+        let loopback = bridge_platform::LoopbackState::default();
+        let mut factory = bridge_platform::system_audio_sessions_with(loopback.clone());
         if test_tone {
             factory = Box::new(TestToneSessions::new(factory));
             tracing::warn!("the program mix carries a 1 kHz test tone at -12 dBFS (--audio-test-tone)");
@@ -157,12 +161,18 @@ impl AudioSetup {
         if monitor {
             features.push(FEATURE_AUDIO_MONITOR.to_owned());
         }
+        // Not tied to the monitor or to an output: without process loopback the capture falls back
+        // on the loopback of the default output, and with no output it reports `source.error`.
+        if announce {
+            features.push(FEATURE_SYSTEM_AUDIO.to_owned());
+        }
         Self {
             pcm: PcmBus::new(),
             sessions,
             test_tone,
             announce,
             monitor,
+            loopback,
         }
     }
 }
@@ -317,7 +327,7 @@ fn start_mixer(
         events: Some(events),
         test_tone: audio.test_tone.then(test_tone_key),
         monitor,
-        loopback: bridge_platform::LoopbackState::default(),
+        loopback: audio.loopback.clone(),
     })
     .inspect_err(|error| tracing::error!(%error, "cannot start the mixer; the program mix stays silent"))
     .ok()
@@ -593,5 +603,39 @@ impl PreviewWatch for LiveWatch {
         self.0
             .latest()
             .map(|frame| Arc::new(PreviewPixels::memory(frame.width, frame.height, frame.data.clone())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn advertised(arguments: &[&str]) -> Vec<String> {
+        let cli = Cli::try_parse_from(arguments).unwrap();
+        let mut features = Vec::new();
+        let _audio = AudioSetup::new(&cli, false, &mut features);
+        features
+    }
+
+    #[test]
+    fn system_audio_is_advertised_with_the_mix_even_without_the_monitor() {
+        let windows = cfg!(windows);
+        let both = advertised(&["moonbase-bridge", "--simulate-output"]);
+        assert_eq!(both.iter().any(|name| name == FEATURE_AUDIO_MIX), windows);
+        assert_eq!(both.iter().any(|name| name == FEATURE_AUDIO_MONITOR), windows);
+        assert_eq!(both.iter().any(|name| name == FEATURE_SYSTEM_AUDIO), windows);
+        let silent = advertised(&["moonbase-bridge", "--simulate-output", "--no-monitor"]);
+        assert!(!silent.iter().any(|name| name == FEATURE_AUDIO_MONITOR));
+        assert_eq!(silent.iter().any(|name| name == FEATURE_SYSTEM_AUDIO), windows);
+    }
+
+    #[test]
+    fn nothing_audio_is_advertised_for_a_test_pattern() {
+        let features = advertised(&["moonbase-bridge", "--simulate-output", "--test-pattern"]);
+        assert!(
+            !features
+                .iter()
+                .any(|name| name == FEATURE_SYSTEM_AUDIO || name == FEATURE_AUDIO_MIX)
+        );
     }
 }
