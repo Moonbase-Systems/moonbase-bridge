@@ -534,6 +534,7 @@ Od kroku D dokument z źródłami `audio` daje jeden `source.error` `unsupported
 - [x] Studio: redukcja kompresora i napisy o mikrofonie z `source.error` (`bridge-audio-source.ts`).
 - [x] Bridge: po handshake'u powtórzenie otwartych `source.error` (G2).
 - [x] Bridge ogłasza `audio_mix` (tylko Windows, bez `--test-pattern`, z rendererem albo `--simulate-output`).
+- [x] Sprawdzone na Windows bez operatora 15 grudnia 2026 (drugi Bridge na porcie 9573, wersja debug, dokument z pięcioma efektami na kanale i dwoma nieistniejącymi mikrofonami): `audio.levels` 15,0 na sekundę przez minutę strumienia, dwa `device_lost` powtórzone drugiemu połączeniu, sygnał testowy w RTMP −15,05 dB RMS bez przerw przez 20 s, `filled` 0, `dropped` 0, rezerwa 32–45 ms. Kanały były ciche, więc nie sprawdza to brzmienia efektów ani ruchu mierników.
 - [ ] **Sprawdzić ręcznie na Windows z operatorem** (wymaga mikrofonów, nic z tego nie sprawdzono na słuch ani w przeglądarce):
   - mierniki ruszają się z głosem, mute zbija kanał i master;
   - słuchawki, solo i wybór wyjścia działają jak przedtem;
