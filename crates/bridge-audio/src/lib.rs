@@ -8,7 +8,9 @@
 //! The mixer (step D) runs on its own threads. It makes 10 ms blocks at 48 kHz from the media
 //! clock, reads each source through a drift compensator (a PI controller steering `rubato`), mixes
 //! the channels in a graph built off the real-time thread, and writes the program into a
-//! [`PcmBus`] for the encoder. DSP effects follow in step C.
+//! [`PcmBus`] for the encoder. Effects (biquad filters, noise gate, compressor and limiter) run in
+//! the channel and master chains, ported from what Chrome's Web Audio does, so the mix sounds as
+//! Studio's preview did.
 
 mod block;
 mod control;
@@ -35,9 +37,8 @@ mod testing;
 static ALLOCATOR: test_alloc::CountingAllocator = test_alloc::CountingAllocator;
 
 pub use block::{BLOCK_FRAMES, BLOCK_NS, CHANNELS, SAMPLE_RATE};
-pub use effects::Effect;
 pub use gain::db_to_gain;
-pub use mixer::{AudioSourceEvent, MixStats, Mixer, MixerConfig, SourceMixStats};
+pub use mixer::{AudioSourceEvent, CompressorReduction, MixStats, Mixer, MixerConfig, SourceMixStats};
 pub use pcm::{
     AUDIO_PATH_DELAY_FRAMES, IDLE_KEEP_FRAMES, PCM_CAPACITY_FRAMES, PcmBus, PcmRead, PcmSubscription,
     program_reserve_frames, samples_for_tick,

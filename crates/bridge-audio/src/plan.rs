@@ -1,6 +1,6 @@
 //! The mix plan: what the mixer plays, computed from the document and the Program scene.
 //!
-//! Gains are linear target values. The mixer ramps between them (steps C and D).
+//! Gains are linear target values. The mixer ramps between them.
 
 use std::collections::HashSet;
 

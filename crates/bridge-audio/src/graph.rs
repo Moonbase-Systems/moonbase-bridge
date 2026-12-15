@@ -6,18 +6,26 @@
 use std::collections::HashMap;
 
 use bridge_contract::SourceId;
-use bridge_project::ChannelId;
+use bridge_project::{ChannelId, EffectId};
 
 use crate::block::{BLOCK_FRAMES, CHANNELS, InputBlock};
-use crate::effects::{EffectChain, build_chain};
+use crate::effects::{EffectChain, ReductionCell, build_chain};
 use crate::pan::{PanGains, pan_mono, pan_stereo};
-use crate::plan::{ChannelPlan, MixPlan};
+use crate::plan::{Chain, ChannelPlan, MixPlan};
 use crate::ramp::Ramp;
 
 /// Plan values are f64; the mixer works in f32.
 #[expect(clippy::cast_possible_truncation, reason = "gains and pans fit f32")]
 fn gain(value: f64) -> f32 {
     value as f32
+}
+
+/// Where one compressor of the graph publishes its reduction.
+#[derive(Debug, Clone)]
+pub(crate) struct ReductionMeter {
+    pub(crate) chain: Chain,
+    pub(crate) effect_id: EffectId,
+    pub(crate) cell: ReductionCell,
 }
 
 /// One mixer channel: sources → trim → effects → fader → pan → mute → sends.
@@ -36,6 +44,8 @@ pub(crate) struct ChannelStrip {
     mute: Ramp,
     program_send: Ramp,
     monitor_send: Ramp,
+    /// Channels of the last block after the effects. 0 before the first.
+    width: usize,
     /// Mono or stereo sum of the inputs, `BLOCK_FRAMES * 2` long.
     sum: Vec<f32>,
     /// Stereo after the pan.
@@ -63,6 +73,7 @@ impl ChannelStrip {
             mute,
             program_send: Ramp::new(gain(plan.program_send)),
             monitor_send: Ramp::new(gain(plan.monitor_send)),
+            width: 0,
             sum: vec![0.0; BLOCK_FRAMES * CHANNELS],
             out: vec![0.0; BLOCK_FRAMES * CHANNELS],
         }
@@ -77,14 +88,15 @@ impl ChannelStrip {
         self.program_send.start_at(old.program_send.current());
         self.monitor_send.start_at(old.monitor_send.current());
         self.effects.carry_from(&mut old.effects);
+        self.width = old.width;
     }
 
     fn process(&mut self, inputs: &[InputBlock], program: &mut [f32], monitor: &mut [f32]) {
         let width = self.sum_inputs(inputs);
-        let used = BLOCK_FRAMES * width;
-        self.trim.apply(&mut self.sum[..used], width);
-        self.effects.process(&mut self.sum[..used], width);
-        self.fader.apply(&mut self.sum[..used], width);
+        self.trim.apply(&mut self.sum[..BLOCK_FRAMES * width], width);
+        // A compressor makes a mono channel stereo, as Chrome's does: fader and pan see that.
+        let width = self.effects.process(&mut self.sum, width);
+        self.fader.apply(&mut self.sum[..BLOCK_FRAMES * width], width);
         self.pan_into(width);
         self.mute.apply(&mut self.out, CHANNELS);
         // Step G: meter tap here (post-mute, pre-send), D10.
@@ -124,6 +136,11 @@ impl ChannelStrip {
 
     /// Pans `sum` (mono or stereo) into the stereo `out`.
     fn pan_into(&mut self, width: usize) {
+        let before = std::mem::replace(&mut self.width, width);
+        if before != 0 && before != width {
+            self.pan_across_width_change(width);
+            return;
+        }
         let sum = &self.sum[..BLOCK_FRAMES * width];
         if self.pan.is_steady() {
             self.pan_gains.set(self.pan.current());
@@ -155,6 +172,34 @@ impl ChannelStrip {
                 frame[0] = left;
                 frame[1] = right;
             }
+        }
+    }
+
+    /// The channel went from mono to stereo or back, for example because a compressor was added.
+    /// The two pan laws differ by 3 dB at the centre, so this block goes from the law of the old
+    /// width to that of the new one in a straight line.
+    fn pan_across_width_change(&mut self, width: usize) {
+        let sum = &self.sum[..BLOCK_FRAMES * width];
+        #[expect(clippy::cast_precision_loss, reason = "at most 480")]
+        let steps = BLOCK_FRAMES as f32;
+        for (index, frame) in self.out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let (left, right) = if width == 1 {
+                (sum[index], sum[index])
+            } else {
+                (sum[index * 2], sum[index * 2 + 1])
+            };
+            let pan = self.pan.next();
+            let (mono_left, mono_right) = pan_mono(f32::midpoint(left, right), pan);
+            let (stereo_left, stereo_right) = pan_stereo(left, right, pan);
+            #[expect(clippy::cast_precision_loss, reason = "at most 480")]
+            let towards_new = (index + 1) as f32 / steps;
+            let (new, old) = if width == 2 {
+                ((stereo_left, stereo_right), (mono_left, mono_right))
+            } else {
+                ((mono_left, mono_right), (stereo_left, stereo_right))
+            };
+            frame[0] = old.0 * (1.0 - towards_new) + new.0 * towards_new;
+            frame[1] = old.1 * (1.0 - towards_new) + new.1 * towards_new;
         }
     }
 }
@@ -197,6 +242,27 @@ impl MixGraph {
         self.channels.iter().map(|channel| channel.id.clone()).collect()
     }
 
+    /// Every compressor of every channel and of the master, for the readers of the reduction.
+    pub(crate) fn reductions(&self) -> Vec<ReductionMeter> {
+        let meter = |chain: Chain, effects: &EffectChain| {
+            effects
+                .reductions()
+                .map(|(effect_id, cell)| ReductionMeter {
+                    chain: chain.clone(),
+                    effect_id: effect_id.clone(),
+                    cell: cell.clone(),
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut meters: Vec<ReductionMeter> = self
+            .channels
+            .iter()
+            .flat_map(|channel| meter(Chain::Channel(channel.id.clone()), &channel.effects))
+            .collect();
+        meters.extend(meter(Chain::Master, &self.master.effects));
+        meters
+    }
+
     /// At a swap, on the mixer thread: ramps start at the old graph's values and run to the new
     /// targets, and effects carry their state. The master always carries.
     pub(crate) fn adopt(&mut self, old: &mut Self) {
@@ -232,12 +298,12 @@ impl MixGraph {
 #[cfg(test)]
 mod tests {
     use bridge_contract::SourceId;
-    use pretty_assertions::assert_eq;
 
     use super::*;
     use crate::gain::db_to_gain;
-    use crate::plan::{MixPlan, SourcePlan};
-    use crate::testing::{GUEST_SOURCE, HOST_SOURCE, fixture, view};
+    use crate::plan::{EffectParams, EffectPlan, MixPlan, SourcePlan};
+    use crate::testing::{GUEST_SOURCE, HOST_SOURCE, fixture, fixture_with_effects, view};
+    use bridge_project::{Compressor, EffectId};
 
     /// The host channel of the fixture alone, with explicit simple gains.
     fn host_plan() -> MixPlan {
@@ -466,9 +532,23 @@ mod tests {
         close(out.program[0], steady, 1e-6);
     }
 
+    fn compressor_plan(threshold_db: f64, ratio: f64) -> EffectPlan {
+        EffectPlan {
+            id: EffectId::from("compressor"),
+            params: EffectParams::Compressor(Compressor {
+                threshold_db,
+                knee_db: 0.0,
+                ratio,
+                attack_ms: 10.0,
+                release_ms: 120.0,
+                makeup_db: 0.0,
+            }),
+        }
+    }
+
     #[test]
-    fn effects_are_bypassed() {
-        let with = MixPlan::from_view(&view(&fixture(), 1)).expect("plan");
+    fn effects_change_the_program() {
+        let with = MixPlan::from_view(&view(&fixture_with_effects(), 1)).expect("plan");
         assert!(!with.channels[0].effects.is_empty() && !with.master.effects.is_empty());
         let mut without = with.clone();
         without.master.effects.clear();
@@ -479,11 +559,80 @@ mod tests {
         let mut first = build_graph(&with, &slots(), &[]);
         let mut second = build_graph(&without, &slots(), &[]);
         let (mut a, mut b) = (Out::new(), Out::new());
-        for _ in 0..3 {
+        for _ in 0..30 {
             a.run(&mut first, &all);
             b.run(&mut second, &all);
-            assert_eq!(a.program, b.program);
-            assert_eq!(a.monitor, b.monitor);
         }
+        // The high-pass of the host channel takes a constant out of the mix.
+        let loudest = |out: &Out| out.program.iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        assert!(loudest(&b) > 0.2, "the dry mix: {}", loudest(&b));
+        assert!(
+            loudest(&a) < loudest(&b) * 0.7,
+            "{} against {}",
+            loudest(&a),
+            loudest(&b)
+        );
+    }
+
+    #[test]
+    fn a_compressor_makes_a_mono_channel_stereo() {
+        let mut plan = host_plan();
+        let all = inputs(input(1, 0.5, 0.5), InputBlock::EMPTY);
+        let (_graph, dry) = steady(&plan, &all);
+        close(dry.program[0], 0.5 * std::f64::consts::FRAC_1_SQRT_2, 1e-6);
+        plan.channels[0].effects = vec![compressor_plan(0.0, 1.0)];
+        let mut graph = build_graph(&plan, &slots(), &[]);
+        let mut out = Out::new();
+        for _ in 0..100 {
+            out.run(&mut graph, &all);
+        }
+        // Chrome's compressor has two outputs, so the mono signal reaches the panner as stereo and
+        // the centre pan is no longer -3 dB.
+        for frame in out.program.as_chunks::<2>().0 {
+            close(frame[0], 0.5, 1e-3);
+            close(frame[1], 0.5, 1e-3);
+        }
+    }
+
+    #[test]
+    fn adding_a_compressor_does_not_step_the_pan() {
+        let plan = host_plan();
+        let all = inputs(input(1, 0.5, 0.5), InputBlock::EMPTY);
+        let (mut old, mut out) = steady(&plan, &all);
+        let before = out.program[958];
+        let mut with = plan.clone();
+        with.channels[0].effects = vec![compressor_plan(0.0, 1.0)];
+        let mut graph = build_graph(&with, &slots(), &old.channel_ids());
+        graph.adopt(&mut old);
+        out.run(&mut graph, &all);
+        // The compressor delays its signal by 6 ms, so the first 288 frames are the fading dry
+        // mix. Their panning goes from the mono law to the stereo law without a step.
+        let mut last = before;
+        let mut largest = 0.0_f32;
+        for frame in out.program.as_chunks::<2>().0.iter().take(280) {
+            largest = largest.max((frame[0] - last).abs());
+            last = frame[0];
+        }
+        assert!(largest < 0.01, "largest step {largest}");
+    }
+
+    #[test]
+    fn a_stereo_input_after_a_mono_one_does_not_step_the_pan() {
+        let plan = host_plan();
+        let mono = inputs(input(1, 0.4, 0.4), InputBlock::EMPTY);
+        let mut graph = build_graph(&plan, &slots(), &[]);
+        let mut out = Out::new();
+        for _ in 0..3 {
+            out.run(&mut graph, &mono);
+        }
+        let before = out.program[958];
+        out.run(&mut graph, &inputs(input(2, 0.4, 0.4), InputBlock::EMPTY));
+        let mut last = before;
+        let mut largest = 0.0_f32;
+        for frame in out.program.as_chunks::<2>().0 {
+            largest = largest.max((frame[0] - last).abs());
+            last = frame[0];
+        }
+        assert!(largest < 0.01, "largest step {largest}");
     }
 }

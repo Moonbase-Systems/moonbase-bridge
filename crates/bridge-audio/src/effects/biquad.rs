@@ -257,6 +257,10 @@ impl Biquad {
         )
     }
 
+    pub(super) const fn shape(&self) -> Shape {
+        self.shape
+    }
+
     fn update_coefficients(&mut self) {
         self.coefficients = Coefficients::new(self.shape, self.hz.value(), self.gain_db.value(), self.q.value());
     }

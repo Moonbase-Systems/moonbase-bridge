@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use bridge_contract::{SourceError, SourceId, SourceRecovered};
 use bridge_platform::{AudioKey, AudioManager, MediaClock, pro_audio_thread};
+use bridge_project::EffectId;
 use bridge_session::ProgramView;
 use tokio::sync::{mpsc, watch};
 
@@ -19,7 +20,9 @@ use crate::block::MAX_INPUTS;
 use crate::control::{AudioReports, Control};
 use crate::drift::InputStats;
 use crate::engine::{MixCounters, MixerCore, QUEUE_CAPACITY};
+use crate::graph::ReductionMeter;
 use crate::pcm::PcmBus;
+use crate::plan::Chain;
 
 /// How often the control thread looks at the view and the sessions.
 const CONTROL_INTERVAL: Duration = Duration::from_millis(50);
@@ -59,6 +62,9 @@ pub(crate) type SourceList = Vec<(SourceId, Arc<InputStats>)>;
 pub struct MixStats {
     pub(crate) counters: Arc<MixCounters>,
     pub(crate) sources: Arc<Mutex<SourceList>>,
+    /// Where the compressors of the running graph publish their reduction. Only the control thread
+    /// and readers lock it; the mixer only stores into the cells.
+    pub(crate) reductions: Arc<Mutex<Vec<ReductionMeter>>>,
 }
 
 /// How one source's ring is doing.
@@ -70,6 +76,17 @@ pub struct SourceMixStats {
     pub drift_ppm: f64,
     /// Smoothed level of the source's ring, in milliseconds.
     pub buffer_ms: f64,
+}
+
+/// The gain reduction of one compressor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompressorReduction {
+    /// The chain the compressor is in.
+    pub chain: Chain,
+    /// The compressor.
+    pub effect_id: EffectId,
+    /// Reduction now, in dB, 0 or less.
+    pub db: f64,
 }
 
 impl MixStats {
@@ -91,6 +108,22 @@ impl MixStats {
     /// Frames of the program that did not fit into the `PcmBus`.
     pub fn pcm_overflow_frames(&self) -> u64 {
         self.counters.pcm_overflow_frames.load(Ordering::Relaxed)
+    }
+
+    /// The gain reduction of every compressor in the running graph. Empty without a document.
+    pub fn reductions(&self) -> Vec<CompressorReduction> {
+        let meters = self
+            .reductions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        meters
+            .iter()
+            .map(|meter| CompressorReduction {
+                chain: meter.chain.clone(),
+                effect_id: meter.effect_id.clone(),
+                db: f64::from(meter.cell.load()),
+            })
+            .collect()
     }
 
     /// Drift and reserve of every source that has a session.

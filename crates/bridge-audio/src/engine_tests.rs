@@ -20,8 +20,9 @@ use crate::control::{AudioReports, Control};
 use crate::engine::{MixCounters, MixerCore, QUEUE_CAPACITY};
 use crate::mixer::{AudioSourceEvent, MixStats, run_guarded};
 use crate::pcm::{PcmBus, PcmSubscription, program_reserve_frames, samples_for_tick};
+use crate::plan::Chain;
 use crate::test_alloc::assert_no_alloc;
-use crate::testing::{HOST_SOURCE, empty, fixture, mixer, view};
+use crate::testing::{HOST_SOURCE, empty, fixture, fixture_with_effects, mixer, view};
 
 /// The media clock when the harness starts.
 const START_NS: u64 = 1_000_000_000;
@@ -571,7 +572,7 @@ fn a_panic_in_the_mixer_restarts_from_the_plan() {
 
 #[test]
 fn the_mix_does_not_allocate() {
-    let mut doc = fixture();
+    let mut doc = fixture_with_effects();
     mixer(&mut doc)["channels"][1]["muted"] = json!(false);
     let mut harness = Harness::with_doc(doc);
     harness.core.tap = None;
@@ -585,7 +586,14 @@ fn the_mix_does_not_allocate() {
     harness.run(3.0);
     // Queue a graph and an input replacement, and keep the mixer from taking them yet.
     harness.fake.fail(&mic("mic-2"), &device_lost());
-    harness.edit(|doc| mixer(doc)["channels"][0]["faderDb"] = json!(-3));
+    // The edit also drops the EQ of the host channel, so a crossfade runs inside the window.
+    harness.edit(|doc| {
+        mixer(doc)["channels"][0]["faderDb"] = json!(-3);
+        mixer(doc)["channels"][0]["effects"]
+            .as_array_mut()
+            .expect("effects")
+            .remove(1);
+    });
     let mut time = harness.now;
     let mut queued = false;
     while !queued {
@@ -619,6 +627,32 @@ fn the_mix_does_not_allocate() {
     );
     assert!(harness.stats.blocks() > 1000);
     assert_eq!(harness.stats.panics(), 0);
+}
+
+#[test]
+fn compressor_reduction_is_readable() {
+    let mut harness = Harness::with_doc(fixture_with_effects());
+    harness.run(2.0);
+    let reductions = harness.stats.reductions();
+    assert_eq!(
+        reductions.len(),
+        1,
+        "the compressor of the host channel: {reductions:?}"
+    );
+    assert_eq!(
+        reductions[0].chain,
+        Chain::Channel("00000000-0000-4000-8000-000000000005".into())
+    );
+    assert_eq!(reductions[0].effect_id, "00000000-0000-4000-8000-000000000012".into());
+    assert!(
+        reductions[0].db.is_finite() && reductions[0].db < -0.5,
+        "{}",
+        reductions[0].db
+    );
+    harness.view = ProgramView::default();
+    harness.view_changed = true;
+    harness.run(1.0);
+    assert!(harness.stats.reductions().is_empty());
 }
 
 /// Sign changes of a channel.
