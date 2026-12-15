@@ -469,11 +469,23 @@ Od kroku D dokument z źródłami `audio` daje jeden `source.error` `unsupported
 
 ### F. Mikrofony na Windows (1,5 dnia, po D)
 
-- [ ] WASAPI za `AudioLive`: otwarcie po identyfikatorze punktu końcowego, zdarzenia, QPC, flagi, mono i stereo (D4).
-- [ ] Mapowanie HRESULT jako czysta funkcja: `device_lost`, `device_busy`, `permission_denied`. Ponowna próba co 2 s, `source.error` i `source.recovered` przez `forward_source_events`.
-- [ ] `just audio-win [number] [sekundy]`: lista wejść, nagranie do `audio.wav`, zmierzony dryf w ppm, odstęp znaczników QPC.
-- [ ] Testy na Windows (`just test-win`): mapowanie błędów, konwersja formatów. Bez urządzeń w CI.
+- [ ] WASAPI za `AudioLive`: otwarcie po identyfikatorze punktu końcowego, zdarzenia, QPC, flagi, mono i stereo (D4). Kod jest, ale bez mikrofonu sprawdzono tylko błędy otwarcia (nieznany punkt końcowy, identyfikator przeglądarki, klucze `System` i `File`) i jednostkowo konwersję formatów.
+- [x] Mapowanie HRESULT jako czysta funkcja: `device_lost`, `device_busy`, `permission_denied`. Ponowna próba co 2 s, `source.error` i `source.recovered` przez `forward_source_events`.
+- [ ] `just audio-win [numer] [sekundy]`: lista wejść, nagranie do `audio.wav`, zmierzony dryf w ppm, odstęp znaczników QPC. Lista działa (3 wejścia na tej maszynie). Nagrania i dryfu nie zmierzono, bo nie wolno nagrywać pokoju bez operatora.
+- [x] Testy na Windows (`just test-win`): mapowanie błędów, konwersja formatów. Bez urządzeń w CI.
 - [ ] **Mini kamień milowy:** mikrofon na kanale słychać w VLC. Fader, pan, mute i solo działają. Wyjęcie mikrofonu w `live`: obraz i RTMP trwają, `device_lost`, powrót sam.
+
+#### Zmiany względem planu
+
+- **F1. `E_NOTFOUND` nie istnieje w `windows` 0.62.** Jest tylko `ERROR_NOT_FOUND`. Kod używa stałej `0x8007_0490`.
+- **F2. Identyfikatory `KSDATAFORMAT_SUBTYPE_*` wymagają cech, które nie są włączone** (`Win32_Media_KernelStreaming`, `Win32_Media_Multimedia`). Są zapisane lokalnie jako `u128`. `Cargo.toml` bez zmian.
+- **F3. `Initialize` w trybie współdzielonym ze zdarzeniami bierze okresowość 0.** To `Initialize(SHARED, EVENTCALLBACK, 200_000, 0, mix, None)`.
+- **F4. `E_ACCESSDENIED` może przyjść z `Activate`, `Initialize` albo `Start`.** Mapowanie idzie więc po HRESULT, nie po wywołaniu.
+- **F5. `just lint` nie sprawdza kodu `cfg(windows)`.** Do kontroli dochodzi `cargo xwin clippy --target x86_64-pc-windows-msvc -p bridge-platform -p bridge-audio -p moonbase-bridge --all-targets -- -D warnings`.
+- **F6. Część punktów mini kamienia milowego nie zadziała jeszcze.** Solo zmienia tylko odsłuch, czyli krok H, więc VLC brzmi bez zmian. Efekty są pomijane do kroku C. Studio pokazuje `source.error` tylko dla ekranów do kroku G, więc `device_lost` sprawdza się w logu Bridge (`just logs-win`).
+- **F7. `AudioThreadPriority` jest `!Send`.** MMCSS trzeba oddać na wątku, który go wziął.
+- **F8. `just audio-win` bez argumentów tylko wypisuje listę.** Nagranie wymaga numeru wejścia, żeby nic nie nagrywało się przez przypadek. Plik `audio.wav` jest w `.gitignore`.
+- **F9. Zegar WASAPI i WGC dzielą jedną funkcję.** `capture_time` z `capture.rs` przeszła do `windows/mod.rs` jako `qpc_100ns_to_media_ns`.
 
 ### G. Mierniki i Studio w trybie połączonym (1 dzień, po D)
 
