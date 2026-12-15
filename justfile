@@ -133,6 +133,16 @@ audio-win input="" seconds="30":
         if [ -f "$dir/audio.wav" ]; then mv "$dir/audio.wav" audio.wav; fi
     fi
 
+# Play a 1 kHz tone at -50 dBFS through the real mixer on the default output, record it back with a loopback, and check delay, drift and gaps (H). No microphone is opened and nothing is written
+[linux]
+monitor-win seconds="60":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo xwin build --target {{ win_target }} -p bridge-audio --example monitor
+    dir="$(just _win-dir)"
+    cp target/{{ win_target }}/debug/examples/monitor.exe "$dir/"
+    cd "$dir" && ./monitor.exe {{ seconds }}
+
 # Capture the main display for a few seconds and save the last frame as capture.png
 [linux]
 capture-win seconds="3":
