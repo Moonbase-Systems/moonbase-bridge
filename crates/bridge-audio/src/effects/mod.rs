@@ -5,6 +5,8 @@ use crate::plan::EffectPlan;
 #[cfg_attr(not(test), expect(dead_code, reason = "the chain uses it once every effect exists"))]
 mod biquad;
 #[cfg_attr(not(test), expect(dead_code, reason = "the chain uses it once every effect exists"))]
+mod compressor;
+#[cfg_attr(not(test), expect(dead_code, reason = "the chain uses it once every effect exists"))]
 mod gate;
 #[cfg(test)]
 mod goldens;
