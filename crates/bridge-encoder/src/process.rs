@@ -38,8 +38,6 @@ const PCM_DRAIN: Duration = Duration::from_millis(500);
 const PCM_SEND_BUFFER: u32 = 64 * 1024;
 /// Frames of the program mix the bus holds at most, and so the most a skip can discard.
 const BUS_MAX_FRAMES: usize = SAMPLE_RATE as usize;
-/// Frames the writer discards per read when it throws away the audio of skipped ticks.
-const DISCARD_CHUNK_FRAMES: usize = 480;
 
 /// Program audio the frame writer sent to `ffmpeg` in this run. Counted only while the publication
 /// is up.
@@ -524,15 +522,15 @@ impl AudioOut {
     /// samples sent always equal `floor(frames * 48000 * den / num)` however many ticks were
     /// skipped. Counts silence and drops only while `count` is set (the publication is up). Waits
     /// when `ffmpeg` does not read the audio, which turns into skipped ticks. `Err` when the pump
-    /// is gone.
-    async fn send(&mut self, written: u64, count: bool) -> Result<(), ()> {
+    /// is gone. `late` is how long after its due time the tick runs.
+    async fn send(&mut self, written: u64, late: Duration, count: bool) -> Result<(), ()> {
         let samples = samples_for_tick(self.rate, written) * 2;
         if self.scratch.len() < samples {
             self.scratch.resize(samples, 0.0);
         }
         let out = &mut self.scratch[..samples];
         let read = if let Some(subscription) = self.pcm.as_mut() {
-            subscription.read(out)
+            subscription.read_late(out, audio_frames(late))
         } else {
             out.fill(0.0);
             PcmRead {
@@ -553,20 +551,17 @@ impl AudioOut {
     }
 
     /// Throws away `frames` of the mix: the audio of ticks the writer skipped. Counts nothing.
-    fn discard(&mut self, mut frames: usize) {
-        let Some(subscription) = self.pcm.as_mut() else {
-            return;
-        };
-        let mut chunk = [0.0_f32; DISCARD_CHUNK_FRAMES * 2];
-        while frames > 0 {
-            let take = frames.min(DISCARD_CHUNK_FRAMES);
-            if subscription.read(&mut chunk[..take * 2]).filled > 0 {
-                // The bus is empty.
-                return;
-            }
-            frames -= take;
+    fn discard(&mut self, frames: usize) {
+        if let Some(subscription) = self.pcm.as_mut() {
+            subscription.skip(frames);
         }
     }
+}
+
+/// Frames of the mix that `time` covers, at most what the bus can hold.
+fn audio_frames(time: Duration) -> usize {
+    let frames = time.as_nanos() * u128::from(SAMPLE_RATE) / 1_000_000_000;
+    usize::try_from(frames).unwrap_or(BUS_MAX_FRAMES).min(BUS_MAX_FRAMES)
 }
 
 /// Audio frames of the ticks `from..to`, at most what the bus can hold.
@@ -615,8 +610,9 @@ impl FrameWriter {
             // The audio of a frame goes first. It only reaches the queue here, so `ffmpeg`
             // opening its audio input late cannot hold the first frame back.
             let live = self.live();
+            let late = tokio::time::Instant::now().saturating_duration_since(start + self.rate.frame_time(tick));
             if let Some(audio) = self.audio.as_mut() {
-                if audio.send(written, live).await.is_err() {
+                if audio.send(written, late, live).await.is_err() {
                     return;
                 }
                 let counts = audio.counts;
