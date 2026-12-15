@@ -17,7 +17,7 @@ use crate::event::{
 };
 use crate::hello::{BridgeHello, ClientHello};
 use crate::ids::RequestId;
-use crate::state::{RtmpStatePayload, SessionStatePayload};
+use crate::state::{MonitorStatePayload, RtmpStatePayload, SessionStatePayload};
 
 /// Largest frame the transport accepts, in bytes.
 ///
@@ -166,6 +166,9 @@ pub enum ServerFrame {
     /// An overlay voice stopped playing. Added in 1.6.
     #[serde(rename = "overlay.voice.ended")]
     OverlayVoiceEnded { payload: OverlayVoiceEnded },
+    /// What the headphone monitor is doing. Sent with `audio_monitor` only. Added in 1.7.
+    #[serde(rename = "monitor.state")]
+    MonitorState { payload: MonitorStatePayload },
 }
 
 /// Failure of [`parse_client_frame`].

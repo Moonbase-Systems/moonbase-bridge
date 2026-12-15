@@ -43,5 +43,5 @@ pub use hello::{
     RendererInfo,
 };
 pub use ids::{DeviceId, RequestId, SceneId, SourceId};
-pub use state::{RtmpState, RtmpStatePayload, SessionState, SessionStatePayload};
+pub use state::{MonitorState, MonitorStatePayload, RtmpState, RtmpStatePayload, SessionState, SessionStatePayload};
 pub use version::{CONTRACT_VERSION, Version};

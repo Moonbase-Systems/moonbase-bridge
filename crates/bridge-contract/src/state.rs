@@ -82,6 +82,39 @@ pub struct RtmpStatePayload {
     pub error: Option<ErrorPayload>,
 }
 
+/// What the headphone monitor Bridge plays is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorState {
+    /// Nothing plays: no document is loaded or no Studio is connected.
+    Idle,
+    /// The output is opening.
+    Starting,
+    /// The output plays.
+    Playing,
+    /// The chosen output could not be opened or stopped playing. Program is not affected.
+    Failed,
+}
+
+/// Body of a `monitor.state` event. Added in 1.7.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorStatePayload {
+    /// What the monitor is doing now.
+    pub state: MonitorState,
+    /// Endpoint that plays, or the one that failed. Absent when the default output is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    /// A `source.error` code. Present when `state` is `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// Explanation for the operator. Present when `state` is `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// System audio is captured from the output the monitor plays on, so monitored sound returns to Program.
+    pub echo_risk: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
