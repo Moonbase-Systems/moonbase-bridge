@@ -69,6 +69,34 @@ pub fn level_matches(level: f64, expected: f64) -> bool {
     (level - expected).abs() <= LEVEL_TOLERANCE_DB
 }
 
+/// How far below the include run the exclude run must be, in dB.
+pub const EXCLUDE_GAP_DB: f64 = 30.0;
+
+/// Whether the run that leaves Bridge out hears at least [`EXCLUDE_GAP_DB`] less of the tone than
+/// the run that takes only Bridge. Both are medians in dBFS.
+pub fn exclusion_works(include_db: f64, exclude_db: f64) -> bool {
+    include_db - exclude_db >= EXCLUDE_GAP_DB
+}
+
+/// Where a level sits relative to the volumes, for a capture that may be before or after them
+/// (process loopback). `None` when it matches none of the three.
+pub fn level_reference(level: f64, tone_db: f64, volume: &OutputVolume) -> Option<&'static str> {
+    if level_matches(level, tone_db) {
+        return Some("before all volumes");
+    }
+    let after_endpoint = tone_db + f64::from(volume.endpoint_db);
+    if level_matches(level, after_endpoint) {
+        return Some("after the endpoint volume");
+    }
+    if let Some(session) = volume.session
+        && session.scalar > 0.0
+        && level_matches(level, after_endpoint + 20.0 * f64::from(session.scalar).log10())
+    {
+        return Some("after the endpoint and session volume");
+    }
+    None
+}
+
 /// The projection of one window on a tone: peak level in dBFS and phase.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Reading {
@@ -173,6 +201,36 @@ mod tests {
             expected_level(-50.0, &low(-45.0)),
             Expectation::Level(level) if (level + 95.0).abs() < 1e-9
         ));
+    }
+
+    #[test]
+    fn the_exclude_run_must_be_30_db_below_the_include_run() {
+        assert!(exclusion_works(-50.0, -80.0));
+        assert!(exclusion_works(-50.0, -140.0));
+        assert!(!exclusion_works(-50.0, -79.9));
+        assert!(!exclusion_works(-50.0, -50.0));
+    }
+
+    #[test]
+    fn a_capture_is_placed_before_or_after_the_volumes() {
+        let volume = OutputVolume {
+            endpoint_db: -20.0,
+            endpoint_muted: false,
+            session: Some(SessionVolume {
+                scalar: 0.5,
+                muted: false,
+            }),
+        };
+        assert_eq!(level_reference(-50.5, -50.0, &volume), Some("before all volumes"));
+        assert_eq!(
+            level_reference(-69.0, -50.0, &volume),
+            Some("after the endpoint volume")
+        );
+        assert_eq!(
+            level_reference(-76.0, -50.0, &volume),
+            Some("after the endpoint and session volume")
+        );
+        assert_eq!(level_reference(-95.0, -50.0, &volume), None);
     }
 
     #[test]

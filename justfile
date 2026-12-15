@@ -143,6 +143,16 @@ monitor-win seconds="60":
     cp target/{{ win_target }}/debug/examples/monitor.exe "$dir/"
     cd "$dir" && ./monitor.exe {{ seconds }}
 
+# Play a 1 kHz tone at -50 dBFS on the default output and capture it with process loopback (this process, all but this process) and endpoint loopback (I). No microphone is opened and nothing is written
+[linux]
+loopback-win:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo xwin build --target {{ win_target }} -p bridge-platform --example loopback
+    dir="$(just _win-dir)"
+    cp target/{{ win_target }}/debug/examples/loopback.exe "$dir/"
+    cd "$dir" && ./loopback.exe
+
 # Capture the main display for a few seconds and save the last frame as capture.png
 [linux]
 capture-win seconds="3":
