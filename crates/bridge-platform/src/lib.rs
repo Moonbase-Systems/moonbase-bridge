@@ -128,7 +128,15 @@ impl SessionFactory for NoSessions {
     }
 }
 
-/// Opens audio capture sessions on this operating system. Step F adds WASAPI inputs on Windows.
+/// Opens audio capture sessions on this operating system: microphones through WASAPI on Windows
+/// (system audio and files follow in steps I and J). Elsewhere every session is unsupported.
 pub fn system_audio_sessions() -> Box<dyn AudioSessionFactory> {
-    Box::new(NoAudioSessions)
+    #[cfg(windows)]
+    {
+        Box::new(windows::WasapiSessions)
+    }
+    #[cfg(not(windows))]
+    {
+        Box::new(NoAudioSessions)
+    }
 }

@@ -1,5 +1,5 @@
 //! Audio endpoints from `MMDevice`. The id is the endpoint id, stable across restarts. Only the
-//! list is read here: the mix is stage 9.
+//! list is read here: capture is in `audio_capture.rs`.
 
 use bridge_contract::{Device, DeviceKind};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;

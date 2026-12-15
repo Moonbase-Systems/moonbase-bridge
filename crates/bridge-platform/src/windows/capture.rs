@@ -27,7 +27,6 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIAdapter, IDXGIDevice,
     IDXGIFactory4, IDXGIResource1,
 };
-use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
@@ -35,6 +34,7 @@ use windows::core::{IInspectable, Interface};
 
 use super::displays;
 use super::preview_gpu::{PreviewGpu, PreviewJob};
+use super::qpc_100ns_to_media_ns;
 use crate::clock::MediaClock;
 use crate::frame::{FramePixels, GpuShare, NtHandle, SLOTS, SharedFrame, SlotGuard, VideoFrame};
 use crate::live::{CapturePath, CpuReason, LiveError, LiveSink, LiveStatus, PathChoice, choose_path};
@@ -562,7 +562,7 @@ impl Copier {
                 }
                 self.pool_size = content;
             }
-            let captured_ns = capture_time(frame.SystemRelativeTime()?.Duration);
+            let captured_ns = qpc_100ns_to_media_ns(frame.SystemRelativeTime()?.Duration);
             let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
             // SAFETY: the surface of a WGC frame is a Direct3D 11 texture.
             let texture: ID3D11Texture2D = unsafe { access.GetInterface() }?;
@@ -875,22 +875,6 @@ impl Copier {
         self.staging = Some((texture.clone(), desc.Width, desc.Height));
         Ok(texture)
     }
-}
-
-/// The frame's `SystemRelativeTime` (QPC, in 100 ns units) on the [`MediaClock`].
-fn capture_time(system_relative_100ns: i64) -> u64 {
-    let (mut frequency, mut counter) = (0_i64, 0_i64);
-    // SAFETY: both counters are valid for writes.
-    let known = unsafe { QueryPerformanceFrequency(&raw mut frequency) }.is_ok()
-        && unsafe { QueryPerformanceCounter(&raw mut counter) }.is_ok()
-        && frequency > 0;
-    if !known {
-        return MediaClock::now_ns();
-    }
-    let now_ns = i128::from(counter) * 1_000_000_000 / i128::from(frequency);
-    let frame_ns = i128::from(system_relative_100ns) * 100;
-    let age_ns = u64::try_from((now_ns - frame_ns).max(0)).unwrap_or(0);
-    MediaClock::now_ns().saturating_sub(age_ns)
 }
 
 /// Ids for shared textures and fences. Unique in the process, so the renderer can tell a new
