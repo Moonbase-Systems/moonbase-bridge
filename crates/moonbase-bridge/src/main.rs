@@ -9,6 +9,7 @@ mod cli;
 mod logging;
 mod previews;
 mod shutdown;
+mod source_events;
 mod stats;
 
 use std::path::PathBuf;
@@ -40,6 +41,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::cli::{CapturePathChoice, Cli};
 use crate::previews::Hub;
+use crate::source_events::OpenErrors;
 
 /// How long the simulated output takes to go live.
 const SIMULATED_CONNECT: Duration = Duration::from_millis(500);
@@ -79,9 +81,11 @@ struct Render {
     setup: RendererSetup,
 }
 
-/// Sends the source reports of the renderer and of the audio mixer to every Studio connection.
+/// Sends the source reports of the renderer and of the audio mixer to every Studio connection, and
+/// keeps the open ones for the snapshot of the next.
 fn forward_source_events(
     publisher: Publisher,
+    open_errors: OpenErrors,
 ) -> (
     mpsc::UnboundedSender<SourceEvent>,
     mpsc::UnboundedSender<AudioSourceEvent>,
@@ -101,7 +105,7 @@ fn forward_source_events(
                 },
                 else => break,
             };
-            publisher.publish(&frame);
+            open_errors.publish(&publisher, &frame);
         }
     });
     (events, audio_events)
@@ -126,6 +130,10 @@ impl AudioSetup {
 /// The session with its output, and the renderer that draws its Program scene.
 struct App {
     session: Session,
+    publisher: Publisher,
+    /// Source errors that are still open, repeated after every snapshot.
+    open_errors: OpenErrors,
+    program: watch::Receiver<ProgramView>,
     /// Dropping it stops the render thread.
     _renderer: Option<ProgramRenderer>,
     /// Dropping it stops the mixer threads.
@@ -178,15 +186,17 @@ impl App {
         if let Some(hub) = previews {
             hub.set_program(program.clone());
         }
-        let (events, audio_events) = forward_source_events(publisher.clone());
+        let open_errors = OpenErrors::default();
+        let (events, audio_events) = forward_source_events(publisher.clone(), open_errors.clone());
         let mixer = start_mixer(program.clone(), audio.pcm, audio_events, audio.test_tone);
+        let renderer_view = program.clone();
         let renderer = render.and_then(|render| {
             let hooks = ProgramHooks {
                 events: Some(events),
                 rebuild: Some(Box::new(render.setup)),
                 delays: None,
             };
-            ProgramRenderer::spawn_with(render.compositor, program, render.bus, hooks)
+            ProgramRenderer::spawn_with(render.compositor, renderer_view, render.bus, hooks)
                 .inspect_err(|error| tracing::error!(%error, "cannot start the Program Output thread"))
                 .ok()
         });
@@ -196,9 +206,20 @@ impl App {
         };
         let render_stats = renderer.as_ref().map(|renderer| renderer.stats().clone());
         let mix_stats = mixer.as_ref().map(|mixer| mixer.stats().clone());
-        stats::spawn(publisher, state, telemetry, render_stats, mix_stats, meter, clock);
+        stats::spawn(
+            publisher.clone(),
+            state,
+            telemetry,
+            render_stats,
+            mix_stats,
+            meter,
+            clock,
+        );
         Self {
             session,
+            publisher,
+            open_errors,
+            program,
             _renderer: renderer,
             _mixer: mixer,
             _devices: devices,
@@ -208,10 +229,15 @@ impl App {
 
 impl bridge_server::Application for App {
     async fn snapshot(&self) -> bridge_server::Snapshot {
-        match &self.session {
+        let snapshot = match &self.session {
             Session::Simulated(app) => app.snapshot().await,
             Session::Ffmpeg(app) => app.snapshot().await,
-        }
+        };
+        // The new socket is already subscribed, so these reach it after the snapshot. Studio
+        // clears its errors at the handshake and Bridge reports each problem once.
+        let view = self.program.borrow().clone();
+        self.open_errors.repeat(&self.publisher, &view);
+        snapshot
     }
 
     async fn handle(&self, command: bridge_contract::ClientFrame) -> Result<(), bridge_contract::ErrorPayload> {
