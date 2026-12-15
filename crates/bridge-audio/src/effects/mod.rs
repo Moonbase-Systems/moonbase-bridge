@@ -2,6 +2,13 @@
 
 use crate::plan::EffectPlan;
 
+#[cfg_attr(not(test), expect(dead_code, reason = "the chain uses it once every effect exists"))]
+mod biquad;
+#[cfg(test)]
+mod goldens;
+#[cfg_attr(not(test), expect(dead_code, reason = "the chain uses it once every effect exists"))]
+mod smooth;
+
 /// One insert of a channel or the master bus.
 pub trait Effect: Send {
     /// Processes `buffer` in place. It holds `BLOCK_FRAMES * channels` samples, `channels` being 1
