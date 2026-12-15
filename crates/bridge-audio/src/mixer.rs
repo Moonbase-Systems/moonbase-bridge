@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use bridge_contract::{AudioLevels, EffectReduction, SourceError, SourceId, SourceRecovered};
-use bridge_platform::{AudioKey, AudioManager, MediaClock, pro_audio_thread};
+use bridge_platform::{AudioKey, AudioManager, LoopbackState, MediaClock, pro_audio_thread};
 use bridge_project::EffectId;
 use bridge_session::ProgramView;
 use tokio::sync::{mpsc, watch};
@@ -58,6 +58,9 @@ pub struct MixerConfig {
     pub test_tone: Option<AudioKey>,
     /// The headphone monitor Bridge plays. `None`: the browser plays it.
     pub monitor: Option<MonitorConfig>,
+    /// Where system audio reports a fallback on plain loopback (the same state the session
+    /// factory was given). Channels with system audio then leave the monitor.
+    pub loopback: LoopbackState,
 }
 
 /// The sources with a session and how their rings do.
@@ -213,6 +216,7 @@ impl Mixer {
             events,
             test_tone,
             monitor,
+            loopback,
         } = config;
         let monitor_view = view.clone();
         let producer = pcm
@@ -225,7 +229,7 @@ impl Mixer {
         let tone_slot = test_tone.as_ref().map(|_| MAX_INPUTS - 1);
         let (monitor, monitor_port) = match monitor {
             Some(config) => {
-                let (control, port, monitor_stats) = MonitorControl::new(config);
+                let (control, port, monitor_stats) = MonitorControl::new(config, loopback.clone());
                 let _ = stats.monitor.set(monitor_stats);
                 (Some(control), Some(port))
             }
@@ -244,7 +248,8 @@ impl Mixer {
             AudioReports::new(events),
             stats.clone(),
         )
-        .with_test_tone(test_tone);
+        .with_test_tone(test_tone)
+        .with_loopback(loopback);
         let stop = Arc::new(AtomicBool::new(false));
         let mix = {
             let stop = Arc::clone(&stop);

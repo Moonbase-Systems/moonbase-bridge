@@ -340,6 +340,7 @@ async fn mixer_with_tone() -> (Mixer, PcmBus) {
         events: None,
         test_tone: Some(test_tone_key()),
         monitor: None,
+        loopback: bridge_platform::LoopbackState::default(),
     })
     .expect("mixer");
     tokio::time::sleep(Duration::from_millis(200)).await;

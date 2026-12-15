@@ -317,6 +317,7 @@ fn start_mixer(
         events: Some(events),
         test_tone: audio.test_tone.then(test_tone_key),
         monitor,
+        loopback: bridge_platform::LoopbackState::default(),
     })
     .inspect_err(|error| tracing::error!(%error, "cannot start the mixer; the program mix stays silent"))
     .ok()

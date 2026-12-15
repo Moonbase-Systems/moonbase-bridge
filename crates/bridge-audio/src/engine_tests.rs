@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use bridge_contract::{AudioLevels, SourceId, source_error_code};
 use bridge_platform::{
     AudioFormat, AudioKey, AudioManager, AudioReader, AudioSink, AudioWriter, FakeAudioSessions, FakeScript,
-    FakeSignal, LiveError, test_tone_key, test_tone_script,
+    FakeSignal, LiveError, LoopbackState, test_tone_key, test_tone_script,
 };
 use bridge_project::Rate;
 use bridge_session::ProgramView;
@@ -82,6 +82,8 @@ struct Harness {
     clock: Arc<AtomicU64>,
     base: Instant,
     jitter: Option<u64>,
+    /// What system audio reports, as the session does.
+    loopback: LoopbackState,
 }
 
 impl Harness {
@@ -138,6 +140,7 @@ impl Harness {
         });
         core.tap = Some(Vec::new());
         let (events_tx, events) = mpsc::unbounded_channel();
+        let loopback = LoopbackState::default();
         let control = Control::new(
             Arc::clone(&manager),
             command_tx,
@@ -147,7 +150,8 @@ impl Harness {
             AudioReports::new(Some(events_tx)),
             stats.clone(),
         )
-        .with_test_tone(test_tone);
+        .with_test_tone(test_tone)
+        .with_loopback(loopback.clone());
         core.run_due(START_NS);
         Self {
             monitor: MonitorSide {
@@ -173,6 +177,7 @@ impl Harness {
             clock,
             base,
             jitter: None,
+            loopback,
         }
     }
 
@@ -801,6 +806,7 @@ fn mixer_threads_start_and_stop() {
         events: None,
         test_tone: None,
         monitor: None,
+        loopback: bridge_platform::LoopbackState::default(),
     })
     .expect("mixer");
     assert!(bus.mixer_running());
@@ -816,6 +822,7 @@ fn mixer_threads_start_and_stop() {
             events: None,
             test_tone: None,
             monitor: None,
+            loopback: bridge_platform::LoopbackState::default(),
         })
         .is_err(),
         "one mixer per bus"
@@ -863,6 +870,7 @@ fn the_monitor_thread_starts_plays_and_stops_with_the_mixer() {
             clients: Arc::new(|| 1),
             events: Some(events_tx),
         }),
+        loopback: bridge_platform::LoopbackState::default(),
     })
     .expect("mixer");
     let stats = mixer.stats().monitor().expect("a mixer with a monitor");
@@ -1252,4 +1260,68 @@ fn the_mix_does_not_allocate_with_a_monitor() {
     assert!(first_reader.dropped_frames() > 0, "the first ring was full");
     assert!(second_reader.dropped_frames() > 0, "the second ring was full");
     assert_eq!(harness.stats.panics(), 0);
+}
+
+// --- System audio (stage 9, I) ---------------------------------------------------------------
+
+/// The host channel reads `system` instead of its microphone, in `mode`.
+fn system_channel(mode: &str) -> Harness {
+    let mut doc = fixture();
+    mixer(&mut doc)["channels"][0]["monitoring"] = json!(mode);
+    doc["project"]["sources"][0]["deviceId"] = json!("system");
+    let mut harness = Harness::with_doc(doc);
+    harness.attach_monitor();
+    harness
+}
+
+#[test]
+fn a_minute_without_system_packets_is_silence_without_an_error() {
+    let mut harness = system_channel("monitor-and-output");
+    harness
+        .fake
+        .gap(&AudioKey::System, START_NS + 2 * SECOND, START_NS + 62 * SECOND);
+    harness.run(65.0);
+    assert!(silent(harness.program(2.2, 62.0)), "the program is silent");
+    assert!(silent(monitor_between(&harness, 2.2, 62.0)), "the monitor is silent");
+    assert_eq!(harness.events(), vec![], "no source.error for silence");
+    let back = harness.sound_returns_at(62.0).expect("the sound returns");
+    assert!(back <= 62.2, "back at {back} s");
+}
+
+#[test]
+fn plain_loopback_takes_system_audio_out_of_the_monitor_and_keeps_it_on_the_program() {
+    let mut harness = system_channel("monitor-and-output");
+    harness.run(2.0);
+    assert!(
+        !silent(monitor_between(&harness, 1.0, 2.0)),
+        "process loopback: in the monitor"
+    );
+    assert!(!silent(harness.program(1.0, 2.0)));
+    // The fallback starts: the control sees it at its next pass and rebuilds the graph.
+    harness.loopback.set_endpoint(Some("speakers-1".to_owned()));
+    harness.run(2.0);
+    assert!(
+        silent(monitor_between(&harness, 3.0, 4.0)),
+        "fallback: out of the monitor"
+    );
+    assert!(!silent(harness.program(3.0, 4.0)), "fallback: still on the program");
+    // Process loopback again.
+    harness.loopback.set_endpoint(None);
+    harness.run(2.0);
+    assert!(!silent(monitor_between(&harness, 5.0, 6.0)), "back in the monitor");
+    assert!(!silent(harness.program(5.0, 6.0)));
+}
+
+#[test]
+fn a_fallback_leaves_channels_without_system_audio_in_the_monitor() {
+    let mut doc = fixture();
+    mixer(&mut doc)["channels"][0]["monitoring"] = json!("monitor-and-output");
+    let mut harness = Harness::with_doc(doc);
+    harness.attach_monitor();
+    harness.loopback.set_endpoint(Some("speakers-1".to_owned()));
+    harness.run(3.0);
+    assert!(
+        !silent(monitor_between(&harness, 1.0, 3.0)),
+        "a microphone channel keeps its monitor"
+    );
 }

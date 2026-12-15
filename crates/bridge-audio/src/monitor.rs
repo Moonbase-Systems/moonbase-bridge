@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use bridge_contract::{Device, DeviceKind, MonitorState, MonitorStatePayload, source_error_code};
 use bridge_platform::{
     AudioFormat, AudioOutput, AudioOutputFactory, AudioReader, AudioSink, AudioWriter, FeedBuilder, LiveError,
-    LiveStatus, OutputFeed, OutputTarget,
+    LiveStatus, LoopbackState, OutputFeed, OutputTarget,
 };
 use bridge_session::ProgramView;
 use tokio::sync::{mpsc, watch};
@@ -229,11 +229,15 @@ pub(crate) struct MonitorControl {
     /// The failure that was logged last, so a retry does not log it again.
     logged: Option<(&'static str, String)>,
     last: MonitorStatePayload,
+    /// Where system audio reports a fallback on plain loopback.
+    loopback: LoopbackState,
+    /// Whether the echo risk was logged for the current output.
+    echo_logged: bool,
 }
 
 impl MonitorControl {
     /// The control thread's half and the mixer's half of the queue pair.
-    pub(crate) fn new(config: MonitorConfig) -> (Self, MonitorPort, MonitorStats) {
+    pub(crate) fn new(config: MonitorConfig, loopback: LoopbackState) -> (Self, MonitorPort, MonitorStats) {
         let MonitorConfig {
             outputs,
             devices,
@@ -258,6 +262,8 @@ impl MonitorControl {
             was_present: None,
             logged: None,
             last: payload(MonitorState::Idle, None, None),
+            loopback,
+            echo_logged: false,
         };
         (
             control,
@@ -403,7 +409,24 @@ impl MonitorControl {
     }
 
     /// Sends `payload` when it differs from the last one.
-    fn report(&mut self, payload: MonitorStatePayload) {
+    fn report(&mut self, mut payload: MonitorStatePayload) {
+        // System audio on plain loopback captures the output the monitor plays on, so what the
+        // monitor plays returns to Program. Allowed (question 8), but said.
+        payload.echo_risk = payload.state == MonitorState::Playing
+            && payload
+                .device_id
+                .as_ref()
+                .is_some_and(|id| self.loopback.endpoint().as_ref() == Some(id));
+        if payload.echo_risk {
+            if !self.echo_logged {
+                self.echo_logged = true;
+                warn!(
+                    "system audio is captured from the output the monitor plays on, so monitored sound returns to Program"
+                );
+            }
+        } else {
+            self.echo_logged = false;
+        }
         if payload == self.last {
             return;
         }
@@ -765,6 +788,7 @@ mod tests {
         revision: u64,
         view: ProgramView,
         now: u64,
+        loopback: LoopbackState,
     }
 
     fn output(id: &str, is_default: bool) -> Device {
@@ -783,16 +807,20 @@ mod tests {
             let fake = FakeOutputs::manual();
             let (devices, devices_rx) = watch::channel(vec![output("speakers-1", false), output("headphones-2", true)]);
             let clients = Arc::new(AtomicUsize::new(1));
+            let loopback = LoopbackState::default();
             let (events_tx, events) = mpsc::unbounded_channel();
-            let (control, port, stats) = MonitorControl::new(MonitorConfig {
-                outputs: Box::new(fake.clone()),
-                devices: Some(devices_rx),
-                clients: {
-                    let clients = Arc::clone(&clients);
-                    Arc::new(move || clients.load(Ordering::SeqCst))
+            let (control, port, stats) = MonitorControl::new(
+                MonitorConfig {
+                    outputs: Box::new(fake.clone()),
+                    devices: Some(devices_rx),
+                    clients: {
+                        let clients = Arc::clone(&clients);
+                        Arc::new(move || clients.load(Ordering::SeqCst))
+                    },
+                    events: Some(events_tx),
                 },
-                events: Some(events_tx),
-            });
+                loopback.clone(),
+            );
             let doc = fixture();
             Self {
                 control,
@@ -806,6 +834,7 @@ mod tests {
                 doc,
                 revision: 1,
                 now: T0,
+                loopback,
             }
         }
 
@@ -830,6 +859,15 @@ mod tests {
             while let Ok(event) = self.events.try_recv() {
                 assert!(!event.echo_risk);
                 all.push((event.state, event.device_id, event.code));
+            }
+            all
+        }
+
+        /// The echo flag of every event since the last call.
+        fn echo_flags(&mut self) -> Vec<(MonitorState, bool)> {
+            let mut all = Vec::new();
+            while let Ok(event) = self.events.try_recv() {
+                all.push((event.state, event.echo_risk));
             }
             all
         }
@@ -874,6 +912,48 @@ mod tests {
         assert_eq!(rig.events(), []);
         assert_eq!(rig.fake.opens().len(), 1);
         assert_eq!(rig.stats.state(), MonitorState::Playing);
+    }
+
+    #[test]
+    fn echo_risk_is_set_only_when_system_audio_is_captured_from_the_playing_output() {
+        let mut rig = Thread::new();
+        rig.tick(0);
+        assert_eq!(
+            rig.echo_flags(),
+            [(MonitorState::Starting, false), (MonitorState::Playing, false)]
+        );
+        // Process loopback leaves nothing to report, and another output is no echo.
+        rig.tick(50);
+        rig.loopback.set_endpoint(Some("headphones-2".to_owned()));
+        rig.tick(50);
+        assert_eq!(rig.echo_flags(), []);
+        // The fallback captures the output the monitor plays on.
+        rig.loopback.set_endpoint(Some("speakers-1".to_owned()));
+        rig.tick(50);
+        assert_eq!(rig.echo_flags(), [(MonitorState::Playing, true)]);
+        for _ in 0..20 {
+            rig.tick(50);
+        }
+        assert_eq!(rig.echo_flags(), [], "one event per change");
+        // The fallback moves away, or process loopback takes over again.
+        rig.loopback.set_endpoint(None);
+        rig.tick(50);
+        assert_eq!(rig.echo_flags(), [(MonitorState::Playing, false)]);
+    }
+
+    #[test]
+    fn a_failed_monitor_has_no_echo_risk() {
+        let mut rig = Thread::new();
+        rig.fake.script(
+            endpoint("speakers-1"),
+            FakeOutputScript {
+                open_error: Some(lost()),
+                ..FakeOutputScript::default()
+            },
+        );
+        rig.loopback.set_endpoint(Some("speakers-1".to_owned()));
+        rig.tick(0);
+        assert!(rig.echo_flags().iter().all(|(_, echo)| !echo));
     }
 
     #[test]

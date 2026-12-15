@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bridge_contract::{SourceError, SourceId, SourceRecovered, source_error_code};
-use bridge_platform::{AudioKey, AudioManager, AudioSubscription, LiveStatus};
+use bridge_platform::{AudioKey, AudioManager, AudioSubscription, LiveStatus, LoopbackState};
 use bridge_project::{AssetId, ChannelId, Project};
 use bridge_session::ProgramView;
 use tokio::sync::mpsc;
@@ -133,6 +133,10 @@ pub(crate) struct Control {
     logged_resampler: HashSet<AudioKey>,
     issues_logged_for: Option<u64>,
     seen_panics: u64,
+    /// Where system audio reports a fallback on plain loopback (stage 9, I).
+    loopback: LoopbackState,
+    /// Whether `loopback` named an endpoint at the last pass.
+    on_fallback: bool,
 }
 
 impl std::fmt::Debug for Control {
@@ -173,7 +177,16 @@ impl Control {
             logged_resampler: HashSet::new(),
             issues_logged_for: None,
             seen_panics: 0,
+            loopback: LoopbackState::default(),
+            on_fallback: false,
         }
+    }
+
+    /// Follows `loopback`: while system audio is captured by plain loopback, the monitor plays
+    /// Bridge's own sound too, so channels with system audio leave the monitor (stage 9, I).
+    pub(crate) fn with_loopback(mut self, loopback: LoopbackState) -> Self {
+        self.loopback = loopback;
+        self
     }
 
     /// Plays the diagnostic tone from `key` in the last slot, which no document source gets.
@@ -206,7 +219,18 @@ impl Control {
             // The mixer has no graph any more, so nothing is carried over.
             self.graph_channels.clear();
         }
-        if view_changed || forced {
+        let fallback = self.loopback.endpoint().is_some();
+        let fallback_changed = fallback != self.on_fallback;
+        if fallback_changed {
+            self.on_fallback = fallback;
+            if fallback {
+                tracing::info!(
+                    "system audio comes from plain loopback, which contains the monitor; channels with system audio \
+                     leave the monitor"
+                );
+            }
+        }
+        if view_changed || forced || fallback_changed {
             self.rebuild(view);
         }
         self.attach_readers();
@@ -223,7 +247,12 @@ impl Control {
     }
 
     fn rebuild(&mut self, view: &ProgramView) {
-        let plan = MixPlan::from_view(view);
+        let mut plan = MixPlan::from_view(view);
+        if self.on_fallback
+            && let Some(plan) = &mut plan
+        {
+            keep_system_out_of_the_monitor(plan);
+        }
         self.revision = view.project.as_ref().map_or(0, |loaded| loaded.revision);
         if let Some(plan) = &plan {
             self.log_plan(plan);
@@ -459,5 +488,20 @@ impl Control {
             .sources
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = sources;
+    }
+}
+
+/// Plain loopback captures everything the output plays, the monitor included. Sending that back
+/// to the monitor would be a loop at unity gain, so the channels with system audio get no monitor
+/// send. Program is untouched.
+fn keep_system_out_of_the_monitor(plan: &mut MixPlan) {
+    for channel in &mut plan.channels {
+        if channel
+            .sources
+            .iter()
+            .any(|source| matches!(source.input, SourceInput::System))
+        {
+            channel.monitor_send = 0.0;
+        }
     }
 }
