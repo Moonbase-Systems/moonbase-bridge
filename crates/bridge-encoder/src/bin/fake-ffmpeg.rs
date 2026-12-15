@@ -40,6 +40,18 @@
 //! | `crash-after=N` | after `N` frames, an error on stderr and exit 1 |
 //!
 //! Every run appends its arguments as one line to `FILE.log`.
+//!
+//! With `-f f32le … pipe:1` it pretends to decode audio. `FILE` starts with `fake-audio`:
+//!
+//! | Word | Meaning |
+//! | --- | --- |
+//! | `channels=1\|2` | channels of the output, 2 by default |
+//! | `samples=N` | frames of one decode, 48 000 by default; with `-stream_loop` they repeat |
+//! | `level=X` | the constant value of every sample, 0.25 by default |
+//! | `fail=1` | after the samples, an error on stderr and exit 1 |
+//! | `hang=1` | describes its output, then writes nothing and rewrites `FILE.alive` every 20 ms |
+//!
+//! It writes as fast as the pipe takes it, as `ffmpeg` does.
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
@@ -144,6 +156,9 @@ fn decode(args: &[String], file: &str) -> ExitCode {
     {
         let _ = writeln!(log, "{}", args.join(" "));
     }
+    if args.windows(2).any(|pair| pair[0] == "-f" && pair[1] == "f32le") {
+        return decode_audio(args, file, &video);
+    }
     let value = |name: &str| video.split_whitespace().find_map(|word| word.strip_prefix(name));
     let size = video
         .split_whitespace()
@@ -199,6 +214,57 @@ fn decode(args: &[String], file: &str) -> ExitCode {
             return ExitCode::FAILURE;
         }
         written += 1;
+    }
+    ExitCode::SUCCESS
+}
+
+/// The audio decode of `FILE`, whose text is `video`.
+fn decode_audio(args: &[String], file: &str, video: &str) -> ExitCode {
+    let value = |name: &str| video.split_whitespace().find_map(|word| word.strip_prefix(name));
+    if !video.starts_with("fake-audio") {
+        eprintln!("{file}: Invalid data found when processing input");
+        return ExitCode::FAILURE;
+    }
+    let channels: usize = value("channels=").and_then(|count| count.parse().ok()).unwrap_or(2);
+    let samples: usize = value("samples=").and_then(|count| count.parse().ok()).unwrap_or(48_000);
+    let level: f32 = value("level=").and_then(|level| level.parse().ok()).unwrap_or(0.25);
+    let layout = if channels == 1 { "mono" } else { "stereo" };
+    eprintln!("Input #0, wav, from '{file}':");
+    eprintln!("  Stream #0:0: Audio: pcm_s16le ([1][0][0][0] / 0x0001), 44100 Hz, {layout}, s16, 705 kb/s");
+    eprintln!("Output #0, f32le, to 'pipe:1':");
+    eprintln!("  Stream #0:0: Audio: pcm_f32le, 48000 Hz, {layout}, flt, 1536 kb/s");
+    if video.split_whitespace().any(|word| word == "hang=1") {
+        let mut beats = 0_u64;
+        loop {
+            beats += 1;
+            let _ = std::fs::write(format!("{file}.alive"), beats.to_string());
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let looping = args.iter().any(|arg| arg == "-stream_loop");
+    let block = vec![level.to_le_bytes(); 480 * channels].concat();
+    let mut stdout = std::io::stdout().lock();
+    let mut left = samples;
+    while looping || left > 0 {
+        if left == 0 {
+            left = samples;
+            if samples == 0 {
+                break;
+            }
+        }
+        let frames = left.min(480);
+        if stdout
+            .write_all(&block[..frames * channels * 4])
+            .and_then(|()| stdout.flush())
+            .is_err()
+        {
+            return ExitCode::FAILURE;
+        }
+        left -= frames;
+    }
+    if video.split_whitespace().any(|word| word == "fail=1") {
+        eprintln!("[wav @ 0x1] Invalid data found when processing input");
+        return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
 }

@@ -1,14 +1,16 @@
 //! Video files as live sources: `ffmpeg` decodes to raw frames on a pipe (ADR-003).
 //!
 //! The command line, the parsers of what `ffmpeg` prints, and the play clock are plain code with
-//! tests. [`VideoSessions`] runs them.
+//! tests. [`VideoSessions`] runs them. [`AudioFileSessions`] plays audio files the same way.
 
 mod args;
+mod audio;
 mod pace;
 mod probe;
 mod session;
 
 pub use args::decode_args;
+pub use audio::AudioFileSessions;
 pub use pace::{PlayClock, align};
 pub use probe::{OutputStream, ProbedInput, parse_input, parse_output_stream};
 pub use session::VideoSessions;

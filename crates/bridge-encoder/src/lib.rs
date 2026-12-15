@@ -6,7 +6,7 @@
 //! program mix as f32le PCM over one loopback TCP connection.
 //!
 //! The same child process decodes video files for Program Output: [`VideoSessions`] adds them to
-//! the source manager's sessions.
+//! the source manager's sessions, and [`AudioFileSessions`] decodes audio files for the mixer.
 
 mod args;
 mod child_guard;
@@ -24,7 +24,8 @@ pub use args::{EncoderJob, Input, build_args, redacted_args};
 pub use bridge_project::Rate;
 pub use classify::{FailureReason, classify};
 pub use decode::{
-    OutputStream, PlayClock, ProbedInput, VideoSessions, align, decode_args, parse_input, parse_output_stream,
+    AudioFileSessions, OutputStream, PlayClock, ProbedInput, VideoSessions, align, decode_args, parse_input,
+    parse_output_stream,
 };
 pub use encoders::{EncoderSpec, LIBX264, Pick, candidates, candidates_for, info, pick, spec};
 pub use locate::{EXE_NAME, locate};
