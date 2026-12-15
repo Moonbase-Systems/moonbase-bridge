@@ -8,6 +8,7 @@
 mod cli;
 mod levels;
 mod logging;
+mod monitor_events;
 mod previews;
 mod shutdown;
 mod source_events;
@@ -19,11 +20,11 @@ use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use bridge_audio::{AudioSourceEvent, Mixer, MixerConfig, PcmBus};
+use bridge_audio::{AudioSourceEvent, Mixer, MixerConfig, MonitorConfig, PcmBus};
 use bridge_contract::{
     CONTRACT_VERSION, Capabilities, Device, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_AUDIO_MIX,
-    FEATURE_CAMERA_CAPTURE, FEATURE_PROGRAM_PREVIEW, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW,
-    FEATURE_WINDOW_CAPTURE, RendererInfo, ServerFrame,
+    FEATURE_AUDIO_MONITOR, FEATURE_CAMERA_CAPTURE, FEATURE_PROGRAM_PREVIEW, FEATURE_SCREEN_CAPTURE,
+    FEATURE_SOURCE_PREVIEW, FEATURE_WINDOW_CAPTURE, MonitorStatePayload, RendererInfo, ServerFrame,
 };
 use bridge_encoder::{FfmpegConfig, FfmpegOutput, Input, ShutdownTrigger, Telemetry, VideoSessions, shutdown_pair};
 use bridge_platform::{AudioManager, DeviceWatcher, GpuShareSlot, SourceManager, TestToneSessions, test_tone_key};
@@ -41,6 +42,7 @@ use time::format_description::well_known::Rfc3339;
 use tokio::sync::{mpsc, watch};
 
 use crate::cli::{CapturePathChoice, Cli};
+use crate::monitor_events::LastMonitor;
 use crate::previews::Hub;
 use crate::source_events::OpenErrors;
 
@@ -121,6 +123,8 @@ struct AudioSetup {
     test_tone: bool,
     /// Bridge advertises `audio_mix` and sends `audio.levels`.
     announce: bool,
+    /// Bridge plays the headphone monitor and advertises `audio_monitor`.
+    monitor: bool,
 }
 
 impl AudioSetup {
@@ -128,7 +132,9 @@ impl AudioSetup {
     ///
     /// The program is the mix unless `--test-pattern` publishes a sine instead, and with a renderer
     /// or a simulated output, because without one `with_audio` is not wired. Then Bridge
-    /// advertises `audio_mix` and sends `audio.levels`, on Windows only, where devices open.
+    /// advertises `audio_mix` and sends `audio.levels`, on Windows only, where devices open. It
+    /// also advertises `audio_monitor` and plays the monitor, unless `--no-monitor`. No output has
+    /// to exist yet: one can be plugged in later.
     fn new(cli: &Cli, has_renderer: bool, features: &mut Vec<String>) -> Self {
         let test_tone = cli.audio_test_tone;
         let mut factory = bridge_platform::system_audio_sessions();
@@ -144,14 +150,19 @@ impl AudioSetup {
             .map(Arc::new);
         let carries_mix = !cli.test_pattern && (cli.simulate_output || has_renderer);
         let announce = cfg!(windows) && carries_mix && sessions.is_some();
+        let monitor = announce && !cli.no_monitor;
         if announce {
             features.push(FEATURE_AUDIO_MIX.to_owned());
+        }
+        if monitor {
+            features.push(FEATURE_AUDIO_MONITOR.to_owned());
         }
         Self {
             pcm: PcmBus::new(),
             sessions,
             test_tone,
             announce,
+            monitor,
         }
     }
 }
@@ -162,6 +173,8 @@ struct App {
     publisher: Publisher,
     /// Source errors that are still open, repeated after every snapshot.
     open_errors: OpenErrors,
+    /// The newest `monitor.state`, repeated after every snapshot.
+    last_monitor: LastMonitor,
     program: watch::Receiver<ProgramView>,
     /// Dropping it stops the render thread.
     _renderer: Option<ProgramRenderer>,
@@ -188,6 +201,7 @@ impl App {
     ) -> Self {
         let clock: Clock = Arc::new(rfc3339_now);
         let device_list = devices.as_ref().map(DeviceWatcher::devices);
+        let monitor_devices = device_list.clone();
         let (session, program, telemetry) = match choice {
             OutputChoice::Simulated => {
                 let app = SessionApp::new(publisher.clone(), Arc::clone(&clock), |reporter| {
@@ -217,8 +231,12 @@ impl App {
         }
         let open_errors = OpenErrors::default();
         let (events, audio_events) = forward_source_events(publisher.clone(), open_errors.clone());
+        let last_monitor = LastMonitor::default();
+        let monitor = audio
+            .monitor
+            .then(|| monitor_config(&publisher, &last_monitor, monitor_devices));
         let announce = audio.announce;
-        let mixer = start_mixer(program.clone(), audio, audio_events);
+        let mixer = start_mixer(program.clone(), audio, audio_events, monitor);
         if announce && let Some(mixer) = &mixer {
             levels::spawn(publisher.clone(), mixer.stats().clone());
         }
@@ -252,6 +270,7 @@ impl App {
             session,
             publisher,
             open_errors,
+            last_monitor,
             program,
             _renderer: renderer,
             _mixer: mixer,
@@ -270,6 +289,7 @@ impl bridge_server::Application for App {
         // clears its errors at the handshake and Bridge reports each problem once.
         let view = self.program.borrow().clone();
         self.open_errors.repeat(&self.publisher, &view);
+        self.last_monitor.repeat(&self.publisher);
         snapshot
     }
 
@@ -288,6 +308,7 @@ fn start_mixer(
     view: watch::Receiver<ProgramView>,
     audio: AudioSetup,
     events: mpsc::UnboundedSender<AudioSourceEvent>,
+    monitor: Option<MonitorConfig>,
 ) -> Option<Mixer> {
     Mixer::spawn(MixerConfig {
         view,
@@ -295,10 +316,35 @@ fn start_mixer(
         pcm: audio.pcm,
         events: Some(events),
         test_tone: audio.test_tone.then(test_tone_key),
-        monitor: None,
+        monitor,
     })
     .inspect_err(|error| tracing::error!(%error, "cannot start the mixer; the program mix stays silent"))
     .ok()
+}
+
+/// The headphone monitor: it plays on the output the document chooses, while a Studio is
+/// connected, and every change of its state goes to Studio as `monitor.state`.
+fn monitor_config(
+    publisher: &Publisher,
+    last: &LastMonitor,
+    devices: Option<watch::Receiver<Vec<Device>>>,
+) -> MonitorConfig {
+    let (events, mut receiver) = mpsc::unbounded_channel::<MonitorStatePayload>();
+    tokio::spawn({
+        let (publisher, last) = (publisher.clone(), last.clone());
+        async move {
+            while let Some(payload) = receiver.recv().await {
+                last.publish(&publisher, payload);
+            }
+        }
+    });
+    let counter = publisher.clone();
+    MonitorConfig {
+        outputs: bridge_platform::system_audio_outputs(),
+        devices,
+        clients: Arc::new(move || counter.subscribers()),
+        events: Some(events),
+    }
 }
 
 /// Opens the GPU for Program Output. `None` leaves Bridge without a renderer.

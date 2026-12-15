@@ -81,6 +81,11 @@ impl Publisher {
         }
     }
 
+    /// Sockets that have finished `hello` and are connected now.
+    pub fn subscribers(&self) -> usize {
+        lock(&self.hub.slots).len()
+    }
+
     pub(crate) fn register(&self) -> Subscription {
         let (tx, rx) = mpsc::channel(EVENT_CAPACITY);
         let wake = Arc::new(Notify::new());
@@ -158,6 +163,19 @@ mod tests {
         ServerFrame::DevicesChanged {
             payload: DevicesChanged { devices: Vec::new() },
         }
+    }
+
+    #[test]
+    fn subscribers_counts_the_sockets_that_are_registered() {
+        let publisher = Publisher::new();
+        assert_eq!(publisher.subscribers(), 0);
+        let first = publisher.register();
+        let second = publisher.register();
+        assert_eq!(publisher.subscribers(), 2);
+        drop(first);
+        assert_eq!(publisher.subscribers(), 1);
+        drop(second);
+        assert_eq!(publisher.subscribers(), 0);
     }
 
     #[test]

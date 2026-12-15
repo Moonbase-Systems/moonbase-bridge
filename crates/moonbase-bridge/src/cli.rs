@@ -10,6 +10,7 @@ const DEFAULT_ORIGINS: [&str; 2] = ["http://localhost:3000", "http://127.0.0.1:3
 /// Command-line options. Bridge has no window, so configuration comes from here.
 #[derive(Debug, Parser)]
 #[command(name = "moonbase-bridge", version, about)]
+#[expect(clippy::struct_excessive_bools, reason = "independent command-line switches")]
 pub(crate) struct Cli {
     /// Directory for session logs. Defaults to the per-user state directory.
     #[arg(long, env = "MOONBASE_BRIDGE_LOG_DIR")]
@@ -56,6 +57,13 @@ pub(crate) struct Cli {
     #[arg(long, env = "MOONBASE_BRIDGE_AUDIO_TEST_TONE")]
     pub(crate) audio_test_tone: bool,
 
+    /// Does not play the headphone monitor, and does not advertise `audio_monitor`: the browser
+    /// plays it.
+    ///
+    /// For a second Bridge started for tests, so it does not play on the operator's output.
+    #[arg(long, env = "MOONBASE_BRIDGE_NO_MONITOR")]
+    pub(crate) no_monitor: bool,
+
     /// Most source previews (`/sources/{id}.mjpeg`) open at once. Another one gets `503`.
     #[arg(long, env = "MOONBASE_BRIDGE_MAX_PREVIEWS", default_value_t = crate::previews::DEFAULT_MAX)]
     pub(crate) max_previews: usize,
@@ -101,6 +109,7 @@ mod tests {
         assert_eq!(cli.port, DEFAULT_PORT);
         assert!(!cli.simulate_output);
         assert!(!cli.audio_test_tone);
+        assert!(!cli.no_monitor);
         assert_eq!(cli.capture_path, CapturePathChoice::Auto);
         assert_eq!(cli.ffmpeg, None);
         assert_eq!(
@@ -150,6 +159,12 @@ mod tests {
     fn audio_test_tone_flag() {
         let cli = Cli::try_parse_from(["moonbase-bridge", "--audio-test-tone"]).unwrap();
         assert!(cli.audio_test_tone);
+    }
+
+    #[test]
+    fn no_monitor_flag() {
+        let cli = Cli::try_parse_from(["moonbase-bridge", "--no-monitor"]).unwrap();
+        assert!(cli.no_monitor);
     }
 
     #[test]
