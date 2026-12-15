@@ -35,6 +35,9 @@ struct Entry {
     /// When to open, `None` while open or while a try is running.
     next_open: Option<Instant>,
     opening: bool,
+    /// The session is open but its reader went to a consumer that is gone, so a consumer that
+    /// comes back would get none. The next sweep closes it and opens it again.
+    reopen: bool,
 }
 
 struct Inner {
@@ -137,8 +140,18 @@ impl AudioManager {
                     session: None,
                     next_open: Some((self.inner.clock)()),
                     opening: false,
+                    reopen: false,
                 }
             });
+            // `take_reader` hands a ring out once. A key that comes back during the linger time
+            // would find the session open and nothing to read, so the session starts again.
+            if entry.refs == 0
+                && entry.session.is_some()
+                && entry.live.format.borrow().is_some()
+                && !entry.live.has_reader()
+            {
+                entry.reopen = true;
+            }
             entry.refs += 1;
             entry.idle_since = None;
             entry.live.clone()
@@ -195,6 +208,13 @@ fn sweep(inner: &Inner, now: Instant) {
         for (key, entry) in entries.iter_mut() {
             if entry.refs == 0 || entry.opening {
                 continue;
+            }
+            if entry.reopen {
+                entry.reopen = false;
+                if entry.session.is_some() {
+                    closing.extend(entry.session.take());
+                    entry.next_open = Some(now);
+                }
             }
             // A session that reported a failure is closed and opened again after the delay.
             if entry.session.is_some() && matches!(entry.sink.status(), LiveStatus::Failed(_)) {
@@ -473,6 +493,48 @@ mod tests {
         let second = subscription.live().take_reader().expect("second reader");
         assert_eq!((second.format().sample_rate, second.format().channels), (48_000, 2));
         assert_eq!(*subscription.live().format.borrow(), AudioFormat::new(48_000, 2));
+    }
+
+    #[test]
+    fn a_key_that_comes_back_after_its_reader_was_taken_is_opened_again() {
+        let (manager, counts) = manager();
+        let first = manager.acquire(mic());
+        let start = Instant::now();
+        manager.sweep(start);
+        let reader = first.live().take_reader().expect("first reader");
+        drop(first);
+        drop(reader);
+        let second = manager.acquire(mic());
+        manager.sweep(start + Duration::from_secs(1));
+        manager.sweep(start + Duration::from_secs(1));
+        assert_eq!(opened(&counts), 2, "the session was opened again");
+        assert_eq!(closed(&counts), 1, "and the first one was closed");
+        assert!(second.live().take_reader().is_some(), "the new session has a reader");
+        // Nothing else is reopened afterwards.
+        manager.sweep(start + Duration::from_secs(2));
+        assert_eq!((opened(&counts), closed(&counts)), (2, 1));
+    }
+
+    #[test]
+    fn a_key_that_comes_back_with_its_reader_still_there_is_not_reopened() {
+        let (manager, counts) = manager();
+        drop(manager.acquire(mic()));
+        manager.sweep(Instant::now());
+        let again = manager.acquire(mic());
+        manager.sweep(Instant::now() + Duration::from_secs(1));
+        assert_eq!((opened(&counts), closed(&counts)), (1, 0));
+        assert!(again.live().take_reader().is_some());
+    }
+
+    #[test]
+    fn a_second_consumer_does_not_reopen_a_session_in_use() {
+        let (manager, counts) = manager();
+        let first = manager.acquire(mic());
+        manager.sweep(Instant::now());
+        let _reader = first.live().take_reader().expect("reader");
+        let _second = manager.acquire(mic());
+        manager.sweep(Instant::now() + Duration::from_secs(1));
+        assert_eq!((opened(&counts), closed(&counts)), (1, 0));
     }
 
     #[test]

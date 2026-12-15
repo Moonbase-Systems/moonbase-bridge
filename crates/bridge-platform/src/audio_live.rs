@@ -160,6 +160,11 @@ impl AudioLive {
     pub fn take_reader(&self) -> Option<AudioReader> {
         self.reader.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
+
+    /// Whether the newest ring still has its reader: nobody took it yet. Looks, does not take.
+    pub(crate) fn has_reader(&self) -> bool {
+        self.reader.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+    }
 }
 
 /// The device thread's end of a ring.
