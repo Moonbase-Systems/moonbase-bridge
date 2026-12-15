@@ -22,6 +22,9 @@ pub(crate) const SUBTYPE_PCM: u128 = 0x0000_0001_0000_0010_8000_00aa_0038_9b71;
 /// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT`, as the 128 bits of the GUID.
 pub(crate) const SUBTYPE_IEEE_FLOAT: u128 = 0x0000_0003_0000_0010_8000_00aa_0038_9b71;
 
+/// The name of a capture device in error texts. Only a microphone gets the privacy hint.
+pub(crate) const MICROPHONE: &str = "microphone";
+
 /// The HRESULTs Bridge tells apart. The `windows` crate has no `E_NOTFOUND`, only `ERROR_NOT_FOUND`.
 pub(crate) mod hresult {
     pub(crate) const E_NOTFOUND: u32 = 0x8007_0490;
@@ -85,7 +88,7 @@ impl DeviceFormat {
     /// F32: tag 3, or extensible with IEEE float and 32 bits. I16, I24 and I32: tag 1, or
     /// extensible with PCM, and 16, 24 or 32 bits (32 bits with 24 valid is I32). Anything else is
     /// unsupported, and so is a block that is not `channels * bits / 8` or no channels.
-    pub(crate) fn from_wave(wave: WaveDescription) -> Result<Self, LiveError> {
+    pub(crate) fn from_wave(device: &str, wave: WaveDescription) -> Result<Self, LiveError> {
         let kind = match (wave.tag, wave.sub_format) {
             (WAVE_FORMAT_IEEE_FLOAT, _) | (WAVE_FORMAT_EXTENSIBLE, Some(SUBTYPE_IEEE_FLOAT)) if wave.bits == 32 => {
                 Some(SampleKind::F32)
@@ -100,7 +103,7 @@ impl DeviceFormat {
         };
         let Some(kind) = kind else {
             return Err(unsupported(format!(
-                "the microphone format is not supported (tag 0x{:04X}, {} bits)",
+                "the {device} format is not supported (tag 0x{:04X}, {} bits)",
                 wave.tag, wave.bits
             )));
         };
@@ -108,7 +111,7 @@ impl DeviceFormat {
         let block_align = usize::from(wave.block_align);
         if channels == 0 || block_align != channels * kind.bytes() {
             return Err(unsupported(format!(
-                "the microphone format is not supported ({channels} channels, {} bits, block {block_align})",
+                "the {device} format is not supported ({channels} channels, {} bits, block {block_align})",
                 wave.bits
             )));
         }
@@ -126,10 +129,10 @@ impl DeviceFormat {
     }
 
     /// The session's format, or unsupported when the rate is outside 8 000 to 192 000 Hz.
-    pub(crate) fn audio_format(&self) -> Result<AudioFormat, LiveError> {
+    pub(crate) fn audio_format(&self, device: &str) -> Result<AudioFormat, LiveError> {
         AudioFormat::new(self.sample_rate, self.out_channels()).ok_or_else(|| {
             unsupported(format!(
-                "the microphone runs at {} Hz, which Bridge does not read",
+                "the {device} runs at {} Hz, which Bridge does not read",
                 self.sample_rate
             ))
         })
@@ -172,9 +175,10 @@ impl DeviceFormat {
     }
 }
 
-/// The `source.error` for a failed WASAPI call. `what` says which call, `text` is Windows' own
-/// message for codes Bridge does not know.
-pub(crate) fn audio_error(what: &str, hresult: u32, text: &str) -> LiveError {
+/// The `source.error` for a failed WASAPI call. `device` names what failed ("microphone" or
+/// "monitor output"), `what` says which call, `text` is Windows' own message for codes Bridge
+/// does not know.
+pub(crate) fn audio_error(device: &str, what: &str, hresult: u32, text: &str) -> LiveError {
     use hresult::{
         AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING, E_ACCESSDENIED,
         E_NOTFOUND,
@@ -183,24 +187,28 @@ pub(crate) fn audio_error(what: &str, hresult: u32, text: &str) -> LiveError {
         E_NOTFOUND => (
             source_error_code::DEVICE_LOST,
             format!(
-                "{what}: Windows does not know this microphone; it was unplugged, or the document names a browser \
+                "{what}: Windows does not know this {device}; it was unplugged, or the document names a browser \
                  device id (0x80070490)"
             ),
         ),
         AUDCLNT_E_DEVICE_INVALIDATED => (
             source_error_code::DEVICE_LOST,
-            format!("{what}: the microphone was unplugged or disabled (0x88890004)"),
+            format!("{what}: the {device} was unplugged or disabled (0x88890004)"),
         ),
         AUDCLNT_E_DEVICE_IN_USE => (
             source_error_code::DEVICE_BUSY,
-            format!("{what}: another program uses the microphone in exclusive mode (0x8889000A)"),
+            format!("{what}: another program uses the {device} in exclusive mode (0x8889000A)"),
         ),
         E_ACCESSDENIED => (
             source_error_code::PERMISSION_DENIED,
-            format!(
-                "{what}: Windows does not let Bridge use the microphone (Settings, Privacy, Microphone, let desktop \
-                 apps access it) (0x80070005)"
-            ),
+            if device == MICROPHONE {
+                format!(
+                    "{what}: Windows does not let Bridge use the microphone (Settings, Privacy, Microphone, let \
+                     desktop apps access it) (0x80070005)"
+                )
+            } else {
+                format!("{what}: Windows does not let Bridge use the {device} (0x80070005)")
+            },
         ),
         AUDCLNT_E_SERVICE_NOT_RUNNING => (
             source_error_code::DEVICE_LOST,
@@ -214,19 +222,24 @@ pub(crate) fn audio_error(what: &str, hresult: u32, text: &str) -> LiveError {
     LiveError { code, message }
 }
 
-/// A microphone whose endpoint is not active (`state` is the `DEVICE_STATE_*` value).
-pub(crate) fn inactive(state: u32) -> LiveError {
+/// An endpoint that is not active (`state` is the `DEVICE_STATE_*` value).
+pub(crate) fn inactive(device: &str, state: u32) -> LiveError {
     LiveError {
         code: source_error_code::DEVICE_LOST,
-        message: format!("the microphone is unplugged or disabled (state {state})"),
+        message: format!("the {device} is unplugged or disabled (state {state})"),
     }
 }
 
-/// A microphone that opened but delivers nothing.
-pub(crate) fn starved() -> LiveError {
+/// An endpoint that opened but delivers or asks for nothing.
+pub(crate) fn starved(device: &str) -> LiveError {
+    let message = if device == MICROPHONE {
+        "the microphone delivered nothing for 2 s".to_owned()
+    } else {
+        format!("the {device} did not ask for audio for 2 s")
+    };
     LiveError {
         code: source_error_code::DEVICE_LOST,
-        message: "the microphone delivered nothing for 2 s".to_owned(),
+        message,
     }
 }
 
@@ -260,6 +273,8 @@ mod tests {
     use super::hresult::*;
     use super::*;
 
+    const MONITOR_OUTPUT: &str = "monitor output";
+
     fn wave(tag: u16, channels: u16, rate: u32, bits: u16, align: u16) -> WaveDescription {
         WaveDescription {
             tag,
@@ -291,15 +306,15 @@ mod tests {
 
     #[test]
     fn the_float_mix_format_is_read() {
-        let read = DeviceFormat::from_wave(extensible(2, 48_000, 32, 8, 32, SUBTYPE_IEEE_FLOAT)).unwrap();
+        let read = DeviceFormat::from_wave(MICROPHONE, extensible(2, 48_000, 32, 8, 32, SUBTYPE_IEEE_FLOAT)).unwrap();
         assert_eq!(read, format(SampleKind::F32, 2));
     }
 
     #[test]
     fn plain_tags_are_read() {
-        let float = DeviceFormat::from_wave(wave(WAVE_FORMAT_IEEE_FLOAT, 2, 48_000, 32, 8)).unwrap();
+        let float = DeviceFormat::from_wave(MICROPHONE, wave(WAVE_FORMAT_IEEE_FLOAT, 2, 48_000, 32, 8)).unwrap();
         assert_eq!(float.kind, SampleKind::F32);
-        let short = DeviceFormat::from_wave(wave(WAVE_FORMAT_PCM, 2, 44_100, 16, 4)).unwrap();
+        let short = DeviceFormat::from_wave(MICROPHONE, wave(WAVE_FORMAT_PCM, 2, 44_100, 16, 4)).unwrap();
         assert_eq!(
             (short.kind, short.sample_rate, short.channels),
             (SampleKind::I16, 44_100, 2)
@@ -308,9 +323,9 @@ mod tests {
 
     #[test]
     fn pcm_24_packed_and_24_in_32() {
-        let packed = DeviceFormat::from_wave(extensible(2, 48_000, 24, 6, 24, SUBTYPE_PCM)).unwrap();
+        let packed = DeviceFormat::from_wave(MICROPHONE, extensible(2, 48_000, 24, 6, 24, SUBTYPE_PCM)).unwrap();
         assert_eq!(packed.kind, SampleKind::I24);
-        let wide = DeviceFormat::from_wave(extensible(2, 48_000, 32, 8, 24, SUBTYPE_PCM)).unwrap();
+        let wide = DeviceFormat::from_wave(MICROPHONE, extensible(2, 48_000, 32, 8, 24, SUBTYPE_PCM)).unwrap();
         assert_eq!(wide.kind, SampleKind::I32);
     }
 
@@ -325,7 +340,7 @@ mod tests {
             wave(WAVE_FORMAT_IEEE_FLOAT, 2, 48_000, 64, 16),
         ];
         for case in cases {
-            let error = DeviceFormat::from_wave(case).unwrap_err();
+            let error = DeviceFormat::from_wave(MICROPHONE, case).unwrap_err();
             assert_eq!(error.code, source_error_code::UNSUPPORTED, "{case:?}");
         }
     }
@@ -412,10 +427,13 @@ mod tests {
 
     #[test]
     fn a_192_khz_device_is_read_and_384_khz_is_unsupported() {
-        let fast = DeviceFormat::from_wave(wave(WAVE_FORMAT_IEEE_FLOAT, 2, 192_000, 32, 8)).unwrap();
-        assert_eq!(fast.audio_format().unwrap(), AudioFormat::new(192_000, 2).unwrap());
-        let faster = DeviceFormat::from_wave(wave(WAVE_FORMAT_IEEE_FLOAT, 2, 384_000, 32, 8)).unwrap();
-        let error = faster.audio_format().unwrap_err();
+        let fast = DeviceFormat::from_wave(MICROPHONE, wave(WAVE_FORMAT_IEEE_FLOAT, 2, 192_000, 32, 8)).unwrap();
+        assert_eq!(
+            fast.audio_format(MICROPHONE).unwrap(),
+            AudioFormat::new(192_000, 2).unwrap()
+        );
+        let faster = DeviceFormat::from_wave(MICROPHONE, wave(WAVE_FORMAT_IEEE_FLOAT, 2, 384_000, 32, 8)).unwrap();
+        let error = faster.audio_format(MICROPHONE).unwrap_err();
         assert_eq!(error.code, source_error_code::UNSUPPORTED);
         assert!(error.message.contains("384000 Hz"), "{}", error.message);
     }
@@ -440,13 +458,13 @@ mod tests {
             (0x8007_000E, source_error_code::DEVICE_LOST, "0x8007000E"),
         ];
         for (hresult, code, text) in cases {
-            let error = audio_error("opening", hresult, "Windows says no");
+            let error = audio_error(MICROPHONE, "opening", hresult, "Windows says no");
             assert_eq!(error.code, code, "{hresult:#X}");
             assert!(error.message.contains(text), "{}", error.message);
             assert!(error.message.starts_with("opening: "), "{}", error.message);
         }
         assert!(
-            audio_error("x", 0x8000_4005, "Windows says no")
+            audio_error(MICROPHONE, "x", 0x8000_4005, "Windows says no")
                 .message
                 .contains("Windows says no")
         );
@@ -464,8 +482,59 @@ mod tests {
 
     #[test]
     fn an_inactive_or_starved_microphone_is_device_lost() {
-        assert_eq!(inactive(4).code, source_error_code::DEVICE_LOST);
-        assert!(inactive(4).message.contains("state 4"));
-        assert_eq!(starved().code, source_error_code::DEVICE_LOST);
+        assert_eq!(inactive(MICROPHONE, 4).code, source_error_code::DEVICE_LOST);
+        assert!(inactive(MICROPHONE, 4).message.contains("state 4"));
+        assert_eq!(starved(MICROPHONE).code, source_error_code::DEVICE_LOST);
+    }
+
+    #[test]
+    fn microphone_texts_are_the_ones_the_microphone_always_had() {
+        assert_eq!(
+            audio_error(MICROPHONE, "opening", hresult::E_NOTFOUND, "").message,
+            "opening: Windows does not know this microphone; it was unplugged, or the document names a browser \
+             device id (0x80070490)"
+        );
+        assert_eq!(
+            audio_error(MICROPHONE, "opening", hresult::E_ACCESSDENIED, "").message,
+            "opening: Windows does not let Bridge use the microphone (Settings, Privacy, Microphone, let desktop \
+             apps access it) (0x80070005)"
+        );
+        assert_eq!(
+            inactive(MICROPHONE, 8).message,
+            "the microphone is unplugged or disabled (state 8)"
+        );
+        assert_eq!(starved(MICROPHONE).message, "the microphone delivered nothing for 2 s");
+    }
+
+    #[test]
+    fn monitor_texts_never_mention_the_microphone() {
+        let mut texts = vec![
+            inactive(MONITOR_OUTPUT, 8).message,
+            starved(MONITOR_OUTPUT).message,
+            DeviceFormat::from_wave(MONITOR_OUTPUT, wave(0x0055, 2, 48_000, 16, 4))
+                .unwrap_err()
+                .message,
+            DeviceFormat::from_wave(MONITOR_OUTPUT, wave(WAVE_FORMAT_IEEE_FLOAT, 0, 48_000, 32, 0))
+                .unwrap_err()
+                .message,
+            DeviceFormat::from_wave(MONITOR_OUTPUT, wave(WAVE_FORMAT_IEEE_FLOAT, 2, 384_000, 32, 8))
+                .unwrap()
+                .audio_format(MONITOR_OUTPUT)
+                .unwrap_err()
+                .message,
+        ];
+        for hresult in [
+            hresult::E_NOTFOUND,
+            hresult::E_ACCESSDENIED,
+            hresult::AUDCLNT_E_DEVICE_INVALIDATED,
+            hresult::AUDCLNT_E_DEVICE_IN_USE,
+            hresult::AUDCLNT_E_SERVICE_NOT_RUNNING,
+            0x8000_4005,
+        ] {
+            texts.push(audio_error(MONITOR_OUTPUT, "opening", hresult, "Windows says no").message);
+        }
+        for text in texts {
+            assert!(!text.to_lowercase().contains("microphone"), "{text}");
+        }
     }
 }

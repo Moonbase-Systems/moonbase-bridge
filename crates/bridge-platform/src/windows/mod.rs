@@ -11,6 +11,7 @@ mod capture;
 mod displays;
 mod mmcss;
 mod preview_gpu;
+mod wasapi;
 mod window_capture;
 mod window_list;
 

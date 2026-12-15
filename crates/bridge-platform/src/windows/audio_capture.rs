@@ -14,21 +14,18 @@ use std::thread::JoinHandle;
 
 use bridge_contract::source_error_code;
 use tracing::{debug, info, warn};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE_ACTIVE, IAudioCaptureClient,
-    IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
 };
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::HSTRING;
 
+use super::wasapi::{MixFormat, OwnedEvent, describe, flag, wasapi_error};
 use super::{Com, qpc_100ns_to_media_ns};
-use crate::audio_device::{
-    BUFFER_100NS, DeviceFormat, InputWatch, WAIT_MS, WAVE_FORMAT_EXTENSIBLE, WaveDescription, audio_error, inactive,
-    starved,
-};
+use crate::audio_device::{BUFFER_100NS, DeviceFormat, InputWatch, MICROPHONE, WAIT_MS, inactive, starved};
 use crate::audio_live::{AudioKey, AudioSink, AudioWriter};
 use crate::audio_manager::{AudioSession, AudioSessionFactory};
 use crate::clock::MediaClock;
@@ -115,26 +112,6 @@ impl Drop for InputCapture {
     }
 }
 
-/// An event handle, closed on drop.
-struct OwnedEvent(HANDLE);
-
-impl Drop for OwnedEvent {
-    fn drop(&mut self) {
-        // SAFETY: the handle came from `CreateEventW` and is closed once.
-        let _ = unsafe { CloseHandle(self.0) };
-    }
-}
-
-/// The format `GetMixFormat` allocated, freed on drop.
-struct MixFormat(*mut WAVEFORMATEX);
-
-impl Drop for MixFormat {
-    fn drop(&mut self) {
-        // SAFETY: `GetMixFormat` allocates with `CoTaskMemAlloc`.
-        unsafe { CoTaskMemFree(Some(self.0.cast_const().cast())) };
-    }
-}
-
 /// Everything the capture loop needs, built by [`setup`].
 struct Opened {
     client: IAudioClient,
@@ -145,60 +122,30 @@ struct Opened {
     scratch: Vec<f32>,
 }
 
-fn wasapi_error(what: &str, error: &windows::core::Error) -> LiveError {
-    #[allow(clippy::cast_sign_loss, reason = "an HRESULT is a bit pattern")]
-    let hresult = error.code().0 as u32;
-    audio_error(what, hresult, &error.message())
-}
-
-/// The fields of the mix format that decide how to read it.
-fn describe(mix: &MixFormat) -> WaveDescription {
-    // SAFETY: `GetMixFormat` returned a `WAVEFORMATEX`, which is packed, so it is read unaligned.
-    let base = unsafe { mix.0.read_unaligned() };
-    let mut description = WaveDescription {
-        tag: base.wFormatTag,
-        channels: base.nChannels,
-        sample_rate: base.nSamplesPerSec,
-        bits: base.wBitsPerSample,
-        block_align: base.nBlockAlign,
-        valid_bits: None,
-        sub_format: None,
-    };
-    if base.wFormatTag == WAVE_FORMAT_EXTENSIBLE && usize::from(base.cbSize) >= 22 {
-        // SAFETY: an extensible format with `cbSize` 22 or more is a `WAVEFORMATEXTENSIBLE`.
-        let extended = unsafe { mix.0.cast::<WAVEFORMATEXTENSIBLE>().read_unaligned() };
-        // SAFETY: `wValidBitsPerSample` is the member of the union the extensible format uses.
-        description.valid_bits = Some(unsafe { extended.Samples.wValidBitsPerSample });
-        let sub_format = extended.SubFormat;
-        description.sub_format = Some(sub_format.to_u128());
-    }
-    description
-}
-
 /// Opens the endpoint, starts the stream, and makes the ring.
 fn setup(endpoint: &str, sink: &AudioSink) -> Result<Opened, LiveError> {
     // SAFETY: plain object creation; COM is initialized by `run`.
     let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
-        .map_err(|error| wasapi_error("the audio devices could not be listed", &error))?;
+        .map_err(|error| wasapi_error(MICROPHONE, "the audio devices could not be listed", &error))?;
     // SAFETY: plain query with a NUL-terminated id.
     let device = unsafe { enumerator.GetDevice(&HSTRING::from(endpoint)) }
-        .map_err(|error| wasapi_error("the microphone could not be found", &error))?;
+        .map_err(|error| wasapi_error(MICROPHONE, "the microphone could not be found", &error))?;
     // SAFETY: plain query on a live endpoint.
-    let state =
-        unsafe { device.GetState() }.map_err(|error| wasapi_error("the microphone could not be found", &error))?;
+    let state = unsafe { device.GetState() }
+        .map_err(|error| wasapi_error(MICROPHONE, "the microphone could not be found", &error))?;
     if state != DEVICE_STATE_ACTIVE {
-        return Err(inactive(state.0));
+        return Err(inactive(MICROPHONE, state.0));
     }
     // SAFETY: activation of the audio client of an endpoint.
     let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
-        .map_err(|error| wasapi_error("the microphone could not be opened", &error))?;
+        .map_err(|error| wasapi_error(MICROPHONE, "the microphone could not be opened", &error))?;
     // SAFETY: the system allocates the format; `MixFormat` frees it.
     let mix = MixFormat(
         unsafe { client.GetMixFormat() }
-            .map_err(|error| wasapi_error("the microphone format could not be read", &error))?,
+            .map_err(|error| wasapi_error(MICROPHONE, "the microphone format could not be read", &error))?,
     );
-    let format = DeviceFormat::from_wave(describe(&mix))?;
-    let audio_format = format.audio_format()?;
+    let format = DeviceFormat::from_wave(MICROPHONE, describe(&mix))?;
+    let audio_format = format.audio_format(MICROPHONE)?;
     if format.channels > 2 {
         warn!(
             endpoint,
@@ -219,26 +166,27 @@ fn setup(endpoint: &str, sink: &AudioSink) -> Result<Opened, LiveError> {
             None,
         )
     }
-    .map_err(|error| wasapi_error("the microphone could not be opened", &error))?;
+    .map_err(|error| wasapi_error(MICROPHONE, "the microphone could not be opened", &error))?;
     // SAFETY: an auto-reset event that starts unsignaled.
     let event = OwnedEvent(
         unsafe { CreateEventW(None, false, false, None) }
-            .map_err(|error| wasapi_error("the microphone could not be opened", &error))?,
+            .map_err(|error| wasapi_error(MICROPHONE, "the microphone could not be opened", &error))?,
     );
     // SAFETY: `event` lives as long as the client.
     unsafe { client.SetEventHandle(event.0) }
-        .map_err(|error| wasapi_error("the microphone could not be opened", &error))?;
+        .map_err(|error| wasapi_error(MICROPHONE, "the microphone could not be opened", &error))?;
     // SAFETY: the client is initialized.
-    let capture: IAudioCaptureClient =
-        unsafe { client.GetService() }.map_err(|error| wasapi_error("the microphone could not be opened", &error))?;
+    let capture: IAudioCaptureClient = unsafe { client.GetService() }
+        .map_err(|error| wasapi_error(MICROPHONE, "the microphone could not be opened", &error))?;
     // SAFETY: the client is initialized.
     let buffer = unsafe { client.GetBufferSize() }
-        .map_err(|error| wasapi_error("the microphone could not be opened", &error))?;
+        .map_err(|error| wasapi_error(MICROPHONE, "the microphone could not be opened", &error))?;
     let out_channels = usize::from(format.out_channels());
     let scratch = vec![0.0_f32; buffer as usize * out_channels];
     let writer = sink.start(audio_format);
     // SAFETY: the client is initialized and has its event.
-    unsafe { client.Start() }.map_err(|error| wasapi_error("the microphone could not be started", &error))?;
+    unsafe { client.Start() }
+        .map_err(|error| wasapi_error(MICROPHONE, "the microphone could not be started", &error))?;
     info!(
         endpoint,
         rate = format.sample_rate,
@@ -288,7 +236,7 @@ fn read_packets(opened: &mut Opened, sink: &AudioSink, stop: &AtomicBool) -> Res
         loop {
             // SAFETY: the client is started.
             let next = unsafe { opened.capture.GetNextPacketSize() }
-                .map_err(|error| wasapi_error("the microphone stopped delivering", &error))?;
+                .map_err(|error| wasapi_error(MICROPHONE, "the microphone stopped delivering", &error))?;
             if next == 0 {
                 break;
             }
@@ -299,7 +247,7 @@ fn read_packets(opened: &mut Opened, sink: &AudioSink, stop: &AtomicBool) -> Res
                     .capture
                     .GetBuffer(&raw mut data, &raw mut frames, &raw mut flags, None, Some(&raw mut qpc))
             }
-            .map_err(|error| wasapi_error("the microphone stopped delivering", &error))?;
+            .map_err(|error| wasapi_error(MICROPHONE, "the microphone stopped delivering", &error))?;
             if flags & flag(AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0) != 0 {
                 opened.writer.mark_discontinuity();
                 discontinuities += 1;
@@ -323,7 +271,7 @@ fn read_packets(opened: &mut Opened, sink: &AudioSink, stop: &AtomicBool) -> Res
             }
             // SAFETY: releases the buffer `GetBuffer` just gave out, with all its frames.
             unsafe { opened.capture.ReleaseBuffer(granted) }
-                .map_err(|error| wasapi_error("the microphone stopped delivering", &error))?;
+                .map_err(|error| wasapi_error(MICROPHONE, "the microphone stopped delivering", &error))?;
             watch.packet(MediaClock::now_ns());
             if !live {
                 live = true;
@@ -332,16 +280,10 @@ fn read_packets(opened: &mut Opened, sink: &AudioSink, stop: &AtomicBool) -> Res
             }
         }
         if watch.starved(MediaClock::now_ns()) {
-            return Err(starved());
+            return Err(starved(MICROPHONE));
         }
     }
     Ok(())
-}
-
-/// A `AUDCLNT_BUFFERFLAGS_*` value as the `u32` `GetBuffer` fills in.
-#[allow(clippy::cast_sign_loss, reason = "a flag is a positive bit")]
-const fn flag(value: i32) -> u32 {
-    value as u32
 }
 
 #[cfg(test)]
