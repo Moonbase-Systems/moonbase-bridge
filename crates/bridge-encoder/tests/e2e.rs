@@ -389,6 +389,7 @@ fn tone_mixer(view: watch::Receiver<ProgramView>, gaps: [(u64, u64); 3]) -> (Mix
         pcm: pcm.clone(),
         events: None,
         test_tone: Some(key.clone()),
+        monitor: None,
     })
     .expect("mixer");
     for (from, to) in gaps {

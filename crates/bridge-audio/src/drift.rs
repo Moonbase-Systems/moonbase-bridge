@@ -3,8 +3,12 @@
 //!
 //! The device writes at its own rate. The mixer reads 10 ms blocks on the media clock. A PI
 //! controller watches the ring level and nudges the ratio of an asynchronous `rubato` resampler
-//! by up to ±1000 ppm, so the level stays near [`TARGET_MS`] for hours. The same resampler turns
+//! by up to ±1000 ppm, so the level stays near `target_ms` for hours. The same resampler turns
 //! 44.1 kHz into 48 kHz.
+//!
+//! The headphone monitor uses the same compensator the other way round: the mixer writes 48 kHz
+//! blocks on the media clock, and the output device, with its own clock, asks for audio at its
+//! rate. [`CompensatorSpec::monitor`] sets the reserve and the output rate for that.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,12 +20,42 @@ use rubato::{
     SincInterpolationType, WindowFunction, calculate_cutoff,
 };
 
-use crate::block::{BLOCK_FRAMES, SAMPLE_RATE};
+use crate::block::SAMPLE_RATE;
 
-/// The reserve each source's ring aims for.
-pub(crate) const TARGET_MS: f64 = 30.0;
-/// Above this level the compensator skips down to the target and counts it.
-pub(crate) const OVERFLOW_MS: f64 = 130.0;
+/// What a compensator renders and where it keeps its ring.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CompensatorSpec {
+    /// Rate of the blocks it renders. A block is 10 ms of it.
+    pub(crate) out_rate: u32,
+    /// The reserve the ring aims for.
+    pub(crate) target_ms: f64,
+    /// Above this level the compensator skips down to the target and counts it.
+    pub(crate) overflow_ms: f64,
+}
+
+impl CompensatorSpec {
+    /// An input: 48 kHz blocks, a reserve of 30 ms.
+    pub(crate) const INPUT: Self = Self {
+        out_rate: SAMPLE_RATE,
+        target_ms: 30.0,
+        overflow_ms: 130.0,
+    };
+
+    /// The monitor: blocks at the device rate, a reserve of 20 ms.
+    pub(crate) const fn monitor(out_rate: u32) -> Self {
+        Self {
+            out_rate,
+            target_ms: 20.0,
+            overflow_ms: 60.0,
+        }
+    }
+
+    /// Frames of one rendered block.
+    const fn out_frames(self) -> usize {
+        (self.out_rate / 100) as usize
+    }
+}
+
 /// The largest correction of the ratio: ±1000 ppm.
 pub(crate) const MAX_CORRECTION: f64 = 1e-3;
 /// Proportional gain, 1/s.
@@ -59,13 +93,11 @@ impl InputStats {
     }
 
     /// Blocks that found the ring empty.
-    #[cfg(test)]
     pub(crate) fn underruns(&self) -> u64 {
         self.underruns.load(Ordering::Relaxed)
     }
 
     /// Times the ring held too much and was skipped down.
-    #[cfg(test)]
     pub(crate) fn overflows(&self) -> u64 {
         self.overflows.load(Ordering::Relaxed)
     }
@@ -126,6 +158,10 @@ pub(crate) struct DriftCompensator {
     fade_in: bool,
     seen_discontinuities: u64,
     stats: Arc<InputStats>,
+    spec: CompensatorSpec,
+    out_frames: usize,
+    /// Gain added per frame while fading in: the fade lasts one block.
+    fade_step: f32,
 }
 
 impl std::fmt::Debug for DriftCompensator {
@@ -142,13 +178,23 @@ impl std::fmt::Debug for DriftCompensator {
 impl DriftCompensator {
     /// Off the mixer thread: this allocates.
     pub(crate) fn new(reader: AudioReader, stats: Arc<InputStats>) -> Result<Self, ResamplerConstructionError> {
+        Self::with_spec(reader, stats, CompensatorSpec::INPUT)
+    }
+
+    /// Like [`Self::new`], for blocks and a reserve as `spec` says. Off the mixer thread.
+    pub(crate) fn with_spec(
+        reader: AudioReader,
+        stats: Arc<InputStats>,
+        spec: CompensatorSpec,
+    ) -> Result<Self, ResamplerConstructionError> {
         let format = reader.format();
         let channels = usize::from(format.channels);
+        let out_frames = spec.out_frames();
         let resampler = Async::<f32>::new_sinc(
-            f64::from(SAMPLE_RATE) / f64::from(format.sample_rate),
+            f64::from(spec.out_rate) / f64::from(format.sample_rate),
             MAX_RELATIVE_RATIO,
             &sinc_parameters(),
-            BLOCK_FRAMES,
+            out_frames,
             channels,
             FixedAsync::Output,
         )?;
@@ -161,14 +207,22 @@ impl DriftCompensator {
             resampler,
             scratch,
             pi: PiController::default(),
-            level_ms: TARGET_MS,
-            raw_ms: TARGET_MS,
+            level_ms: spec.target_ms,
+            raw_ms: spec.target_ms,
             level_alpha: 1.0 - (-BLOCK_S / LEVEL_TAU_S).exp(),
             primed: false,
             fade_in: false,
             seen_discontinuities,
             stats,
+            spec,
+            out_frames,
+            fade_step: 1.0 / f32::from(u16::try_from(out_frames).unwrap_or(u16::MAX)),
         })
+    }
+
+    /// Frames the writer dropped because the ring was full.
+    pub(crate) fn dropped_frames(&self) -> u64 {
+        self.reader.dropped_frames()
     }
 
     /// 1 or 2.
@@ -187,17 +241,18 @@ impl DriftCompensator {
         frames
     }
 
-    /// Exactly 480 frames at 48 kHz into `out[..480 * channels]`. `block_end_ns` is the block's
+    /// Exactly one block (10 ms, 480 frames at 48 kHz for an input) into `out[..frames * channels]`.
+    /// `block_end_ns` is the block's
     /// nominal end on the media clock. Silence when the source has too little. Nothing here
     /// allocates, locks, or logs.
     pub(crate) fn render(&mut self, block_end_ns: u64, out: &mut [f32]) {
-        let out = &mut out[..BLOCK_FRAMES * self.channels];
+        let out = &mut out[..self.out_frames * self.channels];
         let discontinuities = self.reader.discontinuities();
         if discontinuities != self.seen_discontinuities {
             self.seen_discontinuities = discontinuities;
             self.primed = false;
         }
-        let target = self.frames_for_ms(TARGET_MS);
+        let target = self.frames_for_ms(self.spec.target_ms);
         let mut avail = self.reader.available_frames();
         let mut need = self.resampler.input_frames_next();
         if !self.primed {
@@ -211,12 +266,12 @@ impl DriftCompensator {
             self.reader.skip((level - target - need).min(avail));
             self.resampler.reset();
             self.pi.reset();
-            self.level_ms = TARGET_MS;
+            self.level_ms = self.spec.target_ms;
             self.primed = true;
             self.fade_in = true;
             avail = self.reader.available_frames();
             need = self.resampler.input_frames_next();
-        } else if avail > self.frames_for_ms(OVERFLOW_MS) {
+        } else if avail > self.frames_for_ms(self.spec.overflow_ms) {
             self.reader.skip(avail.saturating_sub(target + need));
             self.stats.overflows.fetch_add(1, Ordering::Relaxed);
             self.pi.reset();
@@ -232,7 +287,7 @@ impl DriftCompensator {
         self.reader.read(&mut self.scratch[..need * channels]);
         let resampled = match (
             InterleavedSlice::new(&self.scratch[..need * channels], channels, need),
-            InterleavedSlice::new_mut(out, channels, BLOCK_FRAMES),
+            InterleavedSlice::new_mut(out, channels, self.out_frames),
         ) {
             (Ok(input), Ok(mut output)) => self.resampler.process_into_buffer(&input, &mut output, None).is_ok(),
             _ => false,
@@ -244,12 +299,13 @@ impl DriftCompensator {
         }
         if self.fade_in {
             self.fade_in = false;
+            let step = self.fade_step;
             let mut gain = 0.0_f32;
             for frame in out.chunks_exact_mut(channels) {
                 for sample in frame {
                     *sample *= gain;
                 }
-                gain += 1.0 / 480.0;
+                gain += step;
             }
         }
         self.steer(block_end_ns);
@@ -279,7 +335,7 @@ impl DriftCompensator {
             + self.undelivered_ns(block_end_ns) as f64 / 1e6;
         self.raw_ms = raw_ms;
         self.level_ms += self.level_alpha * (raw_ms - self.level_ms);
-        let correction = self.pi.update((self.level_ms - TARGET_MS) / 1000.0);
+        let correction = self.pi.update((self.level_ms - self.spec.target_ms) / 1000.0);
         // Out of bounds cannot happen: the correction is clamped well inside the allowed range.
         let _ = self.resampler.set_resample_ratio_relative(1.0 - correction, true);
         self.stats
@@ -315,7 +371,7 @@ mod tests {
     use bridge_platform::{AudioFormat, AudioSink, FakeAudio, FakeScript, FakeSignal};
 
     use super::*;
-    use crate::block::BLOCK_NS as STEP_NS;
+    use crate::block::{BLOCK_FRAMES, BLOCK_NS as STEP_NS};
 
     const T0: u64 = 5_000_000_000;
 

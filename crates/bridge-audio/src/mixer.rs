@@ -1,12 +1,12 @@
 //! The mixer: its threads and the handle the rest of Bridge holds.
 //!
-//! Four thread names belong to the program mix: `audio-mix` (this module, real time),
-//! `audio-control` (this module, builds graphs and logs), `audio-sessions` (the `AudioManager`)
-//! and, in tests, `audio-fake`.
+//! Five thread names belong to the program mix: `audio-mix` (this module, real time),
+//! `audio-control` (this module, builds graphs and logs), `audio-monitor` (this module, opens the
+//! headphone output), `audio-sessions` (the `AudioManager`) and, in tests, `audio-fake`.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -22,11 +22,14 @@ use crate::drift::InputStats;
 use crate::engine::{MixCounters, MixerCore, QUEUE_CAPACITY};
 use crate::graph::ReductionMeter;
 use crate::meter::MeterBoard;
+use crate::monitor::{MonitorConfig, MonitorControl, MonitorStats};
 use crate::pcm::PcmBus;
 use crate::plan::Chain;
 
 /// How often the control thread looks at the view and the sessions.
 const CONTROL_INTERVAL: Duration = Duration::from_millis(50);
+/// How often the monitor thread looks at the view, the clients and its output.
+const MONITOR_INTERVAL: Duration = Duration::from_millis(50);
 /// The shortest nap of the mixer thread.
 const MIN_SLEEP: Duration = Duration::from_millis(1);
 
@@ -53,6 +56,8 @@ pub struct MixerConfig {
     /// Diagnostic tone added to the program after the master, regardless of the document
     /// (`--audio-test-tone`).
     pub test_tone: Option<AudioKey>,
+    /// The headphone monitor Bridge plays. `None`: the browser plays it.
+    pub monitor: Option<MonitorConfig>,
 }
 
 /// The sources with a session and how their rings do.
@@ -71,6 +76,8 @@ pub struct MixStats {
     pub(crate) meters: Arc<Mutex<Option<MeterBoard>>>,
     /// Blocks made when [`Self::take_levels`] last ran.
     levels_at: Arc<AtomicU64>,
+    /// Set once by [`Mixer::spawn`] when the mixer has a monitor.
+    monitor: Arc<OnceLock<MonitorStats>>,
 }
 
 /// How one source's ring is doing.
@@ -96,6 +103,11 @@ pub struct CompressorReduction {
 }
 
 impl MixStats {
+    /// The counters of the monitor. `None` when this mixer has none.
+    pub fn monitor(&self) -> Option<MonitorStats> {
+        self.monitor.get().cloned()
+    }
+
     /// Blocks made.
     pub fn blocks(&self) -> u64 {
         self.counters.blocks.load(Ordering::Relaxed)
@@ -172,12 +184,13 @@ impl MixStats {
     }
 }
 
-/// The running mixer. Dropping it stops both threads and waits for them.
+/// The running mixer. Dropping it stops its threads and waits for them.
 #[derive(Debug)]
 pub struct Mixer {
     stop: Arc<AtomicBool>,
     mix: Option<JoinHandle<()>>,
     control: Option<JoinHandle<()>>,
+    monitor: Option<JoinHandle<()>>,
     stats: MixStats,
 }
 
@@ -191,7 +204,7 @@ pub(crate) fn run_guarded(core: &mut MixerCore, counters: &MixCounters, now_ns: 
 }
 
 impl Mixer {
-    /// Starts `audio-mix` and `audio-control`. An error when the bus already has a mixer.
+    /// Starts `audio-mix`, `audio-control` and, with a monitor, `audio-monitor`. An error when the bus already has a mixer.
     pub fn spawn(config: MixerConfig) -> std::io::Result<Self> {
         let MixerConfig {
             mut view,
@@ -199,7 +212,9 @@ impl Mixer {
             pcm,
             events,
             test_tone,
+            monitor,
         } = config;
+        let monitor_view = view.clone();
         let producer = pcm
             .take_producer()
             .ok_or_else(|| std::io::Error::other("the PcmBus already has a mixer"))?;
@@ -208,7 +223,18 @@ impl Mixer {
         let (command_tx, command_rx) = rtrb::RingBuffer::new(QUEUE_CAPACITY);
         let (garbage_tx, garbage_rx) = rtrb::RingBuffer::new(QUEUE_CAPACITY);
         let tone_slot = test_tone.as_ref().map(|_| MAX_INPUTS - 1);
+        let (monitor, monitor_port) = match monitor {
+            Some(config) => {
+                let (control, port, monitor_stats) = MonitorControl::new(config);
+                let _ = stats.monitor.set(monitor_stats);
+                (Some(control), Some(port))
+            }
+            None => (None, None),
+        };
         let mut core = MixerCore::new(command_rx, garbage_tx, producer, Arc::clone(&counters), tone_slot);
+        if let Some(port) = monitor_port {
+            core = core.with_monitor(port);
+        }
         let mut control = Control::new(
             sessions,
             command_tx,
@@ -244,10 +270,24 @@ impl Mixer {
                 }
             })?
         };
+        let monitor = monitor
+            .map(|mut monitor| {
+                let mut view = monitor_view;
+                let stop = Arc::clone(&stop);
+                thread::Builder::new().name("audio-monitor".to_owned()).spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let current = view.borrow_and_update().clone();
+                        monitor.tick(&current, MediaClock::now_ns());
+                        thread::sleep(MONITOR_INTERVAL);
+                    }
+                })
+            })
+            .transpose()?;
         Ok(Self {
             stop,
             mix: Some(mix),
             control: Some(control),
+            monitor,
             stats,
         })
     }
@@ -261,7 +301,10 @@ impl Mixer {
 impl Drop for Mixer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        for handle in [self.mix.take(), self.control.take()].into_iter().flatten() {
+        for handle in [self.mix.take(), self.control.take(), self.monitor.take()]
+            .into_iter()
+            .flatten()
+        {
             let _ = handle.join();
         }
     }

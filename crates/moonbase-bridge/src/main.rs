@@ -295,6 +295,7 @@ fn start_mixer(
         pcm: audio.pcm,
         events: Some(events),
         test_tone: audio.test_tone.then(test_tone_key),
+        monitor: None,
     })
     .inspect_err(|error| tracing::error!(%error, "cannot start the mixer; the program mix stays silent"))
     .ok()

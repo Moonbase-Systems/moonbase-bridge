@@ -339,6 +339,7 @@ async fn mixer_with_tone() -> (Mixer, PcmBus) {
         pcm: pcm.clone(),
         events: None,
         test_tone: Some(test_tone_key()),
+        monitor: None,
     })
     .expect("mixer");
     tokio::time::sleep(Duration::from_millis(200)).await;

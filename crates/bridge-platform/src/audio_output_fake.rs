@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use crate::audio_output::{AudioOutput, AudioOutputFactory, FeedBuilder, OutputFeed, OutputTarget};
 use crate::live::{LiveError, LiveStatus};
 
-/// The endpoint id of [`OutputTarget::Default`] in the fake.
+/// The endpoint id of [`OutputTarget::Default`] in the fake, until a test moves it.
 pub const FAKE_DEFAULT_ENDPOINT: &str = "fake-default";
 
 /// How a fake output behaves.
@@ -23,16 +23,19 @@ pub struct FakeOutputScript {
     pub period_ms: u32,
     /// Makes every open fail with this error.
     pub open_error: Option<LiveError>,
+    /// Keeps every frame for [`FakeOutputs::recorded`]. Off for runs of hours.
+    pub record: bool,
 }
 
 impl Default for FakeOutputScript {
-    /// 48 000 Hz, no drift, 10 ms.
+    /// 48 000 Hz, no drift, 10 ms, recording.
     fn default() -> Self {
         Self {
             rate: 48_000,
             drift_ppm: 0.0,
             period_ms: 10,
             open_error: None,
+            record: true,
         }
     }
 }
@@ -58,6 +61,9 @@ struct Shared {
     last: Mutex<Option<Arc<Mutex<Vec<f32>>>>>,
     next_id: AtomicUsize,
     closes: AtomicUsize,
+    attempts: AtomicUsize,
+    /// What `Default` is now. `None` is [`FAKE_DEFAULT_ENDPOINT`].
+    default_endpoint: Mutex<Option<String>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -107,7 +113,7 @@ impl FakeOutputs {
         }
     }
 
-    /// The stereo frames the output opened last was given. Every output records everything.
+    /// The stereo frames the output opened last was given, unless its script says `record: false`.
     pub fn recorded(&self) -> Vec<f32> {
         lock(&self.shared.last)
             .as_ref()
@@ -118,6 +124,16 @@ impl FakeOutputs {
     /// The targets opened so far, in order. A failed open does not count.
     pub fn opens(&self) -> Vec<OutputTarget> {
         lock(&self.shared.opened).clone()
+    }
+
+    /// Opens tried so far, failed ones included.
+    pub fn attempts(&self) -> usize {
+        self.shared.attempts.load(Ordering::SeqCst)
+    }
+
+    /// Moves the system default: outputs opened on [`OutputTarget::Default`] from now on get `id`.
+    pub fn set_default_endpoint(&self, id: &str) {
+        *lock(&self.shared.default_endpoint) = Some(id.to_owned());
     }
 
     /// Outputs closed so far.
@@ -151,7 +167,9 @@ impl Running {
             self.buffer.clear();
             self.buffer.resize(usize::try_from(frames).unwrap_or(0) * 2, 0.0);
             self.feed.fill(&mut self.buffer, due_ns);
-            lock(&self.recorded).extend_from_slice(&self.buffer);
+            if self.script.record {
+                lock(&self.recorded).extend_from_slice(&self.buffer);
+            }
         }
     }
 }
@@ -186,6 +204,7 @@ impl Drop for FakeOutput {
 
 impl AudioOutputFactory for FakeOutputs {
     fn open(&self, target: &OutputTarget, feed: FeedBuilder) -> Result<Box<dyn AudioOutput>, LiveError> {
+        self.shared.attempts.fetch_add(1, Ordering::SeqCst);
         let script = lock(&self.shared.scripts)
             .iter()
             .find(|(known, _)| known == target)
@@ -196,7 +215,9 @@ impl AudioOutputFactory for FakeOutputs {
         }
         let feed = feed(script.rate)?;
         let endpoint = match target {
-            OutputTarget::Default => FAKE_DEFAULT_ENDPOINT.to_owned(),
+            OutputTarget::Default => lock(&self.shared.default_endpoint)
+                .clone()
+                .unwrap_or_else(|| FAKE_DEFAULT_ENDPOINT.to_owned()),
             OutputTarget::Endpoint(id) => id.clone(),
         };
         let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);

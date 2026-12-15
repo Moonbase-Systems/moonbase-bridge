@@ -8,6 +8,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use bridge_platform::AudioWriter;
+
 use crate::block::{BLOCK_FRAMES, BLOCK_NS, CHANNELS, InputBlock, MAX_CATCH_UP, MAX_INPUTS};
 use crate::drift::DriftCompensator;
 use crate::graph::MixGraph;
@@ -36,6 +38,16 @@ pub(crate) enum Garbage {
     Input(Box<DriftCompensator>),
 }
 
+/// The monitor's ring, handed to the mixer by the monitor thread. The command queue above has one
+/// producer, the control thread, so the monitor has a pair of its own.
+#[derive(Debug)]
+pub(crate) struct MonitorPort {
+    /// The writer of the ring to fill, or `None` to stop writing. Capacity 4.
+    pub(crate) rings: rtrb::Consumer<Option<Box<AudioWriter>>>,
+    /// The writer the mixer let go of, to be freed on the monitor thread. Capacity 4.
+    pub(crate) garbage: rtrb::Producer<Box<AudioWriter>>,
+}
+
 /// What the mixer counts and the control thread reads.
 #[derive(Debug, Default)]
 pub(crate) struct MixCounters {
@@ -61,6 +73,9 @@ pub(crate) struct MixerCore {
     counters: Arc<MixCounters>,
     /// The slot of the diagnostic tone, added to the program after the master.
     tone_slot: Option<usize>,
+    monitor_port: Option<MonitorPort>,
+    /// The ring of the monitor mix. Full means frames are dropped, never waited for.
+    monitor_writer: Option<Box<AudioWriter>>,
     /// Makes the next `run_due` panic, for the test of the panic guard.
     #[cfg(test)]
     pub(crate) panic_next: bool,
@@ -99,11 +114,19 @@ impl MixerCore {
             produced: 0,
             counters,
             tone_slot,
+            monitor_port: None,
+            monitor_writer: None,
             #[cfg(test)]
             panic_next: false,
             #[cfg(test)]
             tap: None,
         }
+    }
+
+    /// Lets the monitor thread hand rings to this mixer.
+    pub(crate) fn with_monitor(mut self, port: MonitorPort) -> Self {
+        self.monitor_port = Some(port);
+        self
     }
 
     /// Makes every block that is due at `now_ns` on the media clock. A late wake-up changes when
@@ -112,6 +135,7 @@ impl MixerCore {
         #[cfg(test)]
         assert!(!std::mem::take(&mut self.panic_next), "a test makes the mixer panic");
         self.drain_commands();
+        self.swap_monitor_ring();
         let start = *self.start_ns.get_or_insert(now_ns);
         let due = now_ns.saturating_sub(start) / BLOCK_NS;
         if due.saturating_sub(self.produced) > MAX_CATCH_UP {
@@ -150,9 +174,12 @@ impl MixerCore {
                 None => block.channels = 0,
             }
         }
-        match self.graph.as_mut() {
-            Some(graph) => graph.process(&self.blocks, &mut self.program, &mut self.monitor),
-            None => self.program.fill(0.0),
+        if let Some(graph) = self.graph.as_mut() {
+            graph.process(&self.blocks, &mut self.program, &mut self.monitor);
+        } else {
+            // Nothing is loaded: the monitor must not repeat its last block.
+            self.program.fill(0.0);
+            self.monitor.fill(0.0);
         }
         self.add_test_tone();
         #[cfg(test)]
@@ -164,6 +191,34 @@ impl MixerCore {
             self.counters
                 .pcm_overflow_frames
                 .fetch_add(lost as u64, Ordering::Relaxed);
+        }
+        self.push_monitor(block_end_ns);
+    }
+
+    /// Sends the monitor mix to its ring, clamped like the program. A full ring drops frames.
+    fn push_monitor(&mut self, block_end_ns: u64) {
+        let Some(writer) = self.monitor_writer.as_mut() else {
+            return;
+        };
+        for sample in &mut self.monitor {
+            *sample = if sample.is_nan() { 0.0 } else { sample.clamp(-1.0, 1.0) };
+        }
+        writer.write(&self.monitor, Some(block_end_ns.saturating_sub(BLOCK_NS)));
+    }
+
+    /// Takes the newest ring the monitor thread sent, as long as the garbage queue has room for
+    /// the writer that leaves.
+    fn swap_monitor_ring(&mut self) {
+        let Some(port) = self.monitor_port.as_mut() else {
+            return;
+        };
+        while port.garbage.slots() > 0 {
+            let Ok(next) = port.rings.pop() else {
+                return;
+            };
+            if let Some(old) = std::mem::replace(&mut self.monitor_writer, next) {
+                let _ = port.garbage.push(old);
+            }
         }
     }
 

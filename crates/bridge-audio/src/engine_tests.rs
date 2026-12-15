@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use bridge_contract::{AudioLevels, SourceId, source_error_code};
 use bridge_platform::{
-    AudioFormat, AudioKey, AudioManager, FakeAudioSessions, FakeScript, LiveError, test_tone_key, test_tone_script,
+    AudioFormat, AudioKey, AudioManager, AudioReader, AudioSink, AudioWriter, FakeAudioSessions, FakeScript,
+    FakeSignal, LiveError, test_tone_key, test_tone_script,
 };
 use bridge_project::Rate;
 use bridge_session::ProgramView;
@@ -17,7 +18,7 @@ use tokio::sync::mpsc;
 
 use crate::block::MAX_INPUTS;
 use crate::control::{AudioReports, Control};
-use crate::engine::{MixCounters, MixerCore, QUEUE_CAPACITY};
+use crate::engine::{MixCounters, MixerCore, MonitorPort, QUEUE_CAPACITY};
 use crate::mixer::{AudioSourceEvent, MixStats, run_guarded};
 use crate::pcm::{PcmBus, PcmSubscription, program_reserve_frames, samples_for_tick};
 use crate::plan::Chain;
@@ -46,7 +47,23 @@ struct Writer {
     dropped: u64,
 }
 
+/// A monitor ring: the writer the mixer takes and the reader of the monitor.
+fn monitor_ring() -> (Box<AudioWriter>, AudioReader) {
+    let (sink, live) = AudioSink::new();
+    let writer = sink.start(AudioFormat::new(48_000, 2).expect("format"));
+    (Box::new(writer), live.take_reader().expect("reader"))
+}
+
+/// What the monitor thread holds: the queue pair to the mixer, and the ring being read.
+struct MonitorSide {
+    rings: rtrb::Producer<Option<Box<AudioWriter>>>,
+    garbage: rtrb::Consumer<Box<AudioWriter>>,
+    /// The reader of the attached ring and what it has read. `None` for a ring nobody reads.
+    tap: Option<(AudioReader, Vec<f32>)>,
+}
+
 struct Harness {
+    monitor: MonitorSide,
     fake: FakeAudioSessions,
     manager: Arc<AudioManager>,
     control: Control,
@@ -106,13 +123,19 @@ impl Harness {
         let (command_tx, command_rx) = rtrb::RingBuffer::new(QUEUE_CAPACITY);
         let (garbage_tx, garbage_rx) = rtrb::RingBuffer::new(QUEUE_CAPACITY);
         let producer = bus.take_producer().expect("producer");
+        let (rings_tx, rings_rx) = rtrb::RingBuffer::new(4);
+        let (monitor_garbage_tx, monitor_garbage_rx) = rtrb::RingBuffer::new(4);
         let mut core = MixerCore::new(
             command_rx,
             garbage_tx,
             producer,
             Arc::clone(&counters),
             test_tone.as_ref().map(|_| MAX_INPUTS - 1),
-        );
+        )
+        .with_monitor(MonitorPort {
+            rings: rings_rx,
+            garbage: monitor_garbage_tx,
+        });
         core.tap = Some(Vec::new());
         let (events_tx, events) = mpsc::unbounded_channel();
         let control = Control::new(
@@ -127,6 +150,11 @@ impl Harness {
         .with_test_tone(test_tone);
         core.run_due(START_NS);
         Self {
+            monitor: MonitorSide {
+                rings: rings_tx,
+                garbage: monitor_garbage_rx,
+                tap: None,
+            },
             fake,
             manager,
             control,
@@ -145,6 +173,39 @@ impl Harness {
             clock,
             base,
             jitter: None,
+        }
+    }
+
+    /// Hands the mixer a ring, and returns its reader, which stays with the caller.
+    fn new_monitor_ring(&mut self) -> AudioReader {
+        let (writer, reader) = monitor_ring();
+        self.monitor.rings.push(Some(writer)).expect("room in the queue");
+        reader
+    }
+
+    /// Attaches a ring that the harness reads after every wake-up. What the monitor heard is in
+    /// [`Harness::monitor_sound`].
+    fn attach_monitor(&mut self) {
+        let reader = self.new_monitor_ring();
+        self.monitor.tap = Some((reader, Vec::new()));
+    }
+
+    /// Everything the attached ring gave, interleaved stereo, one block per 960 samples.
+    fn monitor_sound(&self) -> &[f32] {
+        &self.monitor.tap.as_ref().expect("an attached monitor").1
+    }
+
+    fn drain_monitor(&mut self) {
+        while self.monitor.garbage.pop().is_ok() {}
+        if let Some((reader, heard)) = self.monitor.tap.as_mut() {
+            let mut block = [0.0_f32; 960];
+            loop {
+                let frames = reader.read(&mut block);
+                if frames == 0 {
+                    break;
+                }
+                heard.extend_from_slice(&block[..frames * 2]);
+            }
         }
     }
 
@@ -216,6 +277,7 @@ impl Harness {
             }
             if next >= self.next_wake {
                 run_guarded(&mut self.core, &self.stats.counters, next);
+                self.drain_monitor();
                 self.next_wake = next + self.interval();
             }
             if let Some(writer) = self.writer.as_mut() {
@@ -738,6 +800,7 @@ fn mixer_threads_start_and_stop() {
         pcm: bus.clone(),
         events: None,
         test_tone: None,
+        monitor: None,
     })
     .expect("mixer");
     assert!(bus.mixer_running());
@@ -752,6 +815,7 @@ fn mixer_threads_start_and_stop() {
             pcm: bus.clone(),
             events: None,
             test_tone: None,
+            monitor: None,
         })
         .is_err(),
         "one mixer per bus"
@@ -774,6 +838,55 @@ fn mixer_threads_start_and_stop() {
     );
     assert!(!bus.mixer_running());
     drop(view_tx);
+}
+
+#[test]
+fn the_monitor_thread_starts_plays_and_stops_with_the_mixer() {
+    use crate::mixer::{Mixer, MixerConfig};
+    use crate::monitor::MonitorConfig;
+    use bridge_contract::MonitorState;
+    use bridge_platform::FakeOutputs;
+
+    let outputs = FakeOutputs::manual();
+    let (events_tx, mut events) = mpsc::unbounded_channel();
+    let sessions = Arc::new(AudioManager::spawn(Box::new(FakeAudioSessions::real_time())).expect("sessions"));
+    let (view_tx, view_rx) = tokio::sync::watch::channel(view(&fixture(), 1));
+    let mixer = Mixer::spawn(MixerConfig {
+        view: view_rx,
+        sessions,
+        pcm: PcmBus::new(),
+        events: None,
+        test_tone: None,
+        monitor: Some(MonitorConfig {
+            outputs: Box::new(outputs.clone()),
+            devices: None,
+            clients: Arc::new(|| 1),
+            events: Some(events_tx),
+        }),
+    })
+    .expect("mixer");
+    let stats = mixer.stats().monitor().expect("a mixer with a monitor");
+    let started = Instant::now();
+    while stats.state() != MonitorState::Playing && started.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(stats.state(), MonitorState::Playing);
+    assert_eq!(events.try_recv().expect("starting").state, MonitorState::Starting);
+    assert_eq!(events.try_recv().expect("playing").state, MonitorState::Playing);
+    assert_eq!(outputs.opens().len(), 1);
+    let stopping = Instant::now();
+    drop(mixer);
+    assert!(
+        stopping.elapsed() < Duration::from_secs(1),
+        "stopping took {:?}",
+        stopping.elapsed()
+    );
+    assert_eq!(outputs.closes(), 1, "the output closed with the mixer");
+    drop(view_tx);
+    assert!(
+        Harness::new().stats.monitor().is_none(),
+        "a mixer without a monitor has no monitor stats"
+    );
 }
 
 const HOST_CHANNEL: &str = "00000000-0000-4000-8000-000000000005";
@@ -901,4 +1014,242 @@ fn a_silent_input_has_no_reduction() {
     let levels = harness.stats.take_levels().expect("levels");
     assert_eq!(levels.reductions.len(), 1);
     assert!(levels.reductions[0].db > -0.05, "{}", levels.reductions[0].db);
+}
+
+// --- The monitor ---------------------------------------------------------------------------
+
+/// The host channel's `monitoring`, and a harness whose monitor ring the test reads.
+fn monitored(mode: &str) -> Harness {
+    let mut doc = fixture();
+    mixer(&mut doc)["channels"][0]["monitoring"] = json!(mode);
+    let mut harness = Harness::with_doc(doc);
+    harness.attach_monitor();
+    harness
+}
+
+/// The monitor from `from` to `to` seconds after the start.
+fn monitor_between(harness: &Harness, from: f64, to: f64) -> &[f32] {
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "block numbers")]
+    let (first, last) = (
+        (from * 100.0).round() as usize * 960,
+        ((to * 100.0).round() as usize * 960).min(harness.monitor_sound().len()),
+    );
+    &harness.monitor_sound()[first..last]
+}
+
+#[test]
+fn the_monitor_gets_what_the_sends_say() {
+    for (mode, program, monitor) in [
+        ("off", true, false),
+        ("monitor", false, true),
+        ("monitor-and-output", true, true),
+    ] {
+        let mut harness = monitored(mode);
+        harness.run(3.0);
+        assert_eq!(!silent(harness.program(1.0, 3.0)), program, "{mode}: program");
+        assert_eq!(!silent(monitor_between(&harness, 1.0, 3.0)), monitor, "{mode}: monitor");
+    }
+}
+
+#[test]
+fn the_monitor_is_before_the_master() {
+    let mut doc = fixture();
+    mixer(&mut doc)["channels"][0]["monitoring"] = json!("monitor-and-output");
+    mixer(&mut doc)["master"]["muted"] = json!(true);
+    let mut harness = Harness::with_doc(doc);
+    harness.attach_monitor();
+    harness.run(3.0);
+    assert!(
+        silent(harness.program(1.0, 3.0)),
+        "the master mute silences the program"
+    );
+    // The host mic is a 440 Hz sine of 0.5; the channel is at unity gain and centred.
+    let heard = rms(left(monitor_between(&harness, 1.0, 3.0)));
+    assert!(heard > 0.2, "the monitor still plays: {heard}");
+    let mut loud = fixture();
+    mixer(&mut loud)["channels"][0]["monitoring"] = json!("monitor-and-output");
+    mixer(&mut loud)["master"]["volume"] = json!(0.1);
+    let mut quiet = Harness::with_doc(loud);
+    quiet.attach_monitor();
+    quiet.run(3.0);
+    assert_close(rms(left(monitor_between(&quiet, 1.0, 3.0))), heard, 0.001);
+}
+
+#[test]
+fn solo_isolates_the_monitor_and_leaves_the_program_alone() {
+    let quieter = FakeScript {
+        signal: FakeSignal::Sine {
+            hz: 440.0,
+            amplitude: 0.25,
+        },
+        ..FakeScript::default()
+    };
+    let level = |solo: bool, host_muted: bool| {
+        let mut doc = fixture();
+        let channels = &mut mixer(&mut doc)["channels"];
+        for index in 0..2 {
+            channels[index]["monitoring"] = json!("monitor-and-output");
+            channels[index]["muted"] = json!(index == 0 && host_muted);
+        }
+        channels[1]["solo"] = json!(solo);
+        let mut harness = Harness::with_doc(doc);
+        harness.fake.script(mic("mic-2"), quieter.clone());
+        harness.attach_monitor();
+        harness.run(3.0);
+        (
+            rms(left(harness.program(1.0, 3.0))),
+            rms(left(monitor_between(&harness, 1.0, 3.0))),
+        )
+    };
+    let both = level(false, false);
+    let guest_alone = level(false, true);
+    let guest_solo = level(true, false);
+    assert!(
+        both.1 > guest_alone.1 * 1.5,
+        "the host adds to the monitor: {both:?} {guest_alone:?}"
+    );
+    assert_close(guest_solo.0, both.0, 0.001);
+    assert_close(guest_solo.1, guest_alone.1, 0.001);
+}
+
+#[test]
+fn unloading_the_document_silences_the_monitor_at_once() {
+    let mut harness = monitored("monitor-and-output");
+    harness.run(3.0);
+    assert!(!silent(monitor_between(&harness, 2.0, 3.0)));
+    harness.view = ProgramView::default();
+    harness.view_changed = true;
+    harness.run(1.0);
+    assert!(
+        silent(monitor_between(&harness, 3.1, 4.0)),
+        "no block of the old mix is repeated"
+    );
+    assert_eq!(harness.monitor_sound().len(), 400 * 960, "the ring kept flowing");
+}
+
+#[test]
+fn nan_and_a_loud_gain_leave_the_monitor_finite_and_inside_full_scale() {
+    for (signal, fader_db) in [
+        (FakeSignal::Constant(f32::NAN), 0.0),
+        (FakeSignal::Constant(f32::INFINITY), 0.0),
+        (FakeSignal::Constant(0.9), 6.0),
+    ] {
+        let mut doc = fixture();
+        mixer(&mut doc)["channels"][0]["monitoring"] = json!("monitor-and-output");
+        mixer(&mut doc)["channels"][0]["faderDb"] = json!(fader_db);
+        let mut harness = Harness::with_doc(doc);
+        harness.fake.script(
+            mic("mic-1"),
+            FakeScript {
+                signal,
+                ..FakeScript::default()
+            },
+        );
+        harness.attach_monitor();
+        harness.run(2.0);
+        let heard = harness.monitor_sound();
+        assert!(!heard.is_empty());
+        assert!(
+            heard.iter().all(|sample| sample.is_finite() && sample.abs() <= 1.0),
+            "{signal:?} at {fader_db} dB"
+        );
+        if fader_db > 0.0 {
+            assert!(
+                heard.iter().any(|sample| (sample.abs() - 1.0).abs() < f32::EPSILON),
+                "the loud signal reaches full scale and stops there"
+            );
+        }
+    }
+}
+
+/// The program of 3 s with the monitor in one of four states, as bits.
+fn program_with_monitor(state: &str) -> (Vec<u32>, u64, u64) {
+    let mut doc = fixture_with_effects();
+    mixer(&mut doc)["channels"][0]["monitoring"] = json!("monitor-and-output");
+    let mut harness = Harness::with_doc(doc);
+    match state {
+        "none" => {}
+        "playing" => harness.attach_monitor(),
+        "never read" => {
+            // The reader lives to the end of the function: the ring fills and drops.
+            let reader = harness.new_monitor_ring();
+            harness.run(3.0);
+            let dropped = reader.dropped_frames();
+            return (
+                harness
+                    .program(0.5, 2.9)
+                    .iter()
+                    .map(|sample| sample.to_bits())
+                    .collect(),
+                harness.stats.blocks(),
+                dropped,
+            );
+        }
+        "abandoned" => drop(harness.new_monitor_ring()),
+        other => panic!("{other}"),
+    }
+    harness.run(3.0);
+    (
+        harness
+            .program(0.5, 2.9)
+            .iter()
+            .map(|sample| sample.to_bits())
+            .collect(),
+        harness.stats.blocks(),
+        0,
+    )
+}
+
+#[test]
+fn the_program_does_not_depend_on_the_monitor() {
+    let (reference, blocks, _) = program_with_monitor("none");
+    assert!(reference.iter().any(|bits| *bits != 0));
+    for state in ["playing", "never read", "abandoned"] {
+        let (program, other_blocks, _) = program_with_monitor(state);
+        assert!(program == reference, "{state}: the program changed");
+        assert_eq!(other_blocks, blocks, "{state}: blocks");
+    }
+}
+
+#[test]
+fn a_full_monitor_ring_drops_frames_and_counts_them() {
+    let (_, blocks, dropped) = program_with_monitor("never read");
+    // The ring holds 1 s; the mixer made 300 blocks, 200 of which did not fit.
+    assert_eq!(blocks, 300);
+    assert!(dropped >= 190 * 480, "{dropped} frames dropped");
+}
+
+#[test]
+fn the_mix_does_not_allocate_with_a_monitor() {
+    let mut doc = fixture_with_effects();
+    mixer(&mut doc)["channels"][0]["monitoring"] = json!("monitor-and-output");
+    let mut harness = Harness::with_doc(doc);
+    harness.core.tap = None;
+    harness.run(1.0);
+    // Rings nobody reads: each fills inside the window and then drops frames.
+    let (first, first_reader) = monitor_ring();
+    let (second_writer, second_reader) = monitor_ring();
+    let mut second = Some(second_writer);
+    harness.monitor.rings.push(Some(first)).expect("room in the queue");
+    let mut time = harness.now;
+    for block in 0..1500_u32 {
+        time += 10 * MS;
+        harness.fake.pump(time);
+        match block {
+            // A swap in the window: the old writer leaves through the garbage queue.
+            400 => harness
+                .monitor
+                .rings
+                .push(Some(second.take().expect("once")))
+                .expect("room"),
+            // And the monitor stops.
+            1000 => harness.monitor.rings.push(None).expect("room"),
+            _ => {}
+        }
+        assert_no_alloc(|| harness.core.run_due(time));
+        while harness.monitor.garbage.pop().is_ok() {}
+    }
+    assert!(first_reader.dropped_frames() > 0, "the first ring was full");
+    assert!(second_reader.dropped_frames() > 0, "the second ring was full");
+    assert_eq!(harness.stats.panics(), 0);
 }
