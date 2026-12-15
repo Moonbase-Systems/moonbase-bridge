@@ -12,7 +12,7 @@ use windows::core::PWSTR;
 
 use super::device;
 
-fn text(pointer: PWSTR) -> String {
+pub(super) fn text(pointer: PWSTR) -> String {
     // SAFETY: the system returned a NUL-terminated string.
     let text = unsafe { pointer.to_string() }.unwrap_or_default();
     // SAFETY: strings from `GetId` and `PropVariantToStringAlloc` are freed with `CoTaskMemFree`.
@@ -20,7 +20,7 @@ fn text(pointer: PWSTR) -> String {
     text
 }
 
-fn id(endpoint: &IMMDevice) -> windows::core::Result<String> {
+pub(super) fn id(endpoint: &IMMDevice) -> windows::core::Result<String> {
     // SAFETY: plain query on a live endpoint.
     unsafe { endpoint.GetId() }.map(text)
 }

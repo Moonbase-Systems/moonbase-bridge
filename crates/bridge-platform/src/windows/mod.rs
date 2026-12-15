@@ -5,6 +5,8 @@
 
 mod audio;
 mod audio_capture;
+mod audio_loopback;
+mod audio_render;
 mod camera;
 mod cameras;
 mod capture;
@@ -117,6 +119,8 @@ fn wide(buffer: &[u16]) -> String {
 }
 
 pub(crate) use audio_capture::WasapiSessions;
+pub(crate) use audio_loopback::open as open_loopback;
+pub(crate) use audio_render::WasapiOutputs;
 pub(crate) use capture::WindowsSessions;
 pub(crate) use mmcss::Mmcss;
 pub(crate) use window_list::list as list_windows;

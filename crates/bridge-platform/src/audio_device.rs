@@ -25,6 +25,11 @@ pub(crate) const SUBTYPE_IEEE_FLOAT: u128 = 0x0000_0003_0000_0010_8000_00aa_0038
 /// The name of a capture device in error texts. Only a microphone gets the privacy hint.
 pub(crate) const MICROPHONE: &str = "microphone";
 
+/// The name of an output a loopback reads in error texts.
+pub(crate) const OUTPUT: &str = "output";
+/// The name of the monitor's output in error texts.
+pub(crate) const MONITOR_OUTPUT: &str = "monitor output";
+
 /// The HRESULTs Bridge tells apart. The `windows` crate has no `E_NOTFOUND`, only `ERROR_NOT_FOUND`.
 pub(crate) mod hresult {
     pub(crate) const E_NOTFOUND: u32 = 0x8007_0490;
@@ -156,6 +161,52 @@ impl DeviceFormat {
         frames
     }
 
+    /// Writes interleaved stereo `stereo` as device frames into `out`, the inverse of
+    /// [`Self::convert`]. A mono device gets (L+R)/2, a device with more channels gets L and R and
+    /// zeros. Samples are clamped to -1..=1 and NaN is 0. Returns the frames written, bounded by
+    /// `stereo` and by the room in `out`. Nothing here allocates.
+    pub(crate) fn write_stereo(&self, stereo: &[f32], out: &mut [u8]) -> usize {
+        let width = self.kind.bytes();
+        let frames = (stereo.len() / 2).min(out.len() / self.block_align);
+        for (pair, frame) in stereo
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(out.chunks_exact_mut(self.block_align))
+            .take(frames)
+        {
+            let (left, right) = (clean(pair[0]), clean(pair[1]));
+            for (channel, bytes) in frame.chunks_exact_mut(width).enumerate() {
+                let value = match (self.channels, channel) {
+                    (1, _) => f32::midpoint(left, right),
+                    (_, 0) => left,
+                    (_, 1) => right,
+                    _ => 0.0,
+                };
+                self.encode(value, bytes);
+            }
+        }
+        frames
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the value is in -1..=1; the scale is that of `sample`, and +1.0 saturates one step below the scale"
+    )]
+    fn encode(&self, value: f32, bytes: &mut [u8]) {
+        match self.kind {
+            SampleKind::F32 => bytes.copy_from_slice(&value.to_le_bytes()),
+            SampleKind::I16 => bytes.copy_from_slice(&((f64::from(value) * 32_768.0).round() as i16).to_le_bytes()),
+            SampleKind::I24 => {
+                let integer = (f64::from(value) * 8_388_608.0).round().min(8_388_607.0) as i32;
+                bytes.copy_from_slice(&integer.to_le_bytes()[..3]);
+            }
+            SampleKind::I32 => {
+                bytes.copy_from_slice(&((f64::from(value) * 2_147_483_648.0).round() as i32).to_le_bytes());
+            }
+        }
+    }
+
     #[expect(
         clippy::cast_possible_truncation,
         reason = "a 32-bit integer over 2^31 is in -1..1, which f32 holds to 24 bits"
@@ -173,6 +224,11 @@ impl DeviceFormat {
             }
         }
     }
+}
+
+/// A sample a device may play: NaN is silence, anything else is held to -1..=1.
+fn clean(sample: f32) -> f32 {
+    if sample.is_nan() { 0.0 } else { sample.clamp(-1.0, 1.0) }
 }
 
 /// The `source.error` for a failed WASAPI call. `device` names what failed ("microphone" or
@@ -272,8 +328,6 @@ mod tests {
 
     use super::hresult::*;
     use super::*;
-
-    const MONITOR_OUTPUT: &str = "monitor output";
 
     fn wave(tag: u16, channels: u16, rate: u32, bits: u16, align: u16) -> WaveDescription {
         WaveDescription {
@@ -536,5 +590,90 @@ mod tests {
         for text in texts {
             assert!(!text.to_lowercase().contains("microphone"), "{text}");
         }
+    }
+
+    /// Stereo written and read back, in the format `kind` with `channels` channels.
+    fn round_trip(kind: SampleKind, channels: usize, stereo: &[f32]) -> Vec<f32> {
+        let format = format(kind, channels);
+        let mut bytes = vec![0xAA_u8; stereo.len() / 2 * format.block_align];
+        assert_eq!(format.write_stereo(stereo, &mut bytes), stereo.len() / 2);
+        let mut back = vec![9.0; stereo.len() / 2 * usize::from(format.out_channels())];
+        assert_eq!(format.convert(&bytes, stereo.len() / 2, &mut back), stereo.len() / 2);
+        back
+    }
+
+    #[test]
+    fn stereo_survives_a_round_trip_within_one_lsb() {
+        let stereo: Vec<f32> = (0..200_u16)
+            .flat_map(|index| {
+                let phase = f32::from(index) * 0.173;
+                [phase.sin() * 0.9, (phase * 1.3).cos() * -0.7]
+            })
+            .collect();
+        for (kind, lsb) in [
+            (SampleKind::F32, 0.0_f32),
+            (SampleKind::I16, 1.0 / 32_768.0),
+            (SampleKind::I24, 1.0 / 8_388_608.0),
+            (SampleKind::I32, 1.0 / 2_147_483_648.0),
+        ] {
+            let back = round_trip(kind, 2, &stereo);
+            for (sent, got) in stereo.iter().zip(&back) {
+                assert!(
+                    (sent - got).abs() <= lsb.max(f32::EPSILON),
+                    "{kind:?}: {sent} came back {got}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn full_scale_keeps_its_sign_in_every_format() {
+        for kind in [SampleKind::F32, SampleKind::I16, SampleKind::I24, SampleKind::I32] {
+            let back = round_trip(kind, 2, &[1.0, -1.0]);
+            assert!(back[0] > 0.999_9, "{kind:?}: {}", back[0]);
+            assert!(back[1] < -0.999_9, "{kind:?}: {}", back[1]);
+        }
+    }
+
+    #[test]
+    fn a_mono_device_gets_the_mean() {
+        assert_eq!(round_trip(SampleKind::F32, 1, &[0.5, -0.25, 1.0, 0.0]), [0.125, 0.5]);
+    }
+
+    #[test]
+    fn a_device_with_eight_channels_gets_left_and_right_and_zeros() {
+        let format = format(SampleKind::F32, 8);
+        let mut bytes = vec![0xAA_u8; format.block_align];
+        assert_eq!(format.write_stereo(&[0.25, -0.5], &mut bytes), 1);
+        let mut back = [9.0_f32; 2];
+        format.convert(&bytes, 1, &mut back);
+        assert_eq!(back.map(f32::to_bits), [0.25_f32, -0.5].map(f32::to_bits));
+        let rest: Vec<u32> = bytes[8..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .collect();
+        assert_eq!(rest, [0; 6]);
+    }
+
+    #[test]
+    fn too_loud_samples_are_clamped_and_nan_is_silence() {
+        for kind in [SampleKind::F32, SampleKind::I16, SampleKind::I24, SampleKind::I32] {
+            let back = round_trip(kind, 2, &[1.5, -3.0, f32::NAN, f32::INFINITY]);
+            assert!(back[0] > 0.999_9 && back[0] <= 1.0, "{kind:?}: {}", back[0]);
+            assert!(back[1] < -0.999_9 && back[1] >= -1.0, "{kind:?}: {}", back[1]);
+            assert_eq!(back[2].to_bits(), 0, "{kind:?}");
+            assert!(back[3] > 0.999_9 && back[3] <= 1.0, "{kind:?}: {}", back[3]);
+        }
+    }
+
+    #[test]
+    fn write_stereo_stops_at_the_shorter_buffer() {
+        let stereo_format = format(SampleKind::I16, 2);
+        let mut out = [0_u8; 8];
+        assert_eq!(stereo_format.write_stereo(&[0.0; 8], &mut out), 2);
+        assert_eq!(stereo_format.write_stereo(&[0.0; 2], &mut out), 1);
+        assert_eq!(stereo_format.write_stereo(&[0.0; 3], &mut out), 1);
     }
 }

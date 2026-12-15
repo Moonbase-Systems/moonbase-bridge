@@ -16,6 +16,8 @@ mod audio_device;
 mod audio_fake;
 mod audio_live;
 mod audio_manager;
+mod audio_output;
+mod audio_output_fake;
 mod audio_thread;
 mod camera;
 mod clock;
@@ -38,6 +40,8 @@ pub use audio_fake::{
 };
 pub use audio_live::{AudioFormat, AudioKey, AudioLive, AudioReader, AudioSink, AudioWriter, RING_MS};
 pub use audio_manager::{AudioManager, AudioSession, AudioSessionFactory, AudioSubscription, NoAudioSessions};
+pub use audio_output::{AudioOutput, AudioOutputFactory, FeedBuilder, NoAudioOutputs, OutputFeed, OutputTarget};
+pub use audio_output_fake::{FAKE_DEFAULT_ENDPOINT, FakeOutputScript, FakeOutputs};
 pub use audio_thread::{AudioThreadPriority, pro_audio_thread};
 pub use camera::{CameraFormat, CameraMode, CameraRequest, nv12_to_bgra, pick_mode, yuy2_to_bgra};
 pub use clock::MediaClock;
@@ -138,5 +142,43 @@ pub fn system_audio_sessions() -> Box<dyn AudioSessionFactory> {
     #[cfg(not(windows))]
     {
         Box::new(NoAudioSessions)
+    }
+}
+
+/// Opens audio outputs on this operating system: WASAPI on Windows. Elsewhere every open is
+/// unsupported.
+pub fn system_audio_outputs() -> Box<dyn AudioOutputFactory> {
+    #[cfg(windows)]
+    {
+        Box::new(windows::WasapiOutputs)
+    }
+    #[cfg(not(windows))]
+    {
+        Box::new(NoAudioOutputs)
+    }
+}
+
+/// What a loopback captures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoopbackSource {
+    /// Everything one render endpoint plays, by its `MMDevice` id.
+    Endpoint(String),
+}
+
+/// Captures what an output plays, into `sink`. Windows sends nothing while the output is silent,
+/// which is not a failure. Off Windows the answer is unsupported.
+#[cfg_attr(not(windows), allow(clippy::needless_pass_by_value, reason = "Windows keeps both"))]
+pub fn open_loopback(source: LoopbackSource, sink: AudioSink) -> Result<Box<dyn AudioSession>, LiveError> {
+    #[cfg(windows)]
+    {
+        windows::open_loopback(source, sink)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (source, sink);
+        Err(LiveError {
+            code: bridge_contract::source_error_code::UNSUPPORTED,
+            message: "this system cannot capture what an output plays yet".to_owned(),
+        })
     }
 }

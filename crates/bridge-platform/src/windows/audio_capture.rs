@@ -16,16 +16,16 @@ use bridge_contract::source_error_code;
 use tracing::{debug, info, warn};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR,
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE_ACTIVE, IAudioCaptureClient,
-    IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE_ACTIVE,
+    IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, IMMEndpoint, MMDeviceEnumerator, eRender,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows::core::HSTRING;
+use windows::core::{HSTRING, Interface};
 
-use super::wasapi::{MixFormat, OwnedEvent, describe, flag, wasapi_error};
+use super::wasapi::{MixFormat, OwnedEvent, describe, fail, flag, wasapi_error};
 use super::{Com, qpc_100ns_to_media_ns};
-use crate::audio_device::{BUFFER_100NS, DeviceFormat, InputWatch, MICROPHONE, WAIT_MS, inactive, starved};
+use crate::audio_device::{BUFFER_100NS, DeviceFormat, InputWatch, MICROPHONE, OUTPUT, WAIT_MS, inactive, starved};
 use crate::audio_live::{AudioKey, AudioSink, AudioWriter};
 use crate::audio_manager::{AudioSession, AudioSessionFactory};
 use crate::clock::MediaClock;
@@ -52,7 +52,31 @@ fn unsupported(message: &str) -> LiveError {
     }
 }
 
-/// A microphone being read by its own thread. Dropping it stops the thread.
+/// What a capture session reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A capture endpoint. Packets must keep coming (D14).
+    Microphone,
+    /// What a render endpoint plays. Windows sends no packet while nothing plays, so silence is
+    /// not a failure.
+    Loopback,
+}
+
+impl Kind {
+    /// The name error texts use.
+    const fn device(self) -> &'static str {
+        match self {
+            Self::Microphone => MICROPHONE,
+            Self::Loopback => OUTPUT,
+        }
+    }
+
+    const fn starves(self) -> bool {
+        matches!(self, Self::Microphone)
+    }
+}
+
+/// A capture being read by its own thread. Dropping it stops the thread.
 pub(crate) struct InputCapture {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -70,17 +94,26 @@ impl InputCapture {
     /// Opens the microphone and starts delivering into `sink`. Returns once the device is open or
     /// has failed.
     pub(crate) fn open(endpoint: &str, sink: AudioSink) -> Result<Self, LiveError> {
+        Self::open_kind(endpoint, Kind::Microphone, sink)
+    }
+
+    /// Opens the loopback of the render endpoint `endpoint`: what that output plays.
+    pub(crate) fn open_loopback(endpoint: &str, sink: AudioSink) -> Result<Self, LiveError> {
+        Self::open_kind(endpoint, Kind::Loopback, sink)
+    }
+
+    fn open_kind(endpoint: &str, kind: Kind, sink: AudioSink) -> Result<Self, LiveError> {
         let stop = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), LiveError>>();
         let thread = std::thread::Builder::new()
             .name("audio-input".to_owned())
             .spawn({
                 let (endpoint, stop) = (endpoint.to_owned(), Arc::clone(&stop));
-                move || run(&endpoint, &sink, &stop, &ready_tx)
+                move || run(&endpoint, kind, &sink, &stop, &ready_tx)
             })
             .map_err(|error| LiveError {
                 code: source_error_code::DEVICE_LOST,
-                message: format!("microphone thread: {error}"),
+                message: format!("{} thread: {error}", kind.device()),
             })?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
@@ -95,7 +128,7 @@ impl InputCapture {
                 let _ = thread.join();
                 Err(LiveError {
                     code: source_error_code::DEVICE_LOST,
-                    message: "the microphone thread ended before it opened the device".to_owned(),
+                    message: format!("the {} thread ended before it opened the device", kind.device()),
                 })
             }
         }
@@ -114,6 +147,8 @@ impl Drop for InputCapture {
 
 /// Everything the capture loop needs, built by [`setup`].
 struct Opened {
+    /// What error texts call the device.
+    name: &'static str,
     client: IAudioClient,
     capture: IAudioCaptureClient,
     event: OwnedEvent,
@@ -123,34 +158,42 @@ struct Opened {
 }
 
 /// Opens the endpoint, starts the stream, and makes the ring.
-fn setup(endpoint: &str, sink: &AudioSink) -> Result<Opened, LiveError> {
+fn setup(endpoint: &str, kind: Kind, sink: &AudioSink) -> Result<Opened, LiveError> {
+    let name = kind.device();
     // SAFETY: plain object creation; COM is initialized by `run`.
     let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
-        .map_err(|error| wasapi_error(MICROPHONE, "the audio devices could not be listed", &error))?;
+        .map_err(|error| wasapi_error(name, "the audio devices could not be listed", &error))?;
     // SAFETY: plain query with a NUL-terminated id.
-    let device = unsafe { enumerator.GetDevice(&HSTRING::from(endpoint)) }
-        .map_err(|error| wasapi_error(MICROPHONE, "the microphone could not be found", &error))?;
+    let device = unsafe { enumerator.GetDevice(&HSTRING::from(endpoint)) }.map_err(fail(name, "could not be found"))?;
     // SAFETY: plain query on a live endpoint.
-    let state = unsafe { device.GetState() }
-        .map_err(|error| wasapi_error(MICROPHONE, "the microphone could not be found", &error))?;
+    let state = unsafe { device.GetState() }.map_err(fail(name, "could not be found"))?;
     if state != DEVICE_STATE_ACTIVE {
-        return Err(inactive(MICROPHONE, state.0));
+        return Err(inactive(name, state.0));
+    }
+    if kind == Kind::Loopback {
+        // SAFETY: plain query on a live endpoint.
+        let flow = device
+            .cast::<IMMEndpoint>()
+            .and_then(|endpoint| unsafe { endpoint.GetDataFlow() });
+        if flow.map_err(fail(name, "could not be found"))? != eRender {
+            return Err(LiveError {
+                code: source_error_code::DEVICE_LOST,
+                message: format!("the {name} is not an output"),
+            });
+        }
     }
     // SAFETY: activation of the audio client of an endpoint.
-    let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
-        .map_err(|error| wasapi_error(MICROPHONE, "the microphone could not be opened", &error))?;
+    let client: IAudioClient =
+        unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(fail(name, "could not be opened"))?;
     // SAFETY: the system allocates the format; `MixFormat` frees it.
-    let mix = MixFormat(
-        unsafe { client.GetMixFormat() }
-            .map_err(|error| wasapi_error(MICROPHONE, "the microphone format could not be read", &error))?,
-    );
-    let format = DeviceFormat::from_wave(MICROPHONE, describe(&mix))?;
-    let audio_format = format.audio_format(MICROPHONE)?;
+    let mix = MixFormat(unsafe { client.GetMixFormat() }.map_err(fail(name, "format could not be read"))?);
+    let format = DeviceFormat::from_wave(name, describe(&mix))?;
+    let audio_format = format.audio_format(name)?;
     if format.channels > 2 {
         warn!(
             endpoint,
             channels = format.channels,
-            "the microphone has more than two channels; Bridge uses the first two"
+            "the {name} has more than two channels; Bridge uses the first two"
         );
     }
     // Shared mode, event-driven, the mix format as it is (no conversion, D3). Event-driven
@@ -159,42 +202,41 @@ fn setup(endpoint: &str, sink: &AudioSink) -> Result<Opened, LiveError> {
     unsafe {
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            if kind == Kind::Loopback {
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_LOOPBACK
+            } else {
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+            },
             BUFFER_100NS,
             0,
             mix.0.cast_const(),
             None,
         )
     }
-    .map_err(|error| wasapi_error(MICROPHONE, "the microphone could not be opened", &error))?;
+    .map_err(fail(name, "could not be opened"))?;
     // SAFETY: an auto-reset event that starts unsignaled.
-    let event = OwnedEvent(
-        unsafe { CreateEventW(None, false, false, None) }
-            .map_err(|error| wasapi_error(MICROPHONE, "the microphone could not be opened", &error))?,
-    );
+    let event =
+        OwnedEvent(unsafe { CreateEventW(None, false, false, None) }.map_err(fail(name, "could not be opened"))?);
     // SAFETY: `event` lives as long as the client.
-    unsafe { client.SetEventHandle(event.0) }
-        .map_err(|error| wasapi_error(MICROPHONE, "the microphone could not be opened", &error))?;
+    unsafe { client.SetEventHandle(event.0) }.map_err(fail(name, "could not be opened"))?;
     // SAFETY: the client is initialized.
-    let capture: IAudioCaptureClient = unsafe { client.GetService() }
-        .map_err(|error| wasapi_error(MICROPHONE, "the microphone could not be opened", &error))?;
+    let capture: IAudioCaptureClient = unsafe { client.GetService() }.map_err(fail(name, "could not be opened"))?;
     // SAFETY: the client is initialized.
-    let buffer = unsafe { client.GetBufferSize() }
-        .map_err(|error| wasapi_error(MICROPHONE, "the microphone could not be opened", &error))?;
+    let buffer = unsafe { client.GetBufferSize() }.map_err(fail(name, "could not be opened"))?;
     let out_channels = usize::from(format.out_channels());
     let scratch = vec![0.0_f32; buffer as usize * out_channels];
     let writer = sink.start(audio_format);
     // SAFETY: the client is initialized and has its event.
-    unsafe { client.Start() }
-        .map_err(|error| wasapi_error(MICROPHONE, "the microphone could not be started", &error))?;
+    unsafe { client.Start() }.map_err(fail(name, "could not be started"))?;
     info!(
         endpoint,
         rate = format.sample_rate,
         channels = format.channels,
         kind = ?format.kind,
-        "microphone open"
+        "{name} open"
     );
     Ok(Opened {
+        name,
         client,
         capture,
         event,
@@ -204,10 +246,10 @@ fn setup(endpoint: &str, sink: &AudioSink) -> Result<Opened, LiveError> {
     })
 }
 
-fn run(endpoint: &str, sink: &AudioSink, stop: &AtomicBool, ready: &mpsc::Sender<Result<(), LiveError>>) {
+fn run(endpoint: &str, kind: Kind, sink: &AudioSink, stop: &AtomicBool, ready: &mpsc::Sender<Result<(), LiveError>>) {
     let _com = Com::init();
     let _priority = crate::pro_audio_thread();
-    let mut opened = match setup(endpoint, sink) {
+    let mut opened = match setup(endpoint, kind, sink) {
         Ok(opened) => opened,
         Err(error) => {
             let _ = ready.send(Err(error));
@@ -215,7 +257,7 @@ fn run(endpoint: &str, sink: &AudioSink, stop: &AtomicBool, ready: &mpsc::Sender
         }
     };
     let _ = ready.send(Ok(()));
-    if let Err(error) = read_packets(&mut opened, sink, stop) {
+    if let Err(error) = read_packets(&mut opened, sink, stop, kind.starves()) {
         warn!(code = error.code, "{}", error.message);
         sink.set_status(LiveStatus::Failed(error));
     }
@@ -224,10 +266,15 @@ fn run(endpoint: &str, sink: &AudioSink, stop: &AtomicBool, ready: &mpsc::Sender
 }
 
 /// Moves packets into the ring until `stop`, or until the device fails or goes quiet.
-fn read_packets(opened: &mut Opened, sink: &AudioSink, stop: &AtomicBool) -> Result<(), LiveError> {
+fn read_packets(opened: &mut Opened, sink: &AudioSink, stop: &AtomicBool, starve: bool) -> Result<(), LiveError> {
+    let name = opened.name;
     let out_channels = usize::from(opened.format.out_channels());
     let mut watch = InputWatch::new(MediaClock::now_ns());
-    let mut live = false;
+    // A loopback is live as soon as it runs: Windows sends nothing while the output is silent.
+    let mut live = !starve;
+    if live {
+        sink.set_status(LiveStatus::Live);
+    }
     let mut discontinuities = 0_u64;
     while !stop.load(Ordering::Acquire) {
         // A signal and a timeout both fall through: the packets are drained either way.
@@ -235,8 +282,7 @@ fn read_packets(opened: &mut Opened, sink: &AudioSink, stop: &AtomicBool) -> Res
         let _ = unsafe { WaitForSingleObject(opened.event.0, WAIT_MS) };
         loop {
             // SAFETY: the client is started.
-            let next = unsafe { opened.capture.GetNextPacketSize() }
-                .map_err(|error| wasapi_error(MICROPHONE, "the microphone stopped delivering", &error))?;
+            let next = unsafe { opened.capture.GetNextPacketSize() }.map_err(fail(name, "stopped delivering"))?;
             if next == 0 {
                 break;
             }
@@ -247,11 +293,11 @@ fn read_packets(opened: &mut Opened, sink: &AudioSink, stop: &AtomicBool) -> Res
                     .capture
                     .GetBuffer(&raw mut data, &raw mut frames, &raw mut flags, None, Some(&raw mut qpc))
             }
-            .map_err(|error| wasapi_error(MICROPHONE, "the microphone stopped delivering", &error))?;
+            .map_err(fail(name, "stopped delivering"))?;
             if flags & flag(AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0) != 0 {
                 opened.writer.mark_discontinuity();
                 discontinuities += 1;
-                debug!(discontinuities, "the microphone lost samples");
+                debug!(discontinuities, "the {name} lost samples");
             }
             let stamp = (flags & flag(AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0) == 0)
                 .then(|| qpc_100ns_to_media_ns(i64::try_from(qpc).unwrap_or(i64::MAX)));
@@ -270,17 +316,16 @@ fn read_packets(opened: &mut Opened, sink: &AudioSink, stop: &AtomicBool) -> Res
                 opened.writer.write(&opened.scratch[..converted * out_channels], stamp);
             }
             // SAFETY: releases the buffer `GetBuffer` just gave out, with all its frames.
-            unsafe { opened.capture.ReleaseBuffer(granted) }
-                .map_err(|error| wasapi_error(MICROPHONE, "the microphone stopped delivering", &error))?;
+            unsafe { opened.capture.ReleaseBuffer(granted) }.map_err(fail(name, "stopped delivering"))?;
             watch.packet(MediaClock::now_ns());
             if !live {
                 live = true;
                 sink.set_status(LiveStatus::Live);
-                info!("microphone delivering");
+                info!("{name} delivering");
             }
         }
         if watch.starved(MediaClock::now_ns()) {
-            return Err(starved(MICROPHONE));
+            return Err(starved(name));
         }
     }
     Ok(())

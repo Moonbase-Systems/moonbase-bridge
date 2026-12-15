@@ -34,6 +34,11 @@ pub(super) fn wasapi_error(device: &str, what: &str, error: &windows::core::Erro
     audio_error(device, what, hresult, &error.message())
 }
 
+/// A `map_err` function for "the `device` `what`", for example "the microphone could not be opened".
+pub(super) fn fail<'a>(device: &'a str, what: &'a str) -> impl Fn(windows::core::Error) -> LiveError + 'a {
+    move |error| wasapi_error(device, &format!("the {device} {what}"), &error)
+}
+
 /// The fields of the mix format that decide how to read it.
 pub(super) fn describe(mix: &MixFormat) -> WaveDescription {
     // SAFETY: `GetMixFormat` returned a `WAVEFORMATEX`, which is packed, so it is read unaligned.
