@@ -281,7 +281,7 @@ ADR-002 już to rozstrzyga: `fundsp` odpadł. Bridge ma własny kod, mały i tes
 - Mikser liczy miernik take jak `AnalyserNode` i `measureTimeDomain`: sygnał za mute, zmiksowany do mono `(L+R)/2`. RMS z ostatnich 2048 próbek. Szczyt to maksimum od poprzedniego wysłania, żeby krótki szczyt między wysłaniami nie zginął. Wynik w dB z podłogą −60.
 - Dochodzą redukcja każdego kompresora (dB) i master oraz szyna nakładek.
 - Zdarzenie `audio.levels` (D15) idzie 15 razy na sekundę, gdy wczytany jest document i jest co najmniej jedno gniazdo po `hello`.
-- **Wysyłka stratna.** Kolejka gniazda ma 64 ramki, a pełna kolejka zamyka gniazdo (`publisher.rs:14`). Przy 15 Hz karta z zajętym wątkiem zapełniłaby ją w 4 s. `Publisher::publish_lossy` wstawia ramkę tylko wtedy, gdy w kolejce gniazda jest wolna co najmniej połowa miejsc (`Sender::capacity()`). W przeciwnym razie pomija ją bez oznaczania gniazda jako opóźnione. Ważne zdarzenia (`rtmp.state`, `source.error`) zawsze mają miejsce.
+- **Wysyłka stratna.** Kolejka gniazda ma 64 ramki, a pełna kolejka zamyka gniazdo (`publisher.rs:14`). Przy 15 Hz karta z zajętym wątkiem zapełniłaby ją w 4 s. `Publisher::publish_lossy` wstawia ramkę tylko wtedy, gdy kolejka gniazda nie jest w połowie pełna (`Sender::capacity() > max_capacity() / 2`, jak w kontrakcie), więc ramki stratne zajmują najwyżej 32 z 64 miejsc. W przeciwnym razie pomija ją bez oznaczania gniazda jako opóźnione. Ważne zdarzenia (`rtmp.state`, `source.error`) zawsze mają miejsce.
 - Balistyka (zbocza RMS, trzymanie szczytu) zostaje w Studio, przeniesiona do `application/` jako czysta funkcja wspólna dla obu trybów.
 
 ### D11. Odsłuch przez Bridge
@@ -290,7 +290,7 @@ ADR-002 już to rozstrzyga: `fundsp` odpadł. Bridge ma własny kod, mały i tes
 - WASAPI do odtwarzania, tryb współdzielony sterowany zdarzeniami, MMCSS, pierścień z kompensacją dryfu (D3). Docelowe opóźnienie odsłuchu to około 40 ms: blok miksera, zapas 20 ms i okres urządzenia.
 - Odsłuch **nie** jest opóźniany dla synchronizacji z obrazem (D13). Operator słyszy na żywo.
 - Utrata wyjścia: ponowna próba co 2 s, log i brak `source.error`, bo odsłuch nie jest źródłem. Program i RTMP grają dalej. Zmiana urządzenia w dokumencie przełącza odsłuch w trakcie.
-- W trybie połączonym Studio nie gra odsłuchu w przeglądarce (D16).
+- Czy w trybie połączonym przeglądarka milczy przy odsłuchu, to otwarte pytanie 12. Do czasu odpowiedzi odsłuch w przeglądarce gra jak od kroku F.
 
 ### D12. PCM do `ffmpeg`: drugie wejście przez gniazdo TCP na loopbacku
 
@@ -368,13 +368,16 @@ Zmiany wyłącznie dodające:
 
 ### D16. Studio w trybie połączonym
 
-Przy `audio_mix` i gotowej sesji:
+Przy `audio_mix` i gotowej sesji, **jak zrobił to krok G**:
 
-- Studio **nie otwiera mikrofonów** w przeglądarce. Lustro z kroku F znika (`useStudioAudioDevices.ts:245-266`). Stan mikrofonu bierze z `source.error` i `source.recovered`.
-- `levels` (`useStudioAudioEngine.ts`) karmi `audio.levels` z Bridge przez czystą funkcję w `application/` z balistyką. Komponenty mierników się nie zmieniają (`ScenePreviewFrame.vue:284-307`, `InspectorAudioChain.vue:321`).
-- Odsłuch w przeglądarce milczy. Wybór wyjścia zapisuje `monitorDeviceId` (już działa od kroku F), a gra Bridge.
-- Dźwięki nakładek idą przez adapter `OverlayAudioPort` do Bridge (D7). `loadBuffer` nie dekoduje w przeglądarce, tylko sprawdza, że asset ma `sha256`.
-- „Dźwięk systemowy” (`OverlaySoundList.vue:200-224`) przy `system_audio` dodaje źródło `system` bez `getDisplayMedia`.
+- Zmienia się tylko **źródło odczytów** i **napisy**. Przechwytywanie w przeglądarce, graf Web Audio, odsłuch, `setSinkId`, nagrywanie lokalne i lustro mikrofonu z kroku F zostają bez zmian (patrz „Zmiany względem planu” kroku G, G1). Wszystko to ma jeszcze innych użytkowników niż odsłuch: nagranie lokalne klonuje ścieżkę `programDestination`, widmo `audioVisual` czyta `masterAnalyser`, a dźwięki nakładek, dźwięk systemu i pliki grają tylko w grafie przeglądarki, dopóki Bridge nie dostanie kroków I i J.
+- `levels` (`useStudioAudioEngine.ts`) karmi `audio.levels` z Bridge przez czystą funkcję w `application/audio-meters.ts` z balistyką, gdy Bridge ma `audio_mix`, sesja jest `ready`, `running` albo `stopping`, a wczytany projekt to projekt tej karty. W przeciwnym razie, i po 500 ms bez odczytu (wtedy z notą), pokazuje odczyty przeglądarki.
+- Szyna nakładek i redukcje jej kompresorów zostają z przeglądarki do czasu `overlay_sounds`, z widoczną notą.
+- Stan mikrofonu w polach wyboru bierze z `source.error` i `source.recovered`. Przeglądarka nadal otwiera mikrofon (pole `capturing`), żeby słuchawki i nagranie lokalne miały dźwięk.
+- Rząd mierników pokazuje kanały sceny **Program**, nie edytora.
+- **Otwarte pytanie 12 (nie decyzja):** co z odsłuchem w przeglądarce po kroku H.
+- Dźwięki nakładek idą przez adapter `OverlayAudioPort` do Bridge (D7) dopiero w kroku J. `loadBuffer` nie dekoduje w przeglądarce, tylko sprawdza, że asset ma `sha256`.
+- „Dźwięk systemowy” (`OverlaySoundList.vue:200-224`) przy `system_audio` dodaje źródło `system` bez `getDisplayMedia` dopiero w kroku I.
 - **Zostaje w Studio:**
   - cały silnik WebAudio dla trybu Standalone i nagrywania lokalnego;
   - logika wyzwalaczy nakładek;
@@ -526,14 +529,38 @@ Od kroku D dokument z źródłami `audio` daje jeden `source.error` `unsupported
 
 ### G. Mierniki i Studio w trybie połączonym (1 dzień, po D)
 
-- [ ] Bridge: `audio.levels` 15 Hz, `Publisher::publish_lossy` (D10). Test: gniazdo, które nie czyta, nie zostaje zamknięte z powodu mierników, a `rtmp.state` dochodzi.
-- [ ] Studio: `levels` z Bridge przy `audio_mix`, balistyka przeniesiona z `audio-engine.ts:603-615` do `application/`, bez lustra mikrofonu w przeglądarce (D16). Testy w `application/`.
-- [ ] Studio: redukcja kompresora i napisy o mikrofonie z `source.error`.
+- [x] Bridge: `audio.levels` 15 Hz, `Publisher::publish_lossy` (D10). Test: gniazdo, które nie czyta, nie zostaje zamknięte z powodu mierników, a `rtmp.state` dochodzi (`meters_never_close_a_slow_client`). Mierniki: `meter.rs`, odczyt przez `MixStats::take_levels`, zadanie `levels.rs`.
+- [x] Studio: `levels` z Bridge przy `audio_mix`, balistyka przeniesiona z `audio-engine.ts` do `application/audio-meters.ts` jako czysta funkcja zależna od czasu. Testy w `application/`. **Bez zmian w przeglądarce:** lustro mikrofonu zostaje (patrz G1).
+- [x] Studio: redukcja kompresora i napisy o mikrofonie z `source.error` (`bridge-audio-source.ts`).
+- [x] Bridge: po handshake'u powtórzenie otwartych `source.error` (G2).
+- [x] Bridge ogłasza `audio_mix` (tylko Windows, bez `--test-pattern`, z rendererem albo `--simulate-output`).
+- [ ] **Sprawdzić ręcznie na Windows z operatorem** (wymaga mikrofonów, nic z tego nie sprawdzono na słuch ani w przeglądarce):
+  - mierniki ruszają się z głosem, mute zbija kanał i master;
+  - słuchawki, solo i wybór wyjścia działają jak przedtem;
+  - nagranie lokalne w trybie połączonym ma dźwięk mikrofonu;
+  - wyjęcie mikrofonu pokazuje notę „odłączony” i −60, a powrót ją czyści. Przeładowanie gniazda przy wyjętym mikrofonie pokazuje notę znowu;
+  - zatrzymanie Bridge przełącza mierniki na przeglądarkę w ciągu sekundy, a start wraca;
+  - przeciąganie suwaka nie migocze miernikami;
+  - dźwięk nakładki rusza miernikiem nakładek i pokazuje notę, a testy Overlay Lab przechodzą.
+- **Uwaga:** `audio_mix` jest ogłaszane, ale reszta kamienia milowego kroku F (fader, pan i mute na słuch, wyjęcie mikrofonu i powrót) nie jest sprawdzona, więc jej punkty zostają niezaznaczone. Gałąź nie jest wydana.
+
+#### Zmiany względem planu
+
+- **G1. D16 nie da się wykonać przy `audio_mix`.** Lustro mikrofonu w przeglądarce ma innych użytkowników niż odsłuch. Bez niego: (a) operator nie słyszy żadnych mikrofonów w słuchawkach, a solo (kanału i szyny) nic nie robi, bo zmienia tylko wysyłkę do odsłuchu, który Bridge liczy w `MixGraph::process` i odrzuca do kroku H (`audio-engine.ts`, `routeChannel`, `useMonitorOutput.ts`); (b) nagranie lokalne (`useStudioRecording.ts` → `output-capture.ts`) klonuje ścieżkę `programDestination` i nie miałoby mikrofonu; (c) widmo `audioVisual` na kanwie edytora, także w nagraniu, czyta `masterAnalyser` i byłoby płaskie; (d) dźwięki nakładek, dźwięk systemu, karty i pliki grają tylko w grafie przeglądarki, dopóki Bridge nie dostanie kroków I i J. Krzywa EQ potrzebuje tylko `AudioContext`. **Decyzja kroku G:** `audio_mix` zmienia tylko źródło odczytów i napisy. `startMicrophone`, `resumeMicrophones`, `mirrorId`, `useMonitorOutput`, graf, odsłuch, `setSinkId`, nagrywanie i lustro zostają bez zmian. Wynik dla operatora: mierniki kanałów i mastera oraz redukcje kompresorów kanałów i mastera pokazują Bridge, czyli to, co idzie na antenę. Słuchawki dalej idą za sceną **edytora** w przeglądarce. Rząd mierników pokazuje kanały sceny Program (pytanie 4). Kanały systemu i plików pokazują −60 z notą, bo Bridge ich jeszcze nie wysyła.
+- **G2. `source.error` ginął przy ponownym połączeniu.** Studio czyści `sourceErrors` przy `hello_acked`, Bridge raportuje raz na źródło, przyczynę i rewizję, a snapshot nie niesie błędów. Po zerwanym gnieździe z tą samą rewizją martwy mikrofon wyglądał na zdrowy. Tak samo kamery i ekrany. Poprawka: `OpenErrors` w `source_events.rs` trzyma otwarte błędy, a snapshot każdego nowego połączenia powtarza te, których źródło jest w dokumencie (zapis w `contract.md`). Inne otwarte karty dostają identyczne powtórzenie, co nic nie zmienia.
+- **G3. Szyna nakładek ma w Bridge zawsze −60 do kroku J.** Overlay Lab potrzebuje prawdziwego odczytu (wpis `signal` w `overlay-lab-log.ts`, test `overlay-mute`), więc poziom nakładek i redukcje jej kompresorów zostają z przeglądarki do `overlay_sounds`, z notą „Dźwięki nakładek grają tylko w tej przeglądarce”. Błąd łańcucha (`chainError`) zawsze z przeglądarki, bo ona dalej odsłuchuje i nagrywa.
+- **G4. Reguła „pół kolejki” z kontraktu, nie z D10.** D10 mówił „wolna co najmniej połowa”, kontrakt mówi „pomija, gdy w połowie pełna”. Kod: pomiń, gdy `capacity() <= max_capacity() / 2`. Ramki stratne zajmują więc najwyżej 32 z 64 miejsc.
+- **G5. Balistyka liczy się z czasu, nie z ramki animacji.** Stałe 0,35 i 0,82 dotyczyły ramki 60 Hz. Przy 15 Hz wskaźnik byłby około 4 razy za wolny. Funkcja `stepMeter` podnosi współczynnik do potęgi `dt / 16,67 ms` i daje identyczne liczby przy 60 Hz (jeden krok 66,7 ms równa się czterem krokom 16,7 ms). Nowy kanał zaczyna od podłogi w chwili poprzedniego kroku.
+- **G6. Stan `active` w polach wyboru miał dwa znaczenia.** `InspectorAudioDevices.attachSource` i `OverlaySoundList.addMicrophone` używały go, żeby pominąć `startMicrophone`. Gdyby karmił go Bridge, nowo wybrany mikrofon nigdy by się nie otworzył w przeglądarce. Dochodzi pole `capturing` (stan przeglądarki), a `status` w liście Bridge to stan z `source.error`.
+- **G7. `audio_mix` jest ustalane przed miksem.** `Server::bind` bierze `Capabilities`, a mikser startował w jego domknięciu, więc `AudioManager::spawn` przeniesiono przed `bind` (`AudioSetup::new`).
+- **G8. Sygnał testowy (`--audio-test-tone`) dochodzi po grafie**, więc nie ma go w `audio.levels`. Zapisane w `contract.md`.
+- **G9. Znane, bez zmiany:** `AudioReports` powtarza błąd przy każdej rewizji dokumentu (test to sprawdza), więc przy nieobsługiwanym źródle każda edycja wysyła jedno zdarzenie więcej.
+- **G10. Mniejsze różnice w kodzie.** Redukcje kompresorów biorą się z `MixStats::reductions()` z kroku C, nie z osobnych komórek planu G, więc `MeterBoard` nie ma pola `reductions`. `take_levels` zwraca `None` bez dokumentu i gdy mikser nie zrobił bloku od poprzedniego wywołania (licznik `blocks`). Mierniki liczą też, gdy kanał nie jest w scenie Program (odczyt kanału bez zmian, master −60). `LevelCell::take` zeruje szczyt, a RMS tylko odczytuje. `levels.rs` nie ma testu zadania z czasem (potrzebowałby `Publisher`, którego konstruktor jest prywatny dla `bridge-server`), a sama wysyłka stratna ma testy w `publisher.rs` i `transport.rs`. W Studio `audibleChannels` bez sceny zwraca kanały globalne (tak jak graf przeglądarki), a wcześniej rząd był wtedy pusty. Status mikrofonu w polach wyboru jest stanem Bridge tylko wtedy, gdy mierniki idą z Bridge.
 
 ### H. Odsłuch (0,75 dnia, po F)
 
 - [ ] WASAPI do odtwarzania na `monitorDeviceId` albo domyślnym wyjściu, kompensator dryfu, zmiana urządzenia w trakcie, utrata bez wpływu na program (D11).
-- [ ] Studio: przy `audio_monitor` przeglądarka nie gra odsłuchu.
+- [ ] Studio: przy `audio_monitor` przeglądarka nie gra odsłuchu. **Do potwierdzenia przez operatora przed H (pytanie 12):** według propozycji wyciszany jest tylko `monitorInput` grafu przeglądarki, a lustro zostaje otwarte, bo nagranie lokalne i widmo go potrzebują. To odstępstwo od D16 z planu pierwotnego.
 
 ### I. Dźwięk systemu (0,75 dnia, po F)
 
@@ -597,7 +624,7 @@ Bridge na Windows (`just run-win`), MediaMTX w WSL, Studio w przeglądarce na ho
 
 ## Otwarte pytania
 
-Operator przyjął wszystkie zalecenia 14 grudnia 2026. Kolejność pracy: ścieżka minimum A, B, D, E, F, potem biquady i bramka z C, jeśli zostanie czas, potem G, reszta C, H, I, J, K. Poprawka limitera w Studio idzie od razu.
+Operator przyjął zalecenia do pytania 11 włącznie 14 grudnia 2026. Pytanie 12 doszło później i czeka na odpowiedź. Kolejność pracy: ścieżka minimum A, B, D, E, F, potem biquady i bramka z C, jeśli zostanie czas, potem G, reszta C, H, I, J, K. Poprawka limitera w Studio idzie od razu.
 
 1. **Termin.** Kroki A–M to około 13 dni pracy. Do 18 grudnia zostało 5 dni roboczych (14–18 grudnia). Poprzednie etapy trwały dłużej niż plan.
    **Zalecenie:** na 18 grudnia ścieżka minimum A, B, D, E, F (około 5,25 dnia): mikrofon w strumieniu z gainami, panoramą, mute, solo, trasowaniem i ciszą przy braku dźwięku. Z kroku C tylko biquady i bramka (tanie, około 0,5 dnia), jeśli zostanie czas. Efekty spoza minimum są do tego czasu pomijane z logiem, a Studio w trybie połączonym ostrzega, że łańcuch nie gra. Potem G, reszta C, H, I, J, K.
@@ -621,6 +648,8 @@ Operator przyjął wszystkie zalecenia 14 grudnia 2026. Kolejność pracy: ście
     **Zalecenie:** port jądra Chromium z notą BSD-3, z limitem jednego dnia. Zapas: prosty kompresor zgodny w stanie ustalonym.
 11. **Mikrofony otwarte przez cały czas wczytanego dokumentu.** Windows pokazuje wtedy ikonę „mikrofon w użyciu”, a Studio otwiera mikrofon dopiero po uzbrojeniu.
     **Zalecenie:** otwierać przy wczytaniu, bo „Na program” nie może czekać na mikrofon. Zamykać 10 s po usunięciu źródła albo dokumentu.
+12. **Odsłuch w przeglądarce po kroku H (otwarte, niepotwierdzone).** D16 z planu pierwotnego mówił „brak lustra mikrofonu w przeglądarce przy `audio_mix`”, ale lustro ma innych użytkowników (G1): nagranie lokalne, widmo `audioVisual`, dźwięki nakładek, dźwięk systemu i plików, a do kroków I i J także odsłuch tych źródeł.
+    **Propozycja, jeszcze nie decyzja:** przy `audio_monitor` wyciszać tylko wzmocnienie `monitorInput` w grafie przeglądarki i zostawić lustro otwarte. Przeglądarka dalej miksuje do nagrania lokalnego i widma, ale nic nie gra w słuchawkach, bo to robi Bridge. Operator słyszałby wtedy odsłuch z Bridge, z opóźnieniem około 40 ms (D11), a nie z przeglądarki. Cena: mikrofon pozostaje otwarty w dwóch procesach (przeglądarka i Bridge), co dla mikrofonów w trybie współdzielonym działa, ale nie dla trybu wyłącznego. Alternatywa: zamknąć lustro przy `audio_monitor` i zrezygnować z mikrofonu w nagraniu lokalnym i widmie w trybie połączonym. **Do rozstrzygnięcia przed krokiem H.**
 
 ## Zadania w Linearze
 
