@@ -287,10 +287,10 @@ ADR-002 już to rozstrzyga: `fundsp` odpadł. Bridge ma własny kod, mały i tes
 ### D11. Odsłuch przez Bridge
 
 - Wyjście to `settings.audio.monitorDeviceId`, a bez pola domyślne wyjście systemu, śledzone przez listę urządzeń. `bridge-project` dostaje pole w kroku A, bez zmiany `formatVersion`.
-- WASAPI do odtwarzania, tryb współdzielony sterowany zdarzeniami, MMCSS, pierścień z kompensacją dryfu (D3). Docelowe opóźnienie odsłuchu to około 40 ms: blok miksera, zapas 20 ms i okres urządzenia.
+- WASAPI do odtwarzania, tryb współdzielony sterowany zdarzeniami, MMCSS, pierścień z kompensacją dryfu (D3). Docelowe opóźnienie odsłuchu to około 45-60 ms: blok miksera 10 ms, zapas 20 ms i bufor urządzenia około 20 ms (H5).
 - Odsłuch **nie** jest opóźniany dla synchronizacji z obrazem (D13). Operator słyszy na żywo.
 - Utrata wyjścia: ponowna próba co 2 s, log i brak `source.error`, bo odsłuch nie jest źródłem. Program i RTMP grają dalej. Zmiana urządzenia w dokumencie przełącza odsłuch w trakcie.
-- Czy w trybie połączonym przeglądarka milczy przy odsłuchu, to otwarte pytanie 12. Do czasu odpowiedzi odsłuch w przeglądarce gra jak od kroku F.
+- Przy `audio_monitor` przeglądarka milczy tylko tam, gdzie odsłuch gra Bridge (pytanie 12, rozstrzygnięte w kroku H: bramka per kanał, H1). Utrata wyjścia daje `monitor.state` (kontrakt 1.7, H6).
 
 ### D12. PCM do `ffmpeg`: drugie wejście przez gniazdo TCP na loopbacku
 
@@ -375,7 +375,7 @@ Przy `audio_mix` i gotowej sesji, **jak zrobił to krok G**:
 - Szyna nakładek i redukcje jej kompresorów zostają z przeglądarki do czasu `overlay_sounds`, z widoczną notą.
 - Stan mikrofonu w polach wyboru bierze z `source.error` i `source.recovered`. Przeglądarka nadal otwiera mikrofon (pole `capturing`), żeby słuchawki i nagranie lokalne miały dźwięk.
 - Rząd mierników pokazuje kanały sceny **Program**, nie edytora.
-- **Otwarte pytanie 12 (nie decyzja):** co z odsłuchem w przeglądarce po kroku H.
+- **Pytanie 12 rozstrzygnięte w kroku H:** przy `audio_monitor` przeglądarka dalej otwiera mikrofon, miksuje, nagrywa i liczy widmo, a wyciszona jest tylko wysyłka odsłuchowa kanałów, które gra Bridge (H1).
 - Dźwięki nakładek idą przez adapter `OverlayAudioPort` do Bridge (D7) dopiero w kroku J. `loadBuffer` nie dekoduje w przeglądarce, tylko sprawdza, że asset ma `sha256`.
 - „Dźwięk systemowy” (`OverlaySoundList.vue:200-224`) przy `system_audio` dodaje źródło `system` bez `getDisplayMedia` dopiero w kroku I.
 - **Zostaje w Studio:**
@@ -558,13 +558,37 @@ Od kroku D dokument z źródłami `audio` daje jeden `source.error` `unsupported
 
 ### H. Odsłuch (0,75 dnia, po F)
 
-- [ ] WASAPI do odtwarzania na `monitorDeviceId` albo domyślnym wyjściu, kompensator dryfu, zmiana urządzenia w trakcie, utrata bez wpływu na program (D11).
-- [ ] Studio: przy `audio_monitor` przeglądarka nie gra odsłuchu. **Do potwierdzenia przez operatora przed H (pytanie 12):** według propozycji wyciszany jest tylko `monitorInput` grafu przeglądarki, a lustro zostaje otwarte, bo nagranie lokalne i widmo go potrzebują. To odstępstwo od D16 z planu pierwotnego.
+- [x] WASAPI do odtwarzania na `monitorDeviceId` albo domyślnym wyjściu, kompensator dryfu, zmiana urządzenia w trakcie, utrata bez wpływu na program (D11). `bridge-platform/src/windows/audio_render.rs`, `bridge-audio/src/monitor.rs`, `drift.rs` (`CompensatorSpec::monitor`).
+- [x] Kontrakt 1.7: zdarzenie `monitor.state`, cecha `audio_monitor` ogłaszana na Windows bez `--no-monitor`. Studio: `pnpm bridge:types`.
+- [x] Studio: przy `audio_monitor` przeglądarka nie gra odsłuchu kanałów, które gra Bridge. Pytanie 12 rozstrzygnięte: lustro, graf, nagranie i widmo zostają, a wyciszona jest wysyłka odsłuchowa per kanał (`monitorInBrowser`, H1).
+- [x] `just monitor-win [sekundy]`: ton 1 kHz −50 dBFS przez prawdziwy mikser i wyjście, nagranie pętlą zwrotną tego wyjścia, pomiar. Bez mikrofonu, bez zapisu na dysk.
+- [x] Testy: kompensator przez wirtualną godzinę ±200 ppm (48 000 i 44 100 Hz), postój 100 ms, rozmiary żądań, wyładowanie dokumentu, NaN i +6 dB, program bez zmian bit w bit z odsłuchem grającym, nieczytającym i padającym, `the_mix_does_not_allocate` z pierścieniem odsłuchu, `MonitorControl` na czasie wirtualnym.
+- [ ] Pomiar 600 s z tonem (`just monitor-win 600`): **otwarty.** Przebieg z 15 grudnia 2026 23:26 miał wyciszony `monitor.exe` w mikserze głośności Windows, więc pomiary tonu są nieważne (poziom −146 dBFS, „przerwy” i skoki fazy to cisza). Liczniki niezależne od tonu są ważne, patrz H8. Do powtórzenia.
+- [ ] Zostało do sprawdzenia ręcznie:
+  - słychać odsłuch w słuchawkach, bez trzasków, przy zmianie wyjścia w opcjach Studio w trakcie `live`;
+  - wyjęcie słuchawek: Studio pokazuje, że Bridge nie może odtworzyć odsłuchu, program i RTMP grają dalej, po podłączeniu odsłuch wraca;
+  - po zamknięciu karty Studio odsłuch milknie po 10 s, a po otwarciu wraca;
+  - zatrzymanie i start Bridge nie daje podwójnego odsłuchu dłużej niż 10 s.
+
+#### Zmiany względem planu
+
+- **H1. Pytanie 12: bramka per kanał, nie `monitorInput`.** Wyciszenie `monitorInput` uciszyłoby też dźwięki nakładek, pliki i dźwięk karty, których Bridge jeszcze nie gra. `AudioGraphChannel` i `overlay` mają pole `monitorInBrowser`, a wysyłka odsłuchowa to `monitorGain(route.monitor, monitorInBrowser)`. Kanał, który miesza mikrofon z plikiem, gra tylko w Bridge (w słuchawkach brakuje wtedy pliku, ale mikrofon nie gra podwójnie). Mikrofony i dźwięk systemu (od kroku I) gra Bridge, pliki, dźwięk karty i nakładki (do kroku J) przeglądarka. Reszta grafu, `programDestination`, analizatory i `setSinkId` bez zmian. Tablica z planu 1.2 (kto gra przy którym stanie połączenia) jest w `application/bridge-monitor.ts`, a 10 s zwłoki w `useBridgeMonitor.ts`.
+- **H2. Zapas bloku odsłuchu po wyładowaniu dokumentu.** `MixerCore::make_block` zerował tylko program, więc bez grafu odsłuch powtarzałby ostatnie 10 ms. Teraz zeruje też odsłuch (test `unload` sprawdza dokładne zero od następnego bloku).
+- **H3. Suma odsłuchu jest czyszczona i obcinana jak program.** NaN daje 0, a wartości poza ±1 są obcinane (`push_monitor`). Test z NaN i +6 dB w grafie.
+- **H4. `moonbase:browser-tab` (krok I, punkt 2) było już zrobione.** `control.rs::audio_key`, test `a_browser_tab_source_reports_unsupported_once_per_revision`. Punkt zaznaczony w kroku I bez zmian w kodzie.
+- **H5. Opóźnienie odsłuchu to 45-60 ms, nie 40 ms.** Blok 10 ms, zapas 20 ms i bufor urządzenia 20-22 ms. Zmierzone w H8: zapas 20,0 ms, bufor urządzenia 22,0 ms, razem z blokiem 52 ms do urządzenia.
+- **H6. Utrata wyjścia jest widoczna.** D11 mówiło o samym logu. Kontrakt 1.7 dodaje `monitor.state` (`idle`, `starting`, `playing`, `failed`, `echoRisk`), jedno zdarzenie na zmianę i powtórzenie po handshake'u. Studio pokazuje powód pod wyborem wyjścia i pod miernikami. Brakujące wyjście wybrane przez operatora milczy i nie spada na domyślne (głośniki przy otwartym mikrofonie). Bridge zamyka odsłuch po 10 s bez Studio.
+- **H7. Flaga `--no-monitor`** (`MOONBASE_BRIDGE_NO_MONITOR`), żeby drugi Bridge testowy nie grał na wyjściu operatora.
+- **H8. Pomiar na sprzęcie (`just monitor-win`, 15 grudnia 2026, wyjście domyślne, pętla zwrotna 96 kHz stereo).**
+  - 60 s: 580 okien po 100 ms po pierwszych 2 s. Częstotliwość 1000,0076 Hz (z nachylenia fazy, kryterium ±0,5 Hz). 0 skoków fazy powyżej 0,2 rad (największy 0,1039 rad), 0 przerw, 0 nieciągłości pętli zwrotnej. 0 niedopełnień, 0 przepełnień, 0 odrzuconych ramek. Zapas po 30 s: 20,03 ms (19,92-20,10), dryf 19,1 ppm. Opóźnienie: zapas 20,07 ms + bufor urządzenia 22,00 ms + blok 10 ms = 52,07 ms (granica 80 ms). Program z `PcmBus`: cisza (6006 bloków, szczyt 0), 0 spóźnionych bloków. Przerwa 300 ms w źródle: ton znika w 1,08 s i wraca 80 ms po jej końcu (granica 500 ms).
+  - **Kryterium „ton powyżej −70 dBFS” nie przechodzi na tej maszynie, i to nie jest błąd Bridge.** Mediana poziomu to −95,02 dBFS. Głośność punktu końcowego, odczytana tylko do odczytu przez `IAudioEndpointVolume`, to 5 % (−45,02 dB), a −50 − 45,02 = −95,02. Pętla zwrotna leży więc za głośnością punktu końcowego, co potwierdza zastrzeżenie z planu (0.4). Pozostałe pomiary (częstotliwość, fazę, przerwy) liczy się względem mediany, więc to poziom bezwzględny jest jedynym, który zależy od ustawienia głośności. Kryterium zostaje bez zmian i do powtórzenia przy głośności systemu, przy której −50 dBFS jest powyżej −70 dBFS po tłumieniu (głośność powyżej około 10 %). Osiem sekund tego samego przebiegu dało −95,03 dBFS.
+  - 600 s: **pomiar tonu nieważny**, bo operator wyciszył `monitor.exe` w mikserze głośności w trakcie przebiegu (poziom −146 dBFS, 2944 „przerwy”, 5 skoków fazy, brak powrotu po przerwie 300 ms: to skutek wyciszenia, nie wady). Liczniki niezależne od tonu są ważne: 0 niedopełnień, 0 przepełnień, 0 odrzuconych ramek, zapas po 30 s 20,01 ms w zakresie 19,64-20,38 ms przez 570 s, dryf −3,0 ppm, opóźnienie 51,98 ms, 60 006 bloków programu w całości cichych, 0 spóźnionych bloków, 0 nieciągłości pętli zwrotnej. Pomiar tonu zostaje otwarty.
+- **H9. Odstępstwa od planu w kodzie.** (a) `DeviceFormat::write_stereo` skaluje przez 2^(n−1) z nasyceniem, dokładna odwrotność `convert` (plan: ×32767), bo inaczej test okrężny przekraczał 1 LSB, a tolerancji nie poszerzano. (b) Plan 5 mówi „solo ucisza pozostałe w obu”, kod (`routing.rs`) izoluje solo tylko odsłuch, a program zostaje bez zmian, więc test sprawdza to drugie. (c) `FakeOutputScript.record` oraz `FakeOutputs::attempts` i `set_default_endpoint` doszły do atrapy. (d) Test postoju używa sinusa 0,05, żeby przejście przez cięcie było poniżej 0,1. (e) Kompensator odsłuchu korzysta z istniejącego rachunku `undelivered` kompensatora, bez dodatkowej flagi `in_flight`. (f) Test godzinny pompuje urządzenie przed zapisem bloku na końcu każdego kroku, bo inaczej stos testowy dawał zapas poza 15-25 ms.
 
 ### I. Dźwięk systemu (0,75 dnia, po F)
 
 - [ ] Loopback procesu z wykluczeniem drzewa Bridge, zapas na zwykły loopback (D6). Cisza bez pakietów to nie błąd.
-- [ ] `moonbase:browser-tab`: `unsupported` raz.
+- [x] `moonbase:browser-tab`: `unsupported` raz (zrobione wcześniej, patrz H4).
 - [ ] Studio: „Dźwięk systemowy” bez `getDisplayMedia` przy `system_audio`.
 
 ### J. Pliki audio i dźwięki nakładek (1,5 dnia, po E)
@@ -647,8 +671,8 @@ Operator przyjął zalecenia do pytania 11 włącznie 14 grudnia 2026. Pytanie 1
     **Zalecenie:** port jądra Chromium z notą BSD-3, z limitem jednego dnia. Zapas: prosty kompresor zgodny w stanie ustalonym.
 11. **Mikrofony otwarte przez cały czas wczytanego dokumentu.** Windows pokazuje wtedy ikonę „mikrofon w użyciu”, a Studio otwiera mikrofon dopiero po uzbrojeniu.
     **Zalecenie:** otwierać przy wczytaniu, bo „Na program” nie może czekać na mikrofon. Zamykać 10 s po usunięciu źródła albo dokumentu.
-12. **Odsłuch w przeglądarce po kroku H (otwarte, niepotwierdzone).** D16 z planu pierwotnego mówił „brak lustra mikrofonu w przeglądarce przy `audio_mix`”, ale lustro ma innych użytkowników (G1): nagranie lokalne, widmo `audioVisual`, dźwięki nakładek, dźwięk systemu i plików, a do kroków I i J także odsłuch tych źródeł.
-    **Propozycja, jeszcze nie decyzja:** przy `audio_monitor` wyciszać tylko wzmocnienie `monitorInput` w grafie przeglądarki i zostawić lustro otwarte. Przeglądarka dalej miksuje do nagrania lokalnego i widma, ale nic nie gra w słuchawkach, bo to robi Bridge. Operator słyszałby wtedy odsłuch z Bridge, z opóźnieniem około 40 ms (D11), a nie z przeglądarki. Cena: mikrofon pozostaje otwarty w dwóch procesach (przeglądarka i Bridge), co dla mikrofonów w trybie współdzielonym działa, ale nie dla trybu wyłącznego. Alternatywa: zamknąć lustro przy `audio_monitor` i zrezygnować z mikrofonu w nagraniu lokalnym i widmie w trybie połączonym. **Do rozstrzygnięcia przed krokiem H.**
+12. **Odsłuch w przeglądarce po kroku H (rozstrzygnięte przez operatora, krok H).** D16 z planu pierwotnego mówił „brak lustra mikrofonu w przeglądarce przy `audio_mix`”, ale lustro ma innych użytkowników (G1): nagranie lokalne, widmo `audioVisual`, dźwięki nakładek, dźwięk systemu i plików, a do kroków I i J także odsłuch tych źródeł.
+    **Decyzja:** przeglądarka dalej otwiera mikrofon, miksuje, nagrywa i liczy widmo, a przy `audio_monitor` milknie tylko jej odsłuch, i to **per kanał**: kanał, którego źródło gra Bridge, nie ma wysyłki odsłuchowej w przeglądarce (`monitorInBrowser`), a pliki, dźwięk karty i nakładki grają z przeglądarki, dopóki Bridge ich nie przejmie. Opóźnienie odsłuchu z Bridge to 45-60 ms (H5). Cena: mikrofon pozostaje otwarty w dwóch procesach, co działa w trybie współdzielonym, a nie w wyłącznym. Szczegóły w H1.
 
 ## Zadania w Linearze
 
