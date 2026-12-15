@@ -1,6 +1,7 @@
-//! What an output plays, captured through WASAPI loopback (stage 9, H). The hardware check of the
-//! monitor reads it back. The thread, the packet loop and the format are those of a microphone
-//! (`audio_capture.rs`); only the endpoint, the flag and the missing starvation check differ.
+//! What an output plays, or what a process tree plays, captured through WASAPI loopback (stage 9,
+//! H and I). The hardware checks read it back. The thread, the packet loop and the format are
+//! those of a microphone (`audio_capture.rs`); only the target, the flag and the missing
+//! starvation check differ.
 
 use super::audio_capture::InputCapture;
 use crate::LoopbackSource;
@@ -12,6 +13,7 @@ use crate::live::LiveError;
 pub(crate) fn open(source: LoopbackSource, sink: AudioSink) -> Result<Box<dyn AudioSession>, LiveError> {
     match source {
         LoopbackSource::Endpoint(endpoint) => Ok(Box::new(InputCapture::open_loopback(&endpoint, sink)?)),
+        LoopbackSource::ProcessTree { pid, exclude } => Ok(Box::new(InputCapture::open_process(pid, exclude, sink)?)),
     }
 }
 

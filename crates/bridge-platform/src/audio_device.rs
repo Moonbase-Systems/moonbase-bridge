@@ -27,6 +27,8 @@ pub(crate) const MICROPHONE: &str = "microphone";
 
 /// The name of an output a loopback reads in error texts.
 pub(crate) const OUTPUT: &str = "output";
+/// The name of the system audio capture in error texts.
+pub(crate) const SYSTEM_AUDIO: &str = "system audio";
 /// The name of the monitor's output in error texts.
 pub(crate) const MONITOR_OUTPUT: &str = "monitor output";
 
@@ -299,6 +301,21 @@ pub(crate) fn starved(device: &str) -> LiveError {
     }
 }
 
+/// How far a loopback packet's stamp may be from the clock before it is not believed.
+pub(crate) const LOOPBACK_STAMP_SLACK_NS: u64 = 100_000_000;
+
+/// The `MediaClock` time of the first frame of a loopback packet of `frames` frames at `rate`.
+/// `stamp` is the device's stamp, `None` when it flagged a timestamp error. Loopback packets are
+/// delivered when they are played, so a stamp whose end is more than 100 ms from `now_ns` is wrong
+/// and the packet is taken to end now.
+pub(crate) fn loopback_stamp(stamp: Option<u64>, frames: usize, rate: u32, now_ns: u64) -> u64 {
+    let length = u64::try_from(frames as u128 * 1_000_000_000 / u128::from(rate.max(1))).unwrap_or(0);
+    match stamp {
+        Some(start) if start.saturating_add(length).abs_diff(now_ns) <= LOOPBACK_STAMP_SLACK_NS => start,
+        _ => now_ns.saturating_sub(length),
+    }
+}
+
 /// Watches that packets keep coming (D14).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct InputWatch {
@@ -328,6 +345,32 @@ mod tests {
 
     use super::hresult::*;
     use super::*;
+
+    #[test]
+    fn a_loopback_stamp_near_the_clock_is_kept() {
+        let now = 10_000_000_000;
+        // 480 frames at 48 kHz are 10 ms: the packet starts at now - 10 ms.
+        assert_eq!(
+            loopback_stamp(Some(now - 10_000_000), 480, 48_000, now),
+            now - 10_000_000
+        );
+        assert_eq!(
+            loopback_stamp(Some(now - 100_000_000 - 10_000_000 + 1), 480, 48_000, now),
+            now - 110_000_000 + 1
+        );
+        assert_eq!(loopback_stamp(Some(now - 9_000_000), 480, 48_000, now), now - 9_000_000);
+    }
+
+    #[test]
+    fn a_loopback_stamp_far_from_the_clock_or_missing_ends_now() {
+        let now = 10_000_000_000;
+        let ends_now = now - 10_000_000;
+        assert_eq!(loopback_stamp(None, 480, 48_000, now), ends_now);
+        assert_eq!(loopback_stamp(Some(now - 500_000_000), 480, 48_000, now), ends_now);
+        assert_eq!(loopback_stamp(Some(now + 500_000_000), 480, 48_000, now), ends_now);
+        assert_eq!(loopback_stamp(Some(0), 480, 48_000, now), ends_now);
+        assert_eq!(loopback_stamp(None, 480, 48_000, 5_000_000), 0);
+    }
 
     fn wave(tag: u16, channels: u16, rate: u32, bits: u16, align: u16) -> WaveDescription {
         WaveDescription {

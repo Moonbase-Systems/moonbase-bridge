@@ -4,9 +4,11 @@
 #![allow(unsafe_code)]
 
 mod audio;
+mod audio_activate;
 mod audio_capture;
 mod audio_loopback;
 mod audio_render;
+mod audio_system;
 mod audio_volume;
 mod camera;
 mod cameras;

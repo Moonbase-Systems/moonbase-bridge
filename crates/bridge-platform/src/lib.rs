@@ -24,6 +24,7 @@ mod clock;
 mod frame;
 mod list;
 mod live;
+mod loopback_state;
 mod manager;
 mod preview;
 mod share;
@@ -52,6 +53,7 @@ pub use frame::{
 };
 pub use list::{DeviceBackend, DeviceError, DeviceWatcher, NoDevices, POLL_INTERVAL, order};
 pub use live::{CapturePath, CpuReason, LiveError, LiveSink, LiveSource, LiveStatus, PathChoice, choose_path};
+pub use loopback_state::LoopbackState;
 pub use manager::{LINGER, RECOVERY_DELAYS, RETRY, Session, SessionFactory, SessionKey, SourceManager, Subscription};
 pub use preview::{PreviewDemand, PreviewLease, PreviewPace, PreviewPath, PreviewPicture, preview_size};
 pub use share::{GpuShareSlot, is_device_removed};
@@ -134,14 +136,21 @@ impl SessionFactory for NoSessions {
 }
 
 /// Opens audio capture sessions on this operating system: microphones through WASAPI on Windows
-/// (system audio and files follow in steps I and J). Elsewhere every session is unsupported.
+/// (system audio through process loopback, files in step J). Elsewhere every session is unsupported.
 pub fn system_audio_sessions() -> Box<dyn AudioSessionFactory> {
+    system_audio_sessions_with(LoopbackState::default())
+}
+
+/// [`system_audio_sessions`] with a `state` the system audio session reports its fallback in.
+#[cfg_attr(not(windows), allow(clippy::needless_pass_by_value, reason = "Windows keeps it"))]
+pub fn system_audio_sessions_with(state: LoopbackState) -> Box<dyn AudioSessionFactory> {
     #[cfg(windows)]
     {
-        Box::new(windows::WasapiSessions)
+        Box::new(windows::WasapiSessions::new(state))
     }
     #[cfg(not(windows))]
     {
+        let _ = state;
         Box::new(NoAudioSessions)
     }
 }
@@ -164,6 +173,10 @@ pub fn system_audio_outputs() -> Box<dyn AudioOutputFactory> {
 pub enum LoopbackSource {
     /// Everything one render endpoint plays, by its `MMDevice` id.
     Endpoint(String),
+    /// What process `pid` and its children play (`exclude: false`), or everything except them
+    /// (`exclude: true`). Windows 10 build 20348 and later; earlier
+    /// Windows answers `unsupported`.
+    ProcessTree { pid: u32, exclude: bool },
 }
 
 /// Captures what an output plays, into `sink`. Windows sends nothing while the output is silent,
