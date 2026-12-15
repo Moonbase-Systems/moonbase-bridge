@@ -78,7 +78,7 @@ fn unsupported(message: String) -> LiveError {
 /// An audio client for the process tree of `pid` (`exclude: false`: only that tree) or for
 /// everything but it (`exclude: true`). Waits up to 2 s for Windows.
 pub(super) fn activate_process_loopback(pid: u32, exclude: bool) -> Result<IAudioClient, LiveError> {
-    let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+    let mut params = Box::new(AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
             ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
@@ -90,8 +90,8 @@ pub(super) fn activate_process_loopback(pid: u32, exclude: bool) -> Result<IAudi
                 },
             },
         },
-    };
-    // The variant only points at `params`, which lives on this stack until the answer is read.
+    });
+    // The variant only points at `params`, which lives until the answer is read.
     // Its destructor would call `PropVariantClear` and free that pointer, so it never runs.
     let variant = ManuallyDrop::new(PROPVARIANT {
         Anonymous: PROPVARIANT_0 {
@@ -103,7 +103,7 @@ pub(super) fn activate_process_loopback(pid: u32, exclude: bool) -> Result<IAudi
                 Anonymous: PROPVARIANT_0_0_0 {
                     blob: BLOB {
                         cbSize: u32::try_from(size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>()).unwrap_or(0),
-                        pBlobData: (&raw mut params).cast(),
+                        pBlobData: (&raw mut *params).cast(),
                     },
                 },
             }),
@@ -111,7 +111,7 @@ pub(super) fn activate_process_loopback(pid: u32, exclude: bool) -> Result<IAudi
     });
     let (done, answered) = mpsc::channel();
     let callback: IActivateAudioInterfaceCompletionHandler = Completed(done).into();
-    // SAFETY: `variant` and `params` outlive the call and the wait below; the handler is agile.
+    // SAFETY: `variant` and `params` outlive the call, and `params` the request; the handler is agile.
     let operation = unsafe {
         ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
@@ -122,6 +122,8 @@ pub(super) fn activate_process_loopback(pid: u32, exclude: bool) -> Result<IAudi
     }
     .map_err(|error| process_error("could not be opened", &error))?;
     if answered.recv_timeout(ACTIVATION_WAIT).is_err() {
+        // Windows may still read the parameters of the request it has not answered.
+        Box::leak(params);
         return Err(unsupported(format!(
             "{SYSTEM_AUDIO}: Windows did not answer the process loopback request within 2 s"
         )));

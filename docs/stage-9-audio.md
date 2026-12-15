@@ -1,6 +1,6 @@
 # Etap 9: Miks programu
 
-Rozpisanie etapu 9 z [plan.md](./plan.md) (STU-29). Cel: Bridge sam miksuje dźwięk programu według dokumentu i wysyła go do `ffmpeg` razem z obrazem, zamiast `anullsrc`. Kanały mają głośność, mute i balans jak w mikserze Studio. Efekty (EQ, filtr górnoprzepustowy, kompresor, bramka, limiter) brzmią take samo jak w Studio. Studio w trybie połączonym pokazuje mierniki z Bridge, a odsłuch gra Bridge. Utrata mikrofonu nie zatrzymuje obrazu ani RTMP. Najpierw Windows. Linux idzie na sam koniec, razem z [linux-plan.md](./linux-plan.md).
+Rozpisanie etapu 9 z [plan.md](./plan.md) (STU-29). Cel: Bridge sam miksuje dźwięk programu według dokumentu i wysyła go do `ffmpeg` razem z obrazem, zamiast `anullsrc`. Kanały mają głośność, mute i balans jak w mikserze Studio. Efekty (EQ, filtr górnoprzepustowy, kompresor, bramka, limiter) brzmią tak samo jak w Studio. Studio w trybie połączonym pokazuje mierniki z Bridge, a odsłuch gra Bridge. Utrata mikrofonu nie zatrzymuje obrazu ani RTMP. Najpierw Windows. Linux idzie na sam koniec, razem z [linux-plan.md](./linux-plan.md).
 
 ## Stan wyjściowy
 
@@ -21,7 +21,7 @@ Rozpisanie etapu 9 z [plan.md](./plan.md) (STU-29). Cel: Bridge sam miksuje dźw
 
 ## Spis ze Studio
 
-Stan `moonbase-studio-web` na `feature/program-audio` z 14 grudnia 2026. Bridge ma brzmieć take samo. Każda liczba niżej pochodzi z kodu Studio albo ze specyfikacji Web Audio, którą Studio wykonuje.
+Stan `moonbase-studio-web` na `feature/program-audio` z 14 grudnia 2026. Bridge ma brzmieć tak samo. Każda liczba niżej pochodzi z kodu Studio albo ze specyfikacji Web Audio, którą Studio wykonuje.
 
 **Graf kanału** (`infrastructure/audio/audio-engine.ts:494-519`):
 
@@ -119,7 +119,7 @@ Stan `moonbase-studio-web` na `feature/program-audio` z 14 grudnia 2026. Bridge 
   - typy przechwytywania dźwięku (`AudioKey`, `AudioCapture`) i menedżer sesji audio;
   - WASAPI pod `cfg(windows)`: wejścia, loopback i wyjście odsłuchu.
 - **`bridge-encoder`**:
-  - dekoder plików audio przez `ffmpeg` (D7), take jak `VideoSessions` opakowuje sesje systemu;
+  - dekoder plików audio przez `ffmpeg` (D7), tak jak `VideoSessions` opakowuje sesje systemu;
   - transport PCM do `ffmpeg` (D12).
 
 ```rust
@@ -151,7 +151,7 @@ Pierścień jest SPSC, a każde otwarcie sesji tworzy nowy, być może w innym f
 ### D2. Format wewnętrzny: 48 kHz, f32, stereo, blok 10 ms
 
 - Mikser zawsze liczy w 48 kHz i f32. Blok ma 480 ramek (10 ms). Po panoramie wszystko jest stereo, jak w Studio.
-- Do `ffmpeg` idzie 48 kHz stereo. `ffmpeg` przelicza na `settings.audio.sampleRate` i `channels` (`-ar`, `-ac` już są w `args.rs:140-143`). Mikser nie startuje więc od nowa przy zmianie tych pól. Zmiana w trakcie transmisji i take czeka do `stream.stop`, bo ustawienia strumienia są zamrożone.
+- Do `ffmpeg` idzie 48 kHz stereo. `ffmpeg` przelicza na `settings.audio.sampleRate` i `channels` (`-ar`, `-ac` już są w `args.rs:140-143`). Mikser nie startuje więc od nowa przy zmianie tych pól. Zmiana w trakcie transmisji i tak czeka do `stream.stop`, bo ustawienia strumienia są zamrożone.
 - Studio też liczy w częstotliwości urządzenia, zwykle 48 kHz. Złote liczby (D9) są liczone w 48 kHz.
 
 ### D3. Zegar i dryf
@@ -177,7 +177,7 @@ Kandydaci:
 | crate `wasapi` | cienka nakładka, ma loopback procesu | przypina własną wersję `windows`, czyli drugą kopię crate'a w drzewie i dłuższy build |
 | `windows` 0.62 wprost | już w drzewie, funkcje włączone, pełne HRESULT, QPC, loopback procesu | więcej kodu `unsafe` (około 400 linii) |
 
-**Wybór: `windows` wprost**, take jak `IMFSourceReader` zamiast `nokhwa` w etapie 8. ADR-002 dostaje nowy wiersz: „Audio I/O: `windows` (WASAPI) / `pipewire`”.
+**Wybór: `windows` wprost**, tak jak `IMFSourceReader` zamiast `nokhwa` w etapie 8. ADR-002 dostaje nowy wiersz: „Audio I/O: `windows` (WASAPI) / `pipewire`”.
 
 - **Otwarcie.**
   1. `IMMDeviceEnumerator::GetDevice(endpoint)`, potem `Activate::<IAudioClient>`.
@@ -188,21 +188,21 @@ Kandydaci:
   - `SILENT`: zera;
   - `DATA_DISCONTINUITY`: licznik i ponowne ustawienie zapasu;
   - `TIMESTAMP_ERROR`: pakiet bez znacznika.
-- **Kanały urządzenia.** Mono zostaje mono, stereo zostaje stereo, take jak w Studio. Więcej niż 2 kanały: pierwsze dwa i ostrzeżenie w logu raz.
+- **Kanały urządzenia.** Mono zostaje mono, stereo zostaje stereo, tak jak w Studio. Więcej niż 2 kanały: pierwsze dwa i ostrzeżenie w logu raz.
 - **Błędy** (mapowane z HRESULT, test mapowania jako czysta funkcja):
   - `E_NOTFOUND` z `GetDevice`, urządzenie nieaktywne albo `AUDCLNT_E_DEVICE_INVALIDATED` w trakcie: `device_lost`;
   - `AUDCLNT_E_DEVICE_IN_USE` (inny program w trybie wyłącznym): `device_busy`;
   - `E_ACCESSDENIED` przy `Activate` (Ustawienia → Prywatność → Mikrofon → aplikacje klasyczne): `permission_denied`;
   - inne: `device_lost` z HRESULT w `message`.
-- **Ponowne próby** co 2 s (`RETRY`), take jak kamera. Wyjęty mikrofon USB wraca pod tym samym identyfikatorem punktu końcowego i sesja otwiera się sama.
-- Identyfikator przeglądarki zostaje w dokumencie, gdy mikrofon wybrano w Standalone i nie było dopasowania (krok F etapu 8). Bridge zgłasza wtedy `device_lost`, take jak przy kamerze.
-- Zgoda na mikrofon, take jak na kamerę, zależy od ścieżki programu. `just run-win` już kopiuje `.exe` do `%LOCALAPPDATA%` (krok E etapu 8).
+- **Ponowne próby** co 2 s (`RETRY`), tak jak kamera. Wyjęty mikrofon USB wraca pod tym samym identyfikatorem punktu końcowego i sesja otwiera się sama.
+- Identyfikator przeglądarki zostaje w dokumencie, gdy mikrofon wybrano w Standalone i nie było dopasowania (krok F etapu 8). Bridge zgłasza wtedy `device_lost`, tak jak przy kamerze.
+- Zgoda na mikrofon, tak jak na kamerę, zależy od ścieżki programu. `just run-win` już kopiuje `.exe` do `%LOCALAPPDATA%` (krok E etapu 8).
 
 ### D5. Sesje audio i odbiorcy
 
 - Klucz sesji to `AudioKey`. Dwa źródła z tym samym `deviceId` czytają jedną sesję. Mikser czyta każdą sesję raz na blok i rozdaje próbki źródłom.
 - **Otwarte są wszystkie źródła z kanałów wczytanego dokumentu, nie tylko te, które grają w scenie programu.** Mierniki w Studio pokazują każdy kanał (miernik jest przed wysyłkami), a otwieranie mikrofonu przy „Na program” dawałoby przerwę. Kanał spoza sceny jest cichy przez trasowanie (D8).
-- Zamknięcie: 10 s po zniknięciu źródła z dokumentu albo po zamknięciu dokumentu, take jak w etapie 8.
+- Zamknięcie: 10 s po zniknięciu źródła z dokumentu albo po zamknięciu dokumentu, tak jak w etapie 8.
 - Otwarcie i ponowna próba idą w wątku menedżera. Mikser nigdy na nie nie czeka: źródło bez danych jest ciche.
 - Testy na atrapie sesji: wspólna sesja, linger, anulowanie, ponowna próba, zmiana `deviceId` źródła.
 
@@ -217,12 +217,12 @@ Kandydaci:
 - Loopback nie daje pakietów, gdy system milczy. Brak danych to cisza, a nie `device_lost`.
 - Zmiana domyślnego wyjścia: przy zwykłym loopbacku lista urządzeń (co 2 s, `isDefault`) otwiera sesję na nowym. Loopback procesu nie zależy od wyjścia.
 - **`moonbase:browser-tab`**: Bridge nie renderuje źródeł `browser`, więc źródło zgłasza `unsupported` raz, a kanał jest cichy.
-- **Dźwięk pojedynczej aplikacji:** document nie ma takiego źródła, Studio też nie. Loopback procesu w trybie włączenia to ten sam kod, więc to później tanie. Idzie do „Poza etapem”.
+- **Dźwięk pojedynczej aplikacji:** dokument nie ma takiego źródła, Studio też nie. Loopback procesu w trybie włączenia to ten sam kod, więc to później tanie. Idzie do „Poza etapem”.
 
 ### D7. Pliki audio, wideo i animacje, dźwięki nakładek
 
 - **Źródło `audio` z `assetId`.** `ffmpeg` dekoduje plik z cache (`-stream_loop -1 -i … -vn -f f32le -ar 48000 -ac 2 pipe:1`) w tempie miksera. Gra w pętli od wczytania dokumentu, jak `<audio loop>` w Studio po uzbrojeniu. Błędy jak przy wideo: brak pliku `asset_missing`, zły plik `decode_failed`, brak `ffmpeg` `unsupported`. Po 2 s Bridge otwiera dekoder ponownie.
-- **Dźwięk wideo i animacji nie wchodzi do miksu w etapie 9.** Studio go nie gra (wideo jest wyciszone), a document nie ma kanału na dźwięk wideo: tylko źródła `audio` wchodzą do kanałów. Bridge zostawia `-an`. Dołożenie tego to zmiana dokumentu w Studio (kanał dla źródła wideo) i osobne zadanie (pytanie 5).
+- **Dźwięk wideo i animacji nie wchodzi do miksu w etapie 9.** Studio go nie gra (wideo jest wyciszone), a dokument nie ma kanału na dźwięk wideo: tylko źródła `audio` wchodzą do kanałów. Bridge zostawia `-an`. Dołożenie tego to zmiana dokumentu w Studio (kanał dla źródła wideo) i osobne zadanie (pytanie 5).
 - **Dźwięki nakładek.**
   - Wyzwalacze, kolejki, limity i cooldown zostają w Studio (`OverlayPlaybackController`). Bridge gra głosy na komendy z D15.
   - W trybie połączonym Studio dostaje adapter portu `OverlayAudioPort`, który wysyła komendy zamiast grać w WebAudio. Bridge zgłasza koniec głosu zdarzeniem.
@@ -245,7 +245,7 @@ Kolejność i wzory są dokładnie takie, jak w „Spisie ze Studio”.
 - **Mute i fader** idą rampą 10 ms (jeden blok). Studio ustawia je od razu, a Chrome może przy tym kliknąć. Ramp nie słychać, a w Bridge chronią przed trzaskiem na antenie.
 - **Parametry efektów** dochodzą do nowej wartości z wygładzeniem o stałej 15 ms, jak `setTargetAtTime`. Współczynniki biquada są liczone co 32 próbki, dopóki wartość się zmienia.
 - **Zmiana łańcucha** (inne włączone efekty albo inna kolejność): nowy łańcuch powstaje poza wątkiem miksera, a mikser przenika stary w nowy przez 20 ms.
-- Nieznany typ efektu: pominięty, ostrzeżenie w logu raz. Nieznane `monitoring`: take, jak `off`.
+- Nieznany typ efektu: pominięty, ostrzeżenie w logu raz. Nieznane `monitoring`: tak, jak `off`.
 - **Odsłuch** to suma wysyłek odsłuchowych kanałów i szyny nakładek, bez efektów mastera.
 
 ### D9. DSP: własny kod, zgodny z Web Audio
@@ -253,7 +253,7 @@ Kolejność i wzory są dokładnie takie, jak w „Spisie ze Studio”.
 ADR-002 już to rozstrzyga: `fundsp` odpadł. Bridge ma własny kod, mały i testowany na buforach.
 
 - **Biquad** w f64 (stan i współczynniki), postać Direct Form I. Wzory z „Spisu”, w tym Q w dB dla górnoprzepustowego i shelfy bez Q. Bridge kopiuje zachowanie Web Audio, a nie poprawia go (pytanie 3).
-- **Bramka** to port workleta 1:1, z `hold` jako liczbą próbek bez zaokrąglania (take gra worklet; `stepGate` w TS zaokrągla).
+- **Bramka** to port workleta 1:1, z `hold` jako liczbą próbek bez zaokrąglania (tak gra worklet; `stepGate` w TS zaokrągla).
 - **Limiter** jak w Studio, ale z gainem `g` zamiast `1 + g`. Studio poprawia swoje błędy (`vca.gain.value = 0` i `outputChannelCount: [1]`, patrz „Spis ze Studio”). Bez tego Bridge i Studio brzmią różnie.
 - **Kompresor** to port jądra kompresora Chromium (`DynamicsCompressorKernel`, BSD-3, nota licencyjna w nagłówku pliku):
   - krzywa z kolanem;
@@ -278,9 +278,9 @@ ADR-002 już to rozstrzyga: `fundsp` odpadł. Bridge ma własny kod, mały i tes
 
 ### D10. Mierniki z Bridge
 
-- Mikser liczy miernik take jak `AnalyserNode` i `measureTimeDomain`: sygnał za mute, zmiksowany do mono `(L+R)/2`. RMS z ostatnich 2048 próbek. Szczyt to maksimum od poprzedniego wysłania, żeby krótki szczyt między wysłaniami nie zginął. Wynik w dB z podłogą −60.
+- Mikser liczy miernik tak jak `AnalyserNode` i `measureTimeDomain`: sygnał za mute, zmiksowany do mono `(L+R)/2`. RMS z ostatnich 2048 próbek. Szczyt to maksimum od poprzedniego wysłania, żeby krótki szczyt między wysłaniami nie zginął. Wynik w dB z podłogą −60.
 - Dochodzą redukcja każdego kompresora (dB) i master oraz szyna nakładek.
-- Zdarzenie `audio.levels` (D15) idzie 15 razy na sekundę, gdy wczytany jest document i jest co najmniej jedno gniazdo po `hello`.
+- Zdarzenie `audio.levels` (D15) idzie 15 razy na sekundę, gdy wczytany jest dokument i jest co najmniej jedno gniazdo po `hello`.
 - **Wysyłka stratna.** Kolejka gniazda ma 64 ramki, a pełna kolejka zamyka gniazdo (`publisher.rs:14`). Przy 15 Hz karta z zajętym wątkiem zapełniłaby ją w 4 s. `Publisher::publish_lossy` wstawia ramkę tylko wtedy, gdy kolejka gniazda nie jest w połowie pełna (`Sender::capacity() > max_capacity() / 2`, jak w kontrakcie), więc ramki stratne zajmują najwyżej 32 z 64 miejsc. W przeciwnym razie pomija ją bez oznaczania gniazda jako opóźnione. Ważne zdarzenia (`rtmp.state`, `source.error`) zawsze mają miejsce.
 - Balistyka (zbocza RMS, trzymanie szczytu) zostaje w Studio, przeniesiona do `application/` jako czysta funkcja wspólna dla obu trybów.
 
@@ -307,7 +307,7 @@ Kandydaci:
 
 - Bridge słucha na `127.0.0.1:0`, a `ffmpeg` łączy się jako klient: `-thread_queue_size 1024 -probesize 32 -f f32le -ar 48000 -ac 2 -i tcp://127.0.0.1:{port}`. To zastępuje `-re -f lavfi -i anullsrc` w `args.rs:108-113`. Wejście obrazu też dostaje `-thread_queue_size 1024`.
 - Bridge przyjmuje dokładnie jedno połączenie, w ciągu 5 s od startu procesu (dłużej to `spawn_failed`), i zamyka gniazdo nasłuchujące. `TCP_NODELAY`.
-- Nasłuch na loopbacku nie wywołuje zapory Windows, take jak port 9473.
+- Nasłuch na loopbacku nie wywołuje zapory Windows, tak jak port 9473.
 - Nazwany potok zostaje zapasem, gdy pomiar w kroku E pokaże problem.
 
 **Pisarz.** `FrameWriter` (`process.rs:296`) dostaje subskrypcję `PcmBus` i gniazdo.
@@ -315,7 +315,7 @@ Kandydaci:
 - Na tik `n` liczba próbek to `s(n+1) − s(n)`, gdzie `s(n) = ⌊n·48000·den/num⌋` z ułamka `Rate`. Przy 29,97 obraz i dźwięk nie rozjeżdżają się ani o próbkę.
 - **Najpierw dźwięk, potem obraz.** Paczka dźwięku jest mała (12,8 KB na tik przy 30 kl./s), a `ffmpeg` ma od wersji 7 osobny wątek na każde wejście, więc dźwięk nigdy nie czeka za obrazem.
 - **Znaczniki.** `ffmpeg` liczy czas obrazu z numeru klatki, a dźwięku z liczby próbek. Oba wejścia zaczynają od 0, a pisarz trzyma je w kroku, więc są zgodne z założenia.
-- **Pominięty tik** (`ffmpeg` nie nadąża) pomija też jego dźwięk. Synchronizacja zostaje, a przerwa słyszalna jest tylko tam, gdzie i take widać zacięcie.
+- **Pominięty tik** (`ffmpeg` nie nadąża) pomija też jego dźwięk. Synchronizacja zostaje, a przerwa słyszalna jest tylko tam, gdzie i tak widać zacięcie.
 - **Przed `live`** zegar przesuwa się dla obu naraz (`process.rs:343-348`).
 - **Brak próbek w `PcmBus`** (mikser się spóźnił albo nie działa): pisarz dopełnia ciszą i liczy `audioFilledMs`. RTMP nigdy nie stoi z powodu dźwięku.
 - **Za dużo próbek** (powyżej docelowego zapasu z D13 plus 2 bloki): nadmiar jest wyrzucany i liczony.
@@ -364,7 +364,7 @@ Zmiany wyłącznie dodające:
   - `null` bez miksera, jak `previews`.
 - `source.error` dla źródeł audio z istniejącymi kodami: `device_lost`, `device_busy`, `permission_denied`, `unsupported`, `asset_missing`, `decode_failed`. Nowych kodów nie ma.
 - Document: `bridge-project` czyta `settings.audio.monitorDeviceId` i `audioMixer.overlay` (fader, mute, solo, monitoring, efekty, dźwięki). `formatVersion` się nie zmienia.
-- `contract.md`: now sekcje, a `Device` audio bez zmian.
+- `contract.md`: nowe sekcje, a `Device` audio bez zmian.
 
 ### D16. Studio w trybie połączonym
 
@@ -563,7 +563,7 @@ Od kroku D dokument z źródłami `audio` daje jeden `source.error` `unsupported
 - [x] Studio: przy `audio_monitor` przeglądarka nie gra odsłuchu kanałów, które gra Bridge. Pytanie 12 rozstrzygnięte: lustro, graf, nagranie i widmo zostają, a wyciszona jest wysyłka odsłuchowa per kanał (`monitorInBrowser`, H1).
 - [x] `just monitor-win [sekundy]`: ton 1 kHz −50 dBFS przez prawdziwy mikser i wyjście, nagranie pętlą zwrotną tego wyjścia, pomiar. Bez mikrofonu, bez zapisu na dysk.
 - [x] Testy: kompensator przez wirtualną godzinę ±200 ppm (48 000 i 44 100 Hz), postój 100 ms, rozmiary żądań, wyładowanie dokumentu, NaN i +6 dB, program bez zmian bit w bit z odsłuchem grającym, nieczytającym i padającym, `the_mix_does_not_allocate` z pierścieniem odsłuchu, `MonitorControl` na czasie wirtualnym.
-- [ ] Pomiar 600 s z tonem (`just monitor-win 600`): **otwarty.** Przebieg z 15 grudnia 2026 23:26 miał wyciszony `monitor.exe` w mikserze głośności Windows, więc pomiary tonu są nieważne (poziom −146 dBFS, „przerwy” i skoki fazy to cisza). Liczniki niezależne od tonu są ważne, patrz H8. Do powtórzenia.
+- [ ] Pomiary z tonem po zmianie zasady poziomu (`just monitor-win 60` i `just monitor-win 600`): **otwarte.** Przebieg 600 s z 15 grudnia 2026 (23:26) miał wyciszony `monitor.exe` w mikserze głośności Windows, więc pomiary tonu są nieważne (poziom −146 dBFS, „przerwy” i skoki fazy to cisza). Liczniki niezależne od tonu są ważne, patrz H8. Do powtórzenia.
 - [ ] Zostało do sprawdzenia ręcznie:
   - słychać odsłuch w słuchawkach, bez trzasków, przy zmianie wyjścia w opcjach Studio w trakcie `live`;
   - wyjęcie słuchawek: Studio pokazuje, że Bridge nie może odtworzyć odsłuchu, program i RTMP grają dalej, po podłączeniu odsłuch wraca;
@@ -581,15 +581,35 @@ Od kroku D dokument z źródłami `audio` daje jeden `source.error` `unsupported
 - **H7. Flaga `--no-monitor`** (`MOONBASE_BRIDGE_NO_MONITOR`), żeby drugi Bridge testowy nie grał na wyjściu operatora.
 - **H8. Pomiar na sprzęcie (`just monitor-win`, 15 grudnia 2026, wyjście domyślne, pętla zwrotna 96 kHz stereo).**
   - 60 s: 580 okien po 100 ms po pierwszych 2 s. Częstotliwość 1000,0076 Hz (z nachylenia fazy, kryterium ±0,5 Hz). 0 skoków fazy powyżej 0,2 rad (największy 0,1039 rad), 0 przerw, 0 nieciągłości pętli zwrotnej. 0 niedopełnień, 0 przepełnień, 0 odrzuconych ramek. Zapas po 30 s: 20,03 ms (19,92-20,10), dryf 19,1 ppm. Opóźnienie: zapas 20,07 ms + bufor urządzenia 22,00 ms + blok 10 ms = 52,07 ms (granica 80 ms). Program z `PcmBus`: cisza (6006 bloków, szczyt 0), 0 spóźnionych bloków. Przerwa 300 ms w źródle: ton znika w 1,08 s i wraca 80 ms po jej końcu (granica 500 ms).
-  - **Kryterium „ton powyżej −70 dBFS” nie przechodzi na tej maszynie, i to nie jest błąd Bridge.** Mediana poziomu to −95,02 dBFS. Głośność punktu końcowego, odczytana tylko do odczytu przez `IAudioEndpointVolume`, to 5 % (−45,02 dB), a −50 − 45,02 = −95,02. Pętla zwrotna leży więc za głośnością punktu końcowego, co potwierdza zastrzeżenie z planu (0.4). Pozostałe pomiary (częstotliwość, fazę, przerwy) liczy się względem mediany, więc to poziom bezwzględny jest jedynym, który zależy od ustawienia głośności. Kryterium zostaje bez zmian i do powtórzenia przy głośności systemu, która tłumi o mniej niż 20 dB (przy 5 % tłumienie to 45 dB), albo po zmianie kryterium na poziom względem głośności punktu końcowego, o czym decyduje operator. Osiem sekund tego samego przebiegu dało −95,03 dBFS.
+  - **Kryterium „ton powyżej −70 dBFS” nie przechodzi na tej maszynie, i to nie jest błąd Bridge.** Mediana poziomu to −95,02 dBFS. Głośność punktu końcowego, odczytana tylko do odczytu przez `IAudioEndpointVolume`, to 5 % (−45,02 dB), a −50 − 45,02 = −95,02. Pętla zwrotna leży więc za głośnością punktu końcowego, co potwierdza zastrzeżenie z planu (0.4). Pozostałe pomiary (częstotliwość, fazę, przerwy) liczy się względem mediany, więc to poziom bezwzględny jest jedynym, który zależy od ustawienia głośności. Dlatego po tym przebiegu zasada poziomu została zmieniona (krok I, I8): `just monitor-win` czyta głośność i wyciszenie punktu końcowego oraz sesji tego procesu (tylko odczyt) i oczekuje −50 dBFS plus te głośności, w oknie ±3 dB. Wyciszone wyjście lub aplikacja, oczekiwany poziom poniżej −110 dBFS albo zmiana głośności w trakcie dają „nie da się zmierzyć” i kod wyjścia 2. Pomiar po zmianie jest otwarty (patrz niżej).
   - 600 s: **pomiar tonu nieważny**, bo operator wyciszył `monitor.exe` w mikserze głośności w trakcie przebiegu (poziom −146 dBFS, 2944 „przerwy”, 5 skoków fazy, brak powrotu po przerwie 300 ms: to skutek wyciszenia, nie wady). Liczniki niezależne od tonu są ważne: 0 niedopełnień, 0 przepełnień, 0 odrzuconych ramek, zapas po 30 s 20,01 ms w zakresie 19,64-20,38 ms przez 570 s, dryf −3,0 ppm, opóźnienie 51,98 ms, 60 006 bloków programu w całości cichych, 0 spóźnionych bloków, 0 nieciągłości pętli zwrotnej. Pomiar tonu zostaje otwarty.
 - **H9. Odstępstwa od planu w kodzie.** (a) `DeviceFormat::write_stereo` skaluje przez 2^(n−1) z nasyceniem, dokładna odwrotność `convert` (plan: ×32767), bo inaczej test okrężny przekraczał 1 LSB, a tolerancji nie poszerzano. (b) Plan 5 mówi „solo ucisza pozostałe w obu”, kod (`routing.rs`) izoluje solo tylko odsłuch, a program zostaje bez zmian, więc test sprawdza to drugie. (c) `FakeOutputScript.record` oraz `FakeOutputs::attempts` i `set_default_endpoint` doszły do atrapy. (d) Test postoju używa sinusa 0,05, żeby przejście przez cięcie było poniżej 0,1. (e) Kompensator odsłuchu korzysta z istniejącego rachunku `undelivered` kompensatora, bez dodatkowej flagi `in_flight`. (f) Test godzinny pompuje urządzenie przed zapisem bloku na końcu każdego kroku, bo inaczej stos testowy dawał zapas poza 15-25 ms.
 
 ### I. Dźwięk systemu (0,75 dnia, po F)
 
-- [ ] Loopback procesu z wykluczeniem drzewa Bridge, zapas na zwykły loopback (D6). Cisza bez pakietów to nie błąd.
+- [x] Loopback procesu z wykluczeniem drzewa Bridge, zapas na zwykły loopback (D6). Cisza bez pakietów to nie błąd. `bridge-platform/src/windows/audio_activate.rs`, `audio_system.rs`, `LoopbackState`.
 - [x] `moonbase:browser-tab`: `unsupported` raz (zrobione wcześniej, patrz H4).
-- [ ] Studio: „Dźwięk systemowy” bez `getDisplayMedia` przy `system_audio`.
+- [x] Zapas na zwykłym loopbacku wyłącza wysyłkę odsłuchową kanałów z dźwiękiem systemu i ustawia `echoRisk` (I2). Testy w `engine_tests.rs` i `monitor.rs`.
+- [x] `system_audio` ogłaszane razem z `audio_mix` (I4).
+- [x] Studio: „Dźwięk systemowy” bez `getDisplayMedia` przy `system_audio` (`bridge-system-audio.ts`, `OverlaySoundList.vue`, `InspectorAudioDevices.vue`).
+- [x] `just loopback-win` zbudowane i sprawdzone na sztucznych próbkach (`tone_check.rs`). **Nie uruchomione** z tonem, bo operator nie chce słyszeć tonu do czasu zapowiedzi.
+- [ ] Pomiar `just loopback-win` i powtórzone `just monitor-win` z nową zasadą poziomu: **otwarte.** Wyniki do wpisania po przebiegu z operatorem.
+- [ ] Zostało do sprawdzenia ręcznie:
+  - film w przeglądarce jako dźwięk systemu, odsłuch na tym samym wyjściu: w VLC nie ma echa odsłuchu (kamień milowy 7);
+  - Windows bez przechwytywania procesu (przed buildem 20348) albo wymuszone niepowodzenie: zapas działa, log ostrzega raz, `echoRisk` w Studio, gdy odsłuch gra na tym samym wyjściu.
+
+#### Zmiany względem planu
+
+- **I1. Przechwytywanie procesu: fakty z cichego testu (`loopbacks_deliver_packets_without_a_sound`, 16 grudnia 2026, Windows 10.0.26300).** Test otwiera przechwytywanie procesu w obu trybach i loopback domyślnego wyjścia, nic nie gra, zlicza tylko pakiety i nie patrzy na próbki. Wynik: (a) `Initialize` przyjmuje 48 kHz, 2 kanały, float 32 (`F32`) od razu, więc zapas PCM16 nie był potrzebny; (b) w ciągu 2 s przychodzi 200 pakietów na każdy tryb (100 na sekundę, bloki 10 ms), także gdy nic nie gra, i żaden nie ma flagi „cisza”, więc przy ciszy pakiety nadal płyną (nie sprawdzano, czy zawierają same zera); (c) 0 z 200 pakietów miało znacznik poza 100 ms od zegara, 0 nieciągłości, więc znaczniki QPC są prawidłowe; (d) loopback domyślnego wyjścia przy ciszy dał **0 pakietów w 2 s** (wyjście ma 96 kHz, 8 kanałów, `F32`, Bridge bierze pierwsze dwa), zgodnie z założeniem, że Windows nic nie wysyła dla cichego punktu końcowego. Pytania z 0.4 planu o format, znaczniki i pakiety w ciszy mają więc odpowiedź. Ton nie był grany, więc „czy ton jest w przechwyceniu” i „czy wykluczenie działa” zostają do `just loopback-win`.
+- **I2. Reguła echa.** Z przechwytywaniem procesu odsłuch Bridge nigdy nie wraca na program, bo drzewo procesów Bridge jest wykluczone. W zapasie (`LoopbackState::endpoint()` jest `Some`) `Control::rebuild` zeruje `monitor_send` kanałów ze źródłem `SourceInput::System`, bo loopback, odsłuch i wyjście tworzyłyby pętlę ze wzmocnieniem 1. Kanał mieszający system z mikrofonem traci wtedy cały odsłuch. `Control` przebudowuje graf, gdy endpoint zmienia się między `None` i `Some`. Gdy ten endpoint jest wyjściem, na którym gra odsłuch, `monitor.state` ma `echoRisk: true` i log ostrzega raz (pytanie 8). Ten strażnik nie był w pytaniu 8.
+- **I3. Zapas podąża za domyślnym wyjściem.** Wątek `audio-system` sprawdza `GetDefaultAudioEndpoint` co 2 s. Zmiana domyślnego albo unieważniony punkt końcowy otwiera loopback od nowa w tym samym pierścieniu (ten sam `AudioWriter`, gdy format jest ten sam, z `mark_discontinuity`). Gdy ponowne otwarcie się nie uda, sesja zgłasza błąd, a `AudioManager` próbuje po 2 s.
+- **I4. `system_audio` nie zależy od odsłuchu ani od wyjścia.** Ogłaszane razem z `audio_mix`, także z `--no-monitor`. Test w `main.rs` (Windows: cecha jest, inne systemy: brak).
+- **I5. Przechwytywanie procesu nie sprawdza numeru buildu.** Dokumentacja Microsoftu podaje 20348 w jednym miejscu i 20438 w drugim, więc Bridge próbuje i przy błędzie przechodzi na zapas (jeden ostrzegawczy log na proces). Windows 10 19045 zawsze wpada w zapas. Ta maszyna ma build 26300.
+- **I6. Zmiany zachowania do zapowiedzenia operatorowi (plan 0.3).** (a) Z `system_audio` to, co przeglądarka nadal gra w słuchawkach (pliki, dźwięk karty, nakładki do kroku J), trafia do dźwięku systemu i na program, bo wykluczenie drzewa Bridge nie wyklucza przeglądarki. (b) Studio nie przechwytuje już dźwięku systemu, więc nagranie lokalne i widmo go nie mają (nota `systemFromBridge`).
+- **I7. Znaczniki pakietów loopbacku.** Dla obu rodzajów loopbacku znacznik spoza 100 ms od zegara albo z flagą błędu zastępuje „teraz minus długość pakietu” (`loopback_stamp`). Mikrofony bez zmian.
+- **I8. Zasada poziomu w `just monitor-win` i `just loopback-win`.** Pętla zwrotna leży za głośnością punktu końcowego i sesji aplikacji (H8). `bridge_platform::output_volume` czyta (nigdy nie ustawia) głośność i wyciszenie punktu końcowego oraz sesji procesu przez `IAudioEndpointVolume` i `IAudioSessionManager2` (nowa cecha `Win32_Media_Audio_Endpoints` istniejącej paczki `windows`, bez nowych paczek). Oczekiwany poziom to −50 dBFS plus te głośności, dopuszczalne ±3 dB (stała granica −70 dBFS odpadła). Wyciszenie, oczekiwany poziom poniżej −110 dBFS albo zmiana głośności w trakcie przebiegu kończą się „nie da się zmierzyć” i kodem 2. Przechwytywanie procesu może leżeć przed głośnościami albo za nimi (nieznane), więc `loopback-win` przyjmuje poziom −50 dBFS albo poziom po głośnościach i drukuje, który. Arytmetyka (`tone_check.rs`, Goertzel, faza, oczekiwany poziom, wykluczenie o 30 dB) ma testy na sztucznych próbkach.
+- **I9. Studio: brak testu komponentu.** Repozytorium nie ma `@vue/test-utils`, więc „z warunkiem `captureSystemAudio` nie jest wołane” nie ma testu komponentu. Warunek jest czystą funkcją (`systemAudioFromBridge`) z testami, a komponenty tylko ją czytają.
+- **I10. Przegląd kroku (16 grudnia 2026).** Dwie poprawki po przeczytaniu diffu. (a) Gdy Windows nie odpowie na żądanie loopbacku procesu w 2 s, parametry żądania zostają w pamięci, zamiast zniknąć ze stosu, bo system może je jeszcze czytać. (b) „Dźwięk systemowy” w Studio czyta warunek raz, przed oknem przeglądarki. Wcześniej anulowane okno dodawało źródło, jeśli Bridge połączył się w tym czasie. Wyjścia awaryjnego na zwykły loopback nie sprawdzono na sprzęcie, bo ta maszyna ma loopback procesu.
 
 ### J. Pliki audio i dźwięki nakładek (1,5 dnia, po E)
 
@@ -654,11 +674,11 @@ Operator przyjął zalecenia do pytania 11 włącznie 14 grudnia 2026. Pytanie 1
 2. **Błąd limitera w Studio** (`1 + g`).
    **Zalecenie:** poprawić w Studio od razu (jedna linia i test). Bridge robi limiter poprawnie.
 3. **Q filtra górnoprzepustowego w dB** (zachowanie Web Audio, garb przy domyślnym 0,707).
-   **Zalecenie:** Bridge kopiuje Web Audio, żeby brzmiało take samo. Poprawka w obu miejscach razem, później.
+   **Zalecenie:** Bridge kopiuje Web Audio, żeby brzmiało tak samo. Poprawka w obu miejscach razem, później.
 4. **Scena do trasowania.**
    **Zalecenie:** Program w Bridge. Studio w Standalone dalej bierze scenę edytora, bo tam nagrywa kanwę edytora.
 5. **Dźwięk wideo i animacji.**
-   **Zalecenie:** nie w etapie 9. Studio go nie gra, a document nie ma dla niego kanału. Osobne zadanie po zmianie modelu w Studio.
+   **Zalecenie:** nie w etapie 9. Studio go nie gra, a dokument nie ma dla niego kanału. Osobne zadanie po zmianie modelu w Studio.
 6. **Ujemny `syncOffsetMs`.**
    **Zalecenie:** traktować jak 0, z logiem i podpowiedzią w Studio. Alternatywą jest opóźnienie obrazu, czyli kolejka klatek, której ADR-011 celowo nie ma.
 7. **Opóźnienie programu w dokumencie** (`programAudioDelayMs`).
