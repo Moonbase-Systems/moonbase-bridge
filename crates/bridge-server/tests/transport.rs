@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bridge_contract::{
-    CLOSE_CONTRACT_MISMATCH, CONTRACT_VERSION, ClientFrame, ClientHello, ClientInfo, DevicePlatform, DevicesChanged,
-    Empty, ErrorCode, MAX_FRAME_BYTES, ServerFrame, SessionState, Version,
+    AudioLevels, CLOSE_CONTRACT_MISMATCH, CONTRACT_VERSION, ChannelLevel, ClientFrame, ClientHello, ClientInfo,
+    DevicePlatform, DevicesChanged, Empty, ErrorCode, LevelReading, MAX_FRAME_BYTES, ServerFrame, SessionState,
+    Version,
 };
 use bridge_server::{Application, AssetStore, BindError, Config, Connections, Publisher, Server, Snapshot};
 use futures_util::{SinkExt, StreamExt};
@@ -1199,4 +1200,81 @@ async fn a_client_that_does_not_read_stops_the_stream_asking_for_frames() {
     // buffers fill and the count levels off.
     assert!(late - early <= 3, "asked {early} then {late}");
     assert_eq!(open.load(Ordering::SeqCst), 1);
+}
+
+fn levels_frame(channels: usize) -> ServerFrame {
+    ServerFrame::AudioLevels {
+        payload: AudioLevels {
+            channels: (0..channels)
+                .map(|index| ChannelLevel {
+                    channel_id: format!("00000000-0000-4000-8000-{index:012}"),
+                    peak_db: -12.345_678_9,
+                    rms_db: -18.765_432_1,
+                })
+                .collect(),
+            master: LevelReading {
+                peak_db: -6.0,
+                rms_db: -12.0,
+            },
+            overlay: LevelReading {
+                peak_db: -60.0,
+                rms_db: -60.0,
+            },
+            reductions: Vec::new(),
+        },
+    }
+}
+
+#[tokio::test]
+async fn meters_never_close_a_slow_client() {
+    let running = start().await;
+    let mut socket = open(running.addr, None).await;
+    send_hello(&mut socket, "c-1", CONTRACT_VERSION.minor).await;
+    let _ = read_frames(&mut socket, 4).await;
+
+    // The client reads nothing while 5000 readings of 40 channels go by.
+    let levels = levels_frame(40);
+    for _ in 0..5000 {
+        running.publisher.publish_lossy(&levels);
+        tokio::task::yield_now().await;
+    }
+    running.publisher.publish(&ServerFrame::RtmpState {
+        payload: bridge_contract::RtmpStatePayload {
+            state: bridge_contract::RtmpState::Live,
+            since: "2026-01-01T00:00:05Z".to_owned(),
+            error: None,
+        },
+    });
+
+    let mut level_frames = 0;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match next_incoming(&mut socket).await {
+                Incoming::Frame(frame) => match *frame {
+                    ServerFrame::AudioLevels { .. } => level_frames += 1,
+                    ServerFrame::RtmpState { payload } => {
+                        assert_eq!(payload.state, bridge_contract::RtmpState::Live);
+                        return;
+                    }
+                    other => panic!("unexpected frame {other:?}"),
+                },
+                Incoming::Close(code) => panic!("a slow client was closed with {code:?}"),
+            }
+        }
+    })
+    .await
+    .expect("rtmp.state arrives");
+    assert!(level_frames < 5000, "{level_frames} readings were queued, none skipped");
+}
+
+#[tokio::test]
+async fn meters_wait_for_hello() {
+    let running = start().await;
+    let mut socket = open(running.addr, None).await;
+    let levels = levels_frame(2);
+    running.publisher.publish_lossy(&levels);
+    send_hello(&mut socket, "c-1", CONTRACT_VERSION.minor).await;
+    assert_snapshot(&read_frames(&mut socket, 4).await, "c-1");
+    running.publisher.publish_lossy(&levels);
+    assert_eq!(expect_frame(&mut socket).await, levels);
 }
