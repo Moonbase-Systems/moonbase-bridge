@@ -1,6 +1,7 @@
 //! `FfmpegOutput` against `fake-ffmpeg`: no network, no real encoder.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bridge_audio::{Mixer, MixerConfig, PcmBus, samples_for_tick};
@@ -353,6 +354,10 @@ fn s(rate: Rate, video: u64) -> u64 {
     (0..video).map(|tick| samples_for_tick(rate, tick) as u64).sum()
 }
 
+/// Part of a report's name. It keeps two tests apart that the same timer tick wakes: on Windows
+/// they can read the same time, and then one takes the report of the other.
+static NEXT_REPORT: AtomicU64 = AtomicU64::new(0);
+
 /// A stream of the `report` family: the report file is named after the key.
 struct Reported {
     h: Harness,
@@ -363,12 +368,13 @@ impl Reported {
     fn start(scenario: &str, fps: f64, config: FfmpegConfig) -> Self {
         let mut h = harness_with(config);
         let name = format!(
-            "audio-{scenario}-{}-{}",
+            "audio-{scenario}-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .expect("clock")
-                .as_nanos()
+                .as_nanos(),
+            NEXT_REPORT.fetch_add(1, Ordering::Relaxed)
         );
         let report = std::env::temp_dir().join(format!("fake-ffmpeg-{name}.report"));
         h.output.command(OutputCommand::Start(StreamSettings {
