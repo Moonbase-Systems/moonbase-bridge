@@ -162,6 +162,13 @@ impl PcmSubscription {
     ///   the reserve builds up again.
     /// - With more than a tick plus the reserve plus two blocks, the oldest are skipped first.
     pub fn read(&mut self, out: &mut [f32]) -> PcmRead {
+        self.read_late(out, 0)
+    }
+
+    /// [`read`](Self::read) for a tick that runs `late` frames after it was due. The mixer kept
+    /// going meanwhile, so that much more waits here. It is not excess: the writer catches up and
+    /// takes it, and dropping it would leave the stream without its reserve.
+    pub fn read_late(&mut self, out: &mut [f32], late: usize) -> PcmRead {
         let Some(consumer) = self.consumer.as_mut() else {
             out.fill(0.0);
             return PcmRead::default();
@@ -177,13 +184,23 @@ impl PcmSubscription {
             };
         }
         let mut dropped = 0;
-        if available > frames + self.reserve + MIN_RESERVE_FRAMES {
-            dropped = skip_down_to(consumer, frames + self.reserve);
+        let expected = frames.saturating_add(self.reserve).saturating_add(late);
+        if available > expected.saturating_add(MIN_RESERVE_FRAMES) {
+            dropped = skip_down_to(consumer, expected);
             self.dropped += dropped as u64;
         }
         let (first, second) = consumer.pop_partial_slice(&mut out[..frames * CHANNELS]);
         debug_assert_eq!(first.len() + second.len(), frames * CHANNELS);
         PcmRead { filled: 0, dropped }
+    }
+
+    /// Throws away the oldest `frames`, or all there are. Counts nothing: this is the audio of
+    /// ticks the writer skipped together with their pictures.
+    pub fn skip(&mut self, frames: usize) {
+        if let Some(consumer) = self.consumer.as_mut() {
+            let available = consumer.slots() / CHANNELS;
+            skip_down_to(consumer, available.saturating_sub(frames));
+        }
     }
 
     /// Frames in the bus now.
@@ -335,6 +352,32 @@ mod tests {
         assert_eq!(read.dropped, 5120 - 1600 - 1760);
         assert_eq!(subscription.dropped_frames(), 1760);
         assert_eq!(subscription.available_frames(), 1760, "the reserve is what stays");
+    }
+
+    #[test]
+    fn a_late_writer_keeps_its_reserve_when_it_catches_up() {
+        let (bus, mut producer) = filled_bus(3360);
+        let mut subscription = bus.subscribe(1760, 1600).expect("subscription");
+        // The tick runs 30 ms late, so the mixer has made 1440 frames more.
+        producer.push(&vec![0.0; 1440 * 2]);
+        let mut out = vec![0.0; 1600 * 2];
+        assert_eq!(subscription.read_late(&mut out, 1440), PcmRead::default());
+        // The next tick is on time: only 1600 − 1440 new frames came.
+        producer.push(&vec![0.0; 160 * 2]);
+        assert_eq!(subscription.read_late(&mut out, 0), PcmRead::default());
+        assert_eq!(subscription.available_frames(), 1760);
+    }
+
+    #[test]
+    fn skipping_takes_only_the_skipped_audio() {
+        let (bus, mut producer) = filled_bus(3360);
+        let mut subscription = bus.subscribe(1760, 1600).expect("subscription");
+        producer.push(&vec![0.0; 4800 * 2]);
+        subscription.skip(4800);
+        assert_eq!(subscription.available_frames(), 3360);
+        assert_eq!(subscription.dropped_frames(), 0);
+        subscription.skip(10_000);
+        assert_eq!(subscription.available_frames(), 0);
     }
 
     #[test]
