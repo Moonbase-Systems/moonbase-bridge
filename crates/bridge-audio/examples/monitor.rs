@@ -296,6 +296,7 @@ fn check_monitor(seconds: u64) -> Result<Outcome, String> {
             events: Some(events_tx),
         }),
         loopback: bridge_platform::LoopbackState::default(),
+        voices: None,
     })
     .map_err(|error| format!("mixer: {error}"))?;
     let stats = mixer.stats().monitor().ok_or("no monitor in the mixer")?;

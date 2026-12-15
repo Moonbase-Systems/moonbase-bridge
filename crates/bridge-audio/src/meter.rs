@@ -127,7 +127,7 @@ fn reading(level: CellReading) -> LevelReading {
 pub(crate) struct MeterBoard {
     pub(crate) channels: Vec<(ChannelId, Arc<LevelCell>)>,
     pub(crate) master: Arc<LevelCell>,
-    /// Nothing writes it until step J, so it reads the floor.
+    /// The overlay bus. It reads the floor while no voice plays.
     pub(crate) overlay: Arc<LevelCell>,
 }
 

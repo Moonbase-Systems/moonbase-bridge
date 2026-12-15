@@ -391,6 +391,7 @@ fn tone_mixer(view: watch::Receiver<ProgramView>, gaps: [(u64, u64); 3]) -> (Mix
         test_tone: Some(key.clone()),
         monitor: None,
         loopback: bridge_platform::LoopbackState::default(),
+        voices: None,
     })
     .expect("mixer");
     for (from, to) in gaps {

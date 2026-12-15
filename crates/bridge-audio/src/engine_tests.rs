@@ -24,6 +24,7 @@ use crate::pcm::{PcmBus, PcmSubscription, program_reserve_frames, samples_for_ti
 use crate::plan::Chain;
 use crate::test_alloc::assert_no_alloc;
 use crate::testing::{HOST_SOURCE, empty, fixture, fixture_with_effects, mixer, view};
+use crate::voices::{AudioClip, Voice, VoiceCommand, VoiceLink, VoiceSettings, voice_bank};
 
 /// The media clock when the harness starts.
 const START_NS: u64 = 1_000_000_000;
@@ -84,6 +85,9 @@ struct Harness {
     jitter: Option<u64>,
     /// What system audio reports, as the session does.
     loopback: LoopbackState,
+    /// The desk's ends of the voice queues, and the slot and generation of the next voice.
+    voices: VoiceLink,
+    next_voice: (usize, u64),
 }
 
 impl Harness {
@@ -125,6 +129,7 @@ impl Harness {
         let (command_tx, command_rx) = rtrb::RingBuffer::new(QUEUE_CAPACITY);
         let (garbage_tx, garbage_rx) = rtrb::RingBuffer::new(QUEUE_CAPACITY);
         let producer = bus.take_producer().expect("producer");
+        let (voice_bank_in, voices) = voice_bank();
         let (rings_tx, rings_rx) = rtrb::RingBuffer::new(4);
         let (monitor_garbage_tx, monitor_garbage_rx) = rtrb::RingBuffer::new(4);
         let mut core = MixerCore::new(
@@ -137,7 +142,8 @@ impl Harness {
         .with_monitor(MonitorPort {
             rings: rings_rx,
             garbage: monitor_garbage_tx,
-        });
+        })
+        .with_voices(voice_bank_in);
         core.tap = Some(Vec::new());
         let (events_tx, events) = mpsc::unbounded_channel();
         let loopback = LoopbackState::default();
@@ -178,7 +184,37 @@ impl Harness {
             base,
             jitter: None,
             loopback,
+            voices,
+            next_voice: (0, 0),
         }
+    }
+
+    /// Starts a voice in the next free slot. Returns its slot and generation.
+    fn play(&mut self, clip: &Arc<AudioClip>, settings: &VoiceSettings) -> (usize, u64) {
+        let (slot, generation) = (self.next_voice.0, self.next_voice.1 + 1);
+        self.next_voice = (slot + 1, generation);
+        let voice = Box::new(Voice::new(Arc::clone(clip), settings, generation));
+        self.voices
+            .commands
+            .push(VoiceCommand::Start { slot, voice })
+            .expect("room in the queue");
+        (slot, generation)
+    }
+
+    fn stop_voice(&mut self, (slot, generation): (usize, u64)) {
+        self.voices
+            .commands
+            .push(VoiceCommand::Stop { slot, generation })
+            .expect("room in the queue");
+    }
+
+    /// The voices that ended since the last call, as (slot, generation, aborted).
+    fn ended_voices(&mut self) -> Vec<(usize, u64, bool)> {
+        let mut ended = Vec::new();
+        while let Ok(done) = self.voices.finished.pop() {
+            ended.push((done.slot, done.generation, done.aborted));
+        }
+        ended
     }
 
     /// Hands the mixer a ring, and returns its reader, which stays with the caller.
@@ -651,6 +687,16 @@ fn the_mix_does_not_allocate() {
         },
     );
     harness.run(3.0);
+    // Two voices play through the window: a loop that is stopped inside it, and a clip that ends
+    // inside it. Their commands arrive from outside the window, as the desk sends them.
+    let looped = harness.play(
+        &sine_clip(4_800),
+        &VoiceSettings {
+            looping: true,
+            ..voice()
+        },
+    );
+    harness.play(&sine_clip(48_000), &voice());
     // Queue a graph and an input replacement, and keep the mixer from taking them yet.
     harness.fake.fail(&mic("mic-2"), &device_lost());
     // The edit also drops the EQ of the host channel, so a crossfade runs inside the window.
@@ -682,9 +728,16 @@ fn the_mix_does_not_allocate() {
     assert!(harness.core.queued_commands() >= 2, "a graph and an input wait");
     let first = harness.core.next_due_ns();
     let mut time = first.max(time);
-    for _ in 0..1000 {
+    for block in 0..1000 {
         time += 10 * MS;
         harness.fake.pump(time);
+        match block {
+            300 => harness.stop_voice(looped),
+            500 => {
+                harness.play(&sine_clip(48_000), &voice());
+            }
+            _ => {}
+        }
         assert_no_alloc(|| harness.core.run_due(time));
     }
     assert_eq!(
@@ -692,12 +745,15 @@ fn the_mix_does_not_allocate() {
         0,
         "the mixer took them inside the window"
     );
+    let ended = harness.ended_voices();
+    assert!(
+        ended.contains(&(looped.0, looped.1, false)) && ended.len() == 3,
+        "the loop was stopped and both clips ended inside the window: {ended:?}"
+    );
     assert!(harness.stats.blocks() > 1000);
     assert_eq!(harness.stats.panics(), 0);
-    assert!(
-        harness.stats.take_levels().is_some(),
-        "the meters ran inside the window"
-    );
+    let levels = harness.stats.take_levels().expect("the meters ran inside the window");
+    assert!(levels.overlay.peak_db > -60.0, "the overlay bus carried the voices");
 }
 
 #[test]
@@ -707,8 +763,8 @@ fn compressor_reduction_is_readable() {
     let reductions = harness.stats.reductions();
     assert_eq!(
         reductions.len(),
-        1,
-        "the compressor of the host channel: {reductions:?}"
+        2,
+        "the compressor of the host channel and that of the overlay bus: {reductions:?}"
     );
     assert_eq!(
         reductions[0].chain,
@@ -719,6 +775,13 @@ fn compressor_reduction_is_readable() {
         reductions[0].db.is_finite() && reductions[0].db < -0.5,
         "{}",
         reductions[0].db
+    );
+    assert_eq!(reductions[1].chain, Chain::Overlay);
+    assert_eq!(reductions[1].effect_id, "00000000-0000-4000-8000-000000000015".into());
+    assert!(
+        reductions[1].db.abs() < 0.05,
+        "no voice, no reduction: {}",
+        reductions[1].db
     );
     harness.view = ProgramView::default();
     harness.view_changed = true;
@@ -807,6 +870,7 @@ fn mixer_threads_start_and_stop() {
         test_tone: None,
         monitor: None,
         loopback: bridge_platform::LoopbackState::default(),
+        voices: None,
     })
     .expect("mixer");
     assert!(bus.mixer_running());
@@ -823,6 +887,7 @@ fn mixer_threads_start_and_stop() {
             test_tone: None,
             monitor: None,
             loopback: bridge_platform::LoopbackState::default(),
+            voices: None,
         })
         .is_err(),
         "one mixer per bus"
@@ -871,6 +936,7 @@ fn the_monitor_thread_starts_plays_and_stops_with_the_mixer() {
             events: Some(events_tx),
         }),
         loopback: bridge_platform::LoopbackState::default(),
+        voices: None,
     })
     .expect("mixer");
     let stats = mixer.stats().monitor().expect("a mixer with a monitor");
@@ -1004,10 +1070,13 @@ fn a_compressor_reports_its_reduction_with_the_levels() {
     let mut harness = Harness::with_doc(doc);
     harness.run(2.0);
     let levels = harness.stats.take_levels().expect("levels");
-    assert_eq!(levels.reductions.len(), 1, "{:?}", levels.reductions);
+    // The host channel's compressor, then the overlay bus's, which hears no voice.
+    assert_eq!(levels.reductions.len(), 2, "{:?}", levels.reductions);
     assert_eq!(levels.reductions[0].effect_id, "00000000-0000-4000-8000-000000000012");
     assert!(levels.reductions[0].db < -0.5, "{}", levels.reductions[0].db);
     assert!(levels.reductions[0].db.is_finite());
+    assert_eq!(levels.reductions[1].effect_id, "00000000-0000-4000-8000-000000000015");
+    assert!(levels.reductions[1].db.abs() < 0.05, "{}", levels.reductions[1].db);
 }
 
 #[test]
@@ -1020,7 +1089,7 @@ fn a_silent_input_has_no_reduction() {
     harness.fake.fail(&mic("mic-1"), &device_lost());
     harness.run(1.5);
     let levels = harness.stats.take_levels().expect("levels");
-    assert_eq!(levels.reductions.len(), 1);
+    assert_eq!(levels.reductions.len(), 2);
     assert!(levels.reductions[0].db > -0.05, "{}", levels.reductions[0].db);
 }
 
@@ -1239,6 +1308,13 @@ fn the_mix_does_not_allocate_with_a_monitor() {
     let (second_writer, second_reader) = monitor_ring();
     let mut second = Some(second_writer);
     harness.monitor.rings.push(Some(first)).expect("room in the queue");
+    harness.play(
+        &sine_clip(4_800),
+        &VoiceSettings {
+            looping: true,
+            ..voice()
+        },
+    );
     let mut time = harness.now;
     for block in 0..1500_u32 {
         time += 10 * MS;
@@ -1258,6 +1334,7 @@ fn the_mix_does_not_allocate_with_a_monitor() {
         while harness.monitor.garbage.pop().is_ok() {}
     }
     assert!(first_reader.dropped_frames() > 0, "the first ring was full");
+    assert!(harness.ended_voices().is_empty(), "the loop plays on");
     assert!(second_reader.dropped_frames() > 0, "the second ring was full");
     assert_eq!(harness.stats.panics(), 0);
 }
@@ -1324,4 +1401,205 @@ fn a_fallback_leaves_channels_without_system_audio_in_the_monitor() {
         !silent(monitor_between(&harness, 1.0, 3.0)),
         "a microphone channel keeps its monitor"
     );
+}
+
+// --- Overlay voices (stage 9, J) ---------------------------------------------------------------
+
+fn voice() -> VoiceSettings {
+    VoiceSettings {
+        volume_db: 0.0,
+        muted: false,
+        looping: false,
+        playback_rate: 1.0,
+        start_sec: 0.0,
+        end_sec: None,
+    }
+}
+
+/// A stereo clip of 440 Hz at 0.7.
+fn sine_clip(frames: usize) -> Arc<AudioClip> {
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "a test signal"
+    )]
+    let samples: Vec<f32> = (0..frames)
+        .flat_map(|frame| {
+            let value = (0.7 * (std::f64::consts::TAU * 440.0 * frame as f64 / 48_000.0).sin()) as f32;
+            [value, value]
+        })
+        .collect();
+    Arc::new(AudioClip {
+        channels: 2,
+        samples: samples.into(),
+    })
+}
+
+fn constant_clip(frames: usize, value: f32) -> Arc<AudioClip> {
+    Arc::new(AudioClip {
+        channels: 1,
+        samples: vec![value; frames].into(),
+    })
+}
+
+/// The fixture with its effects, both channels muted so that only voices sound, and the overlay
+/// fader at 0 dB.
+fn voices_only() -> Value {
+    let mut doc = fixture_with_effects();
+    for channel in mixer(&mut doc)["channels"].as_array_mut().expect("channels") {
+        channel["muted"] = json!(true);
+    }
+    mixer(&mut doc)["overlay"]["faderDb"] = json!(0);
+    doc
+}
+
+fn bits(samples: &[f32]) -> Vec<u32> {
+    samples.iter().map(|sample| sample.to_bits()).collect()
+}
+
+#[test]
+fn a_voice_reaches_the_program_after_the_master_and_the_monitor_before_it() {
+    let mut doc = fixture();
+    for channel in mixer(&mut doc)["channels"].as_array_mut().expect("channels") {
+        channel["muted"] = json!(true);
+    }
+    mixer(&mut doc)["overlay"]["faderDb"] = json!(0);
+    let mut harness = Harness::with_doc(doc);
+    harness.attach_monitor();
+    harness.run(0.5);
+    assert!(silent(harness.program(0.2, 0.5)), "nothing plays before the voice");
+    harness.play(&constant_clip(48_000, 0.5), &voice());
+    harness.run(0.5);
+    // The master volume of the fixture is 0.8 and the monitor does not pass the master.
+    let program = harness.program(0.8, 0.95);
+    assert!(
+        left(program).all(|sample| (sample - 0.4).abs() < 1e-6),
+        "program {:?}",
+        &program[..4]
+    );
+    assert!(right(program).all(|sample| (sample - 0.4).abs() < 1e-6));
+    let monitor = &harness.monitor_sound()[80 * 960..95 * 960];
+    assert!(
+        left(monitor).all(|sample| (sample - 0.5).abs() < 1e-6),
+        "monitor {:?}",
+        &monitor[..4]
+    );
+}
+
+#[test]
+fn voices_keep_time_without_a_document() {
+    let mut harness = Harness::with_doc(voices_only());
+    harness.run(0.2);
+    harness.view = ProgramView::default();
+    harness.view_changed = true;
+    harness.run(0.2);
+    // 0.3 s of sound, played while nothing is loaded.
+    harness.play(&constant_clip(14_400, 0.5), &voice());
+    harness.run(0.2);
+    assert!(harness.ended_voices().is_empty(), "0.2 s of 0.3 s");
+    harness.run(0.2);
+    assert_eq!(
+        harness.ended_voices(),
+        vec![(0, 1, false)],
+        "it ended on time, not aborted"
+    );
+    assert!(silent(harness.program(0.6, 0.8)), "nothing is heard without a graph");
+    // The document comes back and a new voice is heard.
+    harness.edit(|_| {});
+    harness.run(0.3);
+    harness.play(&constant_clip(48_000, 0.5), &voice());
+    harness.run(0.3);
+    assert!(!silent(harness.program(1.2, 1.3)));
+}
+
+#[test]
+fn a_hundred_graph_swaps_and_scene_switches_leave_a_voice_untouched() {
+    fn run(swaps: bool) -> Vec<u32> {
+        let mut harness = Harness::with_doc(voices_only());
+        harness.run(0.2);
+        harness.play(
+            &sine_clip(4_800),
+            &VoiceSettings {
+                looping: true,
+                ..voice()
+            },
+        );
+        for swap in 0..100_u32 {
+            if swaps {
+                harness.edit(|doc| mixer(doc)["channels"][0]["faderDb"] = json!(f64::from(swap % 7) - 3.0));
+                if swap % 2 == 1 {
+                    harness.view.scene_id = None;
+                }
+            }
+            harness.run(0.03);
+        }
+        assert!(harness.ended_voices().is_empty());
+        bits(harness.program(0.3, 3.1)).clone()
+    }
+    let still = run(false);
+    let swapped = run(true);
+    assert!(still.len() > 100_000);
+    assert_eq!(still, swapped, "the voice and the overlay bus did not notice");
+}
+
+#[test]
+fn a_panic_aborts_the_voices_and_the_next_voice_plays() {
+    let mut harness = Harness::with_doc(voices_only());
+    let first = harness.play(&constant_clip(480_000, 0.5), &voice());
+    let second = harness.play(
+        &sine_clip(480_000),
+        &VoiceSettings {
+            looping: true,
+            ..voice()
+        },
+    );
+    harness.run(1.0);
+    assert!(!silent(harness.program(0.5, 1.0)));
+    harness.core.panic_next = true;
+    harness.run(0.02);
+    assert_eq!(harness.stats.panics(), 1);
+    let mut ended = harness.ended_voices();
+    ended.sort_unstable();
+    assert_eq!(ended, vec![(first.0, first.1, true), (second.0, second.1, true)]);
+    harness.run(1.0);
+    assert!(silent(harness.program(1.2, 2.0)), "both are over");
+    harness.play(&constant_clip(48_000, 0.5), &voice());
+    harness.run(0.5);
+    assert!(!silent(harness.program(2.1, 2.4)), "the next voice plays");
+    assert_eq!(harness.stats.panics(), 1);
+}
+
+#[test]
+fn the_overlay_level_reads_a_voice_after_the_fader() {
+    // Without the compressor of the fixture, which adds make-up gain.
+    let mut doc = voices_only();
+    mixer(&mut doc)["overlay"]["effects"] = json!([]);
+    let mut harness = Harness::with_doc(doc);
+    harness.run(0.5);
+    let quiet = harness.stats.take_levels().expect("levels");
+    assert_db((quiet.overlay.peak_db, quiet.overlay.rms_db), (-60.0, -60.0), 0.0);
+    harness.play(&constant_clip(480_000, 0.5), &voice());
+    harness.run(1.0);
+    let levels = harness.stats.take_levels().expect("levels");
+    assert_db((levels.overlay.peak_db, levels.overlay.rms_db), (-6.02, -6.02), 0.1);
+    harness.edit(|doc| mixer(doc)["overlay"]["faderDb"] = json!(-6));
+    harness.run(0.2);
+    // The peak holds the highest value since the last reading, which includes the ramp.
+    harness.stats.take_levels().expect("levels");
+    harness.run(0.5);
+    let levels = harness.stats.take_levels().expect("levels");
+    assert_db((levels.overlay.peak_db, levels.overlay.rms_db), (-12.04, -12.04), 0.1);
+}
+
+#[test]
+fn a_stopped_voice_fades_out_on_the_program() {
+    let mut harness = Harness::with_doc(voices_only());
+    harness.run(0.2);
+    let voice = harness.play(&constant_clip(480_000, 0.5), &voice());
+    harness.run(0.5);
+    harness.stop_voice(voice);
+    harness.run(0.5);
+    assert_eq!(harness.ended_voices(), vec![(voice.0, voice.1, false)]);
+    let program = harness.program(0.9, 1.0);
+    assert!(silent(program));
 }

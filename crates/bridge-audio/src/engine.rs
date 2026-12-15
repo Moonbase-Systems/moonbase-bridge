@@ -14,6 +14,7 @@ use crate::block::{BLOCK_FRAMES, BLOCK_NS, CHANNELS, InputBlock, MAX_CATCH_UP, M
 use crate::drift::DriftCompensator;
 use crate::graph::MixGraph;
 use crate::pcm::PcmProducer;
+use crate::voices::VoiceBank;
 
 /// Capacity of both queues.
 pub(crate) const QUEUE_CAPACITY: usize = 64;
@@ -74,6 +75,10 @@ pub(crate) struct MixerCore {
     /// The slot of the diagnostic tone, added to the program after the master.
     tone_slot: Option<usize>,
     monitor_port: Option<MonitorPort>,
+    /// The overlay voices. They keep time in every block, also while no graph plays them.
+    voices: Option<VoiceBank>,
+    /// What the overlay bus gets while there are no voices.
+    silence: Vec<f32>,
     /// The ring of the monitor mix. Full means frames are dropped, never waited for.
     monitor_writer: Option<Box<AudioWriter>>,
     /// Makes the next `run_due` panic, for the test of the panic guard.
@@ -115,6 +120,8 @@ impl MixerCore {
             counters,
             tone_slot,
             monitor_port: None,
+            voices: None,
+            silence: vec![0.0; BLOCK_FRAMES * CHANNELS],
             monitor_writer: None,
             #[cfg(test)]
             panic_next: false,
@@ -126,6 +133,12 @@ impl MixerCore {
     /// Lets the monitor thread hand rings to this mixer.
     pub(crate) fn with_monitor(mut self, port: MonitorPort) -> Self {
         self.monitor_port = Some(port);
+        self
+    }
+
+    /// Gives the mixer the overlay voices.
+    pub(crate) fn with_voices(mut self, bank: VoiceBank) -> Self {
+        self.voices = Some(bank);
         self
     }
 
@@ -174,8 +187,14 @@ impl MixerCore {
                 None => block.channels = 0,
             }
         }
+        // The voices play on whether or not there is a graph: without one they are not heard, but
+        // they keep their time.
+        let overlay = match self.voices.as_mut() {
+            Some(bank) => bank.render(),
+            None => &self.silence,
+        };
         if let Some(graph) = self.graph.as_mut() {
-            graph.process(&self.blocks, &mut self.program, &mut self.monitor);
+            graph.process(&self.blocks, overlay, &mut self.program, &mut self.monitor);
         } else {
             // Nothing is loaded: the monitor must not repeat its last block.
             self.program.fill(0.0);
@@ -279,6 +298,10 @@ impl MixerCore {
     pub(crate) fn recover_after_panic(&mut self) {
         for input in self.inputs.iter_mut().flatten() {
             input.reset();
+        }
+        // The desk hears that every voice stopped, so what Studio shows is true.
+        if let Some(bank) = self.voices.as_mut() {
+            bank.abort_all();
         }
         if let Some(old) = self.graph.take() {
             // Dropped here when the queue is full. This path is rare, and not real-time.

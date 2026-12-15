@@ -25,6 +25,7 @@ use crate::meter::MeterBoard;
 use crate::monitor::{MonitorConfig, MonitorControl, MonitorStats};
 use crate::pcm::PcmBus;
 use crate::plan::Chain;
+use crate::voices::VoiceBank;
 
 /// How often the control thread looks at the view and the sessions.
 const CONTROL_INTERVAL: Duration = Duration::from_millis(50);
@@ -61,6 +62,8 @@ pub struct MixerConfig {
     /// Where system audio reports a fallback on plain loopback (the same state the session
     /// factory was given). Channels with system audio then leave the monitor.
     pub loopback: LoopbackState,
+    /// The overlay voices, from the overlay desk. `None`: the overlay bus plays silence.
+    pub voices: Option<VoiceBank>,
 }
 
 /// The sources with a session and how their rings do.
@@ -149,7 +152,7 @@ impl MixStats {
 
     /// The meters since the last call, which resets the peaks, so one caller only. `None` without
     /// a document, and when the mixer made no block since the last call. The compressor
-    /// reductions are those of [`Self::reductions`] (the overlay bus has none until step J).
+    /// reductions are those of [`Self::reductions`], the overlay bus's included.
     pub fn take_levels(&self) -> Option<AudioLevels> {
         let blocks = self.blocks();
         if self.levels_at.swap(blocks, Ordering::Relaxed) == blocks {
@@ -164,7 +167,6 @@ impl MixStats {
         levels.reductions = self
             .reductions()
             .into_iter()
-            .filter(|reduction| reduction.chain != Chain::Overlay)
             .map(|reduction| EffectReduction {
                 effect_id: reduction.effect_id.to_string(),
                 db: reduction.db,
@@ -217,6 +219,7 @@ impl Mixer {
             test_tone,
             monitor,
             loopback,
+            voices,
         } = config;
         let monitor_view = view.clone();
         let producer = pcm
@@ -238,6 +241,9 @@ impl Mixer {
         let mut core = MixerCore::new(command_rx, garbage_tx, producer, Arc::clone(&counters), tone_slot);
         if let Some(port) = monitor_port {
             core = core.with_monitor(port);
+        }
+        if let Some(bank) = voices {
+            core = core.with_voices(bank);
         }
         let mut control = Control::new(
             sessions,

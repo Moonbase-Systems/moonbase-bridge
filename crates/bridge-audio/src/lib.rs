@@ -33,6 +33,7 @@ mod routing;
 mod test_alloc;
 #[cfg(test)]
 mod testing;
+mod voices;
 
 #[cfg(test)]
 #[global_allocator]
@@ -51,3 +52,4 @@ pub use plan::{
     PlanIssue, SYSTEM_DEVICE_ID, SourceInput, SourcePlan,
 };
 pub use routing::{ChannelRouteInput, OverlayRouteInput, Route, route_channel, route_overlay_bus, scene_has_solo};
+pub use voices::{AudioClip, VoiceBank};

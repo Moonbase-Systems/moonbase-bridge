@@ -328,6 +328,7 @@ fn start_mixer(
         test_tone: audio.test_tone.then(test_tone_key),
         monitor,
         loopback: audio.loopback.clone(),
+        voices: None,
     })
     .inspect_err(|error| tracing::error!(%error, "cannot start the mixer; the program mix stays silent"))
     .ok()

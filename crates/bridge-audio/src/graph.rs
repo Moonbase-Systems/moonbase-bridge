@@ -13,7 +13,7 @@ use crate::block::{BLOCK_FRAMES, CHANNELS, InputBlock};
 use crate::effects::{EffectChain, ReductionCell, build_chain};
 use crate::meter::{Meter, MeterBoard};
 use crate::pan::{PanGains, pan_mono, pan_stereo};
-use crate::plan::{Chain, ChannelPlan, MixPlan};
+use crate::plan::{Chain, ChannelPlan, MixPlan, OverlayBusPlan};
 use crate::ramp::Ramp;
 
 /// Plan values are f64; the mixer works in f32.
@@ -222,10 +222,62 @@ struct MasterStrip {
     meter: Meter,
 }
 
-/// Every channel and the master.
+/// The overlay bus: voices → effects → fader → mute → sends. The voices are summed by the mixer.
+#[derive(Debug)]
+struct OverlayStrip {
+    effects: EffectChain,
+    fader: Ramp,
+    mute: Ramp,
+    program_send: Ramp,
+    monitor_send: Ramp,
+    /// Reads the stereo output after the mute, as a channel's meter does.
+    meter: Meter,
+    /// The bus after its chain, stereo.
+    block: Vec<f32>,
+}
+
+impl OverlayStrip {
+    fn new(plan: &OverlayBusPlan) -> Self {
+        Self {
+            effects: build_chain(&plan.effects),
+            fader: Ramp::new(gain(plan.fader)),
+            mute: Ramp::new(gain(plan.mute)),
+            program_send: Ramp::new(gain(plan.program_send)),
+            monitor_send: Ramp::new(gain(plan.monitor_send)),
+            meter: Meter::new(),
+            block: vec![0.0; BLOCK_FRAMES * CHANNELS],
+        }
+    }
+
+    /// Takes the running values of the old graph's bus, so nothing jumps and a compressor or
+    /// limiter keeps its tail.
+    fn adopt(&mut self, old: &mut Self) {
+        self.fader.start_at(old.fader.current());
+        self.mute.start_at(old.mute.current());
+        self.program_send.start_at(old.program_send.current());
+        self.monitor_send.start_at(old.monitor_send.current());
+        self.effects.carry_from(&mut old.effects);
+        std::mem::swap(&mut self.meter, &mut old.meter);
+    }
+
+    /// Runs `voices` through the bus and adds the result to the program and the monitor. The
+    /// bus runs on silence too, so the tails of its effects run out.
+    fn process(&mut self, voices: &[f32], program: &mut [f32], monitor: &mut [f32]) {
+        self.block.copy_from_slice(voices);
+        self.effects.process(&mut self.block, CHANNELS);
+        self.fader.apply(&mut self.block, CHANNELS);
+        self.mute.apply(&mut self.block, CHANNELS);
+        self.meter.push(&self.block);
+        self.program_send.add_scaled(&self.block, program, CHANNELS);
+        self.monitor_send.add_scaled(&self.block, monitor, CHANNELS);
+    }
+}
+
+/// Every channel, the overlay bus and the master.
 #[derive(Debug)]
 pub(crate) struct MixGraph {
     channels: Vec<ChannelStrip>,
+    overlay: OverlayStrip,
     master: MasterStrip,
 }
 
@@ -238,6 +290,7 @@ pub(crate) fn build_graph(plan: &MixPlan, slot_of: &HashMap<SourceId, usize>, pr
             .iter()
             .map(|channel| ChannelStrip::new(channel, slot_of, previous))
             .collect(),
+        overlay: OverlayStrip::new(&plan.overlay),
         master: MasterStrip {
             effects: build_chain(&plan.master.effects),
             volume: Ramp::new(gain(plan.master.volume)),
@@ -271,17 +324,19 @@ impl MixGraph {
             .flat_map(|channel| meter(Chain::Channel(channel.id.clone()), &channel.effects))
             .collect();
         meters.extend(meter(Chain::Master, &self.master.effects));
+        meters.extend(meter(Chain::Overlay, &self.overlay.effects));
         meters
     }
 
     /// At a swap, on the mixer thread: ramps start at the old graph's values and run to the new
-    /// targets, and effects carry their state. The master always carries.
+    /// targets, and effects carry their state. The overlay bus and the master always carry.
     pub(crate) fn adopt(&mut self, old: &mut Self) {
         for channel in self.channels.iter_mut().filter(|channel| channel.carried) {
             if let Some(before) = old.channels.iter_mut().find(|before| before.id == channel.id) {
                 channel.adopt(before);
             }
         }
+        self.overlay.adopt(&mut old.overlay);
         self.master.volume.start_at(old.master.volume.current());
         self.master.mute.start_at(old.master.mute.current());
         self.master.effects.carry_from(&mut old.master.effects);
@@ -295,17 +350,20 @@ impl MixGraph {
                 channel.meter.connect(Arc::clone(cell));
             }
         }
+        self.overlay.meter.connect(Arc::clone(&board.overlay));
         self.master.meter.connect(Arc::clone(&board.master));
     }
 
-    /// One block. `program` and `monitor` are `BLOCK_FRAMES` interleaved stereo frames, overwritten.
-    pub(crate) fn process(&mut self, inputs: &[InputBlock], program: &mut [f32], monitor: &mut [f32]) {
+    /// One block. `overlay` is the sum of the overlay voices, `program` and `monitor` are
+    /// overwritten. All three are `BLOCK_FRAMES` interleaved stereo frames.
+    pub(crate) fn process(&mut self, inputs: &[InputBlock], overlay: &[f32], program: &mut [f32], monitor: &mut [f32]) {
         program.fill(0.0);
         monitor.fill(0.0);
         for channel in &mut self.channels {
             channel.process(inputs, program, monitor);
         }
-        // Step J: the overlay bus (fader, mute, sends) adds here.
+        // The overlay bus adds to the program before the master effects, as Studio's graph does.
+        self.overlay.process(overlay, program, monitor);
         self.master.effects.process(program, CHANNELS);
         self.master.volume.apply(program, CHANNELS);
         self.master.mute.apply(program, CHANNELS);
@@ -375,6 +433,8 @@ mod tests {
     struct Out {
         program: Vec<f32>,
         monitor: Vec<f32>,
+        /// What the overlay voices sum to. Silence unless a test sets it.
+        overlay: Vec<f32>,
     }
 
     impl Out {
@@ -382,11 +442,20 @@ mod tests {
             Self {
                 program: vec![0.0; 960],
                 monitor: vec![0.0; 960],
+                overlay: vec![0.0; 960],
+            }
+        }
+
+        /// The overlay voices sum to `value` on both sides.
+        fn with_overlay(value: f32) -> Self {
+            Self {
+                overlay: vec![value; 960],
+                ..Self::new()
             }
         }
 
         fn run(&mut self, graph: &mut MixGraph, inputs: &[InputBlock]) {
-            graph.process(inputs, &mut self.program, &mut self.monitor);
+            graph.process(inputs, &self.overlay, &mut self.program, &mut self.monitor);
         }
     }
 
@@ -657,5 +726,229 @@ mod tests {
             last = frame[0];
         }
         assert!(largest < 0.01, "largest step {largest}");
+    }
+
+    /// The overlay bus alone: no channel plays, and the bus has no effect, unity gain and the
+    /// sends to the program only.
+    fn overlay_plan() -> MixPlan {
+        let mut plan = host_plan();
+        plan.channels.clear();
+        plan.overlay.effects.clear();
+        plan.overlay.fader = 1.0;
+        plan.overlay.mute = 1.0;
+        plan.overlay.program_send = 1.0;
+        plan.overlay.monitor_send = 0.0;
+        plan
+    }
+
+    fn silence() -> Vec<InputBlock> {
+        vec![InputBlock::EMPTY; 4]
+    }
+
+    /// Two blocks of a steady graph, so every ramp has settled.
+    fn settled(plan: &MixPlan, mut out: Out) -> (MixGraph, Out) {
+        let mut graph = build_graph(plan, &slots(), &[]);
+        out.run(&mut graph, &silence());
+        out.run(&mut graph, &silence());
+        (graph, out)
+    }
+
+    #[test]
+    fn the_overlay_fader_scales_the_voices() {
+        let mut plan = overlay_plan();
+        plan.overlay.fader = db_to_gain(-6.0);
+        let (_graph, out) = settled(&plan, Out::with_overlay(0.5));
+        for sample in &out.program {
+            close(*sample, 0.5 * db_to_gain(-6.0), 1e-6);
+        }
+        assert!(
+            out.monitor.iter().all(|sample| sample.to_bits() == 0),
+            "no monitor send"
+        );
+    }
+
+    #[test]
+    fn the_overlay_mute_ramps_to_silence_in_one_block() {
+        let plan = overlay_plan();
+        let (mut old, mut out) = settled(&plan, Out::with_overlay(0.5));
+        close(out.program[0], 0.5, 1e-6);
+        let mut muted = plan.clone();
+        muted.overlay.mute = 0.0;
+        let mut graph = build_graph(&muted, &slots(), &[]);
+        graph.adopt(&mut old);
+        out.run(&mut graph, &silence());
+        assert!(out.program[0] > 0.49, "starts at the old level: {}", out.program[0]);
+        assert!(out.program[958].abs() < 0.01);
+        out.run(&mut graph, &silence());
+        assert!(out.program.iter().all(|sample| sample.to_bits() == 0), "exact zeros");
+    }
+
+    #[test]
+    fn the_overlay_sends_pick_the_program_and_the_monitor() {
+        let mut plan = overlay_plan();
+        plan.overlay.program_send = 0.0;
+        plan.overlay.monitor_send = 1.0;
+        let (_graph, out) = settled(&plan, Out::with_overlay(0.25));
+        assert!(
+            out.program.iter().all(|sample| sample.to_bits() == 0),
+            "off the program"
+        );
+        close(out.monitor[0], 0.25, 1e-6);
+        plan.overlay.program_send = 1.0;
+        let (_graph, out) = settled(&plan, Out::with_overlay(0.25));
+        close(out.program[0], 0.25, 1e-6);
+        close(out.monitor[0], 0.25, 1e-6);
+    }
+
+    #[test]
+    fn the_overlay_sends_follow_monitoring_and_solo_of_the_document() {
+        let route = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut doc = fixture();
+            edit(crate::testing::mixer(&mut doc));
+            let plan = MixPlan::from_view(&view(&doc, 1)).expect("plan");
+            (plan.overlay.program_send, plan.overlay.monitor_send)
+        };
+        // The fixture's bus is solo, with `monitor-and-output`.
+        assert_eq!(route(&|_| {}), (1.0, 1.0));
+        assert_eq!(
+            route(&|mixer| mixer["overlay"]["monitoring"] = "off".into()),
+            (1.0, 1.0)
+        );
+        assert_eq!(
+            route(&|mixer| {
+                mixer["overlay"]["solo"] = false.into();
+                mixer["overlay"]["monitoring"] = "off".into();
+            }),
+            (1.0, 0.0)
+        );
+        // A channel with solo takes a bus without solo off the monitor.
+        assert_eq!(
+            route(&|mixer| {
+                mixer["overlay"]["solo"] = false.into();
+                mixer["channels"][0]["solo"] = true.into();
+            }),
+            (1.0, 0.0)
+        );
+        assert_eq!(
+            route(&|mixer| mixer["overlay"]["monitoring"] = "monitor".into()),
+            (0.0, 1.0)
+        );
+    }
+
+    #[test]
+    fn a_compressor_on_the_overlay_reports_under_the_overlay_chain() {
+        let plan = MixPlan::from_view(&view(&fixture_with_effects(), 1)).expect("plan");
+        let graph = build_graph(&plan, &slots(), &[]);
+        let overlay: Vec<_> = graph
+            .reductions()
+            .into_iter()
+            .filter(|meter| meter.chain == Chain::Overlay)
+            .collect();
+        assert_eq!(overlay.len(), 1);
+        assert_eq!(
+            overlay[0].effect_id,
+            EffectId::from("00000000-0000-4000-8000-000000000015")
+        );
+    }
+
+    #[test]
+    fn the_overlay_compressor_works_on_the_voices() {
+        let mut plan = overlay_plan();
+        plan.overlay.effects = vec![compressor_plan(-20.0, 20.0)];
+        let mut graph = build_graph(&plan, &slots(), &[]);
+        let mut out = Out::with_overlay(0.5);
+        for _ in 0..60 {
+            out.run(&mut graph, &silence());
+        }
+        // 0.5 is 14 dB over the threshold. Chrome's compressor adds make-up gain by itself, so
+        // the level falls by less than the reduction, but it falls.
+        assert!(out.program[958] < 0.45, "{}", out.program[958]);
+        let cells = graph.reductions();
+        assert!(cells[0].cell.load() < -5.0, "{}", cells[0].cell.load());
+    }
+
+    #[test]
+    fn the_overlay_passes_the_master_volume_mute_and_effects() {
+        let mut plan = overlay_plan();
+        plan.master.volume = 0.5;
+        let (_graph, out) = settled(&plan, Out::with_overlay(0.5));
+        close(out.program[0], 0.25, 1e-6);
+        plan.master.volume = 1.0;
+        plan.master.effects = vec![compressor_plan(-20.0, 20.0)];
+        let mut graph = build_graph(&plan, &slots(), &[]);
+        let mut out = Out::with_overlay(0.5);
+        for _ in 0..60 {
+            out.run(&mut graph, &silence());
+        }
+        assert!(
+            out.program[958] < 0.45,
+            "the master compressor works on it: {}",
+            out.program[958]
+        );
+        plan.master.effects.clear();
+        plan.master.mute = 0.0;
+        let (_graph, out) = settled(&plan, Out::with_overlay(0.5));
+        assert!(
+            out.program.iter().all(|sample| sample.to_bits() == 0),
+            "the master mute"
+        );
+        assert!(out.monitor.iter().all(|sample| sample.to_bits() == 0));
+    }
+
+    #[test]
+    fn the_overlay_is_added_to_the_channels_before_the_clip() {
+        let mut plan = host_plan();
+        plan.overlay.effects.clear();
+        plan.overlay.fader = 1.0;
+        plan.overlay.mute = 1.0;
+        plan.overlay.program_send = 1.0;
+        let all = inputs(input(1, 0.5, 0.5), InputBlock::EMPTY);
+        let mut graph = build_graph(&plan, &slots(), &[]);
+        let mut out = Out::with_overlay(0.9);
+        out.run(&mut graph, &all);
+        out.run(&mut graph, &all);
+        // 0.9 and the host's 0.5 at -3 dB add to more than full scale, and the clamp comes after.
+        assert!(out.program.iter().all(|sample| sample.to_bits() == 1.0_f32.to_bits()));
+    }
+
+    #[test]
+    fn the_overlay_meter_reads_the_bus_after_the_mute() {
+        use crate::meter::MeterBoard;
+        let plan = overlay_plan();
+        let board = MeterBoard::for_plan(&plan, None);
+        let mut graph = build_graph(&plan, &slots(), &[]);
+        graph.connect_meters(&board);
+        let mut out = Out::with_overlay(0.5);
+        out.run(&mut graph, &silence());
+        out.run(&mut graph, &silence());
+        let levels = board.take();
+        assert!(
+            (levels.overlay.peak_db + 6.02).abs() < 0.1,
+            "{}",
+            levels.overlay.peak_db
+        );
+        assert!(levels.master.peak_db > -7.0, "the master hears it too");
+    }
+
+    #[test]
+    fn a_swap_keeps_the_overlay_compressor_state() {
+        let mut plan = overlay_plan();
+        plan.overlay.effects = vec![compressor_plan(-20.0, 20.0)];
+        let mut old = build_graph(&plan, &slots(), &[]);
+        let mut out = Out::with_overlay(0.5);
+        for _ in 0..60 {
+            out.run(&mut old, &silence());
+        }
+        let before = out.program.clone();
+        let mut graph = build_graph(&plan, &slots(), &[]);
+        graph.adopt(&mut old);
+        out.run(&mut graph, &silence());
+        assert!(
+            out.program
+                .iter()
+                .zip(&before)
+                .all(|(after, before)| (after - before).abs() < 1e-4),
+            "the compressor goes on where it was"
+        );
     }
 }
