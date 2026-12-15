@@ -20,14 +20,19 @@ use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use bridge_audio::{AudioSourceEvent, Mixer, MixerConfig, MonitorConfig, PcmBus};
+use bridge_audio::{
+    AudioSourceEvent, Mixer, MixerConfig, MonitorConfig, OverlayConfig, OverlayDesk, PcmBus, VoiceBank,
+};
 use bridge_contract::{
     CONTRACT_VERSION, Capabilities, Device, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_AUDIO_MIX,
-    FEATURE_AUDIO_MONITOR, FEATURE_CAMERA_CAPTURE, FEATURE_PROGRAM_PREVIEW, FEATURE_SCREEN_CAPTURE,
-    FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO, FEATURE_WINDOW_CAPTURE, MonitorStatePayload, RendererInfo,
-    ServerFrame,
+    FEATURE_AUDIO_MONITOR, FEATURE_CAMERA_CAPTURE, FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW,
+    FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO, FEATURE_WINDOW_CAPTURE, MonitorStatePayload,
+    OverlayVoiceEnded, RendererInfo, ServerFrame,
 };
-use bridge_encoder::{FfmpegConfig, FfmpegOutput, Input, ShutdownTrigger, Telemetry, VideoSessions, shutdown_pair};
+use bridge_encoder::{
+    AudioClips, AudioFileSessions, FfmpegConfig, FfmpegOutput, Input, ShutdownTrigger, Telemetry, VideoSessions,
+    shutdown_pair,
+};
 use bridge_platform::{AudioManager, DeviceWatcher, GpuShareSlot, SourceManager, TestToneSessions, test_tone_key};
 use bridge_render::{
     AssetDir, Compositor, FrameBus, PreviewSubscription, ProgramHooks, ProgramRenderer, RendererSetup, Size,
@@ -128,6 +133,32 @@ struct AudioSetup {
     monitor: bool,
     /// What system audio reports: the endpoint it captures when process loopback is not available.
     loopback: bridge_platform::LoopbackState,
+    /// Decodes the clips of the overlay sounds. Set only when Bridge advertises `overlay_sounds`.
+    clips: Option<Arc<AudioClips>>,
+}
+
+/// What audio files need: `ffmpeg` to decode them and the asset store that holds them.
+#[derive(Debug, Default)]
+struct AudioFiles {
+    ffmpeg: Option<PathBuf>,
+    /// `None` when the asset directory did not open.
+    assets: Option<PathBuf>,
+}
+
+impl AudioFiles {
+    /// Audio files and overlay sounds need the same two things.
+    fn new(ffmpeg: Option<PathBuf>, store: Option<&AssetStore>) -> Self {
+        Self {
+            ffmpeg,
+            assets: store.map(|store| store.dir().to_owned()),
+        }
+    }
+}
+
+/// Whether Bridge advertises `overlay_sounds`: the mix is announced, the asset store is open, and
+/// an `ffmpeg` was found. The same three things make audio files play.
+const fn overlay_announced(announce: bool, assets: bool, decoder: bool) -> bool {
+    announce && assets && decoder
 }
 
 impl AudioSetup {
@@ -136,12 +167,17 @@ impl AudioSetup {
     /// The program is the mix unless `--test-pattern` publishes a sine instead, and with a renderer
     /// or a simulated output, because without one `with_audio` is not wired. Then Bridge
     /// advertises `audio_mix` and sends `audio.levels`, on Windows only, where devices open. It
-    /// also advertises `system_audio`, and `audio_monitor` with the monitor, unless `--no-monitor`. No output has
-    /// to exist yet: one can be plugged in later.
-    fn new(cli: &Cli, has_renderer: bool, features: &mut Vec<String>) -> Self {
+    /// also advertises `system_audio`, and `audio_monitor` with the monitor, unless `--no-monitor`,
+    /// and `overlay_sounds` when the asset store is open and `ffmpeg` is there. No output has to
+    /// exist yet: one can be plugged in later.
+    fn new(cli: &Cli, has_renderer: bool, features: &mut Vec<String>, files: AudioFiles) -> Self {
         let test_tone = cli.audio_test_tone;
         let loopback = bridge_platform::LoopbackState::default();
         let mut factory = bridge_platform::system_audio_sessions_with(loopback.clone());
+        if let Some(assets) = &files.assets {
+            // A file source plays the file of the asset store, decoded by `ffmpeg`.
+            factory = Box::new(AudioFileSessions::new(files.ffmpeg.clone(), assets.clone(), factory));
+        }
         if test_tone {
             factory = Box::new(TestToneSessions::new(factory));
             tracing::warn!("the program mix carries a 1 kHz test tone at -12 dBFS (--audio-test-tone)");
@@ -166,6 +202,13 @@ impl AudioSetup {
         if announce {
             features.push(FEATURE_SYSTEM_AUDIO.to_owned());
         }
+        let clips = overlay_announced(announce, files.assets.is_some(), files.ffmpeg.is_some())
+            .then(|| files.ffmpeg.zip(files.assets))
+            .flatten()
+            .map(|(ffmpeg, assets)| Arc::new(AudioClips::new(ffmpeg, assets)));
+        if clips.is_some() {
+            features.push(FEATURE_OVERLAY_SOUNDS.to_owned());
+        }
         Self {
             pcm: PcmBus::new(),
             sessions,
@@ -173,6 +216,7 @@ impl AudioSetup {
             announce,
             monitor,
             loopback,
+            clips,
         }
     }
 }
@@ -246,9 +290,24 @@ impl App {
             .monitor
             .then(|| monitor_config(&publisher, &last_monitor, monitor_devices));
         let announce = audio.announce;
-        let mixer = start_mixer(program.clone(), audio, audio_events, monitor);
+        let (desk, voices) = audio
+            .clips
+            .clone()
+            .and_then(|clips| spawn_overlay(&publisher, program.clone(), clips))
+            .unzip();
+        let mixer = start_mixer(program.clone(), audio, audio_events, monitor, voices);
         if announce && let Some(mixer) = &mixer {
             levels::spawn(publisher.clone(), mixer.stats().clone());
+        }
+        // The voices need the mixer: without it the port stays unset and Studio hears
+        // `not_supported`. The session keeps the desk alive.
+        if mixer.is_some()
+            && let Some(desk) = desk
+        {
+            match &session {
+                Session::Simulated(app) => app.set_overlay(desk),
+                Session::Ffmpeg(app) => app.set_overlay(desk),
+            }
         }
         let renderer_view = program.clone();
         let renderer = render.and_then(|render| {
@@ -319,6 +378,7 @@ fn start_mixer(
     audio: AudioSetup,
     events: mpsc::UnboundedSender<AudioSourceEvent>,
     monitor: Option<MonitorConfig>,
+    voices: Option<VoiceBank>,
 ) -> Option<Mixer> {
     Mixer::spawn(MixerConfig {
         view,
@@ -328,10 +388,38 @@ fn start_mixer(
         test_tone: audio.test_tone.then(test_tone_key),
         monitor,
         loopback: audio.loopback.clone(),
-        voices: None,
+        voices,
     })
     .inspect_err(|error| tracing::error!(%error, "cannot start the mixer; the program mix stays silent"))
     .ok()
+}
+
+/// The overlay desk: the voices Studio starts, and `overlay.voice.ended` going back to every
+/// Studio connection. Its loops end while no Studio is connected.
+fn spawn_overlay(
+    publisher: &Publisher,
+    view: watch::Receiver<ProgramView>,
+    clips: Arc<AudioClips>,
+) -> Option<(Arc<OverlayDesk>, VoiceBank)> {
+    let (events, mut receiver) = mpsc::unbounded_channel::<OverlayVoiceEnded>();
+    let counter = publisher.clone();
+    let spawned = OverlayDesk::spawn(OverlayConfig {
+        loader: clips,
+        view,
+        events,
+        listening: Box::new(move || counter.subscribers() > 0),
+    })
+    .inspect_err(|error| tracing::error!(%error, "cannot start the overlay sounds; Studio plays them itself"))
+    .ok()?;
+    tokio::spawn({
+        let publisher = publisher.clone();
+        async move {
+            while let Some(payload) = receiver.recv().await {
+                publisher.publish(&ServerFrame::OverlayVoiceEnded { payload });
+            }
+        }
+    });
+    Some(spawned)
 }
 
 /// The headphone monitor: it plays on the output the document chooses, while a Studio is
@@ -412,6 +500,14 @@ fn open_renderer(
     }
 }
 
+/// The asset directory as the renderer reads it.
+fn render_assets(store: &AssetStore) -> AssetDir {
+    AssetDir {
+        dir: store.dir().to_owned(),
+        arrivals: store.arrivals(),
+    }
+}
+
 /// Finds `ffmpeg` and the encoders that work with it.
 async fn discover_ffmpeg(explicit: Option<&PathBuf>) -> (Option<PathBuf>, Vec<EncoderInfo>) {
     let Some(ffmpeg) = bridge_encoder::locate(explicit.map(PathBuf::as_path)) else {
@@ -452,12 +548,10 @@ async fn main() -> Result<()> {
         })
         .ok()
         .map(Arc::new);
-    let asset_dir_for_render = assets.as_ref().map(|assets| AssetDir {
-        dir: assets.dir().to_owned(),
-        arrivals: assets.arrivals(),
-    });
+    let asset_dir_for_render = assets.as_deref().map(render_assets);
     // Video files need it even when nothing is streamed. `discover_ffmpeg` says when it is missing.
     let decoder = bridge_encoder::locate(cli.ffmpeg.as_deref());
+    let audio_files = AudioFiles::new(decoder.clone(), assets.as_deref());
     let (render, renderer_info) =
         open_renderer(cli.capture_path, cli.gpu.as_deref(), asset_dir_for_render, decoder).unzip();
 
@@ -467,7 +561,7 @@ async fn main() -> Result<()> {
     let source_previews = hub.as_ref().map(|hub| Hub::source(hub, &meter));
     let mut encoders = Vec::new();
     let mut trigger: Option<ShutdownTrigger> = None;
-    let audio = AudioSetup::new(&cli, render.is_some(), &mut features);
+    let audio = AudioSetup::new(&cli, render.is_some(), &mut features, audio_files);
     let choice = if simulate {
         features.push(FEATURE_SIMULATED_OUTPUT.to_owned());
         OutputChoice::Simulated
@@ -612,10 +706,21 @@ mod tests {
     use super::*;
 
     fn advertised(arguments: &[&str]) -> Vec<String> {
+        advertised_with(arguments, AudioFiles::default())
+    }
+
+    fn advertised_with(arguments: &[&str], files: AudioFiles) -> Vec<String> {
         let cli = Cli::try_parse_from(arguments).unwrap();
         let mut features = Vec::new();
-        let _audio = AudioSetup::new(&cli, false, &mut features);
+        let _audio = AudioSetup::new(&cli, false, &mut features, files);
         features
+    }
+
+    fn files(ffmpeg: bool, assets: bool) -> AudioFiles {
+        AudioFiles {
+            ffmpeg: ffmpeg.then(|| PathBuf::from("ffmpeg")),
+            assets: assets.then(|| PathBuf::from("assets")),
+        }
     }
 
     #[test]
@@ -638,5 +743,39 @@ mod tests {
                 .iter()
                 .any(|name| name == FEATURE_SYSTEM_AUDIO || name == FEATURE_AUDIO_MIX)
         );
+    }
+
+    #[test]
+    fn overlay_sounds_need_the_mix_the_asset_store_and_ffmpeg() {
+        for announce in [false, true] {
+            for assets in [false, true] {
+                for decoder in [false, true] {
+                    assert_eq!(
+                        overlay_announced(announce, assets, decoder),
+                        announce && assets && decoder,
+                        "announce {announce}, assets {assets}, decoder {decoder}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overlay_sounds_are_advertised_only_when_all_three_are_there() {
+        let simulate = ["moonbase-bridge", "--simulate-output"];
+        let has = |features: &[String]| features.iter().any(|name| name == FEATURE_OVERLAY_SOUNDS);
+        for (ffmpeg, assets) in [(false, false), (true, false), (false, true), (true, true)] {
+            let features = advertised_with(&simulate, files(ffmpeg, assets));
+            assert_eq!(
+                has(&features),
+                cfg!(windows) && ffmpeg && assets,
+                "ffmpeg {ffmpeg}, assets {assets}"
+            );
+        }
+        let features = advertised_with(
+            &["moonbase-bridge", "--simulate-output", "--test-pattern"],
+            files(true, true),
+        );
+        assert!(!has(&features), "a test pattern carries no mix");
     }
 }

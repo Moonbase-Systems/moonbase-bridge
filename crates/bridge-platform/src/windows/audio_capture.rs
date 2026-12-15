@@ -39,7 +39,7 @@ use crate::audio_manager::{AudioSession, AudioSessionFactory};
 use crate::clock::MediaClock;
 use crate::live::{LiveError, LiveStatus};
 
-/// Opens microphones and system audio with WASAPI. Files follow in step J.
+/// Opens microphones and system audio with WASAPI. Files are not its business: `AudioFileSessions` handles them in front of it.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct WasapiSessions {
     state: LoopbackState,
@@ -59,7 +59,9 @@ impl AudioSessionFactory for WasapiSessions {
                 sink,
                 self.state.clone(),
             )?)),
-            AudioKey::File { .. } => Err(unsupported("Bridge cannot play audio files yet")),
+            // Files are decoded by `AudioFileSessions` in front of this factory; reaching it means
+            // nothing handles files (no `ffmpeg`, or no asset store).
+            AudioKey::File { .. } => Err(unsupported("Bridge cannot play audio files without ffmpeg")),
         }
     }
 }
