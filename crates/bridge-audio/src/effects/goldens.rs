@@ -3,9 +3,10 @@
 
 use serde_json::Value;
 
-use bridge_project::{Limiter as LimiterParams, NoiseGate};
+use bridge_project::{Compressor as CompressorParams, Limiter as LimiterParams, NoiseGate};
 
 use super::biquad::{Coefficients, Shape};
+use super::compressor::Compressor;
 use super::gate::Gate;
 use super::limiter::Limiter;
 use super::smooth::narrow;
@@ -233,4 +234,77 @@ fn the_limiter_worklet_matches_chrome() {
         &numbers(&golden["limiter"]["right"]),
     );
     eprintln!("largest limiter window deviation from Chrome: {} dB", left.max(right));
+}
+
+/// A 1 kHz sine whose level in dB is `level(n)` at frame `n`, or silence when it is `None`.
+fn tone(frames: u32, level: impl Fn(u32) -> Option<f64>) -> Vec<f32> {
+    (0..frames)
+        .map(|n| {
+            let amplitude = level(n).map_or(0.0, |db| 10f64.powf(db / 20.0));
+            narrow(amplitude * (2.0 * std::f64::consts::PI * 1000.0 * f64::from(n) / 48_000.0).sin())
+        })
+        .collect()
+}
+
+#[test]
+fn the_compressor_matches_chrome() {
+    let golden = parse(include_str!("../../tests/goldens/compressor.json"));
+    let cases = golden["cases"].as_array().expect("cases");
+    assert_eq!(cases.len(), 8);
+    let (mut worst_level, mut worst_reduction) = (0.0_f64, 0.0_f64);
+    for case in cases {
+        let params: CompressorParams = serde_json::from_value(case["params"].clone()).expect("params");
+        let name = format!("{} {}", case["params"], case["signal"]);
+        let input = match case["signal"].as_str().expect("signal") {
+            "steps" => tone(72_000, |n| {
+                Some(if (24_000..48_000).contains(&n) { -6.0 } else { -40.0 })
+            }),
+            "bursts" => tone(48_000, |n| (n % 4800 < 960).then_some(-6.0)),
+            other => panic!("signal {other}"),
+        };
+        let mut reductions = case["reductions"].as_array().expect("reductions").iter();
+        let mut next = reductions.next();
+        let mut compressor = Compressor::new(&params);
+        let mut left = Vec::with_capacity(input.len());
+        for (index, block) in input.chunks(480).enumerate() {
+            let mut buffer = vec![0.0_f32; 960];
+            buffer[..480].copy_from_slice(block);
+            compressor.process(&mut buffer, 480, 1);
+            left.extend(buffer.as_chunks::<2>().0.iter().map(|frame| f64::from(frame[0])));
+            if let Some(reduction) = next
+                && reduction["frame"].as_u64() == Some((index as u64 + 1) * 480)
+            {
+                let want = reduction["db"].as_f64().expect("db");
+                let got = f64::from(compressor.reduction().load());
+                worst_reduction = worst_reduction.max((got - want).abs());
+                assert!(
+                    (got - want).abs() < 0.1,
+                    "{name}: reduction at {}: {got} against {want}",
+                    reduction["frame"]
+                );
+                next = reductions.next();
+            }
+        }
+        assert!(next.is_none(), "{name}: every reduction was read");
+        let wanted = numbers(&case["rms"]);
+        assert_eq!(wanted.len(), left.len() / 480);
+        for (index, (window, want)) in left.chunks(480).zip(wanted).enumerate() {
+            let rms = (window.iter().map(|x| x * x).sum::<f64>() / 480.0).sqrt();
+            let (got_db, want_db) = (20.0 * rms.max(1e-12).log10(), 20.0 * want.max(1e-12).log10());
+            if want_db > -80.0 {
+                worst_level = worst_level.max((got_db - want_db).abs());
+                assert!(
+                    (got_db - want_db).abs() < 0.1,
+                    "{name} window {index}: {got_db} against {want_db} dBFS"
+                );
+            } else {
+                assert!(
+                    got_db < -79.0 && want_db < -79.0,
+                    "{name} window {index}: {got_db} against {want_db} dBFS"
+                );
+            }
+        }
+    }
+    eprintln!("largest compressor window deviation from Chrome: {worst_level} dB");
+    eprintln!("largest compressor reduction deviation from Chrome: {worst_reduction} dB");
 }
