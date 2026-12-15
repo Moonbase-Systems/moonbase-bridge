@@ -8,6 +8,11 @@
 //! Audio capture (stage 9) follows the same shape: [`AudioManager`] shares one session per
 //! [`AudioKey`], and a session writes an SPSC ring the mixer reads ([`AudioLive`]).
 
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "used by the WASAPI session; tested on every system")
+)]
+mod audio_device;
 mod audio_fake;
 mod audio_live;
 mod audio_manager;
