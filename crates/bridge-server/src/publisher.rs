@@ -68,6 +68,19 @@ impl Publisher {
         });
     }
 
+    /// Queues `frame` for the sockets that have at least half of their queue free, and skips the
+    /// others. It never marks a socket lagged, and [`Self::publish`] always keeps the other half
+    /// for events that must arrive. For readings that the next frame replaces, such as meters.
+    pub fn publish_lossy(&self, frame: &ServerFrame) {
+        let slots = lock(&self.hub.slots);
+        for slot in slots.iter() {
+            if slot.lagged.load(Ordering::SeqCst) || slot.tx.capacity() <= slot.tx.max_capacity() / 2 {
+                continue;
+            }
+            let _ = slot.tx.try_send(frame.clone());
+        }
+    }
+
     pub(crate) fn register(&self) -> Subscription {
         let (tx, rx) = mpsc::channel(EVENT_CAPACITY);
         let wake = Arc::new(Notify::new());
@@ -175,5 +188,48 @@ mod tests {
         }
         publisher.publish(&event);
         assert!(subscription.is_lagged());
+    }
+
+    #[test]
+    fn lossy_frames_fill_half_of_the_queue_and_leave_the_rest_to_events() {
+        let publisher = Publisher::new();
+        let mut subscription = publisher.register();
+        let event = event();
+        for _ in 0..1000 {
+            publisher.publish_lossy(&event);
+        }
+        assert_eq!(subscription.rx.len(), EVENT_CAPACITY / 2);
+        assert!(!subscription.is_lagged());
+        for _ in 0..EVENT_CAPACITY / 2 {
+            publisher.publish(&event);
+            assert!(!subscription.is_lagged());
+        }
+        publisher.publish(&event);
+        assert!(subscription.is_lagged());
+        // A lagged socket is skipped too.
+        publisher.publish_lossy(&event);
+        assert_eq!(subscription.rx.len(), EVENT_CAPACITY);
+        assert!(subscription.rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn one_read_from_a_half_full_queue_lets_one_lossy_frame_in() {
+        let publisher = Publisher::new();
+        let mut subscription = publisher.register();
+        let event = event();
+        for _ in 0..EVENT_CAPACITY / 2 {
+            publisher.publish_lossy(&event);
+        }
+        publisher.publish_lossy(&event);
+        assert_eq!(subscription.rx.len(), EVENT_CAPACITY / 2);
+        assert!(subscription.rx.try_recv().is_ok());
+        publisher.publish_lossy(&event);
+        publisher.publish_lossy(&event);
+        assert_eq!(subscription.rx.len(), EVENT_CAPACITY / 2);
+    }
+
+    #[test]
+    fn a_lossy_frame_without_subscribers_does_nothing() {
+        Publisher::new().publish_lossy(&event());
     }
 }
