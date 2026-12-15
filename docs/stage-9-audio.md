@@ -472,11 +472,13 @@ Od kroku D dokument z źródłami `audio` daje jeden `source.error` `unsupported
 
 ### F. Mikrofony na Windows (1,5 dnia, po D)
 
-- [ ] WASAPI za `AudioLive`: otwarcie po identyfikatorze punktu końcowego, zdarzenia, QPC, flagi, mono i stereo (D4). Kod jest, ale bez mikrofonu sprawdzono tylko błędy otwarcia (nieznany punkt końcowy, identyfikator przeglądarki, klucze `System` i `File`) i jednostkowo konwersję formatów.
+- [x] WASAPI za `AudioLive`: otwarcie po identyfikatorze punktu końcowego, zdarzenia, QPC, flagi, mono i stereo (D4). Sprawdzone na dwóch mikrofonach (48 kHz, stereo, `F32`) 15 grudnia 2026.
 - [x] Mapowanie HRESULT jako czysta funkcja: `device_lost`, `device_busy`, `permission_denied`. Ponowna próba co 2 s, `source.error` i `source.recovered` przez `forward_source_events`.
 - [ ] `just audio-win [numer] [sekundy]`: lista wejść, nagranie do `audio.wav`, zmierzony dryf w ppm, odstęp znaczników QPC. Lista działa (3 wejścia na tej maszynie). Nagrania i dryfu nie zmierzono, bo nie wolno nagrywać pokoju bez operatora.
 - [x] Testy na Windows (`just test-win`): mapowanie błędów, konwersja formatów. Bez urządzeń w CI.
 - [ ] **Mini kamień milowy:** mikrofon na kanale słychać w VLC. Fader, pan, mute i solo działają. Wyjęcie mikrofonu w `live`: obraz i RTMP trwają, `device_lost`, powrót sam.
+  - Sprawdzone 15 grudnia 2026: operator słyszy mikrofon w strumieniu, a zmiana mikrofonu w trakcie `live` działa bez zerwania RTMP (log Bridge).
+  - Zostało: fader, pan i mute na słuch, wyjęcie mikrofonu w `live` i jego powrót. Solo czeka na krok H.
 
 #### Zmiany względem planu
 
