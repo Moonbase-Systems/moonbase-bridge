@@ -7,6 +7,7 @@
 
 mod benchmark;
 mod cli;
+mod films;
 mod levels;
 mod logging;
 mod monitor_events;
@@ -26,10 +27,10 @@ use bridge_audio::{
 };
 use bridge_contract::{
     CONTRACT_VERSION, Capabilities, Device, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_AUDIO_MIX,
-    FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_CAMERA_CAPTURE, FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW,
-    FEATURE_RECORDING, FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO,
-    FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE, MonitorStatePayload, OverlayVoiceEnded, RecordingState, RendererInfo,
-    ServerFrame, SessionState, SourceId,
+    FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_CAMERA_CAPTURE, FEATURE_MEDIA_CONTROL, FEATURE_OVERLAY_SOUNDS,
+    FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING, FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE,
+    FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO, FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE, MonitorStatePayload,
+    OverlayVoiceEnded, RecordingState, RendererInfo, ServerFrame, SessionState, SourceId,
 };
 use bridge_encoder::{
     AudioClips, AudioFileSessions, FfmpegConfig, FfmpegOutput, FfmpegRecorder, Input, RecorderConfig, ShutdownTrigger,
@@ -55,6 +56,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::benchmark::{Benchmark, FfmpegSpeeds, Speeds};
 use crate::cli::{CapturePathChoice, Cli};
+use crate::films::FilmDesk;
 use crate::monitor_events::LastMonitor;
 use crate::previews::Hub;
 use crate::source_events::OpenErrors;
@@ -199,6 +201,8 @@ struct Render {
     sources: Option<Arc<SourceManager>>,
     /// Opens the compositor again after its GPU device was lost (D12).
     setup: RendererSetup,
+    /// Bridge controls films: `media.control` is wired to `sources`, and `media_control` is advertised.
+    films: bool,
 }
 
 /// Who sent a source report.
@@ -313,6 +317,12 @@ impl AudioFiles {
             sounds: VideoSounds::default(),
         }
     }
+}
+
+/// Whether Bridge advertises `media_control`: a renderer that draws films from a source manager,
+/// the asset store they are read from, and an `ffmpeg` that decodes them. The mix is not needed.
+const fn film_control_announced(manager: bool, assets: bool, decoder: bool) -> bool {
+    manager && assets && decoder
 }
 
 /// Whether Bridge advertises `overlay_sounds`: the mix is announced, the asset store is open, and
@@ -516,6 +526,7 @@ impl App {
                 Session::Ffmpeg(app) => app.set_overlay(desk),
             }
         }
+        set_films(&session, render.as_ref());
         let renderer_view = program.clone();
         let renderer = render.and_then(|render| {
             let hooks = ProgramHooks {
@@ -628,6 +639,22 @@ fn start_mixer(
     .ok()
 }
 
+/// Wires `media.control` to the source manager the renderer draws films from, when Bridge
+/// advertises it.
+fn set_films(session: &Session, render: Option<&Render>) {
+    let Some(sources) = render
+        .filter(|render| render.films)
+        .and_then(|render| render.sources.clone())
+    else {
+        return;
+    };
+    let desk = Arc::new(FilmDesk::new(sources));
+    match session {
+        Session::Simulated(app) => app.set_films(desk),
+        Session::Ffmpeg(app) => app.set_films(desk),
+    }
+}
+
 /// The overlay desk: the voices Studio starts, and `overlay.voice.ended` going back to every
 /// Studio connection. Its loops end while no Studio is connected.
 fn spawn_overlay(
@@ -691,6 +718,7 @@ fn open_renderer(
     ffmpeg: Option<PathBuf>,
     sounds: &VideoSounds,
 ) -> Option<(Render, RendererInfo)> {
+    let (assets_open, decoder_found) = (assets.is_some(), ffmpeg.is_some());
     let slot = GpuShareSlot::resetting();
     let tick_hint = Arc::new(TickHint::new());
     let mut sessions = bridge_platform::system_sessions_with(slot.clone());
@@ -725,11 +753,14 @@ fn open_renderer(
     match setup.open(Size::new(1920.0, 1080.0), SoftwareAdapter::Allow) {
         Ok(compositor) => {
             let info = compositor.info().clone();
+            // A test pattern replaces Program, so no film is on air.
+            let films = !cli.test_pattern && film_control_announced(sources.is_some(), assets_open, decoder_found);
             let render = Render {
                 compositor,
                 bus: FrameBus::new(),
                 sources,
                 setup,
+                films,
             };
             Some((render, info))
         }
@@ -1007,6 +1038,9 @@ fn preview_and_features(render: Option<&Render>, assets: bool) -> (Vec<String>, 
     if render.is_some() {
         features.push(FEATURE_SCENE_TRANSITIONS.to_owned());
     }
+    if render.is_some_and(|render| render.films) {
+        features.push(FEATURE_MEDIA_CONTROL.to_owned());
+    }
     if render.is_some() && cfg!(windows) {
         features.push(FEATURE_SCREEN_CAPTURE.to_owned());
         features.push(FEATURE_WINDOW_CAPTURE.to_owned());
@@ -1157,6 +1191,7 @@ mod tests {
             bus: FrameBus::new(),
             sources: None,
             setup: RendererSetup::new(None, false),
+            films: false,
         };
         assert!(has(&preview_and_features(Some(&render), false).0));
     }
@@ -1223,6 +1258,22 @@ mod tests {
             files(true, true),
         );
         assert!(!has(&features), "a test pattern carries no mix");
+    }
+
+    #[test]
+    fn media_control_needs_the_manager_the_asset_store_and_ffmpeg_but_not_the_mix() {
+        for (manager, assets, decoder) in [
+            (true, true, true),
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            assert_eq!(
+                film_control_announced(manager, assets, decoder),
+                manager && assets && decoder,
+                "{manager} {assets} {decoder}"
+            );
+        }
     }
 
     #[test]
