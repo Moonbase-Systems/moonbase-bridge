@@ -46,10 +46,11 @@
 //   video-sound.mjs (beside this file), which has tests that run without Windows. Each says FAIL when
 //   Bridge does not advertise `visual_audio`.
 //
-//   `media.control` (stage 10) has three cases that run without names, in about 4 minutes:
+//   `media.control` (stage 10) has four cases that run without names, in about 5 minutes:
 //   media-control (pause, play, restart, stop and play of a film: the picture and the sound stop and go on
 //   together, the same decoder, `live` in audio.levels, the latency of restart and of stop then play),
-//   media-control-click (a steady tone: no step of a sample beyond the tone's own, in raw samples) and
+//   media-control-click (a steady tone: no step of a sample beyond the tone's own, in raw samples),
+//   media-control-once (a film that plays once: listed as ended, and play and restart start it again) and
 //   media-control-hold (a paused film stays paused through a fader change, the sound off and on, and 15 s
 //   in another scene). Each says FAIL when Bridge does not advertise `media_control`. Their limits are
 //   starting values (video-sound.mjs). `video-sound-twice` is not changed: two sources with one file
@@ -811,7 +812,8 @@ function assertNoDevices(doc) {
   walk(doc, 'doc');
   for (const source of doc.project.sources) {
     if (source.deviceId === SYNC_DEVICE) continue;
-    const file = (source.type === 'audio' || source.type === 'video') && source.assetId;
+    const film = source.type === 'animation' && source.mediaKind === 'video';
+    const file = (source.type === 'audio' || source.type === 'video' || film) && source.assetId;
     if (!file) throw new Error(`source ${source.name} is not an audio or video file source`);
   }
 }
@@ -2577,8 +2579,9 @@ async function makeVideoClip(name, assetId, { seconds = 2, soundSeconds = second
 // The base document with a `Video` scene: a white background and one full-screen layer for each of
 // `layers` (`{ source, visible }`), over `sources` (the clip of each source, by index in `clips`).
 // `channels` (`{ sources, faderDb, muted }`) list sources by index. `fadeMs`: the Video scene is
-// entered with a fade.
-function buildVideoDocument(env, { clips, sources, layers, channels, fadeMs = null, frameRate = FRAME_RATE, size = FRAME_SIZE }) {
+// entered with a fade. `film`: `loop` or `once` makes the sources and layers animations, the kind
+// that `media.control` accepts and Studio's "Animation" layer writes.
+function buildVideoDocument(env, { clips, sources, layers, channels, fadeMs = null, frameRate = FRAME_RATE, size = FRAME_SIZE, film = null }) {
   const doc = buildDocument({ rtmpUrl: env.rtmp, fadeMs, frameRate, size });
   const project = doc.project;
   const settings = loadFixture().project.scenes[0].elements.find((element) => element.type === 'video').settings;
@@ -2592,13 +2595,16 @@ function buildVideoDocument(env, { clips, sources, layers, channels, fadeMs = nu
       metadata: { mimeType: 'video/mp4', width: FRAME_SIZE.width, height: FRAME_SIZE.height, durationMs: clip.durationMs, byteSize: clip.bytes, sha256: clip.sha256 },
     })),
   );
-  project.sources = sources.map((clip, i) => ({ id: uuid(100 + i), name: `Video ${i}`, type: 'video', assetId: clips[clip].assetId, loop: true }));
+  const sourceKind = film
+    ? { type: 'animation', mediaKind: 'video', format: 'mp4', startFrame: 0, startOffsetMs: 0, startPositionMs: 0, durationMs: null, trigger: 'manual', intervalMs: null, playbackMode: film, repeatCount: film === 'once' ? 1 : null, playbackRate: 1, pauseOnHide: true, resetOnSceneStart: false, endBehavior: 'hold', volume: 1 }
+    : { type: 'video', loop: true };
+  project.sources = sources.map((clip, i) => ({ id: uuid(100 + i), name: `Video ${i}`, assetId: clips[clip].assetId, ...sourceKind }));
   const scene = colorScene(VIDEO_SCENE, 'Video', '#ffffff');
   scene.elements = layers.map(({ source, visible = true }, k) => ({
     ...fullScreenElement(uuid(120 + k), `Layer ${k}`, size, {
-      type: 'video',
+      type: film ? 'animation' : 'video',
       sourceId: uuid(100 + source),
-      settings: { ...settings, loop: true, autoplay: true, muted: false, volume: 1 },
+      settings: film ? {} : { ...settings, loop: true, autoplay: true, muted: false, volume: 1 },
     }),
     visibility: visible,
   }));
@@ -2987,7 +2993,7 @@ async function caseMediaControl(env) {
   if (!needVisualAudio(env) || !needMediaControl(env)) return;
   const clip = await makeVideoClip('media-control', uuid(212));
   await uploadAsset(clip);
-  const doc = buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0 }], channels: [{ sources: [0] }] });
+  const doc = buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0 }], channels: [{ sources: [0] }], film: 'loop' });
   await videoStream(env, 'media-control', doc, 75, async (client, recorder) => {
     client.levels = [];
     await sleep(8000);
@@ -3008,18 +3014,18 @@ async function caseMediaControl(env) {
     await control(client, 'restart');
     await sleep(6000);
     report(judgeLatency('restart', filmLevels(client), restartedAt, VIDEO_LIMITS.restartMs));
-    // A restart may start a new decoder; a stop and a play after it must not.
-    const restarted = decoderPids(await bridgeChildren(env));
     await control(client, 'stop');
     const stoppedAt = now();
     await sleep(4000);
+    // A restart and a stop each start a new decoder; the play after the stop must not.
+    const stopped = decoderPids(await bridgeChildren(env));
     report(judgeMediaState('stopped', lastFilms(client), MEDIA_SOURCE, 'stopped'));
     report(judgeLive('stopped', filmLevels(client), stoppedAt + VIDEO_LIMITS.hiddenMs + 300, now(), false));
     const startedAt = now();
     await control(client, 'play');
     await sleep(6000);
     report(judgeLatency('stop then play', filmLevels(client), startedAt, VIDEO_LIMITS.stopPlayMs));
-    report(judgePids('after stop and play', restarted, decoderPids(await bridgeChildren(env))));
+    report(judgePids('after stop and play', stopped, decoderPids(await bridgeChildren(env))));
     client.levels = null;
     await recorder.stop();
     checkNoSourceError(client, 'media-control');
@@ -3036,9 +3042,9 @@ async function caseMediaControl(env) {
 // A steady tone, paused, resumed, restarted and stopped: no step of a sample beyond the tone's own.
 async function caseMediaControlClick(env) {
   if (!needVisualAudio(env) || !needMediaControl(env)) return;
-  const clip = await makeVideoClip('media-control-click', uuid(213), { seconds: 4, steady: true });
+  const clip = await makeVideoClip('media-control-click', uuid(213), { seconds: 60, steady: true });
   await uploadAsset(clip);
-  const doc = buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0 }], channels: [{ sources: [0] }] });
+  const doc = buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0 }], channels: [{ sources: [0] }], film: 'loop' });
   await videoStream(env, 'media-control-click', doc, 40, async (client, recorder) => {
     await sleep(7000);
     for (const action of ['pause', 'play', 'restart', 'stop', 'play']) {
@@ -3060,7 +3066,7 @@ async function caseMediaControlHold(env) {
   const clip = await makeVideoClip('media-control-hold', uuid(214));
   await uploadAsset(clip);
   const make = ({ faderDb = 0, channels = true } = {}) =>
-    buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0 }], channels: channels ? [{ sources: [0], faderDb }] : [] });
+    buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0 }], channels: channels ? [{ sources: [0], faderDb }] : [], film: 'loop' });
   await videoStream(env, 'media-control-hold', make(), 100, async (client, recorder) => {
     client.levels = [];
     await sleep(6000);
@@ -3091,6 +3097,33 @@ async function caseMediaControlHold(env) {
     const measured = await measureVideoSound(recorder.file, 'media-control-hold');
     // 4 + 4 + 4 + 4 + 15 + 6 s of hold.
     report(judgeHeld('hold', measured.flashes, measured.beeps, 37));
+  });
+}
+
+// `once` is the mode a new Animation layer has. The film plays to its end, is listed as ended, and
+// both `play` and `restart` start it again, each with sound.
+async function caseMediaControlOnce(env) {
+  if (!needVisualAudio(env) || !needMediaControl(env)) return;
+  const clip = await makeVideoClip('media-control-once', uuid(215), { seconds: 6 });
+  await uploadAsset(clip);
+  const doc = buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0 }], channels: [{ sources: [0] }], film: 'once' });
+  await videoStream(env, 'media-control-once', doc, 45, async (client, recorder) => {
+    client.levels = [];
+    await sleep(9000);
+    for (const action of ['play', 'restart']) {
+      report(judgeMediaState(`before ${action}`, lastFilms(client), MEDIA_SOURCE, 'ended'));
+      report(judgeLive(`before ${action}`, filmLevels(client), now() - 1500, now(), false));
+      const startedAt = now();
+      await control(client, action);
+      await sleep(4000);
+      report(judgeLatency(`${action} an ended film`, filmLevels(client), startedAt, VIDEO_LIMITS.restartMs));
+      report(judgeMediaState(`after ${action}`, lastFilms(client), MEDIA_SOURCE, null));
+      report(judgeLive(`after ${action}`, filmLevels(client), startedAt + 1500, now(), true));
+      await sleep(5000);
+    }
+    client.levels = null;
+    await recorder.stop();
+    checkNoSourceError(client, 'media-control-once');
   });
 }
 
@@ -3126,6 +3159,7 @@ const CASES = {
   'video-sound-long': { run: caseVideoSoundLong, default: false },
   'media-control': { run: caseMediaControl, default: true },
   'media-control-click': { run: caseMediaControlClick, default: true },
+  'media-control-once': { run: caseMediaControlOnce, default: true },
   'media-control-hold': { run: caseMediaControlHold, default: true },
   bench: { run: caseBench, default: true },
   'bench-preempt': { run: caseBenchPreempt, default: true, sync: true },
