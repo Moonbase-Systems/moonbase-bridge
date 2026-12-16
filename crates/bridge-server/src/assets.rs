@@ -140,7 +140,17 @@ impl AssetStore {
         let result = self.receive(&temporary, &expected, body).await;
         match result {
             Ok(()) => {
-                tokio::fs::rename(&temporary, self.dir.join(&expected)).await?;
+                if let Err(error) = tokio::fs::rename(&temporary, self.dir.join(&expected)).await {
+                    let _ = tokio::fs::remove_file(&temporary).await;
+                    // Windows does not replace a file that a decoder has open. What is there has
+                    // the same digest, so the upload has nothing to add.
+                    if self.path(&expected).is_none() {
+                        return Err(error.into());
+                    }
+                    self.touch(&expected);
+                    tracing::debug!(%error, sha256 = %expected, "the asset is already stored and in use");
+                    return Ok(());
+                }
                 self.arrivals.send_modify(|count| *count += 1);
                 tracing::info!(sha256 = %expected, "asset stored");
                 Ok(())
@@ -239,6 +249,48 @@ mod tests {
 
     fn chunks(parts: &[&'static [u8]]) -> impl Stream<Item = Result<&'static [u8], String>> + Unpin {
         futures_util::stream::iter(parts.iter().map(|part| Ok(*part)).collect::<Vec<_>>())
+    }
+
+    fn uploads_left(dir: &Path) -> usize {
+        std::fs::read_dir(dir.join("tmp")).expect("tmp").count()
+    }
+
+    /// `ffmpeg` opens the file it plays without letting others replace it. A second Studio tab can
+    /// send the same file meanwhile.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_file_that_is_being_played_can_be_uploaded_again() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let store = AssetStore::open(dir.path()).expect("store");
+        let sha = digest(b"hello");
+        store.store(&sha, None, chunks(&[b"hello"])).await.expect("stored");
+        let path = store.path(&sha).expect("path");
+        let playing = std::fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .expect("open");
+        store
+            .store(&sha, None, chunks(&[b"hello"]))
+            .await
+            .expect("stored already");
+        drop(playing);
+        assert_eq!(std::fs::read(path).expect("read"), b"hello");
+        assert_eq!(uploads_left(dir.path()), 0);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_put_in_place_is_an_error_and_leaves_no_upload() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = AssetStore::open(dir.path()).expect("store");
+        let sha = digest(b"hello");
+        std::fs::create_dir(dir.path().join(&sha)).expect("in the way");
+        let result = store.store(&sha, None, chunks(&[b"hello"])).await;
+        assert!(matches!(result, Err(StoreError::Io(_))), "{result:?}");
+        assert_eq!(uploads_left(dir.path()), 0);
     }
 
     #[tokio::test]
