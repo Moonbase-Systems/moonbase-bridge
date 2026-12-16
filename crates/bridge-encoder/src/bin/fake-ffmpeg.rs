@@ -17,6 +17,18 @@
 //! | `slowaudio` | with `-i tcp://ADDR`: reads the audio at about half its speed |
 //! | `noaudio` | with `-i tcp://ADDR`: never opens the audio input |
 //!
+//! ## Benchmark
+//!
+//! A run with `-f null` and `-i pipe:0` reads raw RGBA frames, as the benchmark of an encoder
+//! does, and reports `frame=` every 250 ms. The encoder's name (`-c:v`) picks what it does:
+//!
+//! | Encoder | Behaviour |
+//! | --- | --- |
+//! | `fake-rate-N` | takes `N` frames a second |
+//! | `fake-hang` | takes frames, but always reports `frame=0` |
+//! | `libx264` | takes 200 frames a second |
+//! | other | “Cannot load nvcuda.dll” on stderr, exit 1 |
+//!
 //! ## Recording
 //!
 //! A last argument `file:PATH` is a recording. Segments of `PATH` split on `/` and `\` pick the
@@ -127,6 +139,11 @@ fn main() -> ExitCode {
         .cloned()
         .unwrap_or_default();
     if args.windows(2).any(|pair| pair[0] == "-f" && pair[1] == "null") {
+        if args.iter().any(|arg| arg == "pipe:0")
+            && let Some(frame_bytes) = frame_bytes(&args)
+        {
+            return bench(&codec, frame_bytes);
+        }
         if codec == "libx264" {
             return ExitCode::SUCCESS;
         }
@@ -162,6 +179,62 @@ fn main() -> ExitCode {
         audio_addr,
         file.map(|path| (path, no_overwrite)).as_ref(),
     )
+}
+
+/// The frames per second a benchmark of `codec` takes, or `None` when the encoder fails.
+fn bench_rate(codec: &str) -> Option<f64> {
+    match codec {
+        "fake-hang" => Some(0.0),
+        "libx264" => Some(200.0),
+        other => other.strip_prefix("fake-rate-")?.parse().ok(),
+    }
+}
+
+/// A benchmark run: takes frames at the encoder's rate and reports them every 250 ms, until
+/// stdin ends or the process is killed.
+fn bench(codec: &str, frame_bytes: usize) -> ExitCode {
+    let Some(rate) = bench_rate(codec) else {
+        thread::sleep(Duration::from_millis(50));
+        eprintln!("[{codec} @ 0x1] Cannot load nvcuda.dll");
+        return ExitCode::FAILURE;
+    };
+    let frames = Arc::new(AtomicU64::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    {
+        let (frames, done) = (Arc::clone(&frames), Arc::clone(&done));
+        thread::spawn(move || {
+            let mut buffer = vec![0_u8; frame_bytes];
+            let mut stdin = std::io::stdin().lock();
+            let started = Instant::now();
+            let mut taken = 0_u64;
+            while stdin.read_exact(&mut buffer).is_ok() {
+                taken += 1;
+                if rate > 0.0 {
+                    // Frame `taken` is done at `taken / rate` seconds: a fixed pace, which catches
+                    // up after a late wake-up.
+                    #[expect(clippy::cast_precision_loss, reason = "a test tool")]
+                    let due = started + Duration::from_secs_f64(taken as f64 / rate);
+                    if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                        thread::sleep(wait);
+                    }
+                    frames.store(taken, Ordering::SeqCst);
+                }
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+    }
+    let mut stdout = std::io::stdout();
+    loop {
+        let finished = done.load(Ordering::SeqCst);
+        let frame = frames.load(Ordering::SeqCst);
+        let end = if finished { "end" } else { "continue" };
+        let _ = write!(stdout, "frame={frame}\nfps=0.00\nspeed=N/A\nprogress={end}\n");
+        let _ = stdout.flush();
+        if finished {
+            return ExitCode::SUCCESS;
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
 }
 
 /// The file of a probe (`-i FILE` last) or of a decode (`pipe:1` last).
