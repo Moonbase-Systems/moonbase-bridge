@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use directories::BaseDirs;
+use directories::{BaseDirs, UserDirs};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
@@ -32,6 +32,17 @@ pub(crate) fn default_asset_dir() -> Result<PathBuf> {
     } else {
         dirs.data_local_dir().join("moonbase").join("bridge").join("assets")
     })
+}
+
+/// Where recordings go: `MoonBase` in the user's Videos folder, or in the home folder when the
+/// system names no Videos folder. The folder is made when a recording starts.
+pub(crate) fn default_recording_dir() -> Result<PathBuf> {
+    let dirs = UserDirs::new().context("cannot determine the user's home directory")?;
+    Ok(recording_dir_in(dirs.video_dir(), dirs.home_dir()))
+}
+
+fn recording_dir_in(video: Option<&Path>, home: &Path) -> PathBuf {
+    video.unwrap_or(home).join("MoonBase")
 }
 
 #[cfg(windows)]
@@ -101,6 +112,16 @@ mod tests {
             "info,wgpu_hal=trace,wgpu_core=warn,naga=warn,wgpu=warn"
         );
         assert!(EnvFilter::try_new(quiet_gpu("debug")).is_ok());
+    }
+
+    #[test]
+    fn recordings_go_to_videos_or_else_to_home() {
+        let home = Path::new("/home/ola");
+        assert_eq!(
+            recording_dir_in(Some(Path::new("/home/ola/Wideo")), home),
+            Path::new("/home/ola/Wideo/MoonBase")
+        );
+        assert_eq!(recording_dir_in(None, home), Path::new("/home/ola/MoonBase"));
     }
 
     #[test]

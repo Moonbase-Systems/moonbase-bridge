@@ -540,6 +540,23 @@ async fn discover_ffmpeg(explicit: Option<&PathBuf>) -> (Option<PathBuf>, Vec<En
     (Some(ffmpeg), encoders)
 }
 
+/// The folders Bridge uses. The asset store is opened. The recording folder is only named: it is
+/// made when a recording starts, so a Bridge that never records leaves nothing in Videos.
+fn open_folders(cli: &Cli) -> Result<(PathBuf, PathBuf, Option<Arc<AssetStore>>)> {
+    let asset_dir = cli.asset_dir.clone().map_or_else(logging::default_asset_dir, Ok)?;
+    let recording_dir = cli
+        .recording_dir
+        .clone()
+        .map_or_else(logging::default_recording_dir, Ok)?;
+    let assets = AssetStore::open(&asset_dir)
+        .inspect_err(|error| {
+            tracing::error!(%error, dir = %asset_dir.display(), "cannot open the asset directory; pictures stay empty");
+        })
+        .ok()
+        .map(Arc::new);
+    Ok((asset_dir, recording_dir, assets))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -548,13 +565,7 @@ async fn main() -> Result<()> {
     let origins = cli.origins.len();
     let simulate = cli.simulate_output;
     let test_pattern = cli.test_pattern;
-    let asset_dir = cli.asset_dir.clone().map_or_else(logging::default_asset_dir, Ok)?;
-    let assets = AssetStore::open(&asset_dir)
-        .inspect_err(|error| {
-            tracing::error!(%error, dir = %asset_dir.display(), "cannot open the asset directory; pictures stay empty");
-        })
-        .ok()
-        .map(Arc::new);
+    let (asset_dir, recording_dir, assets) = open_folders(&cli)?;
     let asset_dir_for_render = assets.as_deref().map(render_assets);
     // Video files need it even when nothing is streamed. `discover_ffmpeg` says when it is missing.
     let decoder = bridge_encoder::locate(cli.ffmpeg.as_deref());
@@ -631,6 +642,7 @@ async fn main() -> Result<()> {
         encoders = ?encoders.iter().map(|encoder| encoder.id.as_str()).collect::<Vec<_>>(),
         log_dir = %log_dir.display(),
         asset_dir = %asset_dir.display(),
+        recording_dir = %recording_dir.display(),
         "bridge started",
     );
 

@@ -51,6 +51,14 @@ pub(crate) struct Cli {
     #[arg(long, env = "MOONBASE_BRIDGE_ASSET_DIR")]
     pub(crate) asset_dir: Option<PathBuf>,
 
+    /// Where recordings go. Defaults to `MoonBase` in the user's Videos folder, or in the home
+    /// folder when there is none.
+    ///
+    /// Only Bridge picks this folder: no command from Studio carries a path. It is made when a
+    /// recording starts, not before.
+    #[arg(long, env = "MOONBASE_BRIDGE_RECORDING_DIR")]
+    pub(crate) recording_dir: Option<PathBuf>,
+
     /// Publish `ffmpeg`'s test pattern and tone instead of Program Output.
     ///
     /// Checks the encoder and the RTMP link on a machine without a usable GPU.
@@ -127,6 +135,7 @@ mod tests {
         assert!(!cli.no_monitor);
         assert_eq!(cli.capture_path, CapturePathChoice::Auto);
         assert_eq!(cli.ffmpeg, None);
+        assert_eq!(cli.recording_dir, None);
         assert_eq!(
             cli.origins,
             vec!["http://localhost:3000".to_owned(), "http://127.0.0.1:3000".to_owned()]
@@ -156,6 +165,12 @@ mod tests {
             cli.origins,
             vec!["https://studio.example".to_owned(), "http://127.0.0.1:3000".to_owned()]
         );
+    }
+
+    #[test]
+    fn recording_dir_is_read_from_the_flag() {
+        let cli = Cli::try_parse_from(["moonbase-bridge", "--recording-dir", "/srv/recordings"]).unwrap();
+        assert_eq!(cli.recording_dir, Some(PathBuf::from("/srv/recordings")));
     }
 
     #[test]
