@@ -672,23 +672,16 @@ function buildDocument({ rtmpUrl, files = [], sounds = [], onlyInScene = null, f
       solo: false,
       monitoring: 'off',
       effects: [],
-      maxInstances: 16,
-      sceneChangePolicy: 'continue',
       sounds: sounds.map((media, i) => ({
         id: uuid(40 + i),
         name: media.name,
         assetId: media.assetId,
         volumeDb: 0,
         muted: false,
-        enabled: true,
         loop: false,
         startTimeSec: 0,
         playbackRate: 1,
-        maxInstances: 16,
-        cooldownMs: 0,
-        restartPolicy: 'allow',
       })),
-      triggers: [],
     },
   };
   if (onlyInScene !== null) {
