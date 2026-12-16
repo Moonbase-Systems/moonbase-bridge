@@ -10,7 +10,7 @@ lint:
     taplo fmt --check
     typos
     node tools/notices.mjs --check
-    node --test tools/notices.test.mjs
+    node --test tools/*.test.mjs
 
 # Fix what the linters can fix
 lint-fix:
