@@ -54,6 +54,32 @@ jobs:
       - name: Typos
         if: matrix.os == 'linux'
         uses: crate-ci/typos@v1.52.2
+      - name: Third-party notices
+        if: matrix.os == 'linux'
+        run: node tools/notices.mjs --check
+      - name: Tool tests
+        if: matrix.os == 'linux'
+        run: node --test tools/*.test.mjs
+
+  # The whole file is generated again with cargo-about and compared.
+  notices:
+    name: Notices
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install --no-self-update
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cargo-about
+        run: cargo install --locked cargo-about --version 0.9.3 --features cli
+      - name: Fetch crates
+        run: cargo fetch --locked
+      - name: Compare
+        run: node tools/notices.mjs --check-full
 
   commits:
     name: Commits
@@ -124,7 +150,7 @@ jobs:
   # Each target is built on a native runner, like the image matrix in moonbase-studio-web.
   build:
     name: Build (${{ matrix.os }}-${{ matrix.arch }})
-    needs: [lint, deny, test]
+    needs: [lint, deny, test, notices]
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ${{ matrix.runner }}
     strategy:
