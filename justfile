@@ -231,12 +231,12 @@ fetch-ffmpeg-win:
 win-ffmpeg-beside: fetch-ffmpeg-win
     cp -u {{ ffmpeg_win_dir }}/ffmpeg.exe target/{{ win_target }}/debug/
 
-# Check audio files and overlay sounds on a live stream (J). Starts its own Bridge on port 9573 in
+# Check audio files, overlay sounds, and picture against sound on a live stream (J, K). Starts its own Bridge on port 9573 in
 # %LOCALAPPDATA%/MoonBase/Bridge/av-check and stops only that one. Needs MediaMTX (`just rtmp-up`)
 # and the Windows Node. The RTMP address is the WSL one; pass `--rtmp rtmp://host:1935/live` to change it.
-# Arguments: case names (file, file-missing, overlay, overlay-policy; by name only: sync, sync-effects,
-# sync-offset, sync-long, which start Bridge with `--av-sync-test`), `--minutes N` for `file` and
-# `sync-long` (3 or more), `--fps N` for the sync cases, `--overlay-k` for the 50 ms limit of `overlay`.
+# Arguments: case names (file, file-missing, overlay, overlay-policy, sync, sync-effects, sync-offset
+# run without names, in about 8 minutes; sync-long only by name; the sync cases start Bridge with
+# `--av-sync-test`), `--minutes N` for `file` and `sync-long` (3 or more), `--fps N` for the sync cases.
 [linux]
 av-check-win *args: build-win win-ffmpeg-beside
     #!/usr/bin/env bash

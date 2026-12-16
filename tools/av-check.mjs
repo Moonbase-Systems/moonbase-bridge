@@ -4,12 +4,13 @@
 // because WSL cannot reach the Windows loopback. `just av-check-win` builds Bridge, copies
 // everything into %LOCALAPPDATA%/MoonBase/Bridge/av-check and starts this file there.
 //
-//   node av-check.mjs --rtmp rtmp://HOST:1935/live [--minutes N] [--fps N] [--overlay-k] [case ...]
+//   node av-check.mjs --rtmp rtmp://HOST:1935/live [--minutes N] [--fps N] [case ...]
 //
-//   Cases of step J (the default): file, file-missing, overlay, overlay-policy. `--minutes` (1) is the
-//   length of `file`. Cases of step K (by name): sync, sync-effects, sync-offset, sync-long. They
-//   start Bridge with `--av-sync-test`. `--minutes` (3 or more) is the length of `sync-long`,
-//   `--fps` runs one frame rate. `--overlay-k` tightens `overlay` to the K limit of 50 ms.
+//   Without a name these cases run, in about 8 minutes: file, file-missing, overlay,
+//   overlay-policy, sync, sync-effects, sync-offset. By name only: sync-long. The sync cases start
+//   Bridge with `--av-sync-test`, also for the cases before them: its devices open only when a
+//   document names them. `--minutes` is the length of `file` (1) and of `sync-long` (3 or more),
+//   `--fps` runs one frame rate of the sync cases.
 //
 // What it does, in plain words:
 //   1. Starts its OWN Bridge on port 9573 with its own log and asset folders, keeps that PID.
@@ -58,14 +59,12 @@ const SYNC_DEVICE = 'moonbase:sync-test';
 const SYNC_SCENE = uuid(4);
 const SYNC_SECONDS = 60; // length of one recording of the `sync` cases
 
-// Limits. Step J uses the loose ones; step K tightens `overlayStartMs` to `OVERLAY_START_K_MS`.
-// That value is used only with `--overlay-k` for now; after the merge of step K it becomes the default.
-const OVERLAY_START_K_MS = 50;
+// Limits.
 const LIMITS = {
   beepSpacingMs: 5, // `file`: every beep is 5.000 s after the one before, +/- this
   firstLastMs: 10, // `file`: first and last beep of the recording are consistent within this
   recoverSeconds: 5, // `file-missing`: source.recovered arrives within this after the upload
-  overlayStartMs: 120, // `overlay`: sound within this of the picture
+  overlayStartMs: 50, // `overlay`: sound within this of the picture
   silenceMs: 1000, // `overlay-policy`: silence within this after the socket closes
   syncMeanMs: 8, // `sync*`: mean of sound minus picture within this (of the wanted offset)
   syncOffsetMs: 10, // `sync-offset`: the mean follows `syncOffsetMs` within this
@@ -676,7 +675,7 @@ function reportStats(client, from = null) {
 
 // ---------------------------------------------------------------------------------------------
 // Cases. Each one is `async (env) => void` and calls check() for every measurement.
-// Step K adds `sync`, `sync-effects`, `sync-offset` and `sync-long` to the table at the end.
+// The table at the end names them.
 
 // A 5.000 s file with a beep at 1 s, played as a looping file source.
 async function caseFile(env) {
@@ -1003,17 +1002,16 @@ async function caseSyncLong(env) {
   });
 }
 
-// `group`: the cases run without names are those of group 'J'. The 'K' cases need the picture
-// alignment (K3) to pass; add them to the default set when it is merged. `sync`: needs `--av-sync-test`.
+// `default`: runs without being named. `sync`: needs `--av-sync-test`.
 const CASES = {
-  file: { run: caseFile, group: 'J' },
-  'file-missing': { run: caseFileMissing, group: 'J' },
-  overlay: { run: caseOverlay, group: 'J' },
-  'overlay-policy': { run: caseOverlayPolicy, group: 'J' },
-  sync: { run: caseSync, group: 'K', sync: true },
-  'sync-effects': { run: caseSyncEffects, group: 'K', sync: true },
-  'sync-offset': { run: caseSyncOffset, group: 'K', sync: true },
-  'sync-long': { run: caseSyncLong, group: 'K', sync: true },
+  file: { run: caseFile, default: true },
+  'file-missing': { run: caseFileMissing, default: true },
+  overlay: { run: caseOverlay, default: true },
+  'overlay-policy': { run: caseOverlayPolicy, default: true },
+  sync: { run: caseSync, default: true, sync: true },
+  'sync-effects': { run: caseSyncEffects, default: true, sync: true },
+  'sync-offset': { run: caseSyncOffset, default: true, sync: true },
+  'sync-long': { run: caseSyncLong, default: false, sync: true },
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -1026,7 +1024,6 @@ function parseArgs(argv) {
     if (a === '--rtmp') args.rtmp = argv[++i];
     else if (a === '--minutes') args.minutes = Number(argv[++i]);
     else if (a === '--fps') args.fps = Number(argv[++i]);
-    else if (a === '--overlay-k') LIMITS.overlayStartMs = OVERLAY_START_K_MS;
     else if (a === '--allow-running') args.allowRunning = true;
     else if (a === '--keep') args.keep = true;
     else if (a.startsWith('--')) throw new Error(`unknown option ${a}`);
@@ -1036,7 +1033,7 @@ function parseArgs(argv) {
   args.rtmp = args.rtmp.replace(/\/+$/, '');
   if (args.minutes !== null && !(args.minutes > 0)) throw new Error('--minutes needs a positive number');
   if (args.fps !== null && !(args.fps > 0)) throw new Error('--fps needs a positive number');
-  if (args.cases.length === 0) args.cases = Object.keys(CASES).filter((name) => CASES[name].group === 'J');
+  if (args.cases.length === 0) args.cases = Object.keys(CASES).filter((name) => CASES[name].default);
   for (const name of args.cases) if (!CASES[name]) throw new Error(`unknown case ${name}; known: ${Object.keys(CASES).join(', ')}`);
   return args;
 }
