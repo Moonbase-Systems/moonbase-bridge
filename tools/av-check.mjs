@@ -4,7 +4,12 @@
 // because WSL cannot reach the Windows loopback. `just av-check-win` builds Bridge, copies
 // everything into %LOCALAPPDATA%/MoonBase/Bridge/av-check and starts this file there.
 //
-//   node av-check.mjs --rtmp rtmp://HOST:1935/live [--minutes 1] [case ...]
+//   node av-check.mjs --rtmp rtmp://HOST:1935/live [--minutes N] [--fps N] [--overlay-k] [case ...]
+//
+//   Cases of step J (the default): file, file-missing, overlay, overlay-policy. `--minutes` (1) is the
+//   length of `file`. Cases of step K (by name): sync, sync-effects, sync-offset, sync-long. They
+//   start Bridge with `--av-sync-test`. `--minutes` (3 or more) is the length of `sync-long`,
+//   `--fps` runs one frame rate. `--overlay-k` tightens `overlay` to the K limit of 50 ms.
 //
 // What it does, in plain words:
 //   1. Starts its OWN Bridge on port 9573 with its own log and asset folders, keeps that PID.
@@ -48,13 +53,23 @@ const uuid = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const BLACK = uuid(2);
 const WHITE = uuid(3);
 
-// Limits. Step J uses the loose ones; step K tightens `overlayStartMs` to 50.
+// The id of the synthetic camera and microphone of `moonbase-bridge --av-sync-test`.
+const SYNC_DEVICE = 'moonbase:sync-test';
+const SYNC_SCENE = uuid(4);
+const SYNC_SECONDS = 60; // length of one recording of the `sync` cases
+
+// Limits. Step J uses the loose ones; step K tightens `overlayStartMs` to `OVERLAY_START_K_MS`.
+// That value is used only with `--overlay-k` for now; after the merge of step K it becomes the default.
+const OVERLAY_START_K_MS = 50;
 const LIMITS = {
   beepSpacingMs: 5, // `file`: every beep is 5.000 s after the one before, +/- this
   firstLastMs: 10, // `file`: first and last beep of the recording are consistent within this
   recoverSeconds: 5, // `file-missing`: source.recovered arrives within this after the upload
   overlayStartMs: 120, // `overlay`: sound within this of the picture
   silenceMs: 1000, // `overlay-policy`: silence within this after the socket closes
+  syncMeanMs: 8, // `sync*`: mean of sound minus picture within this (of the wanted offset)
+  syncOffsetMs: 10, // `sync-offset`: the mean follows `syncOffsetMs` within this
+  syncLongMs: 5, // `sync-long`: the means at the start and at the end differ by less than this
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -334,10 +349,10 @@ const colorScene = (id, name, color) => ({
 
 // `files`: audio assets used as FILE sources of one channel. `sounds`: overlay sounds.
 // Both are media objects from makeWav with an `assetId`.
-function buildDocument({ rtmpUrl, files = [], sounds = [] }) {
+function buildDocument({ rtmpUrl, files = [], sounds = [], frameRate = FRAME_RATE, sync = null }) {
   const doc = loadFixture();
   const project = doc.project;
-  project.settings.outputProfile = { ...project.settings.outputProfile, width: FRAME_W, height: FRAME_H, frameRate: FRAME_RATE };
+  project.settings.outputProfile = { ...project.settings.outputProfile, width: FRAME_W, height: FRAME_H, frameRate };
   // No monitorDeviceId: nothing may sound on the operator's speakers.
   project.settings.audio = { sampleRate: 48000, channels: 2 };
   project.settings.output = {
@@ -399,8 +414,69 @@ function buildDocument({ rtmpUrl, files = [], sounds = [] }) {
       triggers: [],
     },
   };
+  if (sync) addSyncDevices(project, sync);
   assertNoDevices(doc);
   return doc;
+}
+
+const effect = (n, name, type, parameters) => ({ id: uuid(50 + n), name, enabled: true, type, parameters });
+const limiter = (n) => effect(n, 'Limiter', 'limiter', { ceilingDb: -1, releaseMs: 80, lookaheadMs: 5 });
+const compressor = (n) =>
+  effect(n, 'Compressor', 'compressor', { thresholdDb: -18, kneeDb: 12, ratio: 3, attackMs: 10, releaseMs: 120, makeupDb: 0 });
+
+// The synthetic camera is a full-screen element of the Program scene, the synthetic microphone is
+// the only channel. `effects`: a compressor and a limiter on the channel and a limiter on the master.
+function addSyncDevices(project, { effects = false, syncOffsetMs = 0 }) {
+  const cameraSource = uuid(10);
+  const micSource = uuid(11);
+  const elementTransform = {
+    x: 0, y: 0, width: FRAME_W, height: FRAME_H, scaleX: 1, scaleY: 1, rotation: 0,
+    anchorX: 0.5, anchorY: 0.5, flipX: false, flipY: false, keepAspectRatio: false,
+  };
+  project.scenes = [
+    {
+      ...colorScene(SYNC_SCENE, 'Sync', '#000000'),
+      elements: [
+        {
+          id: uuid(12),
+          name: 'Sync camera',
+          parentGroupId: null,
+          transform: elementTransform,
+          crop: { left: 0, right: 0, top: 0, bottom: 0 },
+          appearance: { opacity: 1 },
+          effects: [],
+          visibility: true,
+          locked: false,
+          type: 'camera',
+          sourceId: cameraSource,
+          settings: { fitMode: 'cover', cornerRadius: 0, maskSourceId: null, mirror: false, preferredAspectRatio: null },
+        },
+      ],
+    },
+    ...project.scenes,
+  ];
+  project.sources = [
+    { id: cameraSource, name: 'Sync camera', type: 'camera', deviceId: SYNC_DEVICE },
+    { id: micSource, name: 'Sync microphone', type: 'audio', deviceId: SYNC_DEVICE },
+  ];
+  project.audioMixer.master.effects = effects ? [limiter(3)] : [];
+  project.audioMixer.channels = [
+    {
+      id: uuid(20),
+      name: 'Sync microphone',
+      sourceIds: [micSource],
+      trimDb: 0,
+      faderDb: 0,
+      pan: 0,
+      muted: false,
+      solo: false,
+      monitoring: 'off',
+      syncOffsetMs,
+      global: true,
+      filters: [],
+      effects: effects ? [compressor(1), limiter(2)] : [],
+    },
+  ];
 }
 
 // The document must not open any device. Checked on every document this script builds.
@@ -410,6 +486,8 @@ function assertNoDevices(doc) {
     if (Array.isArray(value)) value.forEach((v, i) => walk(v, `${where}[${i}]`));
     else if (value && typeof value === 'object') {
       for (const [key, inner] of Object.entries(value)) {
+        // Only the synthetic devices of `--av-sync-test` are allowed, and only as `deviceId`.
+        if (key === 'deviceId' && inner === SYNC_DEVICE) continue;
         if (forbidden.includes(key)) throw new Error(`the test document has ${where}.${key}`);
         walk(inner, `${where}.${key}`);
       }
@@ -417,6 +495,7 @@ function assertNoDevices(doc) {
   };
   walk(doc, 'doc');
   for (const source of doc.project.sources) {
+    if (source.deviceId === SYNC_DEVICE) continue;
     if (source.type !== 'audio' || !source.assetId) throw new Error(`source ${source.name} is not an audio file source`);
   }
 }
@@ -553,15 +632,16 @@ function slice({ times, values }, from, to) {
 
 // Loads `doc`, starts the stream, waits until it is live, starts the recorder, and runs `body`.
 // Always stops the recorder and the stream afterwards.
-async function withStream(env, tag, doc, { recordSeconds, record = true }, body) {
+async function withStream(env, tag, doc, { recordSeconds, record = true, sceneId = BLACK }, body) {
   const client = await Client.connect(`${tag}-client`);
   let recorder = null;
   let streaming = false;
   try {
     const before = client.mark();
-    await client.request('session.load', { revision: Date.now() * 1000 + (env.revision += 1), project: doc });
+    client.revision = Date.now() * 1000 + (env.revision += 1);
+    await client.request('session.load', { revision: client.revision, project: doc });
     await client.waitFor((e) => e.type === 'session.state' && e.payload.state === 'ready', 15000, 'session.state ready', before);
-    await client.request('program.setScene', { sceneId: BLACK });
+    await client.request('program.setScene', { sceneId });
     const mark = client.mark();
     await client.request('stream.start', {});
     streaming = true;
@@ -804,23 +884,149 @@ async function caseOverlayPolicy(env) {
   });
 }
 
+// ---------------------------------------------------------------------------------------------
+// Step K: picture and sound of the synthetic camera and microphone (`--av-sync-test`). Both flash
+// and beep from the same schedule, so the recording shows how far the sound lags the picture
+// (positive: the sound is later). The document uses the camera as a full-screen element and the
+// microphone as the only channel, so the path is the real one: managers, renderer, mixer, encoder.
+
+// The first sample of `stats` now, or null before the first runtime.stats.
+const audioStats = (client) => (client.stats?.audio ? { ...client.stats.audio } : null);
+
+// Sound minus picture, in ms, of every flash that has a beep within half a second.
+async function measureSync(recording, tag) {
+  const luma = await videoLuma(recording, tag);
+  const sound = await audioWindows(recording, tag);
+  const flashes = risingEdges(luma, 126, 126);
+  const beeps = risingEdges(sound, -40, -20);
+  const offsets = [];
+  for (const flash of flashes) {
+    const nearest = beeps.reduce((best, beep) => (Math.abs(beep - flash) < Math.abs(best - flash) ? beep : best), Infinity);
+    if (Math.abs(nearest - flash) < 0.5) offsets.push((nearest - flash) * 1000);
+  }
+  return { flashes: flashes.length, beeps: beeps.length, offsets };
+}
+
+// Checks one measurement. `wanted` is the offset the document asks for with `syncOffsetMs`.
+function checkSync(label, measured, { fps, seconds, wanted = 0, meanMs = LIMITS.syncMeanMs }) {
+  const need = Math.floor(seconds / 2.005) - 3;
+  const { offsets } = measured;
+  if (!check(`${label}: flashes matched with a beep`, `${offsets.length} (${measured.flashes} flashes, ${measured.beeps} beeps)`, `at least ${need}`, offsets.length >= need)) return;
+  const s = summary(offsets);
+  const frameMs = 1000 / fps;
+  check(`${label}: mean sound minus picture`, `n=${s.n} mean=${f1(s.mean)} min=${f1(s.min)} max=${f1(s.max)} ms`, `${wanted} +/-${meanMs} ms`, Math.abs(s.mean - wanted) <= meanMs);
+  check(`${label}: every flash`, `offsets=${list(offsets)}`, `${wanted} +/-${f1(frameMs)} ms (one frame)`, offsets.every((o) => Math.abs(o - wanted) < frameMs));
+}
+
+// `filledMs` and `droppedMs` of the program audio between two snapshots.
+function reportGrowth(label, from, to) {
+  if (!from || !to) return info(`${label} filledMs/droppedMs growth`, 'no runtime.stats');
+  info(`${label} filledMs/droppedMs growth`, `filledMs +${to.filledMs - from.filledMs} droppedMs +${to.droppedMs - from.droppedMs}`);
+}
+
+// One stream at `fps`: `SYNC_SECONDS` of recording.
+async function syncStream(env, tag, { fps, effects = false }) {
+  const doc = buildDocument({ rtmpUrl: env.rtmp, frameRate: fps, sync: { effects } });
+  await withStream(env, tag, doc, { recordSeconds: SYNC_SECONDS, sceneId: SYNC_SCENE }, async (client, recorder) => {
+    const from = audioStats(client);
+    await recorder.exited;
+    const to = audioStats(client);
+    checkSync(`${fps} fps`, await measureSync(recorder.file, tag), { fps, seconds: SYNC_SECONDS });
+    reportGrowth(`${fps} fps`, from, to);
+    reportStats(client);
+  });
+}
+
+async function caseSync(env) {
+  for (const fps of env.fps ? [env.fps] : [30, 60]) await syncStream(env, `sync-${fps}`, { fps });
+}
+
+async function caseSyncEffects(env) {
+  await syncStream(env, 'sync-effects', { fps: env.fps ?? 30, effects: true });
+}
+
+// `syncOffsetMs` 200, then back to 0 with `project.update` while the stream runs.
+async function caseSyncOffset(env) {
+  const fps = env.fps ?? 30;
+  const doc = buildDocument({ rtmpUrl: env.rtmp, frameRate: fps, sync: { syncOffsetMs: 200 } });
+  await withStream(env, 'sync-offset', doc, { record: false, sceneId: SYNC_SCENE }, async (client) => {
+    await sleep(1000);
+    const first = audioStats(client);
+    let recorder = await startRecorder(env, 'sync-offset-a', 30);
+    await recorder.exited;
+    checkSync('at 200 ms', await measureSync(recorder.file, 'sync-offset-a'), { fps, seconds: 30, wanted: 200, meanMs: LIMITS.syncOffsetMs });
+    const back = buildDocument({ rtmpUrl: env.rtmp, frameRate: fps, sync: { syncOffsetMs: 0 } });
+    const revision = client.revision + 1;
+    await client.request('project.update', { revision, baseRevision: client.revision, project: back });
+    client.revision = revision;
+    await sleep(3000); // the picture and the sound settle
+    recorder = await startRecorder(env, 'sync-offset-b', 30);
+    await recorder.exited;
+    checkSync('back at 0 ms', await measureSync(recorder.file, 'sync-offset-b'), { fps, seconds: 30 });
+    reportGrowth('whole run', first, audioStats(client));
+    reportStats(client);
+  });
+}
+
+// A recording of `SYNC_SECONDS` at the start and one at the end of `--minutes` (3 or more).
+async function caseSyncLong(env) {
+  const minutes = env.longMinutes;
+  if (!(minutes >= 3)) throw new Error('sync-long needs --minutes 3 or more');
+  const fps = env.fps ?? 30;
+  const doc = buildDocument({ rtmpUrl: env.rtmp, frameRate: fps, sync: {} });
+  await withStream(env, 'sync-long', doc, { record: false, sceneId: SYNC_SCENE }, async (client) => {
+    const started = now();
+    await sleep(1000);
+    let recorder = await startRecorder(env, 'sync-long-a', SYNC_SECONDS);
+    await recorder.exited;
+    const afterFirstMinute = audioStats(client);
+    const startFile = recorder.file;
+    // The second recording ends with the run.
+    await sleep(Math.max(0, started + (minutes * 60 - SYNC_SECONDS - 2) * 1000 - now()));
+    recorder = await startRecorder(env, 'sync-long-b', SYNC_SECONDS);
+    await recorder.exited;
+    const end = audioStats(client);
+    const first = await measureSync(startFile, 'sync-long-a');
+    const last = await measureSync(recorder.file, 'sync-long-b');
+    checkSync('start', first, { fps, seconds: SYNC_SECONDS });
+    checkSync('end', last, { fps, seconds: SYNC_SECONDS });
+    if (first.offsets.length && last.offsets.length) {
+      const diff = summary(last.offsets).mean - summary(first.offsets).mean;
+      check(`means at the start and at the end of ${minutes} min`, `${f1(diff)} ms`, `under ${LIMITS.syncLongMs} ms`, Math.abs(diff) < LIMITS.syncLongMs);
+    }
+    reportGrowth('after the first minute', afterFirstMinute, end);
+    if (afterFirstMinute && end) {
+      check('filledMs after the first minute', `+${end.filledMs - afterFirstMinute.filledMs}`, 'no growth', end.filledMs <= afterFirstMinute.filledMs);
+      check('droppedMs after the first minute', `+${end.droppedMs - afterFirstMinute.droppedMs}`, 'no growth', end.droppedMs <= afterFirstMinute.droppedMs);
+    }
+    reportStats(client);
+  });
+}
+
+// `group`: the cases run without names are those of group 'J'. The 'K' cases need the picture
+// alignment (K3) to pass; add them to the default set when it is merged. `sync`: needs `--av-sync-test`.
 const CASES = {
   file: { run: caseFile, group: 'J' },
   'file-missing': { run: caseFileMissing, group: 'J' },
   overlay: { run: caseOverlay, group: 'J' },
   'overlay-policy': { run: caseOverlayPolicy, group: 'J' },
-  // Step K: 'sync', 'sync-effects', 'sync-offset', 'sync-long' go here (group 'K').
+  sync: { run: caseSync, group: 'K', sync: true },
+  'sync-effects': { run: caseSyncEffects, group: 'K', sync: true },
+  'sync-offset': { run: caseSyncOffset, group: 'K', sync: true },
+  'sync-long': { run: caseSyncLong, group: 'K', sync: true },
 };
 
 // ---------------------------------------------------------------------------------------------
 // Start, prerequisites, Bridge
 
 function parseArgs(argv) {
-  const args = { rtmp: null, minutes: 1, cases: [], allowRunning: false, keep: false };
+  const args = { rtmp: null, minutes: null, fps: null, cases: [], allowRunning: false, keep: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--rtmp') args.rtmp = argv[++i];
     else if (a === '--minutes') args.minutes = Number(argv[++i]);
+    else if (a === '--fps') args.fps = Number(argv[++i]);
+    else if (a === '--overlay-k') LIMITS.overlayStartMs = OVERLAY_START_K_MS;
     else if (a === '--allow-running') args.allowRunning = true;
     else if (a === '--keep') args.keep = true;
     else if (a.startsWith('--')) throw new Error(`unknown option ${a}`);
@@ -828,7 +1034,8 @@ function parseArgs(argv) {
   }
   if (!args.rtmp || !/^rtmps?:\/\/\S+$/.test(args.rtmp)) throw new Error('--rtmp rtmp://HOST:1935/live is required');
   args.rtmp = args.rtmp.replace(/\/+$/, '');
-  if (!(args.minutes > 0)) throw new Error('--minutes needs a positive number');
+  if (args.minutes !== null && !(args.minutes > 0)) throw new Error('--minutes needs a positive number');
+  if (args.fps !== null && !(args.fps > 0)) throw new Error('--fps needs a positive number');
   if (args.cases.length === 0) args.cases = Object.keys(CASES).filter((name) => CASES[name].group === 'J');
   for (const name of args.cases) if (!CASES[name]) throw new Error(`unknown case ${name}; known: ${Object.keys(CASES).join(', ')}`);
   return args;
@@ -860,11 +1067,11 @@ async function preflight(args) {
   if (problems.length) throw new Error(`not starting:\n  ${problems.join('\n  ')}`);
 }
 
-async function startBridge() {
+async function startBridge(sync) {
   fs.mkdirSync(LOG_DIR, { recursive: true });
   fs.mkdirSync(ASSET_DIR, { recursive: true });
   const child = track(
-    spawn(BRIDGE_EXE, ['--port', String(PORT), '--log-dir', LOG_DIR, '--asset-dir', ASSET_DIR, '--no-monitor'], {
+    spawn(BRIDGE_EXE, ['--port', String(PORT), '--log-dir', LOG_DIR, '--asset-dir', ASSET_DIR, '--no-monitor', ...(sync ? ['--av-sync-test'] : [])], {
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
       cwd: DIR,
@@ -876,7 +1083,7 @@ async function startBridge() {
   child.once('exit', (code) => {
     if (!shuttingDown) console.error(`Bridge (PID ${child.pid}) exited with ${code}. Last output:\n${tail}`);
   });
-  console.log(`Bridge started: PID ${child.pid}, port ${PORT}, logs ${LOG_DIR}`);
+  console.log(`Bridge started: PID ${child.pid}, port ${PORT}, logs ${LOG_DIR}${sync ? ', --av-sync-test' : ''}`);
   return child;
 }
 
@@ -895,9 +1102,9 @@ async function main() {
   await preflight(args);
   fs.rmSync(WORK_DIR, { recursive: true, force: true });
   fs.mkdirSync(WORK_DIR, { recursive: true });
-  const env = { rtmp: args.rtmp, minutes: args.minutes, revision: 0 };
+  const env = { rtmp: args.rtmp, minutes: args.minutes ?? 1, longMinutes: args.minutes ?? 3, fps: args.fps, revision: 0 };
   console.log(`av-check: cases ${args.cases.join(', ')}; stream ${env.rtmp}/${STREAM_KEY}; node ${process.version}`);
-  const bridge = await startBridge();
+  const bridge = await startBridge(args.cases.some((name) => CASES[name].sync));
 
   // Capabilities: the features this check needs must be advertised, or nothing else means anything.
   currentCase = 'capabilities';
