@@ -194,8 +194,8 @@ screen-win seconds="5":
 # Arguments: seconds (10, one switch a second), size (1080p; 720p, 1080p, 4k or WIDTHxHEIGHT), fps (60).
 [linux]
 transition-win seconds="10" size="1080p" fps="60":
-    cargo xwin build --target {{ win_target }} -p bridge-render --example transition
-    ./target/{{ win_target }}/debug/examples/transition.exe {{ seconds }} {{ size }} {{ fps }}
+    cargo xwin build --release --target {{ win_target }} -p bridge-render --example transition
+    ./target/{{ win_target }}/release/examples/transition.exe {{ seconds }} {{ size }} {{ fps }}
 
 # Run the tests as Windows binaries
 [linux]
