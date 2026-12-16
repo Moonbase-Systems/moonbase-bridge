@@ -15,7 +15,8 @@ use std::sync::Arc;
 use bridge_audio::SAMPLE_RATE;
 use bridge_render::Frame;
 
-/// The queue keeps the frames of this much time, and at least [`QUEUE_MIN_FRAMES`]. The sound a
+/// The queue keeps the frames of this much time, and at least [`QUEUE_MIN_FRAMES`]. It is a time
+/// and not a count, because the renderer may run at another rate than the stream. The sound a
 /// frame goes with is about 31 ms (capture ring and resampler) plus the reserve of 40 ms, a
 /// period, and the latency of the effects old; this is room for a chain of 100 ms and more.
 const QUEUE_SPAN_NS: u64 = 250_000_000;
@@ -76,7 +77,8 @@ pub(crate) struct PictureQueue {
     /// Ticks in a row that sent the same frame for the sound.
     repeats: u32,
     period_ns: u64,
-    /// Frames kept: [`QUEUE_SPAN_NS`] of them, 8 at 30 fps and 15 at 60 fps.
+    /// Frames in [`QUEUE_SPAN_NS`] at the stream's rate: 8 at 30 fps and 15 at 60 fps. The queue
+    /// never holds more than twice this.
     max_frames: usize,
 }
 
@@ -104,17 +106,22 @@ impl PictureQueue {
     }
 
     /// Keeps `frame` as the newest. A frame that is already the newest is ignored. The oldest
-    /// goes when there are more than the queue keeps.
+    /// ones go when they are older than [`QUEUE_SPAN_NS`]. The cap of twice `max_frames` limits
+    /// the memory, also for frames that carry no draw time.
     pub(crate) fn push(&mut self, frame: Arc<Frame>) {
         if let Some(newest) = self.frames.back()
             && (Arc::ptr_eq(newest, &frame) || (frame.drawn_ns != 0 && frame.drawn_ns <= newest.drawn_ns))
         {
             return;
         }
-        if self.frames.len() >= self.max_frames {
+        let oldest_ns = frame.drawn_ns.saturating_sub(QUEUE_SPAN_NS);
+        self.frames.push_back(frame);
+        while self.frames.len() > 2 * self.max_frames
+            || (self.frames.len() > QUEUE_MIN_FRAMES
+                && self.frames.front().is_some_and(|front| front.drawn_ns < oldest_ns))
+        {
             self.frames.pop_front();
         }
-        self.frames.push_back(frame);
     }
 
     /// The frame to send with the sound whose next sample was captured at `audio_ns`, and drops
@@ -266,6 +273,8 @@ mod tests {
         /// The renderer starts a new clock: no frame is drawn from tick `.0` for `.1` ticks, and
         /// the ones after that have the phase `.2` in nanoseconds.
         restart: Option<(u64, u64, u64)>,
+        /// The renderer goes to the rate `.1` at tick `.0`. The stream keeps its own.
+        renderer: Option<(u64, Rate)>,
     }
 
     impl Run {
@@ -282,15 +291,17 @@ mod tests {
                 on_arrival: true,
                 cold_start: false,
                 restart: None,
+                renderer: None,
             }
         }
 
         fn play(&self, ticks: u64) -> Outcome {
             let p = period(self.rate);
-            let exact = |n: u64| {
-                u64::try_from(u128::from(n) * 1_000_000_000 * u128::from(self.rate.den) / u128::from(self.rate.num))
+            let at_rate = |rate: Rate, n: u64| {
+                u64::try_from(u128::from(n) * 1_000_000_000 * u128::from(rate.den) / u128::from(rate.num))
                     .expect("time")
             };
+            let exact = |n: u64| at_rate(self.rate, n);
             let mut jitter = Jitter(7);
             // Frames drawn from 2 s before the start, with their arrival times.
             let before = if self.cold_start { 0 } else { 2_000_000_000 };
@@ -299,6 +310,15 @@ mod tests {
             if let Some((tick, gap, phase_ns)) = self.restart {
                 drawn.retain(|drawn| *drawn < START + exact(tick));
                 drawn.extend((tick + gap..ticks).map(|k| START + phase_ns + exact(k)));
+            }
+            if let Some((tick, rate)) = self.renderer {
+                let from = START + self.phase_ns + exact(tick);
+                drawn.retain(|drawn| *drawn < from);
+                drawn.extend(
+                    (0..)
+                        .map(|k| from + at_rate(rate, k))
+                        .take_while(|drawn| *drawn < START + exact(ticks)),
+                );
             }
             let mut arrivals: Vec<(u64, u64)> = drawn
                 .into_iter()
@@ -708,6 +728,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_renderer_that_gets_faster_than_the_stream_still_follows_a_long_effect_chain() {
+        // The project goes to 60 fps while the stream keeps its rate: the queue must still reach
+        // back to the sound, with more frames in it.
+        let fast = Rate { num: 60, den: 1 };
+        for rate in [Rate { num: 30, den: 1 }, Rate { num: 24, den: 1 }] {
+            let p = period(rate);
+            let most = 2 * PictureQueue::new(p).max_frames;
+            for path_ms in [180, 215] {
+                for phase in 0..10 {
+                    let mut run = Run::new(rate, phase * p / 10, path_ms * MS);
+                    run.readback_ns = 20 * MS;
+                    run.renderer = Some((100, fast));
+                    let outcome = run.play(400);
+                    let name = format!("{rate:?} path {path_ms} phase {phase}");
+                    // `errors` begins after the ticks of the alignment.
+                    let worst = outcome.errors[160 - 3..]
+                        .iter()
+                        .map(|error| error.unsigned_abs())
+                        .max()
+                        .expect("errors");
+                    assert!(worst <= p / 2 + MS, "{name}: {worst} ns");
+                    assert!(outcome.most_held <= most, "{name}: {} frames held", outcome.most_held);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_queue_has_a_hard_cap_for_a_fast_renderer_and_for_frames_without_a_draw_time() {
+        let mut queue = PictureQueue::new(33_333_333);
+        for k in 1..100 {
+            queue.push(frame(START + k * 4 * MS));
+        }
+        assert_eq!(queue.len(), 16, "250 frames per second");
+        let mut queue = PictureQueue::new(33_333_333);
+        for _ in 0..100 {
+            queue.push(frame(0));
+        }
+        assert_eq!(queue.len(), 16, "no draw time");
     }
 
     #[test]
