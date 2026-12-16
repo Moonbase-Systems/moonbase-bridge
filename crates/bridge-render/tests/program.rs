@@ -145,6 +145,63 @@ fn a_scene_change_shows_within_a_few_frames() {
     );
 }
 
+/// The two scenes at `fps` and `width` pixels wide.
+fn slow_project(fps: u32, width: u32) -> Arc<LoadedProject> {
+    let mut document = common::document_with(vec![
+        scene(RED, json!({ "kind": "color", "color": "#ff0000" }), vec![], &[]),
+        scene(BLUE, json!({ "kind": "color", "color": "#0000ff" }), vec![], &[]),
+    ]);
+    document["project"]["settings"]["outputProfile"]["frameRate"] = json!(fps);
+    document["project"]["settings"]["outputProfile"]["width"] = json!(width);
+    Arc::new(LoadedProject {
+        revision: 1,
+        project: common::parse(document),
+        issues: Vec::new(),
+    })
+}
+
+/// Tick 0 is drawn at once and tick 1 is due a second later, so a change made in between falls
+/// in the sleep. The scene must be read at the deadline: the first blue frame is tick 1.
+#[test]
+fn a_scene_change_during_the_sleep_is_drawn_at_the_deadline() {
+    let project = slow_project(1, 200);
+    let Some(running) = start(view(&project, RED)) else {
+        return;
+    };
+    let began = Instant::now();
+    let _subscription = running.bus.subscribe();
+    std::thread::sleep(Duration::from_millis(400));
+    running.view.send_replace(view(&project, BLUE));
+    assert!(
+        began.elapsed() < Duration::from_millis(800),
+        "the test thread stalled past the deadline of tick 1"
+    );
+    let blue = wait_for(&running.bus, Duration::from_secs(10), |frame| {
+        frame.pixel(0, 0) == [0, 0, 255, 255]
+    })
+    .expect("blue frame");
+    assert_eq!(blue.seq, 1, "the change was drawn a period late");
+}
+
+/// A change of the output size during the sleep makes the deadline stale: the loop starts a new
+/// clock, draws at once at the new size, and does not draw once more with the old values.
+#[test]
+fn a_size_change_during_the_sleep_restarts_the_clock() {
+    let old = slow_project(1, 200);
+    let Some(running) = start(view(&old, RED)) else {
+        return;
+    };
+    let _subscription = running.bus.subscribe();
+    std::thread::sleep(Duration::from_millis(400));
+    running.view.send_replace(view(&slow_project(1, 120), RED));
+    let resized = wait_for(&running.bus, Duration::from_secs(10), |frame| frame.width == 120).expect("new size");
+    assert_eq!(
+        resized.seq, 0,
+        "the first frame at the new size is tick 0 of a new clock"
+    );
+    assert_eq!(running.renderer.stats().late_frames(), 0);
+}
+
 #[test]
 fn waits_for_a_document() {
     let project = two_scenes();

@@ -502,6 +502,21 @@ impl Loop {
                 continue;
             }
 
+            // The scene is read at the deadline, not before the wait, or a change made during
+            // the wait would show one period late. The wait is not cut short by a change.
+            let view = self.view.borrow().clone();
+            let Some(project) = view.project.clone() else {
+                clock = Some(tick);
+                continue;
+            };
+            let profile = &project.project.settings.output_profile;
+            if Rate::from_fps(profile.frame_rate) != rate || Size::new(profile.width, profile.height) != size {
+                // The deadline is stale. The next pass starts a new clock, whose first tick is
+                // due at once, so this cannot wait twice or spin.
+                clock = Some(tick);
+                continue;
+            }
+
             let drawn = catch_unwind(AssertUnwindSafe(|| self.draw_tick(&view, &project, size, tick.next)));
             let lost = match drawn {
                 Ok(Ok(())) => None,
