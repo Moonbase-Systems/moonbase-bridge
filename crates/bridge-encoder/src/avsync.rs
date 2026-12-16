@@ -31,9 +31,10 @@ const MAX_REPEATS: u32 = 3;
 /// this much more, so that jitter at the boundary between two frames does not make the picture
 /// skip and repeat in turn.
 const HYSTERESIS_NS: u64 = 1_000_000;
-/// The picture follows a sound that is up to this far behind it. Beyond that the sound is out of
-/// the queue's reach, the picture goes on at the normal rate and the sound stays late.
-const MAX_HOLD_NS: u64 = 150_000_000;
+/// The picture follows a sound that is up to this far behind it: as far as the queue reaches. A
+/// stream that wakes the renderer starts with no older frames, so with a long effect chain the
+/// picture begins this late. Beyond that it goes on at the normal rate and the sound stays late.
+const MAX_HOLD_NS: u64 = QUEUE_SPAN_NS;
 
 fn frames_to_ns(frames: u64) -> u64 {
     frames * 1_000_000_000 / u64::from(SAMPLE_RATE)
@@ -260,6 +261,8 @@ mod tests {
         align_ticks: u64,
         /// Frames are taken when they arrive (as the writer does) or once per tick (as it did).
         on_arrival: bool,
+        /// The renderer wakes with the stream: no frame is older than the first tick.
+        cold_start: bool,
     }
 
     impl Run {
@@ -274,6 +277,7 @@ mod tests {
                 sound: |_| (0, true),
                 align_ticks: 3,
                 on_arrival: true,
+                cold_start: false,
             }
         }
 
@@ -285,7 +289,8 @@ mod tests {
             };
             let mut jitter = Jitter(7);
             // Frames drawn from 2 s before the start, with their arrival times.
-            let first_frame = START - 2_000_000_000 + self.phase_ns;
+            let before = if self.cold_start { 0 } else { 2_000_000_000 };
+            let first_frame = START - before + self.phase_ns;
             let mut arrivals: Vec<(u64, u64)> = (0..(ticks + 200))
                 .map(|k| {
                     let drawn = shifted(first_frame + exact(k), jitter.next(self.jitter_ns));
@@ -628,6 +633,32 @@ mod tests {
                 .expect("errors");
             assert!(worst <= p / 2 + 4 * MS, "phase {phase}: {worst} ns");
             assert!(outcome.most_held <= 15, "{} frames held", outcome.most_held);
+        }
+    }
+
+    #[test]
+    fn a_stream_that_wakes_the_renderer_still_follows_a_long_effect_chain() {
+        // The sound is 255 ms old at the first tick, and no frame is older than that tick: the
+        // picture starts far ahead of the sound and has to wait for it.
+        for (rate, readback_ms) in [(Rate { num: 30, den: 1 }, 35), (Rate { num: 60, den: 1 }, 20)] {
+            let p = period(rate);
+            for phase in 0..10 {
+                let mut run = Run::new(rate, phase * p / 10, 255 * MS);
+                run.readback_ns = readback_ms * MS;
+                run.cold_start = true;
+                let outcome = run.play(300);
+                let worst = outcome.errors[60..]
+                    .iter()
+                    .map(|error| error.unsigned_abs())
+                    .max()
+                    .expect("errors");
+                assert!(worst <= p / 2 + MS, "{rate:?} phase {phase}: {worst} ns");
+                let longest = longest_run(&outcome.sent);
+                assert!(
+                    longest <= 4,
+                    "{rate:?} phase {phase}: a frame was sent {longest} times in a row"
+                );
+            }
         }
     }
 
