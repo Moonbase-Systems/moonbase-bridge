@@ -23,7 +23,7 @@ use crate::engine::{MixCounters, MixerCore, QUEUE_CAPACITY};
 use crate::graph::ReductionMeter;
 use crate::meter::MeterBoard;
 use crate::monitor::{MonitorConfig, MonitorControl, MonitorStats};
-use crate::pcm::PcmBus;
+use crate::pcm::{PcmBus, PcmProducer};
 use crate::plan::Chain;
 use crate::voices::VoiceBank;
 
@@ -52,6 +52,10 @@ pub struct MixerConfig {
     pub sessions: Arc<AudioManager>,
     /// Where the program mix goes.
     pub pcm: PcmBus,
+    /// A second bus with the same mix and the same capture times, for the recorder. It has its
+    /// own reader and its own overflow count, so neither side can hold the other back. `None`:
+    /// no recorder.
+    pub record: Option<PcmBus>,
     /// Where source problems go.
     pub events: Option<mpsc::UnboundedSender<AudioSourceEvent>>,
     /// Diagnostic tone added to the program after the master, regardless of the document
@@ -134,6 +138,11 @@ impl MixStats {
         self.counters.pcm_overflow_frames.load(Ordering::Relaxed)
     }
 
+    /// Frames of the program that did not fit into the recorder's `PcmBus`.
+    pub fn record_overflow_frames(&self) -> u64 {
+        self.counters.record_overflow_frames.load(Ordering::Relaxed)
+    }
+
     /// The gain reduction of every compressor in the running graph. Empty without a document.
     pub fn reductions(&self) -> Vec<CompressorReduction> {
         let meters = self
@@ -208,6 +217,12 @@ pub(crate) fn run_guarded(core: &mut MixerCore, counters: &MixCounters, now_ns: 
     }
 }
 
+/// The mixer's end of the recorder's bus.
+fn take_record_producer(bus: &PcmBus) -> std::io::Result<PcmProducer> {
+    bus.take_producer()
+        .ok_or_else(|| std::io::Error::other("the recorder's PcmBus already has a mixer"))
+}
+
 impl Mixer {
     /// Starts `audio-mix`, `audio-control` and, with a monitor, `audio-monitor`. An error when the bus already has a mixer.
     pub fn spawn(config: MixerConfig) -> std::io::Result<Self> {
@@ -215,6 +230,7 @@ impl Mixer {
             mut view,
             sessions,
             pcm,
+            record,
             events,
             test_tone,
             monitor,
@@ -225,6 +241,7 @@ impl Mixer {
         let producer = pcm
             .take_producer()
             .ok_or_else(|| std::io::Error::other("the PcmBus already has a mixer"))?;
+        let record_producer = record.as_ref().map(take_record_producer).transpose()?;
         let stats = MixStats::default();
         let counters = Arc::clone(&stats.counters);
         let (command_tx, command_rx) = rtrb::RingBuffer::new(QUEUE_CAPACITY);
@@ -242,6 +259,9 @@ impl Mixer {
         if let Some(port) = monitor_port {
             core = core.with_monitor(port);
         }
+        if let Some(producer) = record_producer {
+            core = core.with_record(producer);
+        }
         if let Some(bank) = voices {
             core = core.with_voices(bank);
         }
@@ -255,7 +275,8 @@ impl Mixer {
             stats.clone(),
         )
         .with_test_tone(test_tone)
-        .with_loopback(loopback);
+        .with_loopback(loopback)
+        .with_record(record);
         let stop = Arc::new(AtomicBool::new(false));
         let mix = {
             let stop = Arc::clone(&stop);

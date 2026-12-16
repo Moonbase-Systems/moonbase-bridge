@@ -338,6 +338,7 @@ async fn mixer_with_tone() -> (Mixer, PcmBus) {
         view: watch::channel(ProgramView::default()).1,
         sessions: std::sync::Arc::new(sessions),
         pcm: pcm.clone(),
+        record: None,
         events: None,
         test_tone: Some(test_tone_key()),
         monitor: None,

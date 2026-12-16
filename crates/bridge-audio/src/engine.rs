@@ -55,6 +55,8 @@ pub(crate) struct MixCounters {
     pub(crate) blocks: AtomicU64,
     pub(crate) late_blocks: AtomicU64,
     pub(crate) pcm_overflow_frames: AtomicU64,
+    /// Like `pcm_overflow_frames`, for the recorder's bus.
+    pub(crate) record_overflow_frames: AtomicU64,
     pub(crate) panics: AtomicU64,
     /// The mixer lost its graph after a panic: the control thread builds and sends it again.
     pub(crate) rebuild: AtomicBool,
@@ -69,6 +71,8 @@ pub(crate) struct MixerCore {
     program: Vec<f32>,
     monitor: Vec<f32>,
     pcm: PcmProducer,
+    /// The recorder's bus. It gets the same blocks as `pcm`, and what it loses is counted apart.
+    record: Option<PcmProducer>,
     start_ns: Option<u64>,
     produced: u64,
     counters: Arc<MixCounters>,
@@ -117,6 +121,7 @@ impl MixerCore {
             program: vec![0.0; BLOCK_FRAMES * CHANNELS],
             monitor: vec![0.0; BLOCK_FRAMES * CHANNELS],
             pcm,
+            record: None,
             start_ns: None,
             produced: 0,
             counters,
@@ -136,6 +141,12 @@ impl MixerCore {
     /// Lets the monitor thread hand rings to this mixer.
     pub(crate) fn with_monitor(mut self, port: MonitorPort) -> Self {
         self.monitor_port = Some(port);
+        self
+    }
+
+    /// Gives the mixer a second bus for the recorder. It gets every block the first one gets.
+    pub(crate) fn with_record(mut self, record: PcmProducer) -> Self {
+        self.record = Some(record);
         self
     }
 
@@ -214,6 +225,14 @@ impl MixerCore {
                 .pcm_overflow_frames
                 .fetch_add(lost as u64, Ordering::Relaxed);
         }
+        if let Some(record) = self.record.as_mut() {
+            let lost = record.push(&self.program, block_end_ns);
+            if lost > 0 {
+                self.counters
+                    .record_overflow_frames
+                    .fetch_add(lost as u64, Ordering::Relaxed);
+            }
+        }
         self.push_monitor(block_end_ns);
     }
 
@@ -264,6 +283,14 @@ impl MixerCore {
         }
     }
 
+    /// Tells both buses how late a sample is when it reaches them.
+    fn set_latency_frames(&self, frames: usize) {
+        self.pcm.set_latency_frames(frames);
+        if let Some(record) = self.record.as_ref() {
+            record.set_latency_frames(frames);
+        }
+    }
+
     /// Applies what the control thread queued, as long as the garbage queue has room for what
     /// that replaces.
     fn drain_commands(&mut self) {
@@ -277,14 +304,14 @@ impl MixerCore {
                         new.adopt(old);
                     }
                     // What the reader of the bus needs to know the capture time of a frame.
-                    self.pcm.set_latency_frames(BASE_LATENCY_FRAMES + new.latency_frames());
+                    self.set_latency_frames(BASE_LATENCY_FRAMES + new.latency_frames());
                     self.voice_wait = new.voice_wait_frames();
                     if let Some(old) = self.graph.replace(new) {
                         let _ = self.garbage.push(Garbage::Graph(old));
                     }
                 }
                 Command::Graph(None) => {
-                    self.pcm.set_latency_frames(BASE_LATENCY_FRAMES);
+                    self.set_latency_frames(BASE_LATENCY_FRAMES);
                     self.voice_wait = BASE_LATENCY_FRAMES;
                     if let Some(old) = self.graph.take() {
                         let _ = self.garbage.push(Garbage::Graph(old));
@@ -311,7 +338,7 @@ impl MixerCore {
         if let Some(bank) = self.voices.as_mut() {
             bank.abort_all();
         }
-        self.pcm.set_latency_frames(BASE_LATENCY_FRAMES);
+        self.set_latency_frames(BASE_LATENCY_FRAMES);
         self.voice_wait = BASE_LATENCY_FRAMES;
         if let Some(old) = self.graph.take() {
             // Dropped here when the queue is full. This path is rare, and not real-time.

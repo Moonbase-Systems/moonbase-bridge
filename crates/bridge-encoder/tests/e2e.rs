@@ -507,6 +507,7 @@ fn tone_mixer(view: watch::Receiver<ProgramView>, mutes: &[(u64, u64)]) -> (Mixe
         view,
         sessions: Arc::new(sessions),
         pcm: pcm.clone(),
+        record: None,
         events: None,
         test_tone: Some(key.clone()),
         monitor: None,

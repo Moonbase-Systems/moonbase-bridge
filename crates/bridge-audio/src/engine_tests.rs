@@ -21,7 +21,7 @@ use crate::block::MAX_INPUTS;
 use crate::control::{AudioReports, Control};
 use crate::engine::{MixCounters, MixerCore, MonitorPort, QUEUE_CAPACITY};
 use crate::mixer::{AudioSourceEvent, MixStats, run_guarded};
-use crate::pcm::{PROGRAM_RESERVE_FRAMES, PcmBus, PcmSubscription, samples_for_tick};
+use crate::pcm::{IDLE_KEEP_FRAMES, PROGRAM_RESERVE_FRAMES, PcmBus, PcmSubscription, samples_for_tick};
 use crate::plan::Chain;
 use crate::test_alloc::assert_no_alloc;
 use crate::testing::{HOST_SOURCE, empty, fixture, fixture_with_effects, mixer, view};
@@ -71,6 +71,8 @@ struct Harness {
     control: Control,
     core: MixerCore,
     bus: PcmBus,
+    /// The recorder's bus: the mixer fills it in every test, and nobody reads it unless asked.
+    record: PcmBus,
     stats: MixStats,
     events: mpsc::UnboundedReceiver<AudioSourceEvent>,
     doc: Value,
@@ -130,6 +132,8 @@ impl Harness {
         let (command_tx, command_rx) = rtrb::RingBuffer::new(QUEUE_CAPACITY);
         let (garbage_tx, garbage_rx) = rtrb::RingBuffer::new(QUEUE_CAPACITY);
         let producer = bus.take_producer().expect("producer");
+        let record = PcmBus::new();
+        let record_producer = record.take_producer().expect("record producer");
         let (voice_bank_in, voices) = voice_bank();
         let (rings_tx, rings_rx) = rtrb::RingBuffer::new(4);
         let (monitor_garbage_tx, monitor_garbage_rx) = rtrb::RingBuffer::new(4);
@@ -144,7 +148,8 @@ impl Harness {
             rings: rings_rx,
             garbage: monitor_garbage_tx,
         })
-        .with_voices(voice_bank_in);
+        .with_voices(voice_bank_in)
+        .with_record(record_producer);
         core.tap = Some(Vec::new());
         let (events_tx, events) = mpsc::unbounded_channel();
         let loopback = LoopbackState::default();
@@ -158,7 +163,8 @@ impl Harness {
             stats.clone(),
         )
         .with_test_tone(test_tone)
-        .with_loopback(loopback.clone());
+        .with_loopback(loopback.clone())
+        .with_record(Some(record.clone()));
         core.run_due(START_NS);
         Self {
             monitor: MonitorSide {
@@ -171,6 +177,7 @@ impl Harness {
             control,
             core,
             bus,
+            record,
             stats,
             events,
             view: view(&doc, 1),
@@ -934,6 +941,7 @@ fn mixer_threads_start_and_stop() {
         view: view_rx,
         sessions,
         pcm: bus.clone(),
+        record: None,
         events: None,
         test_tone: None,
         monitor: None,
@@ -951,6 +959,7 @@ fn mixer_threads_start_and_stop() {
                 Duration::ZERO
             )),
             pcm: bus.clone(),
+            record: None,
             events: None,
             test_tone: None,
             monitor: None,
@@ -999,6 +1008,7 @@ fn the_monitor_thread_starts_plays_and_stops_with_the_mixer() {
         view: view_rx,
         sessions,
         pcm: PcmBus::new(),
+        record: None,
         events: None,
         test_tone: None,
         monitor: Some(MonitorConfig {
@@ -1651,6 +1661,152 @@ fn the_bus_knows_the_latency_of_the_graph_that_plays() {
     harness.run(0.5);
     let subscription = harness.bus.subscribe(0, 0).expect("subscription");
     assert_eq!(subscription.latency_frames(), 1_472);
+}
+
+// --- The recorder's bus (stage 10, R1) ---------------------------------------------------------
+
+/// Reads everything `subscription` holds. The count equals what is there, so nothing is dropped.
+fn drain(subscription: &mut PcmSubscription) -> Vec<f32> {
+    let mut out = vec![0.0; subscription.available_frames() * 2];
+    let read = subscription.read(&mut out);
+    assert_eq!((read.filled, read.dropped), (0, 0));
+    out
+}
+
+#[test]
+fn both_buses_get_the_same_samples_and_times() {
+    let mut harness = Harness::new();
+    harness.run(1.0);
+    let mut stream = harness.bus.subscribe(0, 0).expect("stream subscription");
+    let mut record = harness.record.subscribe(0, 0).expect("record subscription");
+    let first_block = usize::try_from(harness.stats.blocks()).expect("blocks");
+    harness.run(1.0);
+    assert_eq!(stream.next_capture_ns(), record.next_capture_ns());
+    assert_eq!(stream.latency_frames(), record.latency_frames());
+    let (stream, record) = (drain(&mut stream), drain(&mut record));
+    assert!(record.len() >= 90 * 960, "{} samples", record.len());
+    assert!(!silent(&record), "the bus carries sound");
+    assert_eq!(stream, record);
+    let tap = harness.core.tap.as_ref().expect("tap");
+    assert_eq!(record[..], tap[first_block * 960..first_block * 960 + record.len()]);
+}
+
+#[test]
+fn an_unread_record_bus_costs_the_stream_nothing() {
+    let mut harness = Harness::new();
+    harness.run(1.0);
+    harness.start_writer();
+    let record = harness.record.subscribe(0, 0).expect("record subscription");
+    harness.run(3.0);
+    assert!(record.available_frames() > 0);
+    assert_eq!((harness.filled(), harness.dropped()), (0, 0));
+    assert_eq!(harness.stats.pcm_overflow_frames(), 0, "the stream's bus lost nothing");
+    assert!(
+        harness.stats.record_overflow_frames() > 1_000,
+        "the full record bus was counted on its own"
+    );
+}
+
+#[test]
+fn an_unread_stream_bus_costs_the_recorder_nothing() {
+    let mut harness = Harness::new();
+    harness.run(1.0);
+    let stream = harness.bus.subscribe(0, 0).expect("stream subscription");
+    let mut record = harness.record.subscribe(0, 0).expect("record subscription");
+    let first_block = usize::try_from(harness.stats.blocks()).expect("blocks");
+    let mut heard = Vec::new();
+    for _ in 0..30 {
+        harness.run(0.1);
+        heard.extend(drain(&mut record));
+    }
+    assert!(stream.available_frames() > 0);
+    assert_eq!(
+        harness.stats.record_overflow_frames(),
+        0,
+        "the recorder's bus lost nothing"
+    );
+    assert!(
+        harness.stats.pcm_overflow_frames() > 1_000,
+        "the full stream bus was counted"
+    );
+    assert!(heard.len() >= 290 * 960, "{} samples", heard.len());
+    let tap = harness.core.tap.as_ref().expect("tap");
+    assert_eq!(heard[..], tap[first_block * 960..first_block * 960 + heard.len()]);
+}
+
+#[test]
+fn the_record_bus_knows_the_latency_of_the_graph_that_plays() {
+    let mut harness = Harness::with_doc(fixture());
+    harness.run(1.0);
+    assert_eq!(
+        harness.record.subscribe(0, 0).expect("subscription").latency_frames(),
+        1_472
+    );
+    harness.edit(|doc| *doc = fixture_with_effects());
+    harness.run(0.5);
+    assert_eq!(
+        harness.record.subscribe(0, 0).expect("subscription").latency_frames(),
+        1_472 + 288 + 240 + 240
+    );
+    harness.view = ProgramView::default();
+    harness.view_changed = true;
+    harness.run(0.5);
+    assert_eq!(
+        harness.record.subscribe(0, 0).expect("subscription").latency_frames(),
+        1_472
+    );
+}
+
+#[test]
+fn both_idle_buses_are_trimmed() {
+    let mut harness = Harness::new();
+    harness.run(3.0);
+    // With a reserve of 40_000 nothing is skipped, so what a subscription finds is what the bus kept.
+    for bus in [&harness.bus, &harness.record] {
+        let kept = bus.subscribe(40_000, 0).expect("subscription").available_frames();
+        assert!((1..=IDLE_KEEP_FRAMES + 6 * 480).contains(&kept), "{kept} frames kept");
+    }
+}
+
+#[test]
+fn a_mixer_fills_the_record_bus_and_gives_it_back() {
+    use crate::mixer::{Mixer, MixerConfig};
+
+    let config = |view, record: Option<PcmBus>, pcm: PcmBus| MixerConfig {
+        view,
+        sessions: Arc::new(AudioManager::manual(
+            Box::new(FakeAudioSessions::manual()),
+            Duration::ZERO,
+            Duration::ZERO,
+        )),
+        pcm,
+        record,
+        events: None,
+        test_tone: None,
+        monitor: None,
+        loopback: bridge_platform::LoopbackState::default(),
+        voices: None,
+    };
+    let (view_tx, view_rx) = tokio::sync::watch::channel(view(&fixture(), 1));
+    let (bus, record) = (PcmBus::new(), PcmBus::new());
+    let taken = record.take_producer().expect("producer");
+    assert!(
+        Mixer::spawn(config(view_rx.clone(), Some(record.clone()), bus.clone())).is_err(),
+        "one mixer per record bus"
+    );
+    assert!(!bus.mixer_running(), "the stream's bus came back");
+    drop(taken);
+    let mixer = Mixer::spawn(config(view_rx, Some(record.clone()), bus.clone())).expect("mixer");
+    assert!(bus.mixer_running() && record.mixer_running());
+    let subscription = record.subscribe(960, 480).expect("subscription");
+    let started = Instant::now();
+    while mixer.stats().blocks() < 40 && started.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(subscription.available_frames() >= 20 * 480);
+    drop(mixer);
+    assert!(!bus.mixer_running() && !record.mixer_running());
+    drop(view_tx);
 }
 
 // --- System audio (stage 9, I) ---------------------------------------------------------------

@@ -391,6 +391,7 @@ fn start_mixer(
         view,
         sessions: audio.sessions?,
         pcm: audio.pcm,
+        record: None,
         events: Some(events),
         test_tone: audio.test_tone.then(test_tone_key),
         monitor,

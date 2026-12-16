@@ -287,6 +287,7 @@ fn check_monitor(seconds: u64) -> Result<Outcome, String> {
         view: view_rx,
         sessions,
         pcm: bus.clone(),
+        record: None,
         events: None,
         test_tone: None,
         monitor: Some(MonitorConfig {

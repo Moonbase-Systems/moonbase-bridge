@@ -122,6 +122,8 @@ pub(crate) struct Control {
     garbage: rtrb::Consumer<Garbage>,
     counters: Arc<MixCounters>,
     pcm: PcmBus,
+    /// The recorder's bus, trimmed like `pcm` while nobody reads it.
+    record: Option<PcmBus>,
     holds: HashMap<AudioKey, Hold>,
     tone: Option<ToneHold>,
     free_slots: Vec<usize>,
@@ -166,6 +168,7 @@ impl Control {
             garbage,
             counters,
             pcm,
+            record: None,
             holds: HashMap::new(),
             tone: None,
             free_slots: (0..MAX_INPUTS).rev().collect(),
@@ -187,6 +190,12 @@ impl Control {
     /// Bridge's own sound too, so channels with system audio leave the monitor (stage 9, I).
     pub(crate) fn with_loopback(mut self, loopback: LoopbackState) -> Self {
         self.loopback = loopback;
+        self
+    }
+
+    /// Trims the recorder's bus too.
+    pub(crate) fn with_record(mut self, record: Option<PcmBus>) -> Self {
+        self.record = record;
         self
     }
 
@@ -238,6 +247,9 @@ impl Control {
         self.report_status();
         self.flush_commands();
         self.pcm.trim_idle();
+        if let Some(record) = &self.record {
+            record.trim_idle();
+        }
         self.publish_stats();
     }
 
