@@ -22,6 +22,7 @@ use crate::layout::{Background, DrawItem, DrawList, MediaSizes, MetadataSizes, e
 use crate::live::{self, LiveReport, LiveTextures};
 use crate::text::{Placement, TextLayer};
 use crate::textures::{AssetDir, TextureLayout, TextureStatus, Textures};
+use crate::transition::{FadeLayer, Mix};
 
 /// Format of the target and of every frame read back: 8-bit RGBA, sRGB values, alpha 1.
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -672,6 +673,8 @@ pub struct Compositor {
     text: TextLayer,
     effects: Box<EffectLayers>,
     scale: ScalePipeline,
+    /// The picture a fade starts from.
+    fade: FadeLayer,
     /// Preview copy in flight, if a monitor asked for one.
     preview: Option<PreviewCopy>,
     /// Width of the preview to record on the next submit. `0` records nothing.
@@ -714,6 +717,7 @@ impl Compositor {
         let text = TextLayer::new(device, &gpu.queue, &texture_layout, max_side);
         let effects = Box::new(EffectLayers::new(device, &gpu.queue, &texture_layout, BLENDS, max_side));
         let scale = ScalePipeline::new(device);
+        let fade = FadeLayer::new(device);
 
         Self {
             gpu,
@@ -730,6 +734,7 @@ impl Compositor {
             text,
             effects,
             scale,
+            fade,
             preview: None,
             preview_width: 0,
         }
@@ -812,6 +817,7 @@ impl Compositor {
     pub fn resize(&mut self, logical: Size) {
         if logical != self.target.logical {
             self.target = Target::new(&self.gpu.device, logical);
+            self.fade.clear();
         }
     }
 
@@ -903,6 +909,12 @@ impl Compositor {
     /// Returns every frame that has come back meanwhile, oldest first: on a fast GPU often none
     /// in one call and two in the next. Waits only when all [`RING`] buffers are still in flight.
     pub fn submit(&mut self, list: &DrawList<'_>, seq: u64) -> Result<Vec<Frame>, RenderError> {
+        self.submit_mixed(list, seq, Mix::None)
+    }
+
+    /// [`Self::submit`] with the held picture of a fade mixed into the frame. The preview shows
+    /// the mix too. A [`Mix::Held`] without a held picture of this size draws a plain frame.
+    pub fn submit_mixed(&mut self, list: &DrawList<'_>, seq: u64, mix: Mix) -> Result<Vec<Frame>, RenderError> {
         let index = self.target.next;
         self.target.next = (index + 1) % RING;
         let mut frames = Vec::new();
@@ -911,7 +923,26 @@ impl Compositor {
             frames = self.collect()?;
         }
 
+        if let Mix::Capture { .. } = mix {
+            // The target still holds the frame before this one.
+            self.fade.capture(
+                &self.gpu.device,
+                &self.gpu.queue,
+                &self.target.texture,
+                self.target.width,
+                self.target.height,
+            );
+        }
         let mut encoder = self.draw(list);
+        if let Mix::Capture { held } | Mix::Held { held } = mix {
+            self.fade.mix(
+                &mut encoder,
+                &self.target.view,
+                self.target.width,
+                self.target.height,
+                held,
+            );
+        }
         let preview_seq = self.record_preview(&mut encoder, seq);
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {

@@ -1,13 +1,16 @@
 //! Fades between scenes on Program.
 //!
 //! [`TransitionTracker`] decides, frame by frame, how much of the held picture, the last frame
-//! before the scene changed, is mixed into the live one.
+//! before the scene changed, is mixed into the live one. [`FadeLayer`] keeps that picture on
+//! the GPU and mixes it into the target. A frame without a fade touches neither.
 
 use std::collections::HashSet;
 
 use bridge_contract::SceneId;
 use bridge_project::{FadeCurve, Project, ProjectId, Scene, TransitionId, TransitionKind};
 use bridge_session::ProgramView;
+
+use crate::gpu::FORMAT;
 
 /// The longest fade Bridge plays, in ms.
 pub const MAX_TRANSITION_MS: f64 = 10_000.0;
@@ -154,6 +157,222 @@ fn kind_name(kind: &TransitionKind) -> &str {
         TransitionKind::Slide(_) => "slide",
         TransitionKind::Zoom(_) => "zoom",
         TransitionKind::Unknown { kind } => kind,
+    }
+}
+
+/// The held picture on the GPU, and the pass that mixes it into the target.
+#[derive(Debug)]
+pub(crate) struct FadeLayer {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    sampler: wgpu::Sampler,
+    held: Option<Held>,
+}
+
+#[derive(Debug)]
+struct Held {
+    width: u32,
+    height: u32,
+    texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+}
+
+impl FadeLayer {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fade"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                    count: None,
+                },
+            ],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("fade"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..wgpu::SamplerDescriptor::default()
+        });
+        let shader = device.create_shader_module(wgpu::include_wgsl!("scale.wgsl"));
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("fade"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        // held * constant + target * (1 - constant), on color and alpha.
+        let mix = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Constant,
+            dst_factor: wgpu::BlendFactor::OneMinusConstant,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("fade"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: FORMAT,
+                    blend: Some(wgpu::BlendState { color: mix, alpha: mix }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self {
+            layout,
+            pipeline,
+            sampler,
+            held: None,
+        }
+    }
+
+    /// Copies `target` into the held picture, in a submission of its own. The texture is made
+    /// at the first call and again when the size changes.
+    pub(crate) fn capture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::Texture,
+        width: u32,
+        height: u32,
+    ) {
+        if self
+            .held
+            .as_ref()
+            .is_none_or(|held| (held.width, held.height) != (width, height))
+        {
+            self.held = Some(self.make_held(device, width, height));
+        }
+        let Some(held) = &self.held else {
+            return;
+        };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("fade-capture"),
+        });
+        encoder.copy_texture_to_texture(
+            target.as_image_copy(),
+            held.texture.as_image_copy(),
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+    }
+
+    fn make_held(&self, device: &wgpu::Device, width: u32, height: u32) -> Held {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fade-held"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fade"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        Held {
+            width,
+            height,
+            texture,
+            bind_group,
+        }
+    }
+
+    /// Mixes the held picture into the target with weight `held`. Does nothing, and says so,
+    /// when there is no held picture of this size.
+    pub(crate) fn mix(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        held: f32,
+    ) -> bool {
+        let Some(picture) = self
+            .held
+            .as_ref()
+            .filter(|picture| (picture.width, picture.height) == (width, height))
+        else {
+            return false;
+        };
+        let weight = f64::from(held.clamp(0.0, 1.0));
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("fade"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_blend_constant(wgpu::Color {
+            r: weight,
+            g: weight,
+            b: weight,
+            a: weight,
+        });
+        pass.set_bind_group(0, &picture.bind_group, &[]);
+        pass.draw(0..6, 0..1);
+        true
+    }
+
+    /// Forgets the held picture.
+    pub(crate) fn clear(&mut self) {
+        self.held = None;
     }
 }
 
