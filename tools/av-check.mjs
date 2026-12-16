@@ -33,8 +33,12 @@
 //   They print the measured numbers as INFO. `bench-preempt` and `bench-refuse` need `recording` as well;
 //   every one says FAIL when Bridge does not advertise `benchmark`.
 //
-//   The sound of video layers (stage 10, step 8) has eight cases that run without names, in about 10
-//   minutes: video-sound (a 2 s clip with sound in a loop for a minute), video-sound-fps (the same at the
+//   `--monitor` starts Bridge without `--no-monitor`, so that its monitor plays (on the default output:
+//   the speakers of the PC). Without it nothing sounds. Meant for `video-sound-idle`.
+//
+//   The sound of video layers (stage 10, step 8) has nine cases that run without names, in about 11
+//   minutes: video-sound-idle (no stream, recording or monitor: the film's meters must still move, then
+//   the stream starts), video-sound (a 2 s clip with sound in a loop for a minute), video-sound-fps (the same at the
 //   rate of `--fps`, 60 without it, with a project update in the middle), video-sound-uneven (sound of
 //   1.5 s and of 2.5 s with 2 s of picture; it needs ffmpeg 8 or later in Bridge), video-sound-hidden,
 //   video-sound-scene (by a cut and by a fade), video-sound-twice, video-sound-mixer and video-sound-off.
@@ -76,7 +80,9 @@ import {
   beepPeaks,
   decoderLines,
   decoderPids,
+  judgeBeepsInLevels,
   judgeDecoders,
+  judgeFloorInLevels,
   judgeLevel,
   judgeLoops,
   judgeMuted,
@@ -101,6 +107,9 @@ const ASSET_DIR = path.join(DIR, 'assets');
 // the user's Videos folder.
 const RECORDING_DIR = path.join(DIR, 'recordings');
 const WORK_DIR = path.join(DIR, 'work');
+// `--monitor`: Bridge starts without `--no-monitor` and plays the monitor on the default output, so
+// the film of `video-sound-idle` can be heard. Never by default: it sounds on the speakers.
+let ALLOW_MONITOR = false;
 const EXE = process.platform === 'win32' ? '.exe' : '';
 const BRIDGE_EXE = path.join(DIR, `moonbase-bridge${EXE}`);
 const FFMPEG_EXE = path.join(DIR, `ffmpeg${EXE}`);
@@ -492,7 +501,7 @@ class Client {
     const at = now();
     const { type, id, payload } = message;
     if (type === 'audio.levels') {
-      this.levels?.push({ at, masterDb: payload.master.peakDb });
+      this.levels?.push({ at, masterDb: payload.master.peakDb, channels: payload.channels });
       return;
     }
     if (type === 'runtime.stats') {
@@ -2816,6 +2825,79 @@ async function caseVideoSoundMixer(env) {
   });
 }
 
+// Nothing is streamed, recorded or watched: Program Output sleeps, and the film's channel must still
+// play in the meters (and, with `--monitor`, on the monitor output). The film is a LOOP and no
+// renderer consumer ever holds it, so only the mix keeps its decoder running. The layer is shown, hidden and shown;
+// then the stream starts in the same run and the usual limits hold. The decoder is the mix's own
+// share of the film's video session, so this is the case that says whether it runs without a renderer.
+async function caseVideoSoundIdle(env) {
+  if (!needVisualAudio(env)) return;
+  const clip = await makeVideoClip('video-sound-idle', uuid(211));
+  await uploadAsset(clip);
+  const make = (visible) => buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0, visible }], channels: [{ sources: [0] }] });
+  const channel = uuid(20);
+  const tag = 'video-sound-idle';
+  const client = await Client.connect(`${tag}-client`);
+  let streaming = false;
+  let recorder = null;
+  try {
+    const before = client.mark();
+    client.revision = Date.now() * 1000 + (env.revision += 1);
+    await client.request('session.load', { revision: client.revision, project: make(true) });
+    await client.waitFor((e) => e.type === 'session.state' && e.payload.state === 'ready', 15000, 'session.state ready', before);
+    await client.request('program.setScene', { sceneId: VIDEO_SCENE });
+    client.levels = [];
+    const t0 = now();
+    await sleep(12000);
+    await updateProject(client, make(false));
+    const hiddenAt = now();
+    await sleep(8000);
+    await updateProject(client, make(true));
+    const shownAt = now();
+    await sleep(10000);
+    const events = client.levels.map((l) => ({ at: l.at, db: l.channels?.find((c) => c.channelId === channel)?.peakDb ?? -Infinity }));
+    client.levels = null;
+    check('the channel is in audio.levels', `${events.filter((e) => Number.isFinite(e.db)).length} readings`, 'at least 100', events.filter((e) => Number.isFinite(e.db)).length >= 100);
+    const decoders = decoderLines(await bridgeChildren(env));
+    check('a decoder runs with no renderer consumer', `${decoders.length}`, 'one', decoders.length === 1);
+    // The first seconds are for the decoder to start; 10 s hold five beeps of the 2 s loop.
+    report(judgeBeepsInLevels('shown', events, t0 + 2000, hiddenAt, 4));
+    report(judgeFloorInLevels('hidden', events, hiddenAt + VIDEO_LIMITS.hiddenMs + 300, shownAt - 300));
+    report(judgeBeepsInLevels('shown again', events, shownAt + 2000, now(), 3));
+    checkNoSourceError(client, tag);
+
+    // Now the stream starts in the same run: the renderer wakes and joins the same decoder.
+    const mark = client.mark();
+    await client.request('stream.start', {});
+    streaming = true;
+    const live = await client.waitFor((e) => e.type === 'rtmp.state' && e.payload.state === 'live', 30000, 'rtmp.state live', mark);
+    client.liveAt = live.at;
+    client.liveMark = mark;
+    await sleep(1000);
+    recorder = await startRecorder(env, tag, 30);
+    const from = await startCounters(client);
+    await recorder.finished();
+    const to = counters(client);
+    const after = await bridgeChildren(env);
+    const same = decoderLines(after).length;
+    check('still one decoder after the stream started', `${same}`, 'one', same === 1);
+    const measured = await measureVideoSound(recorder.file, tag);
+    report(judgeLoops('stream', measured.flashes, measured.beeps, measured.offsets));
+    report(judgeRhythm('stream', measured.flashes, FRAME_RATE));
+    checkGrowth(tag, from, to);
+    checkNoSourceError(client, tag);
+  } finally {
+    if (recorder) await recorder.stop().catch(() => {});
+    if (streaming && client.closedAt === null) {
+      const stopping = client.mark();
+      await client.request('stream.stop', {}).catch(() => {});
+      await client.waitFor((e) => e.type === 'session.state' && e.payload.state === 'ready', 10000, 'ready after stop', stopping).catch(() => {});
+    }
+    client.close();
+    await sleep(2000);
+  }
+}
+
 // A clip that no channel lists: no sound, and the decoder has `-an`.
 async function caseVideoSoundOff(env) {
   if (!needVisualAudio(env)) return;
@@ -2864,6 +2946,7 @@ const CASES = {
   'record-long': { run: caseRecordLong, default: false, sync: true },
   'video-sound': { run: caseVideoSound, default: true },
   'video-sound-fps': { run: caseVideoSoundFps, default: true },
+  'video-sound-idle': { run: caseVideoSoundIdle, default: true },
   'video-sound-uneven': { run: caseVideoSoundUneven, default: true },
   'video-sound-hidden': { run: caseVideoSoundHidden, default: true },
   'video-sound-scene': { run: caseVideoSoundScene, default: true },
@@ -2887,7 +2970,7 @@ function parseSize(text) {
 }
 
 function parseArgs(argv) {
-  const args = { rtmp: null, minutes: null, fps: null, size: FRAME_SIZE, cases: [], allowRunning: false, keep: false };
+  const args = { rtmp: null, minutes: null, fps: null, size: FRAME_SIZE, cases: [], allowRunning: false, keep: false, monitor: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--rtmp') args.rtmp = argv[++i];
@@ -2896,6 +2979,7 @@ function parseArgs(argv) {
     else if (a === '--size') args.size = parseSize(argv[++i]);
     else if (a === '--allow-running') args.allowRunning = true;
     else if (a === '--keep') args.keep = true;
+    else if (a === '--monitor') args.monitor = true;
     else if (a.startsWith('--')) throw new Error(`unknown option ${a}`);
     else args.cases.push(a);
   }
@@ -2938,7 +3022,7 @@ async function startBridge(sync, recordingDir = RECORDING_DIR) {
   fs.mkdirSync(LOG_DIR, { recursive: true });
   fs.mkdirSync(ASSET_DIR, { recursive: true });
   const child = track(
-    spawn(BRIDGE_EXE, ['--port', String(PORT), '--log-dir', LOG_DIR, '--asset-dir', ASSET_DIR, '--recording-dir', recordingDir, '--no-monitor', ...(sync ? ['--av-sync-test'] : [])], {
+    spawn(BRIDGE_EXE, ['--port', String(PORT), '--log-dir', LOG_DIR, '--asset-dir', ASSET_DIR, '--recording-dir', recordingDir, ...(ALLOW_MONITOR ? [] : ['--no-monitor']), ...(sync ? ['--av-sync-test'] : [])], {
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
       cwd: DIR,
@@ -2987,6 +3071,8 @@ let shuttingDown = false;
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  ALLOW_MONITOR = args.monitor;
+  if (ALLOW_MONITOR) console.log('--monitor: Bridge plays its monitor on the default output; the film of video-sound-idle can be heard');
   await preflight(args);
   fs.rmSync(WORK_DIR, { recursive: true, force: true });
   fs.mkdirSync(WORK_DIR, { recursive: true });

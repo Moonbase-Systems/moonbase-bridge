@@ -211,3 +211,50 @@ export function judgeSteps(label, peaks, limits = LIMITS) {
   out.push(item(`${label}: back at full`, `${f1(back - full)} dB`, `0 +/-${limits.levelDb} dB`, Math.abs(back - full) <= limits.levelDb));
   return out;
 }
+
+// ---------------------------------------------------------------------------------------------
+// `video-sound-idle`: the meters of the film's channel, read from audio.levels with no stream.
+// An event is `{ at, db }`, `at` in milliseconds on one clock, `db` the peak of the channel.
+
+// How many beeps the events between `from` and `to` hold: runs of events above `aboveDb`, a
+// beep apart (the meters come about 15 times a second, so one beep of 0.2 s is a few events).
+export function beepsInLevels(events, from, to, aboveDb = LIMITS.silentDb + 20, gapMs = 500) {
+  let count = 0;
+  let last = -Infinity;
+  for (const event of events) {
+    if (event.at < from || event.at >= to || event.db <= aboveDb) continue;
+    if (event.at - last > gapMs) count++;
+    last = event.at;
+  }
+  return count;
+}
+
+// The channel rises well above the floor on each beep: at least `minBeeps` of them, each over -40 dB
+// (20 dB over the floor).
+export function judgeBeepsInLevels(label, events, from, to, minBeeps, limits = LIMITS) {
+  const part = events.filter((event) => event.at >= from && event.at < to);
+  const beeps = beepsInLevels(events, from, to);
+  const loudest = part.reduce((a, event) => Math.max(a, event.db), -Infinity);
+  return [
+    item(
+      `${label}: beeps in the meters`,
+      `${beeps} beeps in ${part.length} readings, loudest ${f1(loudest)} dB`,
+      `at least ${minBeeps}, each over ${limits.silentDb + 20} dB`,
+      beeps >= minBeeps,
+    ),
+  ];
+}
+
+// The channel stays on the floor: enough readings, none above `silentDb` (plus half a dB).
+export function judgeFloorInLevels(label, events, from, to, limits = LIMITS) {
+  const part = events.filter((event) => event.at >= from && event.at < to);
+  const loudest = part.reduce((a, event) => Math.max(a, event.db), -Infinity);
+  return [
+    item(
+      `${label}: meters on the floor`,
+      `${part.length} readings, loudest ${f1(loudest)} dB`,
+      `at least 15 readings, none over ${limits.silentDb + 0.5} dB`,
+      part.length >= 15 && loudest <= limits.silentDb + 0.5,
+    ),
+  ];
+}
