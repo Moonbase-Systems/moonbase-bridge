@@ -120,6 +120,47 @@ fn draws_thirty_frames_a_second() {
     );
 }
 
+/// A frame shows the sources as they are when it is drawn, so the frames must be drawn one period
+/// apart. A wait on the 15.6 ms system timer of Windows spreads them over more than 20 ms.
+#[test]
+fn frames_are_drawn_one_period_apart() {
+    let project = project_at(60, 200);
+    let Some(running) = start(view(&project, RED)) else {
+        return;
+    };
+    let _subscription = running.bus.subscribe();
+    let first = wait_for(&running.bus, Duration::from_secs(10), |_| true).expect("first frame");
+    let mut seen = Vec::new();
+    // Two seconds of frames, however long a loaded machine takes for them.
+    while seen.len() < 120 {
+        let now = MediaClock::now_ns();
+        assert!(now < first.drawn_ns + 20_000_000_000, "only {} frames", seen.len());
+        collect_until(&running.bus, now + 100_000_000, &mut seen);
+    }
+    // How far each frame is from the grid of the first, and then from the middle of them all: the
+    // first one can itself be late.
+    let mut off: Vec<i128> = seen
+        .iter()
+        .map(|frame| {
+            let due = i128::from(frame.seq - first.seq) * 1_000_000_000 / 60;
+            i128::from(frame.drawn_ns - first.drawn_ns) - due
+        })
+        .collect();
+    let middle = median(&mut off);
+    let mut jitter: Vec<i128> = off.iter().map(|off| (off - middle).abs()).collect();
+    let jitter = median(&mut jitter);
+    assert!(
+        jitter < 3_000_000,
+        "half of the frames are more than {} us off",
+        jitter / 1000
+    );
+}
+
+fn median(values: &mut [i128]) -> i128 {
+    values.sort_unstable();
+    values[values.len() / 2]
+}
+
 #[test]
 fn a_scene_change_shows_within_a_few_frames() {
     let project = two_scenes();
@@ -147,7 +188,7 @@ fn a_scene_change_shows_within_a_few_frames() {
 }
 
 /// The two scenes at `fps` and `width` pixels wide.
-fn slow_project(fps: u32, width: u32) -> Arc<LoadedProject> {
+fn project_at(fps: u32, width: u32) -> Arc<LoadedProject> {
     let mut document = common::document_with(vec![
         scene(RED, json!({ "kind": "color", "color": "#ff0000" }), vec![], &[]),
         scene(BLUE, json!({ "kind": "color", "color": "#0000ff" }), vec![], &[]),
@@ -183,7 +224,7 @@ fn collect_until(bus: &FrameBus, until: u64, seen: &mut Vec<Arc<Frame>>) {
 /// the deadline: every frame drawn after a change shows it, the very next one included.
 #[test]
 fn a_scene_change_during_the_sleep_is_drawn_at_the_deadline() {
-    let project = slow_project(2, 200);
+    let project = project_at(2, 200);
     let Some(running) = start(view(&project, RED)) else {
         return;
     };
@@ -231,14 +272,14 @@ fn a_scene_change_during_the_sleep_is_drawn_at_the_deadline() {
 #[test]
 fn a_size_change_during_the_sleep_restarts_the_clock() {
     const PERIOD_NS: u64 = 1_000_000_000;
-    let old = slow_project(1, 200);
+    let old = project_at(1, 200);
     let Some(running) = start(view(&old, RED)) else {
         return;
     };
     let _subscription = running.bus.subscribe();
     wait_for(&running.bus, Duration::from_secs(10), |_| true).expect("first frame");
     let before = MediaClock::now_ns();
-    running.view.send_replace(view(&slow_project(1, 120), RED));
+    running.view.send_replace(view(&project_at(1, 120), RED));
     let after = MediaClock::now_ns();
     let mut seen = Vec::new();
     collect_until(&running.bus, after + 4 * PERIOD_NS, &mut seen);

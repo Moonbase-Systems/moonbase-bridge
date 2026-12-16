@@ -28,6 +28,13 @@ use crate::textures::TextureStatus;
 /// How long the loop waits before looking again when no document is loaded.
 const IDLE_POLL: Duration = Duration::from_millis(50);
 
+/// The last part of the wait for a deadline, which [`Loop::sleep_until`] measures with a finer timer.
+/// A `Condvar` on Windows follows the system timer and can wake 15.6 ms late.
+const FINE_WAIT: Duration = Duration::from_millis(20);
+
+/// How long that part sleeps before it looks at the demand again.
+const FINE_SLICE: Duration = Duration::from_millis(2);
+
 /// How many publications the bus remembers. The GPU often gives two frames back at once, so at
 /// 60 fps this covers a consumer that wakes 33 ms late.
 const RECENT_FRAMES: usize = 4;
@@ -552,8 +559,7 @@ impl Loop {
             };
 
             let deadline = tick.start + rate.frame_time(tick.next);
-            let now = Instant::now();
-            if deadline > now && !self.sleep(deadline - now) {
+            if !self.sleep_until(deadline) {
                 // Demand or shutdown changed while waiting: look again before drawing.
                 clock = Some(tick);
                 continue;
@@ -816,6 +822,34 @@ impl Loop {
             Ok(Ok(_)) => {}
             Ok(Err(error)) => tracing::warn!(%error, "Program Output flush failed"),
             Err(panic) => self.pending_loss = Some(self.loss_after_panic(panic)),
+        }
+    }
+
+    /// Sleeps until `deadline`. `false` when demand or shutdown changed meanwhile.
+    ///
+    /// The last [`FINE_WAIT`] is `thread::sleep` in slices: on Windows it uses a high-resolution
+    /// timer, so the frames are drawn one period apart.
+    fn sleep_until(&self, deadline: Instant) -> bool {
+        let left = || deadline.saturating_duration_since(Instant::now());
+        let state = || {
+            let state = self.bus.demand.lock();
+            (state.consumers == 0, state.shutdown)
+        };
+        let before = state();
+        while left() > FINE_WAIT {
+            if !self.sleep(left().saturating_sub(FINE_WAIT)) {
+                return false;
+            }
+        }
+        loop {
+            let slice = left().min(FINE_SLICE);
+            if slice.is_zero() {
+                return true;
+            }
+            std::thread::sleep(slice);
+            if state() != before {
+                return false;
+            }
         }
     }
 
