@@ -231,6 +231,22 @@ fetch-ffmpeg-win:
 win-ffmpeg-beside: fetch-ffmpeg-win
     cp -u {{ ffmpeg_win_dir }}/ffmpeg.exe target/{{ win_target }}/debug/
 
+# Check audio files and overlay sounds on a live stream (J). Starts its own Bridge on port 9573 in
+# %LOCALAPPDATA%/MoonBase/Bridge/av-check and stops only that one. Needs MediaMTX (`just rtmp-up`)
+# and the Windows Node. The RTMP address is the WSL one; pass `--rtmp rtmp://host:1935/live` to change it.
+# Arguments: case names (file, file-missing, overlay, overlay-policy), `--minutes N` for `file`.
+[linux]
+av-check-win *args: build-win win-ffmpeg-beside
+    #!/usr/bin/env bash
+    set -euo pipefail
+    local_app_data="$(cd /mnt/c && cmd.exe /c 'echo %LOCALAPPDATA%' | tr -d '\r')"
+    dir="$(wslpath "$local_app_data")/MoonBase/Bridge/av-check"
+    mkdir -p "$dir"
+    cp {{ win_exe }} target/{{ win_target }}/debug/ffmpeg.exe tools/av-check.mjs \
+        crates/bridge-project/tests/fixtures/studio/elements-all.json "$dir/"
+    wsl_ip="$(ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1)"
+    cd "$dir" && node.exe av-check.mjs --rtmp "rtmp://${wsl_ip}:1935/live" {{ args }}
+
 # Kill a Bridge process left running on Windows
 [linux]
 stop-win:
