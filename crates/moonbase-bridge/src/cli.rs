@@ -5,7 +5,12 @@ use clap::{Parser, ValueEnum};
 /// TCP port on `127.0.0.1`.
 pub(crate) const DEFAULT_PORT: u16 = 9473;
 
-const DEFAULT_ORIGINS: [&str; 2] = ["http://localhost:3000", "http://127.0.0.1:3000"];
+/// Origins allowed without `--origin`: the comma-separated list given at build time for a
+/// release package, or Studio's dev server.
+const DEFAULT_ORIGINS: &str = match option_env!("MOONBASE_BRIDGE_DEFAULT_ORIGINS") {
+    Some(origins) => origins,
+    None => "http://localhost:3000,http://127.0.0.1:3000",
+};
 
 /// Command-line options. Bridge has no window, so configuration comes from here.
 #[derive(Debug, Parser)]
@@ -27,8 +32,9 @@ pub(crate) struct Cli {
     /// `Origin` of a browser allowed to open a WebSocket.
     ///
     /// Repeat the flag, or set `MOONBASE_BRIDGE_ORIGIN` to a comma-separated list.
-    /// Either one replaces the dev defaults.
-    #[arg(long = "origin", env = "MOONBASE_BRIDGE_ORIGIN", value_delimiter = ',', default_values = DEFAULT_ORIGINS)]
+    /// Either one replaces the defaults: Studio's dev server, or the origins set when this
+    /// package was built.
+    #[arg(long = "origin", env = "MOONBASE_BRIDGE_ORIGIN", value_delimiter = ',', default_value = DEFAULT_ORIGINS)]
     pub(crate) origins: Vec<String>,
 
     /// Pretend to publish: `stream.start` goes live after a moment and nothing leaves the machine.
