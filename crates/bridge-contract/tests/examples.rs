@@ -4,7 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use bridge_contract::{
-    AssetList, ClientFrame, ClientFrameError, ErrorCode, HealthResponse, ServerFrame, parse_client_frame,
+    AssetList, CONTRACT_VERSION, ClientFrame, ClientFrameError, ErrorCode, HealthResponse, ServerFrame,
+    parse_client_frame,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -145,4 +146,16 @@ fn unknown_type_is_unknown_command_and_keeps_the_id() {
         ClientFrameError::Rejected { id, .. } => assert_eq!(id.expect("id").as_ref(), "c-9"),
         ClientFrameError::Unreadable { message } => panic!("frame parsed as unreadable: {message}"),
     }
+}
+
+/// Studio's generator reads the version from these two examples. Both must name the version of
+/// the code.
+#[test]
+fn the_health_and_hello_examples_name_the_current_version() {
+    let read = |name: &str| -> Value {
+        serde_json::from_str(&fs::read_to_string(examples_dir().join(name)).expect("example")).expect("json")
+    };
+    let version = serde_json::json!({ "major": CONTRACT_VERSION.major, "minor": CONTRACT_VERSION.minor });
+    assert_eq!(read("health.json")["contract"], version, "health.json");
+    assert_eq!(read("hello.json")["payload"]["contract"], version, "hello.json");
 }

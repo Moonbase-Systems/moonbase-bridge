@@ -1,6 +1,6 @@
 # Etap 10, część 3: dźwięk warstw wideo i animacji
 
-Cel: warstwa wideo albo animacja z plikiem wideo gra swój dźwięk w miksie Program, razem z obrazem, z tą samą pętlą, tą samą pauzą i tym samym przewijaniem. Plan: `plans-stage10/plan-visual-audio-opus.md`. Ten dokument opisuje to, co jest zrobione po stronie Bridge (kroki 0 do 4). Kontrakt, flaga `visual_audio` i Studio są osobno.
+Cel: warstwa wideo albo animacja z plikiem wideo gra swój dźwięk w miksie Program, razem z obrazem, z tą samą pętlą, tą samą pauzą i tym samym przewijaniem. Plan: `plans-stage10/plan-visual-audio-opus.md`. Ten dokument opisuje to, co jest zrobione po stronie Bridge (kroki 0 do 4). Kontrakt 1.11 dodaje cechę `visual_audio`. Studio jest osobno.
 
 ## Jak to działa
 
@@ -43,4 +43,4 @@ Wszystkie pary mieszczą się w 40 ms i nic nie rośnie od pierwszej pętli do o
 - Plików układu od właściciela (dwa prawdziwe projekty) jeszcze nie ma.
 - Testu `flash_and_beep_stay_together_when_the_sound_is_shorter_than_the_picture` nie uruchomiono na `ffmpeg` 8: lokalnie jest 6.1.1 i test się pomija z komunikatem. Na Windows z przypiętym `ffmpeg.exe` powinien się wykonać.
 - Brak sprawdzenia na prawdziwym urządzeniu i na słuch. Wszystko poszło przez `FakeAudioSessions` i sztuczny `ffmpeg`, a jeden test z prawdziwym `ffmpeg` mierzy błysk i sygnał.
-- Flaga `visual_audio`, wersja kontraktu, `main.rs` ogłaszający funkcję i Studio (kroki 5 do 7) nie są zrobione. Bridge z tych kroków nie ogłasza jeszcze niczego nowego.
+- Studio (kroki 6 i 7) nie jest zrobione. Bridge ogłasza `visual_audio` tylko z miksem, rendererem, otwartym magazynem assetów i `ffmpeg` (testy w `main.rs`), a na Linuksie miks się nie ogłasza, więc cechy nie widać poza Windows.

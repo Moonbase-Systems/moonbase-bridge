@@ -28,8 +28,8 @@ use bridge_contract::{
     CONTRACT_VERSION, Capabilities, Device, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_AUDIO_MIX,
     FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_CAMERA_CAPTURE, FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW,
     FEATURE_RECORDING, FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO,
-    FEATURE_WINDOW_CAPTURE, MonitorStatePayload, OverlayVoiceEnded, RecordingState, RendererInfo, ServerFrame,
-    SessionState,
+    FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE, MonitorStatePayload, OverlayVoiceEnded, RecordingState, RendererInfo,
+    ServerFrame, SessionState,
 };
 use bridge_encoder::{
     AudioClips, AudioFileSessions, FfmpegConfig, FfmpegOutput, FfmpegRecorder, Input, RecorderConfig, ShutdownTrigger,
@@ -325,6 +325,11 @@ impl AudioSetup {
         // on the loopback of the default output, and with no output it reports `source.error`.
         if announce {
             features.push(FEATURE_SYSTEM_AUDIO.to_owned());
+        }
+        // The mix, the asset store and `ffmpeg` as for `overlay_sounds`, and a renderer, because the
+        // sound is the sound of the picture it draws.
+        if overlay_announced(announce && has_renderer, files.assets.is_some(), files.ffmpeg.is_some()) {
+            features.push(FEATURE_VISUAL_AUDIO.to_owned());
         }
         let clips = overlay_announced(announce, files.assets.is_some(), files.ffmpeg.is_some())
             .then(|| files.ffmpeg.zip(files.assets))
@@ -1144,6 +1149,31 @@ mod tests {
             &["moonbase-bridge", "--simulate-output", "--test-pattern"],
             files(true, true),
         );
+        assert!(!has(&features), "a test pattern carries no mix");
+    }
+
+    #[test]
+    fn visual_audio_is_advertised_only_with_a_renderer_the_asset_store_and_ffmpeg() {
+        let has = |features: &[String]| features.iter().any(|name| name == FEATURE_VISUAL_AUDIO);
+        // `advertised_with` has no renderer, so a simulated output carries the mix but not this.
+        for (ffmpeg, assets) in [(false, false), (true, false), (false, true), (true, true)] {
+            let features = advertised_with(&["moonbase-bridge", "--simulate-output"], files(ffmpeg, assets));
+            assert!(!has(&features), "no renderer: ffmpeg {ffmpeg}, assets {assets}");
+        }
+        // With a renderer, the other three decide.
+        for (ffmpeg, assets) in [(false, false), (true, false), (false, true), (true, true)] {
+            let cli = Cli::try_parse_from(["moonbase-bridge", "--simulate-output"]).unwrap();
+            let mut features = Vec::new();
+            let _audio = AudioSetup::new(&cli, true, &mut features, files(ffmpeg, assets));
+            assert_eq!(
+                has(&features),
+                cfg!(windows) && ffmpeg && assets,
+                "ffmpeg {ffmpeg}, assets {assets}"
+            );
+        }
+        let cli = Cli::try_parse_from(["moonbase-bridge", "--simulate-output", "--test-pattern"]).unwrap();
+        let mut features = Vec::new();
+        let _audio = AudioSetup::new(&cli, true, &mut features, files(true, true));
         assert!(!has(&features), "a test pattern carries no mix");
     }
 }

@@ -65,6 +65,11 @@ pub const FEATURE_RECORDING: &str = "recording";
 /// and each encoder, and `benchmark.state` is sent. Added in 1.10.
 pub const FEATURE_BENCHMARK: &str = "benchmark";
 
+/// `capabilities.features` value: a mixer channel may list a `video` source, or an `animation`
+/// source that is a video file, and Bridge plays its sound with its picture. The sound plays while
+/// a visible element of the Program scene shows the source. Added in 1.11.
+pub const FEATURE_VISUAL_AUDIO: &str = "visual_audio";
+
 /// A GPU adapter Bridge can render with. Added in 1.5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

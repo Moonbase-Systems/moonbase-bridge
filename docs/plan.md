@@ -123,6 +123,7 @@ Zamknięty na Windows 14 grudnia 2026: kamień milowy sprawdzony (RX 9070 XT), 2
 - [x] Przejścia między scenami na programie ([stage-10-transitions.md](./stage-10-transitions.md)).
 - [ ] Kreator konfiguracji w Studio, jak w OBS: wykrycie karty, koderów i łącza, propozycja rozdzielczości, klatkażu i kodera. Wybór karty renderera (`--gpu`, `capabilities.renderer.adapters` z etapu 8).
 - [x] Nagrywanie na maszynie Bridge: katalog, `mkv`, koder sprzętowy ([stage-10-recording.md](./stage-10-recording.md)). Zostaje dwugodzinne nagranie i NVENC, QSV.
+- [ ] Dźwięk warstw wideo i animacji w miksie Program ([stage-10-visual-audio.md](./stage-10-visual-audio.md)). Bridge gotowy (kontrakt 1.11, `visual_audio`); zostaje Studio i sprawdzenie na Windows z `ffmpeg` 8.
 - [ ] Źródło `browser` (np. nakładki StreamElements) renderowane w Bridge poza ekranem. Do decyzji: CEF offscreen albo WebView2 / WebKitGTK.
 - [ ] Paczki release z CI (`windows-x64`, `windows-arm64`, `linux-x64`, `linux-arm64`). Link „Pobierz Bridge” w Studio przy trybie Standalone.
 

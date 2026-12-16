@@ -222,7 +222,8 @@ Kandydaci:
 ### D7. Pliki audio, wideo i animacje, dźwięki nakładek
 
 - **Źródło `audio` z `assetId`.** `ffmpeg` dekoduje plik z cache (`-stream_loop -1 -i … -vn -f f32le -ar 48000 -ac 2 pipe:1`) w tempie miksera. Gra w pętli od wczytania dokumentu, jak `<audio loop>` w Studio po uzbrojeniu. Błędy jak przy wideo: brak pliku `asset_missing`, zły plik `decode_failed`, brak `ffmpeg` `unsupported`. Po 2 s Bridge otwiera dekoder ponownie.
-- **Dźwięk wideo i animacji nie wchodzi do miksu w etapie 9.** Studio go nie gra (wideo jest wyciszone), a dokument nie ma kanału na dźwięk wideo: tylko źródła `audio` wchodzą do kanałów. Bridge zostawia `-an`. Dołożenie tego to zmiana dokumentu w Studio (kanał dla źródła wideo) i osobne zadanie (pytanie 5).
+- **Dźwięk wideo i animacji nie wchodzi do miksu w etapie 9.** Studio go nie gra (wideo jest wyciszone), a dokument nie ma kanału na dźwięk wideo: tylko źródła `audio` wchodzą do kanałów. Bridge zostawia `-an`.
+  - **Zmiana (etap 10, kontrakt 1.11, cecha `visual_audio`).** Kanał może listować źródło `video` albo `animation` z plikiem wideo, a Bridge gra dźwięk razem z obrazem, jednym dekoderem `ffmpeg` (AVI na rurze). Opis, limity i to, co niesprawdzone: [stage-10-visual-audio.md](./stage-10-visual-audio.md). Stare zdanie o `-an` dotyczy już tylko Bridge bez tej cechy, klucza bez `sound` i pliku bez ścieżki dźwięku.
 - **Dźwięki nakładek.**
   - Wyzwalacze, kolejki, limity i cooldown zostają w Studio (`OverlayPlaybackController`). Bridge gra głosy na komendy z D15.
   - W trybie połączonym Studio dostaje adapter portu `OverlayAudioPort`, który wysyła komendy zamiast grać w WebAudio. Bridge zgłasza koniec głosu zdarzeniem.
@@ -716,7 +717,7 @@ Bridge na Windows (`just run-win`), MediaMTX w WSL, Studio w przeglądarce na ho
 
 ## Poza etapem
 
-- Dźwięk wideo i animacji (D7, pytanie 5). Wymaga zmiany dokumentu w Studio.
+- Dźwięk wideo i animacji był tu poza etapem. Wszedł w etapie 10 jako `visual_audio` ([stage-10-visual-audio.md](./stage-10-visual-audio.md)).
 - Dźwięk pojedynczej aplikacji (loopback procesu w trybie włączenia) (D6).
 - Źródło `browser` i jego dźwięk karty (`moonbase:browser-tab`), razem z silnikiem stron (plan.md, punkt 10).
 - Alerty nakładek z adresu `https` (`playUrl`) w Bridge.
