@@ -14,7 +14,7 @@ mod shutdown;
 mod source_events;
 mod stats;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
@@ -25,13 +25,13 @@ use bridge_audio::{
 };
 use bridge_contract::{
     CONTRACT_VERSION, Capabilities, Device, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_AUDIO_MIX,
-    FEATURE_AUDIO_MONITOR, FEATURE_CAMERA_CAPTURE, FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW,
+    FEATURE_AUDIO_MONITOR, FEATURE_CAMERA_CAPTURE, FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING,
     FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO,
     FEATURE_WINDOW_CAPTURE, MonitorStatePayload, OverlayVoiceEnded, RendererInfo, ServerFrame,
 };
 use bridge_encoder::{
-    AudioClips, AudioFileSessions, FfmpegConfig, FfmpegOutput, Input, ShutdownTrigger, Telemetry, VideoSessions,
-    shutdown_pair,
+    AudioClips, AudioFileSessions, FfmpegConfig, FfmpegOutput, FfmpegRecorder, Input, RecorderConfig, ShutdownTrigger,
+    Telemetry, VideoSessions, shutdown_pair,
 };
 use bridge_platform::{
     AudioManager, DeviceWatcher, GpuShareSlot, SourceManager, SyncTestAudio, SyncTestSessions, TestToneSessions,
@@ -67,6 +67,10 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long `ffmpeg` gets to finish when Bridge exits.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(6);
 
+/// How long the recorder gets to finish its file when Bridge exits: its own grace period (15 s)
+/// and a second for the checks around it.
+const RECORDER_SHUTDOWN_WAIT: Duration = Duration::from_secs(16);
+
 fn rfc3339_now() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
@@ -80,7 +84,97 @@ enum OutputChoice {
         config: FfmpegConfig,
         telemetry: watch::Sender<Telemetry>,
         shutdown: bridge_encoder::ShutdownSignal,
+        /// `None` when Bridge cannot record (see [`recording_announced`]).
+        recorder: Option<Box<RecorderSetup>>,
     },
+}
+
+/// What the recorder needs, ready before the session exists.
+struct RecorderSetup {
+    config: RecorderConfig,
+    telemetry: watch::Sender<Telemetry>,
+    shutdown: bridge_encoder::ShutdownSignal,
+}
+
+/// Whether Bridge advertises `recording`: Program is drawn (a renderer), `ffmpeg` is there with at
+/// least one working H.264 encoder, and the output is a real one. The simulated output pretends
+/// to publish and writes nothing, so it cannot record either.
+const fn recording_announced(simulate: bool, has_renderer: bool, has_ffmpeg: bool, encoders: usize) -> bool {
+    !simulate && has_renderer && has_ffmpeg && encoders > 0
+}
+
+/// Plugs the recorder into the session.
+fn set_recorder(app: &SessionApp<FfmpegOutput>, setup: RecorderSetup) {
+    let RecorderSetup {
+        config,
+        telemetry,
+        shutdown,
+    } = setup;
+    app.set_recorder(|reporter| Arc::new(FfmpegRecorder::new(config, reporter, telemetry, Some(shutdown))));
+}
+
+/// What decides whether Bridge can record, and what it records from.
+struct RecorderInputs<'a> {
+    simulate: bool,
+    /// Program frames. `None` without a renderer.
+    frames: Option<FrameBus>,
+    ffmpeg: Option<&'a Path>,
+    encoders: &'a [EncoderInfo],
+    /// The recorder's copy of the mix.
+    record: &'a PcmBus,
+    dir: &'a Path,
+}
+
+/// The recorder, when Bridge can record, and the trigger that finishes its file at exit. Adds
+/// `recording` to the features then, and only then.
+fn recorder_setup(inputs: RecorderInputs<'_>, features: &mut Vec<String>) -> Option<(RecorderSetup, ShutdownTrigger)> {
+    let RecorderInputs {
+        simulate,
+        frames,
+        ffmpeg,
+        encoders,
+        record,
+        dir,
+    } = inputs;
+    if !recording_announced(simulate, frames.is_some(), ffmpeg.is_some(), encoders.len()) {
+        return None;
+    }
+    let config = RecorderConfig::new(
+        ffmpeg?.to_owned(),
+        encoders.to_vec(),
+        frames?,
+        record.clone(),
+        dir.to_owned(),
+        Arc::new(local_file_stamp),
+    );
+    let (trigger, shutdown) = shutdown_pair();
+    features.push(FEATURE_RECORDING.to_owned());
+    Some((
+        RecorderSetup {
+            config,
+            telemetry: watch::channel(Telemetry::default()).0,
+            shutdown,
+        },
+        trigger,
+    ))
+}
+
+/// `YYYYMMDD-HHMMSS` of `time`, for the name of a recording.
+fn file_stamp(time: OffsetDateTime) -> String {
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        time.year(),
+        u8::from(time.month()),
+        time.day(),
+        time.hour(),
+        time.minute(),
+        time.second()
+    )
+}
+
+/// The file stamp in the user's time zone. Where the zone cannot be read, in UTC.
+fn local_file_stamp() -> String {
+    file_stamp(OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc()))
 }
 
 /// The GPU side of Program Output, ready before the session exists.
@@ -126,6 +220,8 @@ fn forward_source_events(
 /// What the program mix needs from `main`.
 struct AudioSetup {
     pcm: PcmBus,
+    /// The recorder's own copy of the mix.
+    record: PcmBus,
     /// The capture sessions. `None` when they did not start, and then the program stays silent.
     sessions: Option<Arc<AudioManager>>,
     /// `--audio-test-tone`.
@@ -218,6 +314,7 @@ impl AudioSetup {
         }
         Self {
             pcm: PcmBus::new(),
+            record: PcmBus::new(),
             sessions,
             test_tone,
             announce,
@@ -277,11 +374,15 @@ impl App {
                 config,
                 telemetry,
                 shutdown,
+                recorder,
             } => {
                 let receiver = telemetry.subscribe();
                 let app = SessionApp::new(publisher.clone(), Arc::clone(&clock), |reporter| {
                     FfmpegOutput::new(config, reporter, telemetry, Some(shutdown))
                 });
+                if let Some(setup) = recorder {
+                    set_recorder(&app, *setup);
+                }
                 let app = wire(app, device_list);
                 let program = app.program();
                 (Session::Ffmpeg(app), program, receiver)
@@ -391,7 +492,7 @@ fn start_mixer(
         view,
         sessions: audio.sessions?,
         pcm: audio.pcm,
-        record: None,
+        record: Some(audio.record),
         events: Some(events),
         test_tone: audio.test_tone.then(test_tone_key),
         monitor,
@@ -557,6 +658,69 @@ fn open_folders(cli: &Cli) -> Result<(PathBuf, PathBuf, Option<Arc<AssetStore>>)
     Ok((asset_dir, recording_dir, assets))
 }
 
+/// The output Bridge runs, the encoders that work with it, and what finishes their files at exit.
+struct Chosen {
+    output: OutputChoice,
+    encoders: Vec<EncoderInfo>,
+    stream_trigger: Option<ShutdownTrigger>,
+    recorder_trigger: Option<ShutdownTrigger>,
+}
+
+/// Picks the simulated output, or finds `ffmpeg` and builds the stream's output and the recorder.
+async fn choose_output(
+    cli: &Cli,
+    render: Option<&Render>,
+    audio: &AudioSetup,
+    recording_dir: &Path,
+    features: &mut Vec<String>,
+) -> Chosen {
+    if cli.simulate_output {
+        features.push(FEATURE_SIMULATED_OUTPUT.to_owned());
+        return Chosen {
+            output: OutputChoice::Simulated,
+            encoders: Vec::new(),
+            stream_trigger: None,
+            recorder_trigger: None,
+        };
+    }
+    let (ffmpeg, working) = discover_ffmpeg(cli.ffmpeg.as_ref()).await;
+    let (stream_trigger, shutdown) = shutdown_pair();
+    let (telemetry, _) = watch::channel(Telemetry::default());
+    let (recorder, recorder_trigger) = recorder_setup(
+        RecorderInputs {
+            simulate: cli.simulate_output,
+            frames: render.map(|render| render.bus.clone()),
+            ffmpeg: ffmpeg.as_deref(),
+            encoders: &working,
+            record: &audio.record,
+            dir: recording_dir,
+        },
+        features,
+    )
+    .unzip();
+    let encoders = working.clone();
+    let mut config = FfmpegConfig::new(ffmpeg, working);
+    if !cli.test_pattern {
+        // Without a renderer the input stays Program Output, so `stream.start` explains why it
+        // cannot start (`render_unavailable`) instead of publishing a test pattern.
+        config.input = Input::RawPipe;
+        if let Some(render) = render {
+            config = config.with_program(render.bus.clone()).with_audio(audio.pcm.clone());
+        }
+    }
+    Chosen {
+        output: OutputChoice::Ffmpeg {
+            config,
+            telemetry,
+            shutdown,
+            recorder: recorder.map(Box::new),
+        },
+        encoders,
+        stream_trigger: Some(stream_trigger),
+        recorder_trigger,
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -576,33 +740,13 @@ async fn main() -> Result<()> {
     let meter = Arc::default();
     let hub = source_preview_hub(render.as_ref(), cli.max_previews, &mut features);
     let source_previews = hub.as_ref().map(|hub| Hub::source(hub, &meter));
-    let mut encoders = Vec::new();
-    let mut trigger: Option<ShutdownTrigger> = None;
     let audio = AudioSetup::new(&cli, render.is_some(), &mut features, audio_files);
-    let choice = if simulate {
-        features.push(FEATURE_SIMULATED_OUTPUT.to_owned());
-        OutputChoice::Simulated
-    } else {
-        let (ffmpeg, working) = discover_ffmpeg(cli.ffmpeg.as_ref()).await;
-        encoders.clone_from(&working);
-        let (shutdown_trigger, shutdown) = shutdown_pair();
-        trigger = Some(shutdown_trigger);
-        let (telemetry, _) = watch::channel(Telemetry::default());
-        let mut config = FfmpegConfig::new(ffmpeg, working);
-        if !test_pattern {
-            // Without a renderer the input stays Program Output, so `stream.start` explains why
-            // it cannot start (`render_unavailable`) instead of publishing a test pattern.
-            config.input = Input::RawPipe;
-            if let Some(render) = &render {
-                config = config.with_program(render.bus.clone()).with_audio(audio.pcm.clone());
-            }
-        }
-        OutputChoice::Ffmpeg {
-            config,
-            telemetry,
-            shutdown,
-        }
-    };
+    let Chosen {
+        output: choice,
+        encoders,
+        stream_trigger: trigger,
+        recorder_trigger,
+    } = choose_output(&cli, render.as_ref(), &audio, &recording_dir, &mut features).await;
 
     let devices = DeviceWatcher::spawn(bridge_platform::system_backend(), bridge_platform::POLL_INTERVAL)
         .inspect_err(|error| tracing::error!(%error, "cannot start the device list; Studio sees no devices"))
@@ -654,9 +798,19 @@ async fn main() -> Result<()> {
         })
         .await
         .context("http server failed")?;
-    if let Some(trigger) = trigger {
-        trigger.shutdown(SHUTDOWN_WAIT).await;
-    }
+    // Both finish at once: a recording that needs its grace period does not delay the stream's.
+    tokio::join!(
+        async {
+            if let Some(trigger) = trigger {
+                trigger.shutdown(SHUTDOWN_WAIT).await;
+            }
+        },
+        async {
+            if let Some(trigger) = recorder_trigger {
+                trigger.shutdown(RECORDER_SHUTDOWN_WAIT).await;
+            }
+        }
+    );
     tracing::info!("bridge stopped");
     Ok(())
 }
@@ -725,6 +879,76 @@ impl PreviewWatch for LiveWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn encoder(id: &str) -> EncoderInfo {
+        bridge_encoder::info(bridge_encoder::spec(id).expect("known encoder"))
+    }
+
+    /// Features after `recorder_setup` with the given pieces, and whether a recorder came back.
+    fn recording(simulate: bool, renderer: bool, ffmpeg: bool, encoders: &[EncoderInfo]) -> (Vec<String>, bool) {
+        let mut features = Vec::new();
+        let path = PathBuf::from("ffmpeg");
+        let record = PcmBus::new();
+        let setup = recorder_setup(
+            RecorderInputs {
+                simulate,
+                frames: renderer.then(FrameBus::new),
+                ffmpeg: ffmpeg.then_some(path.as_path()),
+                encoders,
+                record: &record,
+                dir: Path::new("/never/made"),
+            },
+            &mut features,
+        );
+        (features, setup.is_some())
+    }
+
+    #[test]
+    fn recording_is_advertised_only_with_a_renderer_ffmpeg_an_encoder_and_a_real_output() {
+        let x264 = [encoder(bridge_encoder::LIBX264)];
+        let (features, has) = recording(false, true, true, &x264);
+        assert!(has);
+        assert_eq!(features, [FEATURE_RECORDING]);
+        // Every missing piece takes the flag away, and the recorder with it.
+        for (simulate, renderer, ffmpeg, encoders) in [
+            (true, true, true, &x264[..]),
+            (false, false, true, &x264[..]),
+            (false, true, false, &x264[..]),
+            (false, true, true, &[][..]),
+        ] {
+            let (features, has) = recording(simulate, renderer, ffmpeg, encoders);
+            assert!(features.is_empty(), "{simulate} {renderer} {ffmpeg} {}", encoders.len());
+            assert!(!has);
+        }
+    }
+
+    #[test]
+    fn asking_for_the_recorder_makes_no_folder() {
+        let root = std::env::temp_dir().join(format!("moonbase-no-folder-{}", std::process::id()));
+        let dir = root.join("Videos").join("MoonBase");
+        let mut features = Vec::new();
+        let path = PathBuf::from("ffmpeg");
+        let record = PcmBus::new();
+        let _ = recorder_setup(
+            RecorderInputs {
+                simulate: false,
+                frames: Some(FrameBus::new()),
+                ffmpeg: Some(path.as_path()),
+                encoders: &[encoder(bridge_encoder::LIBX264)],
+                record: &record,
+                dir: &dir,
+            },
+            &mut features,
+        );
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn file_stamps_are_sortable_and_have_fixed_width() {
+        let time = OffsetDateTime::from_unix_timestamp(1_767_225_600 + 3 * 3600 + 4 * 60 + 5).unwrap();
+        assert_eq!(file_stamp(time), "20260101-030405");
+        assert_eq!(local_file_stamp().len(), "20260101-030405".len());
+    }
 
     fn advertised(arguments: &[&str]) -> Vec<String> {
         advertised_with(arguments, AudioFiles::default())

@@ -47,6 +47,9 @@ const PORT = 9573;
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const LOG_DIR = path.join(DIR, 'logs');
 const ASSET_DIR = path.join(DIR, 'assets');
+// Bridge makes this folder only when a recording starts. It is named here so that no run writes into
+// the user's Videos folder.
+const RECORDING_DIR = path.join(DIR, 'recordings');
 const WORK_DIR = path.join(DIR, 'work');
 const EXE = process.platform === 'win32' ? '.exe' : '';
 const BRIDGE_EXE = path.join(DIR, `moonbase-bridge${EXE}`);
@@ -1604,7 +1607,7 @@ async function startBridge(sync) {
   fs.mkdirSync(LOG_DIR, { recursive: true });
   fs.mkdirSync(ASSET_DIR, { recursive: true });
   const child = track(
-    spawn(BRIDGE_EXE, ['--port', String(PORT), '--log-dir', LOG_DIR, '--asset-dir', ASSET_DIR, '--no-monitor', ...(sync ? ['--av-sync-test'] : [])], {
+    spawn(BRIDGE_EXE, ['--port', String(PORT), '--log-dir', LOG_DIR, '--asset-dir', ASSET_DIR, '--recording-dir', RECORDING_DIR, '--no-monitor', ...(sync ? ['--av-sync-test'] : [])], {
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
       cwd: DIR,

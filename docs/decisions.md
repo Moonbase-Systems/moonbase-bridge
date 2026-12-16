@@ -213,3 +213,21 @@ The `browser` source is a separate question. It needs an engine that renders a p
 - Without them `ffmpeg` converts RGB to YUV with the BT.601 matrix and leaves the stream untagged. Players read untagged HD video as BT.709, so colors shift: MoonBase green (33, 255, 136) reached a viewer as (14, 225, 133), and pure red picked up 23 of green. With the arguments it arrives as (32, 254, 135).
 - The e2e test `publishes_colors_in_bt709` decodes with an explicit BT.709 matrix and checks the tag, so it holds whichever way a player treats a tag.
 - RTMP arguments are therefore not byte-identical to those before this change; they are stable from here on, and the golden tests pin them.
+
+## ADR-013: Recording is a second ffmpeg, picked by Bridge, independent of the stream
+
+**Decision:** Bridge records Program (picture and the mixed sound) to a Matroska file with its own `ffmpeg` process (`FfmpegRecorder` in `bridge-encoder`). The recorder has its own subscription to the frame bus, its own `PcmBus` (a second output of the mixer), its own frame writer and its own encode at constant quality. It shares no queue, clock or pipe with the stream. Recording is a third state machine next to the session and RTMP (`recording.state`: `idle`, `starting`, `recording`, `stopping`, `error`), and with only a recording the session stays `ready`.
+
+- **Only Bridge picks the folder.** `--recording-dir` or `MOONBASE_BRIDGE_RECORDING_DIR`, default `MoonBase` in the user's Videos folder (the home folder when there is none). No command carries a path, so a page on an allowed origin, or a client without an `Origin` (ADR-007), cannot write video anywhere else, probe paths, or reach a network share. This follows ADR-010: no paths in the document, no file dialog. The folder is made when a recording starts.
+- **File name** `{project}-{YYYYMMDD}-{HHMMSS}.mkv` in the user's local time. The project name is untrusted text and is cleaned. A name that exists gets `-2`, `-3`. `ffmpeg -n` is the last guard, and Bridge never overwrites.
+- **Matroska with 1 s clusters,** because a hard kill is a normal way for Bridge to end (the child guard kills `ffmpeg` with Bridge, and the Windows release has no console). A plain MP4 would lose everything. A kill loses about the last second.
+- **One recording at a time, one project.** While one is active, `session.load` and `project.update` with another `project.id` are `invalid_state`. A change of the output size or rate of the same project restarts the recording into a new file: the renderer changes size at once, and the writer would otherwise repeat a frame of the old size.
+- **The recorder reports facts, not hopes.** `ffmpeg -n` exits with status 0 when the file exists. A recording counts as started only when this run's file holds data, and it ends cleanly only when `ffmpeg` finished with success and the file still holds data. Only an empty file that this run made is ever deleted.
+- **Disk:** refused below 2 GiB at the start, `lowDisk` below 5 GiB, finished cleanly below 1 GiB (`disk_low`, the file is complete), `disk_full` when `ffmpeg` hits ENOSPC. Free space is read every second on a helper thread, one call at a time, so a hung drive blocks one thread and never a `recording.stop`.
+- **Own encode, no `tee`.** Outputs cannot be added to a running `ffmpeg`, a blocked disk would block the stream, and one exit would end both. If the encoder does not open (for example the GPU has no free session), the recording fails with `encoder_failed`; it does not fall back to `libx264` during a live stream.
+
+**Why:**
+
+- Every independence requirement (a failed stream does not end the file, a slow disk does not skip stream frames, either can run alone) follows from the structure instead of from care in shared code.
+- The price is a second raw RGBA pipe (about 250 MB/s at 1080p30), a second RGB to YUV conversion, and one more hardware encoder session. Frames are shared `Arc<Frame>`, so Bridge makes no extra copies. The mixer pushes the same block into both buses without a lock or an allocation.
+- The stream's synchronisation state (`PictureQueue`, alignment, reserve) belongs to one frame writer, so a second writer with its own bus follows the sound on its own. `avsync.rs` is not changed.

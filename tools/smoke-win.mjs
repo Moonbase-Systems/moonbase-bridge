@@ -44,7 +44,7 @@ process.on('SIGINT', () => process.exit(130));
 function start(name) {
   const dir = path.join(work, name);
   fs.mkdirSync(path.join(dir, 'assets'), { recursive: true });
-  const child = spawn(exe, ['--port', String(PORT), '--no-monitor', '--log-dir', path.join(dir, 'logs'), '--asset-dir', path.join(dir, 'assets')], {
+  const child = spawn(exe, ['--port', String(PORT), '--no-monitor', '--log-dir', path.join(dir, 'logs'), '--asset-dir', path.join(dir, 'assets'), '--recording-dir', path.join(dir, 'recordings')], {
     cwd: folder,
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,

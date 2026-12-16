@@ -831,6 +831,8 @@ fn recording_settings(width: u32, height: u32, frame_rate: f64) -> RecordingSett
 struct Recording {
     recorder: FfmpegRecorder,
     reports: tokio::sync::mpsc::UnboundedReceiver<RecorderEvent>,
+    // Read by the test that kills `ffmpeg`, which runs on Unix only.
+    #[cfg_attr(not(unix), expect(dead_code, reason = "only the Unix kill test reads it"))]
     telemetry: watch::Receiver<Telemetry>,
     _dir: tempfile::TempDir,
 }
@@ -974,6 +976,7 @@ async fn records_a_valid_file_with_bt709_colors() {
 }
 
 /// The `time=` of the last progress line of a decode, in seconds.
+#[cfg(unix)]
 fn decoded_seconds(stderr: &str) -> f64 {
     let time = stderr
         .rsplit("time=")

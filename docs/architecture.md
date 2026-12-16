@@ -23,7 +23,7 @@ There is exactly one Program Output. It draws the active scene in `scene.element
 
 Placement semantics (anchor, crop, flip, fit mode) follow the Studio preview in `moonbase-studio-web/layers/studio/app/infrastructure/pixi/`, so the editor preview and Program Output agree. Studio exports the layout of its fixtures, and `bridge-render` must match it (ADR-011).
 
-Program state and RTMP state are separate:
+Program state, RTMP state and recording state are separate:
 
 - Pause disconnects the RTMP publication. The process and the project stay.
 - Resume reconnects to the same address.
@@ -35,12 +35,12 @@ Program state and RTMP state are separate:
 | --- | --- | --- |
 | `bridge-contract` | any | Frames, commands, events, error codes, and the contract version. `schema/` is generated from these types |
 | `bridge-project` | any | Serde model of `ProjectFile`, read-only. Tested on fixtures Studio generates |
-| `bridge-session` | any | Session and RTMP machines as plain data: commands and output reports in, state and effects out |
+| `bridge-session` | any | Session, RTMP and recording machines as plain data: commands and output or recorder reports in, state and effects out. The `Recorder` port and `RecordingSettings` are here |
 | `bridge-server` | any | Axum HTTP and WebSocket on `127.0.0.1`. No command logic |
 | `bridge-platform` | per OS | Device list per operating system, polled every 2 s (`DeviceWatcher`). Screen, window, and camera capture and the `SourceManager` follow in stage 8. Audio: `AudioManager` shares one capture session per `AudioKey`, a session writes an SPSC ring (`AudioLive`), and `FakeAudioSessions` plays a sine, silence, gaps, and drift for tests. Windows uses WASAPI (microphones, system audio, the headphone output) |
 | `bridge-audio` | any | Program mix: the mix plan (channels, gains, routing, effect chains from the document and the Program scene), the mixer thread with ramps and Web Audio panning, drift compensation per source, and `PcmBus` for the encoder. Effects (biquad filters, noise gate, compressor and limiter, ported from Chrome's Web Audio and checked against numbers recorded from it) run in the channel and master chains. Meters (`meter.rs`: a 2048-sample RMS window and a peak per channel and for the master, read by `MixStats::take_levels`) report to `audio.levels`. The headphone monitor (`monitor.rs`: `audio-monitor` thread, output feed) plays the monitor sum on a WASAPI render output. Overlay sounds are the `VoiceBank` on the mixer thread, fed by the overlay desk (`overlay.rs`). Audio files play as capture sessions (`AudioFileSessions` in `bridge-encoder`) |
 | `bridge-render` | any (GPU) | `wgpu` compositor that produces the Program Output: layout from the project, off-screen render, frame readback, `FrameBus`, MJPEG preview |
-| `bridge-encoder` | any | `ffmpeg` child process behind the `Output` port: command line, `-progress` parser, failure reasons, encoder probe |
+| `bridge-encoder` | any | `ffmpeg` child process behind the `Output` port: command line, `-progress` parser, failure reasons, encoder probe. `FfmpegRecorder` behind the `Recorder` port writes Program to a file, with the file name, the free-space check and the recorder's own error mapping |
 | `moonbase-bridge` | any | Executable: CLI, logging, signal handling, wiring, `runtime.stats` sampler. Picks the output: `ffmpeg`, or simulated with `--simulate-output` |
 
 ## Platform boundary
@@ -98,6 +98,21 @@ ProgramRenderer ──► FrameBus (last 4 frames) ─┬──► frame writer 
 
 `ProgramRenderer` reads the loaded project and the Program scene, draws on its own thread, and publishes every frame in the order it was drawn. The bus remembers the last 4 for the frame writer, which needs each of them; the other consumers take the newest. The frame writer inside `FfmpegOutput` owns the stream clock (ADR-011).
 
+## Recording
+
+`recording.start` writes Program, with the program mix, to a Matroska file in Bridge's recording folder (ADR-013). It is a third machine in `bridge-session`: `idle`, `starting`, `recording`, `stopping`, `error`. It does not move the session (with only a recording it stays `ready`) and the stream does not move it. `SessionApp::set_recorder` plugs `FfmpegRecorder` in, like `set_overlay`; without a recorder Bridge answers `recording.*` with `not_supported` and sends no `recording.state`.
+
+```
+ProgramRenderer ──► FrameBus ─┬──► frame writer (stream)   ──► ffmpeg ──► RTMP
+                              └──► frame writer (recorder) ──► ffmpeg ──► {recording dir}/*.mkv
+mixer thread ──► PcmBus (stream)   ──► stream's frame writer
+             └─► PcmBus (recorder) ──► recorder's frame writer
+```
+
+The recorder is one task with generations, like `FfmpegOutput`. Commands reach it over a channel and never block. Every file system call (folder, free space, name check, size of the file) runs on a helper thread under a time limit, so a drive that does not answer cannot stop a `recording.stop`. The recorder checks the free space every second, one call in flight at a time.
+
+A change of the output size or rate while recording is a `Restart`: the recorder finishes the first file and opens a second. Another `project.id` is refused while a recording is active, because the recorder and the session must agree on one project. When a recording ends, `session.state` is sent again unchanged, so a tab that waited for it can retry.
+
 ## Program mix
 
 From stage 9 Bridge mixes the program sound itself, in the order of Studio's WebAudio graph: sources, trim, effects, fader, pan, mute, then the program and monitor sends. `bridge-audio` plans the mix from the loaded project and the Program scene (not the editor scene), and a mixer thread computes it in 10 ms blocks on the media clock.
@@ -106,6 +121,7 @@ From stage 9 Bridge mixes the program sound itself, in the order of Studio's Web
 audio sessions (bridge-platform: WASAPI input/loopback; bridge-encoder: file decoder)
   → ring + drift compensator → mixer thread (bridge-audio, 10 ms blocks on MediaClock) ← MixPlan(ProgramView)
      ├→ PcmBus → frame writer → ffmpeg tcp://127.0.0.1
+     ├→ second PcmBus → the recorder's frame writer → its own ffmpeg
      ├→ monitor output (WASAPI render)
      └→ meters → audio.levels (lossy, 15 Hz)
 ```
@@ -136,5 +152,8 @@ Commands and output reports change the session under one mutex and publish their
 | Source preview is slow | Preview frames are dropped. Program Output never waits for a preview |
 | Microphone lost | The channel is silent, `source.error` is reported, and the session reopens. Picture and RTMP continue |
 | Monitor output lost | Retried every 2 s. The program is not affected |
-| `ffmpeg` exits | RTMP state becomes `error`. Bridge and the program stay up |
+| `ffmpeg` of the stream exits | RTMP state becomes `error`. Bridge, the program and a recording stay up |
+| `ffmpeg` of the recorder exits | Recording state becomes `error`; the file plays up to the last second. The stream stays live |
+| Recording disk full or folder gone | The recorder finishes the file when it can and reports `recording.state` `error` (`disk_low`, `disk_full`, `folder_unavailable`). The stream is not touched |
+| Bridge is killed | The child guard ends both `ffmpeg` processes. The Matroska file plays and loses about a second |
 | AI stops | Manual switching and RTMP continue |
