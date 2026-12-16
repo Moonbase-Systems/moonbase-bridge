@@ -1383,15 +1383,23 @@ fn a_pause_takes_the_position_away_and_play_goes_on_from_where_it_was() {
     next_frame(video.source(), 0);
     ring.reader();
     wait_position(&ring);
+    std::thread::sleep(Duration::from_millis(300));
     bench.manager.film(&key('a'), FilmAction::Pause);
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(position(&ring), None, "a paused film has no position");
+    // The sound written just before the pause was played, but the run is over: not claimed.
+    let before_the_pause = MediaClock::now_ns().saturating_sub(150_000_000);
+    assert_eq!(
+        ring.live.film_clock().position_ms(before_the_pause),
+        None,
+        "the run was not cleared by the pause"
+    );
     std::thread::sleep(Duration::from_millis(400));
     bench.manager.film(&key('a'), FilmAction::Play);
     let (position, _) = wait_position(&ring);
-    // The sound went on from where it stopped: under 300 ms of film were played before the pause,
+    // The sound went on from where it stopped: under 600 ms of film were played before the pause,
     // and the 400 ms of the pause did not count.
-    assert!(position < 300.0, "{position} ms after a pause of 400 ms");
+    assert!(position < 750.0, "{position} ms after a pause of 400 ms");
     assert!(position > 0.0);
 }
 
@@ -1449,4 +1457,33 @@ fn closing_the_session_ends_a_measurement_that_hangs() {
             .recv_timeout(Duration::from_secs(10))
             .expect("the session closed without waiting for the measurement");
     });
+}
+
+#[test]
+fn a_film_resumed_from_a_seek_reports_the_position_in_the_file() {
+    let bench = bench_with_sound();
+    bench.store('a', "fake-video 16x16 frames=1000 sound");
+    let mut ring = bench.attach(&sound_key('a'));
+    let video = bench.play(sound_key('a'));
+    let source = video.source().clone();
+    let first = next_frame(&source, 0);
+    next_frame(&source, first.seq + 20);
+    wait_position(&ring);
+    drop(video);
+    // Past the linger time: the session closes and the film remembers where it stopped, 0.8 s on.
+    bench.manager.sweep(Instant::now() + Duration::from_secs(11));
+    assert!(bench.manager.sessions().is_empty());
+    assert_eq!(
+        ring.live.film_clock().position_ms(MediaClock::now_ns()),
+        None,
+        "a closed film has none"
+    );
+    let _again = bench.play(sound_key('a'));
+    ring.reader();
+    let (position, _) = wait_position(&ring);
+    let decodes = bench.decodes('a');
+    assert_eq!(decodes.len(), 2);
+    assert!(decodes[1].contains("-ss 0."), "{}", decodes[1]);
+    // It starts at the seek, and the run has played for a moment only.
+    assert!(position > 600.0 && position < 1500.0, "{position}");
 }
