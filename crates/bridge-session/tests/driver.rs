@@ -883,3 +883,17 @@ async fn without_a_recorder_there_is_no_extra_frame_and_start_is_not_supported()
     let id = studio.send(recording_command("start")).await;
     studio.expect_error(&id, ErrorCode::NotSupported).await;
 }
+
+#[tokio::test]
+async fn the_session_alone_has_no_benchmark() {
+    let rec = start_recording(false).await;
+    let (mut studio, _) = Client::open(&rec.running).await;
+    let id = studio
+        .send(|id| ClientFrame::BenchmarkStart { id, payload: Empty {} })
+        .await;
+    studio.expect_error(&id, ErrorCode::NotSupported).await;
+    let id = studio
+        .send(|id| ClientFrame::BenchmarkCancel { id, payload: Empty {} })
+        .await;
+    studio.expect_error(&id, ErrorCode::NotSupported).await;
+}

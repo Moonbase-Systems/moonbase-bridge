@@ -5,11 +5,15 @@
 //! Stage 6 publishes a test pattern. Stage 7 replaces it with raw frames on stdin. Stage 9 sends the
 //! program mix as f32le PCM over one loopback TCP connection.
 //!
+//! [`encoder_fps`] measures an encoder with the stream's own arguments and generated frames, for the
+//! benchmark of the configuration wizard.
+//!
 //! The same child process decodes video files for Program Output: [`VideoSessions`] adds them to
 //! the source manager's sessions, and [`AudioFileSessions`] decodes audio files for the mixer.
 
 mod args;
 mod avsync;
+mod bench;
 mod child_guard;
 mod classify;
 mod decode;
@@ -25,6 +29,7 @@ mod recording_file;
 mod target;
 
 pub use args::{EncoderJob, Input, build_args, redacted_args};
+pub use bench::{BenchError, BenchFrames, BenchTiming, encoder_fps};
 pub use bridge_project::Rate;
 pub use classify::{FailureReason, classify};
 pub use decode::{

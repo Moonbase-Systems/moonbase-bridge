@@ -237,8 +237,8 @@ screen-win seconds="5":
 # Arguments: seconds (10, one switch a second), size (1080p; 720p, 1080p, 4k or WIDTHxHEIGHT), fps (60).
 [linux]
 transition-win seconds="10" size="1080p" fps="60":
-    cargo xwin build --target {{ win_target }} -p bridge-render --example transition
-    ./target/{{ win_target }}/debug/examples/transition.exe {{ seconds }} {{ size }} {{ fps }}
+    cargo xwin build --release --target {{ win_target }} -p bridge-render --example transition
+    ./target/{{ win_target }}/release/examples/transition.exe {{ seconds }} {{ size }} {{ fps }}
 
 # Run the tests as Windows binaries
 [linux]
@@ -299,6 +299,8 @@ win-ffmpeg-beside: fetch-ffmpeg-win
 # The recordings of step R10 (record, record-stream, record-rtmp-killed, record-killed,
 # record-bridge-killed, record-profile) run without names too, in about 5 more minutes, into a
 # `recordings` folder beside the script; each says FAIL when Bridge does not advertise `recording`.
+# The benchmark of the wizard (bench, bench-preempt, bench-refuse) runs without names too, in about a
+# minute with one encoder, and prints its numbers; each says FAIL when Bridge does not advertise `benchmark`.
 # `record-long` only by name. CPU, speed and GB per hour of the recorder at 1080p:
 #   just av-check-win record --size 1920x1080 --fps 30   (and --fps 60)
 # The two-hour soak: just av-check-win sync-long --minutes 120 --fps 30 --size 1920x1080

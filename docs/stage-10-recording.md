@@ -82,9 +82,11 @@ Bridge:
 
 Studio (osobna sesja):
 
-- [ ] R9. Typy 1.9, stan, przycisk, błędy, teksty.
+- [x] R9. Typy 1.9, stan, przycisk, błędy, teksty.
 
-Dalej: R10 odbiór na Windows, R11 statystyki nagrywania (`runtime.stats.recording`), R12 otwieranie folderu, R13 utwardzanie (zabicie rejestratora bez postępu przez 15 s, sync pliku co 5 s).
+- [x] R10. Odbiór na Windows: przypadki `record*` w `av-check`. Wyniki niżej.
+
+Dalej: R11 statystyki nagrywania (`runtime.stats.recording`), R12 otwieranie folderu, R13 utwardzanie (zabicie rejestratora bez postępu przez 15 s, sync pliku co 5 s).
 
 ## Co jest sprawdzone
 
@@ -96,19 +98,31 @@ Linuks (WSL), `ffmpeg` 6.1.1, `libx264`, GPU programowe:
 - Obraz i dźwięk w pliku: średnia różnica +2,0 ms przy 30 fps (granica ±8 ms).
 - Trzy cykle nagrywania w czasie transmisji do własnego MediaMTX: transmisja zostaje `live`, jej licznik pominiętych klatek zostaje 0.
 
+Windows (RX 9070 XT, AMF, MediaMTX), 16 grudnia 2026:
+
+| Pomiar | Wynik |
+| --- | --- |
+| `just av-check-win record-stream record-rtmp-killed record-killed record-bridge-killed record-profile fade` | 134 ze 134 punktów |
+| `record` 1920x1080, 60 kl./s | 27 z 27, rejestrator 0,64 rdzenia, Bridge 0,57 rdzenia, dźwięk do obrazu −0,5 ms |
+| `record` 1920x1080, 30 kl./s | 27 z 27, rejestrator 0,36 rdzenia, Bridge 0,39 rdzenia, dźwięk do obrazu +0,5 ms |
+| Transmisja w czasie trzech nagrań | `filledMs`, `droppedMs` i `encoderSkippedFrames` zostają na 0 |
+| Zabity rejestrator i zabity Bridge | plik dekoduje się w całości (9,0 z 9,0 s), po 5 s nie ma naszych procesów |
+| `just test-win` | bez błędów |
+
+- **Początek.** Pierwsze nagranie po starcie Bridge zaczyna się 0,7–0,9 s po komendzie, bo `ffmpeg` z AMF dopiero się otwiera. Następne zaczynają się po około 0,2 s. Do tego czasu stan to `starting`.
+- **Zmiana w teście.** Pierwsza wersja liczyła klatki od komendy i padała przez ten start (577 i 404 klatki). `record` mierzy teraz osobno start (najwyżej 1 s) i odcinek od zmiany sceny do końca (±3 %). `record-stream` i `record-rtmp-killed` nie mają zmiany sceny, więc dopuszczają do 1 s klatek mniej. Uciętego końca pilnuje `record`.
+- **Nazwa pliku** ma czas lokalny.
+
 ## Czego nie sprawdzono
 
-Dane z Windows (RX 9070 XT, AMF) dostarczy użytkownik. Do tego czasu otwarte:
-
-1. **Opcje sprzętowych koderów.** AMF (`-usage transcoding -quality balanced -rc cqp -qp_i 20 -qp_p 20`), NVENC, QSV i VA-API są według dokumentacji, ale nie były uruchomione na sprzęcie. Sprawdza je R10.
-2. **Pomiary na Windows.** Procesor, prędkość kodera i GB na godzinę przy 1080p30 i 1080p60. Od nich zależy, czy wartości jakości zostają.
-3. **Przepustowość pamięci przy 1080p60** z dwiema rurami RGBA. Jeśli prędkość kodera spadnie poniżej 1, konwersja YUV przechodzi na GPU (jak w `stage-7-render.md`), a jakość transmisji nie jest obniżana.
+1. **Opcje sprzętowych koderów.** AMF działa na sprzęcie. NVENC, QSV i VA-API są według dokumentacji i nie były uruchomione.
+2. **Rozmiar i jakość prawdziwego obrazu.** Testowa scena jest prawie nieruchoma, więc jej 0,03 GB na godzinę nic nie mówi o grze. Potrzebne nagranie z prawdziwą sceną.
+3. **Przepustowość pamięci przy 1080p60** z transmisją i nagraniem naraz. Samo nagranie 1080p60 nadąża. Jeśli prędkość kodera spadnie poniżej 1, konwersja YUV przechodzi na GPU (jak w `stage-7-render.md`), a jakość transmisji nie jest obniżana.
 4. **Limit sesji kodera** w NVENC (8 w nowych sterownikach, mniej w starych).
-5. **Zabicie na Windows.** Czy plik po zabiciu Bridge ma te same około 1–2 s straty, i czy po 5 s nie zostaje żaden nasz `ffmpeg` (zadanie `child_guard`).
-6. **Plik po utracie zasilania.** Matroska bez `fsync` może stracić więcej niż sekundę. Rozważa R13.
-7. **`time` z `local-offset`** zwraca UTC na Linuksie w programie wielowątkowym. Na Windows czas lokalny jest do potwierdzenia przy nazwie pliku.
-8. **Dysk wirtualny z limitem** (VHD) dla ręcznego sprawdzenia `disk_low` i `disk_full`. Automatyczne testy wstrzykują wolne miejsce.
-9. **Ponad dwie godziny** (`record-long`): pamięć Bridge rośnie o mniej niż 50 MB, uchwyty o mniej niż 20, synchronizacja początek do końca w granicach 5 ms.
+5. **Plik po utracie zasilania.** Matroska bez `fsync` może stracić więcej niż sekundę. Rozważa R13.
+6. **`time` z `local-offset`** zwraca UTC na Linuksie w programie wielowątkowym, więc nazwa pliku ma tam czas UTC.
+7. **Dysk wirtualny z limitem** (VHD) dla ręcznego sprawdzenia `disk_low` i `disk_full`. Automatyczne testy wstrzykują wolne miejsce.
+8. **Ponad dwie godziny** (`record-long`): pamięć Bridge rośnie o mniej niż 50 MB, uchwyty o mniej niż 20, synchronizacja początek do końca w granicach 5 ms.
 
 ## Kamień milowy
 

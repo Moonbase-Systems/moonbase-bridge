@@ -25,6 +25,14 @@
 //   decide whether the quality values of the recording stay; `record --size 1920x1080 --fps 60`
 //   prints the CPU of the recorder, the speed of the file and its GB per hour in 20 s.
 //
+//   The benchmark of the setup wizard (stage 10, step B) has three cases that run without names, in about
+//   a minute with one encoder (8.5 s more for each other one): `bench` (a whole run, a socket that joins in the
+//   middle and one after the end, a second start, a cancel, a cancel without a run, the last socket leaving),
+//   `bench-preempt` (a real stream start and a real recording start end a running benchmark, answer without a
+//   delay and work) and `bench-refuse` (no benchmark during a recording or a stream, which are not disturbed).
+//   They print the measured numbers as INFO. `bench-preempt` and `bench-refuse` need `recording` as well;
+//   every one says FAIL when Bridge does not advertise `benchmark`.
+//
 //   The record cases need the feature `recording`; without it they say FAIL and nothing else does.
 //   Bridge writes into `recordings` beside this script (`--recording-dir`), and every file that
 //   a case measures is there. `record` and `record-bridge-killed` start Bridge again: the first
@@ -132,6 +140,11 @@ const LIMITS = {
   frameGapMs: 1.5,
   // `record*`: the plan's table. Frames of a file against fps * seconds: 600 +/-3% in 20 s at 30 fps.
   recordFramesPct: 3,
+  // `record`: request to the first frame in the file. The first recording after Bridge starts took
+  // 0.8 s on Windows with a cold AMF encoder (0.25 s for later ones).
+  recordStartUpMs: 1000,
+  // `record`: the picture of a scene change is late by the render, so the start-up can read a little under 0.
+  recordStartUpSlackMs: 200,
   // `record*`: skipped frames in a file, from its stamps. A hole in them is a frame the recorder lost.
   skippedFrames: 0,
   // `record*`: the flash of the sync camera repeats every 2.005 s of Program time. The span of n of them
@@ -153,6 +166,17 @@ const LIMITS = {
   killedLossSeconds: 3,
   // `record-bridge-killed`: none of our processes left after this: the plan's table (child_guard).
   orphanSeconds: 5,
+  // `bench*`: the whole benchmark, from the ack of benchmark.start to `completed`. Bridge ends a run that takes
+  // longer with `failed` (`timed_out`), so a `completed` is inside it; the 2 s are for this script and the socket.
+  benchSeconds: 62,
+  // `bench*`: a cancel, or a stream or recording start that ends a benchmark, answers after the encoder
+  // process is gone. Bridge waits for it 1 s at most (STOP_WAIT in benchmark.rs); the rest is for the command.
+  benchStopMs: 2000,
+  // `bench*`: after a refused benchmark.start, or a cancel without a run, nothing is published within this.
+  benchQuietMs: 500,
+  // `bench`: the last tab is gone: Bridge waits 1 s for a new one (NO_CLIENTS_GRACE), looks every 250 ms and
+  // waits up to 1 s for the process, so the run has ended well inside this.
+  benchGoneSeconds: 4,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -1845,11 +1869,13 @@ function frameFacts(luma, fps, flashes = risingEdges(luma, 126, 126)) {
   const gaps = luma.times.slice(1).map((time, i) => (time - luma.times[i]) * 1000);
   const missing = gaps.reduce((sum, gap) => (gap > period + LIMITS.frameGapMs ? sum + Math.max(1, Math.round(gap / period) - 1) : sum), 0);
   const doubled = gaps.filter((gap) => gap < period - LIMITS.frameGapMs).length;
+  // The first flash is left out: a camera that opens during it shows it late (a measured 105 ms).
   // The flashes in the list may not be all of them (one without a beep is left out), so the number
   // of periods between the first and the last is the nearest whole one.
-  const spanMs = (flashes.at(-1) - flashes[0]) * 1000;
+  const edges = flashes.slice(1);
+  const spanMs = (edges.at(-1) - edges[0]) * 1000;
   const cadenceMs = Math.round(spanMs / FLASH_PERIOD_MS) * FLASH_PERIOD_MS;
-  return { period, gaps: gaps.length, missing, doubled, flashes: flashes.length, offFrames: flashes.length > 1 ? (spanMs - cadenceMs) / period : NaN };
+  return { period, gaps: gaps.length, missing, doubled, flashes: flashes.length, offFrames: edges.length > 1 ? (spanMs - cadenceMs) / period : NaN, used: edges.length };
 }
 
 // A moving picture, no stamp with a hole in it, and the flash cadence of the Program. `flashes`: the
@@ -1862,15 +1888,20 @@ function checkSkipped(label, luma, fps, flashes) {
   check(`${label}: frames missing or doubled in the stamps`, `${facts.missing} missing, ${facts.doubled} doubled in ${facts.gaps} gaps`, `${LIMITS.skippedFrames}`, facts.missing === LIMITS.skippedFrames && facts.doubled === 0);
   // Edges sit on frames: the span of n flashes is right within one frame, plus the rounding of two stamps.
   const ok = Math.abs(facts.offFrames) <= LIMITS.cadenceFrames + LIMITS.frameGapMs / facts.period;
-  check(`${label}: flash cadence in the file`, `${f1(facts.offFrames)} frames off over ${facts.flashes} flashes`, `+/-${LIMITS.cadenceFrames} frame`, ok);
+  check(`${label}: flash cadence in the file`, `${f1(facts.offFrames)} frames off over ${facts.used} flashes`, `+/-${LIMITS.cadenceFrames} frame, at least 2 flashes after the first`, ok);
   return facts;
 }
 
 // Frames in a file against what the time asked for.
-function checkFrameCount(label, luma, fps, seconds) {
+// `startUpMs`: the count starts at the request of a recording, and ffmpeg may take its first frame that
+// much later. A lost end looks the same here; `record` tells the two apart with its change of scene.
+function checkFrameCount(label, luma, fps, seconds, startUpMs = 0) {
   const want = fps * seconds;
   const n = luma.values.length;
-  check(`${label}: frames`, `${n}`, `${f1(want)} +/-${LIMITS.recordFramesPct}%`, Math.abs(n - want) <= (want * LIMITS.recordFramesPct) / 100);
+  const margin = (want * LIMITS.recordFramesPct) / 100;
+  const late = (fps * startUpMs) / 1000;
+  const limit = `${f1(want)} +/-${LIMITS.recordFramesPct}%${late ? `, and up to ${f1(late)} fewer for the start-up` : ''}`;
+  check(`${label}: frames`, `${n}`, limit, n >= want - margin - late && n <= want + margin);
 }
 
 // Seconds of picture and of sound that a file decodes to, also when it has no index (a killed file).
@@ -1925,6 +1956,7 @@ async function caseRecord(env) {
     const before = await loadSample(env, recording.file);
     await sleepUntil(recording.asked + COLOUR_SECONDS * 1000);
     await client.request('program.setScene', { sceneId: SYNC_SCENE });
+    const sceneAt = now(); // the answer to the request: the load sample above may have delayed it
     await sleepUntil(recording.asked + (RECORD_SECONDS - 3) * 1000);
     const after = await loadSample(env, recording.file);
     await sleepUntil(recording.asked + RECORD_SECONDS * 1000);
@@ -1937,11 +1969,25 @@ async function caseRecord(env) {
     const probe = await probeFile(recording.file);
     checkPicture('file', probe, { width, height, fps });
     await checkColour('file', recording.file, 'record', probe, 1);
-    const measured = await measureSync(recording.file, 'record');
-    checkFrameCount('file', measured.luma, fps, RECORD_SECONDS);
-    checkSkipped('file', measured.luma, fps, measured.matched);
-    checkSync('file', measured, { fps, seconds: RECORD_SECONDS - COLOUR_SECONDS });
-    const seconds = measured.luma.times.at(-1) + 1 / fps;
+    const luma = await videoLuma(recording.file, 'record'); // the whole file: frames and holes in the stamps
+    // The colour scene ends where the picture first goes dark. The sync camera opens after that, and
+    // its first flash can be seen late, when the camera opens during it: the sync is measured from
+    // a flash period (and a margin for the opening) later.
+    const dark = luma.values.findIndex((v, i) => i > 0 && v < 126 && luma.values[i - 1] >= 126);
+    if (!check('colour scene first, then the sync camera', dark > 0 ? `${f1(luma.times[dark])} s` : 'no change of scene', 'a change of scene in the file', dark > 0)) return;
+    // (a) The scene was changed (sceneAt) this long after the request, and the file shows the change
+    // luma.times[dark] after its first frame: the difference is the time ffmpeg took to accept the
+    // first frame. (b) From the change to the stop request the file must have every frame.
+    const startUp = (sceneAt - recording.asked) / 1000 - luma.times[dark];
+    check('file: first frame after the request', `${f1(startUp * 1000)} ms`, `0 to ${LIMITS.recordStartUpMs} ms`, startUp * 1000 >= -LIMITS.recordStartUpSlackMs && startUp * 1000 <= LIMITS.recordStartUpMs);
+    const stopAt = ended.at - ended.ms;
+    checkFrameCount('file: change of scene to the stop request', { values: luma.values.slice(dark) }, fps, (stopAt - sceneAt) / 1000);
+    const from = luma.times[dark] + 2.5;
+    const length = Math.floor(luma.times.at(-1) - from - 0.5);
+    const measured = await measureSync(recording.file, 'record', { from, seconds: length });
+    checkSkipped('file', luma, fps, measured.matched);
+    checkSync('file', measured, { fps, seconds: length });
+    const seconds = luma.times.at(-1) + 1 / fps;
     info('timing', `stop answered ${f1(ended.ms)} ms after the request; the file is ${f1(seconds)} s`);
     info('file', `${recording.name}: ${f1(bytes / 1e6)} MB in ${f1(seconds)} s = ${round((bytes / 1e9 / seconds) * 3600, 3)} GB per hour`);
     if (before?.recorder && after?.recorder) {
@@ -2007,7 +2053,7 @@ async function caseRecordStream(env) {
       const label = `file ${i + 1}`;
       const measured = await measureSync(recording.file, `record-stream-${i + 1}`);
       checkPicture(label, await probeFile(recording.file), { width, height, fps });
-      checkFrameCount(label, measured.luma, fps, CYCLE_SECONDS);
+      checkFrameCount(label, measured.luma, fps, CYCLE_SECONDS, LIMITS.recordStartUpMs);
       checkSkipped(label, measured.luma, fps, measured.matched);
       checkSync(label, measured, { fps, seconds: CYCLE_SECONDS });
     }
@@ -2042,7 +2088,7 @@ async function caseRecordRtmpKilled(env) {
     check('recording.state while the stream died and came back', states.join(', '), 'recording, nothing else', states.every((state) => state === 'starting' || state === 'recording'));
     check('recording ended', ended.state.state, 'idle', ended.state.state === 'idle');
     const measured = await measureSync(recording.file, 'record-rtmp-killed');
-    checkFrameCount('file', measured.luma, fps, 20);
+    checkFrameCount('file', measured.luma, fps, 20, LIMITS.recordStartUpMs);
     checkSkipped('file', measured.luma, fps, measured.matched);
     checkSync('file', measured, { fps, seconds: 20 });
   });
@@ -2151,6 +2197,294 @@ async function caseRecordProfile(env) {
   });
 }
 
+// ---------------------------------------------------------------------------------------------
+// The benchmark of the setup wizard (stage 10, step B). Bridge measures the renderer and each working
+// encoder with generated frames and reports `benchmark.state`. The measured numbers are printed as INFO so
+// that they can be compared with the real use; the checks are about the shape, the order and the manners:
+// a benchmark never delays a stream or a recording, and it leaves no process behind.
+
+function needBenchmark(env) {
+  const ok = env.features.includes('benchmark');
+  return check('feature benchmark', ok ? 'advertised' : 'missing: nothing can be measured', 'advertised', ok);
+}
+
+// The `PID command line` lines of the children of OUR Bridge. None is an answer, not a failure.
+async function bridgeChildren(env) {
+  if (process.platform === 'win32') {
+    return bridgeChildLines(env).catch((error) => {
+      if (/wrote nothing/.test(error.message)) return [];
+      throw error;
+    });
+  }
+  const { stdout } = spawnSync('ps', ['-o', 'pid=,args=', '--ppid', String(env.bridgePid)], { encoding: 'utf8' });
+  return stdout.split('\n').map((line) => line.trim()).filter(Boolean);
+}
+
+// The children of OUR Bridge that measure: an ffmpeg that throws its output away (`-f null`).
+async function benchChildren(env) {
+  return (await bridgeChildren(env)).filter((line) => /\s-f\s+null(\s|"|$)/.test(line));
+}
+
+const isBench = (...names) => (e) => e.type === 'benchmark.state' && names.includes(e.payload.state);
+const benchStates = (client, from = 0) => client.events.slice(from).filter((e) => e.type === 'benchmark.state');
+const benchEnd = isBench('completed', 'cancelled', 'failed');
+
+// benchmark.start, and the wait for the first `running`. `ackMs` is the time of the answer.
+async function startBenchmark(client) {
+  const mark = client.mark();
+  const asked = now();
+  const ack = await client.request('benchmark.start', {});
+  const first = await client.waitFor(isBench('running'), 5000, 'benchmark.state running', mark);
+  return { mark, asked, ackMs: ack.at - asked, first };
+}
+
+// The first `running` that reports a step of this kind.
+const waitForStep = (client, mark, kind) =>
+  client.waitFor((e) => isBench('running')(e) && e.payload.progress?.kind === kind, 30000, `a ${kind} step`, mark);
+
+// A benchmark.start that Bridge refuses: the error payload, or null when it was accepted (and is then cancelled).
+async function refusedStart(client) {
+  try {
+    await client.request('benchmark.start', {});
+  } catch (error) {
+    const at = error.message.indexOf('refused: ');
+    if (at < 0) throw error;
+    return JSON.parse(error.message.slice(at + 'refused: '.length));
+  }
+  await client.request('benchmark.cancel', {}).catch(() => {});
+  return null;
+}
+
+async function checkRefused(env, client, reason) {
+  const mark = client.mark();
+  const payload = await refusedStart(client);
+  const got = payload ? `${payload.code}, ${payload.details?.reason}` : 'accepted';
+  check(`benchmark.start is refused (${reason})`, got, `invalid_state, ${reason}`, payload?.code === 'invalid_state' && payload.details?.reason === reason);
+  await sleep(LIMITS.benchQuietMs);
+  const sent = benchStates(client, mark).map((e) => e.payload.state);
+  check(`no benchmark.state after the refusal (${reason})`, sent.length ? sent.join(', ') : 'none', 'none', sent.length === 0);
+  const children = await benchChildren(env);
+  check(`no benchmark process after the refusal (${reason})`, `${children.length}`, '0', children.length === 0);
+}
+
+const speeds = (samples) => samples.map((s) => `${s.width}x${s.height} ${f1(s.fps)} fps`).join(', ');
+
+// The shape of a result: what Studio's `BenchmarkInput` is made from.
+function checkBenchResult(label, result, hello) {
+  const finite = (samples) => samples.every((s) => Number.isFinite(s.fps) && s.fps > 0 && Number.isInteger(s.width) && Number.isInteger(s.height));
+  check(`${label}: adapter`, JSON.stringify(result.adapter), 'a name', typeof result.adapter === 'string' && result.adapter.length > 0);
+  const age = Math.abs(Date.parse(result.measuredAt) - Date.now());
+  check(`${label}: measuredAt`, `${result.measuredAt}`, 'a time within 2 min of now', age < 120000);
+  const sizes = result.render.map((s) => `${s.width}x${s.height}`);
+  const sizeOk = result.render.every((sample, i) => ['1920x1080', '2560x1440'].includes(sizes[i]) && (i === 0 || result.render[i - 1].width < sample.width));
+  check(`${label}: renderer samples`, sizes.join(', '), '1920x1080, then 2560x1440 (one may be missing)', result.render.length > 0 && finite(result.render) && sizeOk);
+  const ids = result.encoders.map((e) => e.id);
+  const want = hello.map((e) => e.id);
+  check(`${label}: encoders`, ids.join(', '), `${want.join(', ')} (capabilities.encoders, in order)`, JSON.stringify(ids) === JSON.stringify(want));
+  for (const encoder of result.encoders) {
+    const [first, second] = encoder.samples;
+    const secondSize = first && first.fps >= 90 ? '2560x1440' : '1280x720';
+    const shape = encoder.samples.length <= 2 && finite(encoder.samples) && (!first || `${first.width}x${first.height}` === '1920x1080') && (!second || `${second.width}x${second.height}` === secondSize);
+    check(`${label}: ${encoder.id} samples`, encoder.samples.length ? speeds(encoder.samples) : 'none', `1920x1080, then ${first ? secondSize : 'none'} (2560x1440 from 90 fps up, else 1280x720)`, shape);
+    if (encoder.samples.length === 0) check(`${label}: ${encoder.id} says why it has none`, JSON.stringify(encoder.error ?? null), 'an error text', typeof encoder.error === 'string' && encoder.error.length > 0);
+    else if (encoder.error) info(`${encoder.id} error`, encoder.error);
+  }
+  check(`${label}: an encoder has a speed`, `${result.encoders.filter((e) => e.samples.length).length} of ${result.encoders.length}`, 'at least 1', result.encoders.some((e) => e.samples.length > 0));
+}
+
+// The steps a run reported: from 1, each once, in order, the same total, the last one is the total.
+// Bridge repeats the newest state to every tab when another tab connects (like monitor.state), so the same
+// step can arrive twice in a row on a socket that was there before; that is one step, counted once.
+function checkBenchProgress(events, total) {
+  const all = events.filter(isBench('running')).map((e) => ({ at: e.at, ...e.payload.progress }));
+  const steps = all.filter((step, i) => i === 0 || step.index !== all[i - 1].index);
+  if (steps.length !== all.length) info('repeated steps', `${all.length - steps.length} (a tab connected during the run)`);
+  const indexes = steps.map((s) => s.index);
+  check('steps', indexes.join(' '), 'from 1, rising, each once', indexes[0] === 1 && indexes.every((n, i) => i === 0 || n > indexes[i - 1]));
+  check('total in every step', [...new Set(steps.map((s) => s.total))].join(', '), `${total} (2 + 2 x encoders)`, steps.every((s) => s.total === total));
+  check('last step', `${indexes.at(-1)}`, `${total}`, indexes.at(-1) === total);
+  check('renderer first', steps.slice(0, 2).map((s) => `${s.kind} ${s.width}x${s.height}`).join(', '), 'render 1920x1080, render 2560x1440', steps[0]?.kind === 'render' && steps[1]?.kind === 'render' && steps[0].width === 1920 && steps[1].width === 2560);
+  return steps;
+}
+
+// `bench`: a full run on one socket, a second socket that joins in the middle and a third after the end, the
+// refusal of a second start, a cancel, a cancel without a run, and a Studio that goes away.
+async function caseBench(env) {
+  if (!needBenchmark(env)) return;
+  const client = await Client.connect('bench-client');
+  const sockets = [client];
+  try {
+    const hello = client.hello.capabilities.encoders;
+    const total = 2 + 2 * hello.length;
+    const idle = await client.waitFor(isBench('idle', 'running', 'completed', 'cancelled', 'failed'), 5000, 'the first benchmark.state');
+    check('first state of a new socket', idle.payload.state, 'idle, without result or step', idle.payload.state === 'idle' && !idle.payload.result && !idle.payload.progress);
+
+    const quiet = client.mark();
+    await client.request('benchmark.cancel', {});
+    await sleep(LIMITS.benchQuietMs);
+    check('cancel without a run', `${benchStates(client, quiet).length} events`, 'ack and no event', benchStates(client, quiet).length === 0);
+
+    // A whole run.
+    const run = await startBenchmark(client);
+    info('benchmark.start', `ack after ${f1(run.ackMs)} ms, ${hello.length} encoder(s): ${hello.map((e) => e.id).join(', ')}`);
+    await waitForStep(client, run.mark, 'encode');
+    const refused = await refusedStart(client);
+    check('a second benchmark.start while it runs', refused ? `${refused.code}, ${refused.details?.reason}` : 'accepted', 'invalid_state, benchmark_active', refused?.code === 'invalid_state' && refused.details?.reason === 'benchmark_active');
+    const late = await Client.connect('bench-late');
+    sockets.push(late);
+    const joined = await late.waitFor(isBench('idle', 'running', 'completed', 'cancelled', 'failed'), 5000, 'the first benchmark.state of the late socket');
+    check('a socket that joins in the middle', `${joined.payload.state}, step ${joined.payload.progress?.index}`, 'running, with a step', joined.payload.state === 'running' && Boolean(joined.payload.progress));
+    const end = await client.waitFor(benchEnd, (LIMITS.benchSeconds + 5) * 1000, 'the end of the benchmark', run.mark);
+    const seconds = (end.at - run.asked) / 1000;
+    check('the run ended', end.payload.state, 'completed', end.payload.state === 'completed');
+    check('time of the run', `${f1(seconds)} s`, `${LIMITS.benchSeconds} s`, seconds <= LIMITS.benchSeconds);
+    const steps = checkBenchProgress(client.events.slice(run.mark), total);
+    for (const [i, step] of steps.entries()) {
+      const next = steps[i + 1]?.at ?? end.at;
+      info(`step ${step.index}/${step.total}`, `${step.kind}${step.encoder ? ` ${step.encoder}` : ''} ${step.width}x${step.height}: ${f1(next - step.at)} ms`);
+    }
+    if (end.payload.state === 'completed') {
+      const result = end.payload.result;
+      checkBenchResult('result', result, hello);
+      info('adapter', result.adapter);
+      info('renderer', speeds(result.render));
+      for (const encoder of result.encoders) info(`encoder ${encoder.id}`, `${speeds(encoder.samples)}${encoder.error ? ` (error: ${encoder.error})` : ''}`);
+      const lateEnd = await late.waitFor(benchEnd, 5000, 'the end for the late socket');
+      check('the late socket gets the same result', lateEnd.payload.state, 'the same result as the first', JSON.stringify(lateEnd.payload.result) === JSON.stringify(result));
+      const after = await Client.connect('bench-after');
+      sockets.push(after);
+      const repeated = await after.waitFor(isBench('idle', 'running', 'completed', 'cancelled', 'failed'), 5000, 'the first benchmark.state after the run');
+      check('a socket after the end gets the result again', repeated.payload.state, 'completed, the same result', repeated.payload.state === 'completed' && JSON.stringify(repeated.payload.result) === JSON.stringify(result));
+    }
+    const left = await benchChildren(env);
+    check('no benchmark process after the run', `${left.length}`, '0', left.length === 0);
+
+    // A new run forgets the result, and a cancel ends it with the process gone.
+    const second = await startBenchmark(client);
+    check('a new run clears the result', `${second.first.payload.result ? 'a result' : 'none'}`, 'none', !second.first.payload.result);
+    await waitForStep(client, second.mark, 'encode');
+    await sleep(500);
+    const working = await benchChildren(env);
+    check('a measuring process runs while it encodes', `${working.length}`, '1', working.length === 1);
+    const cancelMark = client.mark();
+    const asked = now();
+    const ack = await client.request('benchmark.cancel', {});
+    const cancelled = await client.waitFor(isBench('cancelled', 'completed', 'failed'), LIMITS.benchStopMs, 'benchmark.state cancelled', cancelMark).catch(() => null);
+    check('benchmark.cancel: ack', `${f1(ack.at - asked)} ms`, `${LIMITS.benchStopMs} ms`, ack.at - asked <= LIMITS.benchStopMs);
+    check('benchmark.cancel: state', cancelled ? `${cancelled.payload.state}, ${cancelled.payload.reason}, ${f1(cancelled.at - asked)} ms` : 'never', `cancelled, user, within ${LIMITS.benchStopMs} ms, without result`, cancelled?.payload.state === 'cancelled' && cancelled.payload.reason === 'user' && !cancelled.payload.result && cancelled.at - asked <= LIMITS.benchStopMs);
+    const gone = await benchChildren(env);
+    check('no measuring process after the cancel', `${gone.length}`, '0', gone.length === 0);
+
+    // The only Studio goes away in the middle of a run.
+    const third = await startBenchmark(client);
+    await waitForStep(client, third.mark, 'encode');
+    for (const socket of sockets) socket.close();
+    await sleep(LIMITS.benchGoneSeconds * 1000);
+    const orphans = await benchChildren(env);
+    check('no measuring process after the last socket left', `${orphans.length}`, '0', orphans.length === 0);
+    const back = await Client.connect('bench-back');
+    sockets.push(back);
+    const ended = await back.waitFor(isBench('idle', 'running', 'completed', 'cancelled', 'failed'), 5000, 'the first benchmark.state of the new socket');
+    check('the run ended when the last socket left', `${ended.payload.state}, ${ended.payload.reason}`, 'cancelled, no_clients', ended.payload.state === 'cancelled' && ended.payload.reason === 'no_clients');
+  } finally {
+    for (const socket of sockets) socket.close();
+  }
+}
+
+// `bench-preempt`: a stream start and a recording start during a benchmark end it, answer without a delay, and
+// work; the benchmark runs again afterwards.
+async function caseBenchPreempt(env) {
+  if (!needBenchmark(env) || !needRecording(env)) return;
+  await withSession(env, 'bench-preempt', recordingDocument(env), { sceneId: SYNC_SCENE }, async (client) => {
+    // The stream.
+    const run = await startBenchmark(client);
+    await waitForStep(client, run.mark, 'encode');
+    await sleep(500);
+    const working = await benchChildren(env);
+    check('a measuring process runs before the stream starts', `${working.length}`, '1', working.length === 1);
+    const mark = client.mark();
+    const asked = now();
+    const ack = await client.request('stream.start', {});
+    const ackMs = ack.at - asked;
+    info('stream.start', `ack after ${f1(ackMs)} ms during a benchmark`);
+    check('stream.start: ack', `${f1(ackMs)} ms`, `${LIMITS.benchStopMs} ms`, ackMs <= LIMITS.benchStopMs);
+    const cancelled = await client.waitFor(isBench('cancelled', 'completed', 'failed'), LIMITS.benchStopMs, 'benchmark.state cancelled', run.mark).catch(() => null);
+    check('the benchmark ended with the stream', cancelled ? `${cancelled.payload.state}, ${cancelled.payload.reason}` : 'never', 'cancelled, stream_started', cancelled?.payload.state === 'cancelled' && cancelled.payload.reason === 'stream_started');
+    const measuring = await benchChildren(env);
+    check('no measuring process once the stream is passed on', `${measuring.length}`, '0', measuring.length === 0);
+    const live = await client.waitFor((e) => e.type === 'rtmp.state' && ['live', 'error'].includes(e.payload.state), 30000, 'rtmp.state live', mark);
+    check('the stream is live', live.payload.state, 'live', live.payload.state === 'live');
+    client.liveAt = live.at;
+    client.liveMark = mark;
+    const encoders = pidsWithOutput(await bridgeChildren(env), STREAM_KEY);
+    check('one encoder publishes', `${encoders.length}`, '1', encoders.length === 1);
+    const from = await startCounters(client);
+    await sleep(2000);
+    checkGrowth('stream after the benchmark', from, counters(client));
+    const broken = client.broken();
+    check('stream stayed live', broken ?? 'no rtmp error', 'no rtmp.state error', broken === null);
+    const stopping = client.mark();
+    await client.request('stream.stop', {});
+    await client.waitFor((e) => e.type === 'session.state' && e.payload.state === 'ready', 10000, 'ready after stop', stopping);
+
+    // The recording.
+    const second = await startBenchmark(client);
+    await waitForStep(client, second.mark, 'encode');
+    await sleep(500);
+    const recMark = client.mark();
+    const recAsked = now();
+    const recAck = await client.request('recording.start', {});
+    info('recording.start', `ack after ${f1(recAck.at - recAsked)} ms during a benchmark`);
+    check('recording.start: ack', `${f1(recAck.at - recAsked)} ms`, `${LIMITS.benchStopMs} ms`, recAck.at - recAsked <= LIMITS.benchStopMs);
+    const recCancelled = await client.waitFor(isBench('cancelled', 'completed', 'failed'), LIMITS.benchStopMs, 'benchmark.state cancelled', second.mark).catch(() => null);
+    check('the benchmark ended with the recording', recCancelled ? `${recCancelled.payload.state}, ${recCancelled.payload.reason}` : 'never', 'cancelled, recording_started', recCancelled?.payload.state === 'cancelled' && recCancelled.payload.reason === 'recording_started');
+    const recMeasuring = await benchChildren(env);
+    check('no measuring process once the recording is passed on', `${recMeasuring.length}`, '0', recMeasuring.length === 0);
+    const recording = await client.waitFor(isRecordingState('recording', 'error'), 20000, 'recording.state recording', recMark);
+    check('the recording runs', recording.payload.state, 'recording', recording.payload.state === 'recording');
+    const file = recordingPath(recording.payload);
+    await sleep(3000);
+    const ended = await stopRecording(client, { file });
+    check('recording ended', ended.state.state, 'idle', ended.state.state === 'idle');
+    const bytes = fs.existsSync(file) ? fs.statSync(file).size : 0;
+    check('the file has data', `${bytes} bytes`, 'more than 0', bytes > 0);
+
+    // And the benchmark is there again.
+    const third = await startBenchmark(client);
+    check('benchmark.start after both', third.first.payload.state, 'running', third.first.payload.state === 'running');
+    await client.request('benchmark.cancel', {});
+    const last = await client.waitFor(benchEnd, LIMITS.benchStopMs, 'benchmark.state cancelled', third.mark);
+    check('and it can be cancelled', `${last.payload.state}, ${last.payload.reason}`, 'cancelled, user', last.payload.state === 'cancelled' && last.payload.reason === 'user');
+  });
+}
+
+// `bench-refuse`: the benchmark does not start while a recording or a stream holds an encoder, and it disturbs
+// neither: no state, no process, no growth in the counters of the stream.
+async function caseBenchRefuse(env) {
+  if (!needBenchmark(env) || !needRecording(env)) return;
+  const doc = recordingDocument(env);
+  await withSession(env, 'bench-refuse-rec', doc, { sceneId: SYNC_SCENE }, async (client) => {
+    const recording = await startRecording(client);
+    await sleep(1000);
+    await checkRefused(env, client, 'recording_active');
+    const ended = await stopRecording(client, recording);
+    check('recording ended', ended.state.state, 'idle', ended.state.state === 'idle');
+    const after = await startBenchmark(client);
+    check('benchmark.start after the recording', after.first.payload.state, 'running', after.first.payload.state === 'running');
+    await client.request('benchmark.cancel', {});
+  });
+  await withStream(env, 'bench-refuse', doc, { record: false, sceneId: SYNC_SCENE }, async (client) => {
+    const from = await startCounters(client);
+    const sessionMark = client.mark();
+    await checkRefused(env, client, 'stream_active');
+    await sleep(2000);
+    checkGrowth('stream after the refused benchmark.start', from, counters(client));
+    checkSession(client, sessionMark, 'running', 'session while it was refused');
+    const encoders = pidsWithOutput(await bridgeChildren(env), STREAM_KEY);
+    check('one encoder publishes', `${encoders.length}`, '1', encoders.length === 1);
+  });
+}
+
 // `default`: runs without being named. `sync`: needs `--av-sync-test`.
 const CASES = {
   file: { run: caseFile, default: true },
@@ -2171,6 +2505,9 @@ const CASES = {
   'record-bridge-killed': { run: caseRecordBridgeKilled, default: true, sync: true },
   'record-profile': { run: caseRecordProfile, default: true, sync: true },
   'record-long': { run: caseRecordLong, default: false, sync: true },
+  bench: { run: caseBench, default: true },
+  'bench-preempt': { run: caseBenchPreempt, default: true, sync: true },
+  'bench-refuse': { run: caseBenchRefuse, default: true, sync: true },
 };
 
 // ---------------------------------------------------------------------------------------------

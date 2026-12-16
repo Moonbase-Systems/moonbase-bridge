@@ -1439,6 +1439,7 @@ dependencies = [
  "bridge-session",
  "clap",
  "directories",
+ "serde_json",
  "sysinfo",
  "time",
  "tokio",

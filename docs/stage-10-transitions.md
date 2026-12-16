@@ -57,13 +57,30 @@ Bridge:
 - [x] 7. Test e2e przez strumień (`bridge-encoder/tests/e2e.rs`, napisany, jeszcze niewykonany).
 - [x] 7b. Przypadek `fade` w `tools/av-check.mjs`. Sprawdzony na Linuksie z własnym Bridge i MediaMTX; na Windows (AMF) jeszcze nie uruchomiony.
 - [x] 8. Przykład `bridge-render/examples/transition.rs`.
-- [x] 8b. Przepis `transition-win` w `justfile`. Jeszcze nie uruchomiony.
+- [x] 8b. Przepis `transition-win` w `justfile`. Wyniki w sekcji „Stan”.
 
 Studio:
 
 - [x] 9. Typy kontraktu 1.8 i `playsTransitions`.
 - [x] 10. Komenda `setSceneEntryTransition` i podmenu „Przejście”.
-- [ ] 11. Dokumenty: `plan.md`, ADR-011, `architecture.md`, sekcja „Stan” tutaj.
+- [x] 11. Dokumenty: `plan.md`, ADR-011, `architecture.md`, sekcja „Stan” tutaj.
+
+## Stan (16 grudnia 2026)
+
+Przejście `fade` działa na Windows (RX 9070 XT) od renderera po strumień i plik nagrania. Zostało obejrzenie go z operatorem.
+
+| Pomiar | Wynik |
+| --- | --- |
+| `just transition-win 60 1080p 60` | 59 przejść po 29 klatek mieszanych, 0 spóźnionych klatek, błąd piksela 1, 99,97 % odstępów w granicach ±2 ms |
+| `transition 30 1080p 30` | 29 przejść po 14 klatek mieszanych, 0 spóźnionych klatek, błąd piksela 1 |
+| `just av-check-win fade` (AMF, MediaMTX) | wszystkie punkty przeszły; przy 60 kl./s każde przejście ma 29 klatek i 500 ms, a w dźwięku nie ma przerw |
+| `just test-win`, `just e2e-rtmp` | bez błędów, test dźwięku z obrazem powtórzony osobno |
+
+Uwagi:
+
+- Pomiar `transition-win` działa w wersji `release`. W wersji `debug` program mierzący nie nadążał z porównywaniem pikseli i gubił klatki, które renderer narysował.
+- Warunek „tyle samo uchwytów” był za ostry. Liczba waha się sama: 239 i 240 po 59 przejściach, 239 i 236 po 149. Limit to teraz 3 więcej, więc wyciek jednego uchwytu na przejście wychodzi po czterech przejściach.
+- `publishes_program_audio_with_the_picture` padł raz, gdy komputer kompilował, a uruchomiony osobno przeszedł, razem z wersją 60 kl./s.
 
 ## Kamień milowy
 
@@ -75,7 +92,7 @@ Windows (RX 9070 XT, D3D12), bez dźwięku, mikrofonu i przechwytywania ekranu.
    - każde przejście ma dokładnie 29 klatek mieszanych;
    - błąd piksela najwyżej 1 poziom na każdej klatce mieszanej;
    - co najmniej 99 % odstępów między klatkami w granicach ±2 ms od 16,67 ms;
-   - pamięć prywatna na końcu w granicach 2 MB od wartości przy przejściu 5, tyle samo uchwytów.
+   - pamięć prywatna na końcu w granicach 2 MB od wartości przy przejściu 5, uchwytów najwyżej 3 więcej.
 
    To samo przy 30 fps: 14 klatek mieszanych.
 3. `just av-check-win fade`, 10 przejść po 500 ms przy 30 fps przez AMF i MediaMTX:

@@ -379,6 +379,14 @@ impl<O: Output> Shared<O> {
         {
             return self.overlay_voice(frame);
         }
+        if let ClientFrame::BenchmarkStart { .. } | ClientFrame::BenchmarkCancel { .. } = frame {
+            // The benchmark belongs to Bridge's executable, which answers these before they get here.
+            return Err(ErrorPayload {
+                code: ErrorCode::NotSupported,
+                message: "this Bridge has no benchmark".to_owned(),
+                details: None,
+            });
+        }
         let Some(command) = Command::from_frame(frame) else {
             return Err(ErrorPayload {
                 code: ErrorCode::Internal,

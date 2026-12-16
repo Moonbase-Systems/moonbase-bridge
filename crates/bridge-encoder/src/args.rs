@@ -39,7 +39,7 @@ pub struct EncoderJob {
     pub sample_rate: u32,
     /// Audio channels.
     pub channels: u32,
-    /// RTMP address and key, or the recording file.
+    /// RTMP address and key, the recording file, or nowhere (a benchmark).
     pub destination: Destination,
     /// Port of Bridge's PCM listener on 127.0.0.1 for `Input::RawPipe`. `None`: silence from
     /// `anullsrc` (no mixer bus: tests, tools).
@@ -66,13 +66,19 @@ const THREAD_QUEUE: &str = "1024";
 /// writer sends a tick of sound per frame it writes, so the two would wait for each other.
 const PCM_PROBE_BYTES: &str = "32";
 
+/// Seconds between `-progress` blocks of a stream and a recording.
+const STATS_PERIOD: &str = "1";
+/// Seconds between `-progress` blocks of a benchmark: the speed is read between two of them.
+const BENCH_STATS_PERIOD: &str = "0.25";
+
 /// AAC bitrate of a recording.
 const FILE_AUDIO_KBPS: &str = "192";
 /// Matroska clusters hold at most this many milliseconds. A cluster is written whole, so a
 /// killed `ffmpeg` loses about this much and the file still plays.
 const FILE_CLUSTER_MS: &str = "1000";
 
-/// The arguments after `ffmpeg`. The last one is the address with the key, or `file:` and the path.
+/// The arguments after `ffmpeg`. The last one is the address with the key, `file:` and the path,
+/// or `-` for a benchmark.
 pub fn build_args(job: &EncoderJob) -> Vec<String> {
     let mut args = with_output(job, job.destination.full());
     args.shrink_to_fit();
@@ -84,13 +90,36 @@ pub fn redacted_args(job: &EncoderJob) -> Vec<String> {
     let output = match &job.destination {
         Destination::Rtmp(_) => job.destination.redacted(),
         // A path is no secret.
-        Destination::File(_) => job.destination.full(),
+        Destination::File(_) | Destination::Discard => job.destination.full(),
     };
     with_output(job, output)
 }
 
 fn with_output(job: &EncoderJob, output: String) -> Vec<String> {
-    let mut args: Vec<String> = [
+    let discard = matches!(job.destination, Destination::Discard);
+    let mut args = header(if discard { BENCH_STATS_PERIOD } else { STATS_PERIOD });
+    args.extend(global_args(&job.encoder));
+    video_input(job, &mut args);
+    if discard {
+        // Speed only: no sound, so no second input and no `-re`.
+        args.extend(["-map", "0:v"].map(str::to_owned));
+    } else {
+        audio_input(job, &mut args);
+        args.extend(["-map", "0:v", "-map", "1:a"].map(str::to_owned));
+    }
+    args.extend(colour_args(&job.encoder));
+    match job.destination {
+        Destination::Rtmp(_) => stream_output(job, &mut args),
+        Destination::File(_) => file_output(job, &mut args),
+        Destination::Discard => discard_output(job, &mut args),
+    }
+    args.push(output);
+    args
+}
+
+/// Quiet logging and `-progress` on stdout, every `period` seconds.
+fn header(period: &str) -> Vec<String> {
+    [
         "-hide_banner",
         "-loglevel",
         "warning",
@@ -98,12 +127,14 @@ fn with_output(job: &EncoderJob, output: String) -> Vec<String> {
         "-progress",
         "pipe:1",
         "-stats_period",
-        "1",
+        period,
     ]
     .map(str::to_owned)
-    .to_vec();
-    args.extend(global_args(&job.encoder));
+    .to_vec()
+}
 
+/// The picture input: a test pattern, or raw RGBA frames on stdin.
+fn video_input(job: &EncoderJob, args: &mut Vec<String>) {
     match job.input {
         Input::TestPattern => {
             args.extend([
@@ -112,11 +143,6 @@ fn with_output(job: &EncoderJob, output: String) -> Vec<String> {
                 "lavfi".to_owned(),
                 "-i".to_owned(),
                 format!("testsrc2=size={}x{}:rate={}", job.width, job.height, job.rate),
-                "-re".to_owned(),
-                "-f".to_owned(),
-                "lavfi".to_owned(),
-                "-i".to_owned(),
-                format!("sine=frequency=1000:sample_rate={}", job.sample_rate),
             ]);
         }
         Input::RawPipe => {
@@ -131,6 +157,23 @@ fn with_output(job: &EncoderJob, output: String) -> Vec<String> {
                 "-i".to_owned(),
                 "pipe:0".to_owned(),
             ]);
+        }
+    }
+}
+
+/// The sound input, second after the picture: a tone, the program mix over TCP, or silence.
+fn audio_input(job: &EncoderJob, args: &mut Vec<String>) {
+    match job.input {
+        Input::TestPattern => {
+            args.extend([
+                "-re".to_owned(),
+                "-f".to_owned(),
+                "lavfi".to_owned(),
+                "-i".to_owned(),
+                format!("sine=frequency=1000:sample_rate={}", job.sample_rate),
+            ]);
+        }
+        Input::RawPipe => {
             if let Some(port) = job.pcm_port {
                 args.extend(
                     [
@@ -159,15 +202,6 @@ fn with_output(job: &EncoderJob, output: String) -> Vec<String> {
             }
         }
     }
-
-    args.extend(["-map", "0:v", "-map", "1:a"].map(str::to_owned));
-    args.extend(colour_args(&job.encoder));
-    match job.destination {
-        Destination::Rtmp(_) => stream_output(job, &mut args),
-        Destination::File(_) => file_output(job, &mut args),
-    }
-    args.push(output);
-    args
 }
 
 /// Keyframes: `-g` alone is a hint some hardware encoders ignore. Forced keyframes keep the
@@ -184,8 +218,9 @@ fn keyframe_args(job: &EncoderJob) -> [String; 6] {
     ]
 }
 
-/// Everything between the inputs and the address of a publication.
-fn stream_output(job: &EncoderJob, args: &mut Vec<String>) {
+/// The encoder options of a publication, up to and including the keyframes. A benchmark uses the
+/// same, so it measures what a stream costs.
+fn stream_video(job: &EncoderJob, args: &mut Vec<String>) {
     args.extend(video_args(&job.encoder));
     let video = job.video_bitrate_kbps;
     args.extend([
@@ -197,6 +232,11 @@ fn stream_output(job: &EncoderJob, args: &mut Vec<String>) {
         format!("{}k", video.saturating_mul(2)),
     ]);
     args.extend(keyframe_args(job));
+}
+
+/// Everything between the inputs and the address of a publication.
+fn stream_output(job: &EncoderJob, args: &mut Vec<String>) {
+    stream_video(job, args);
     args.extend([
         "-c:a".to_owned(),
         "aac".to_owned(),
@@ -211,6 +251,13 @@ fn stream_output(job: &EncoderJob, args: &mut Vec<String>) {
         "-flvflags".to_owned(),
         "no_duration_filesize".to_owned(),
     ]);
+}
+
+/// Everything between the input and the null output of a benchmark: the stream's video options
+/// and no sound.
+fn discard_output(job: &EncoderJob, args: &mut Vec<String>) {
+    stream_video(job, args);
+    args.extend(["-an", "-f", "null"].map(str::to_owned));
 }
 
 /// Everything between the inputs and the path of a recording. `-n` is the last guard against
@@ -492,6 +539,120 @@ mod tests {
         let args = redacted_args(&job("libx264", 30.0));
         assert_eq!(args.last().map(String::as_str), Some("rtmp://127.0.0.1:1935/live/****"));
         assert!(!args.join(" ").contains("moonbase"));
+    }
+
+    fn bench_job(encoder: &str) -> EncoderJob {
+        EncoderJob {
+            input: Input::RawPipe,
+            width: 1920,
+            height: 1080,
+            rate: Rate::from_fps(60.0),
+            video_bitrate_kbps: 6000,
+            destination: Destination::Discard,
+            ..job(encoder, 60.0)
+        }
+    }
+
+    /// What a benchmark of `bench_job` must run, up to the video options, and after them.
+    const BENCH_HEAD: &str = "-hide_banner -loglevel warning -nostats -progress pipe:1 -stats_period 0.25 \
+         -f rawvideo -pix_fmt rgba -s 1920x1080 -framerate 60 -i pipe:0 -map 0:v";
+    const BENCH_KEYS: &str = "-b:v 6000k -maxrate 6000k -bufsize 12000k -g 120 -keyint_min 120 \
+         -force_key_frames expr:gte(t,n_forced*2) -an -f null -";
+
+    #[test]
+    fn a_benchmark_runs_the_streams_video_options_and_writes_nowhere() {
+        let cases = [
+            (
+                "libx264",
+                "scale=out_color_matrix=bt709:out_range=tv",
+                "-c:v libx264 -preset veryfast -tune zerolatency -profile:v high -pix_fmt yuv420p -sc_threshold 0",
+                "",
+            ),
+            (
+                "h264_nvenc",
+                "scale=out_color_matrix=bt709:out_range=tv",
+                "-c:v h264_nvenc -preset p4 -tune ll -rc cbr -profile:v high -pix_fmt yuv420p",
+                "",
+            ),
+            (
+                "h264_qsv",
+                "scale=out_color_matrix=bt709:out_range=tv",
+                "-c:v h264_qsv -preset veryfast -profile:v high -pix_fmt nv12",
+                "",
+            ),
+            (
+                "h264_amf",
+                "scale=out_color_matrix=bt709:out_range=tv",
+                "-c:v h264_amf -usage lowlatency -quality speed -rc cbr -profile:v high -pix_fmt yuv420p \
+                 -forced_idr 1",
+                "",
+            ),
+            (
+                "h264_vaapi",
+                "scale=out_color_matrix=bt709:out_range=tv,format=nv12,hwupload",
+                "-c:v h264_vaapi -rc_mode CBR",
+                "-vaapi_device /dev/dri/renderD128 ",
+            ),
+        ];
+        for (encoder, filter, codec, global) in cases {
+            let head = BENCH_HEAD.replacen("-stats_period 0.25 ", &format!("-stats_period 0.25 {global}"), 1);
+            assert_eq!(
+                build_args(&bench_job(encoder)).join(" "),
+                format!("{head} -vf {filter} {TAGS} {codec} {BENCH_KEYS}"),
+                "{encoder}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_benchmark_has_no_clock_no_second_input_and_no_address() {
+        for encoder in ["libx264", "h264_nvenc", "h264_qsv", "h264_amf", "h264_vaapi"] {
+            let mut job = bench_job(encoder);
+            // Even a job that carries a PCM port must not read it.
+            job.pcm_port = Some(50123);
+            let args = build_args(&job);
+            let text = args.join(" ");
+            assert!(!args.contains(&"-re".to_owned()), "{encoder}: {text}");
+            assert!(
+                !text.contains("lavfi") && !text.contains("tcp:") && !text.contains("anullsrc"),
+                "{text}"
+            );
+            assert_eq!(args.iter().filter(|arg| *arg == "-i").count(), 1, "{text}");
+            assert!(!text.contains("1:a"), "{text}");
+            assert_eq!(args.last().map(String::as_str), Some("-"));
+            assert_eq!(redacted_args(&job), args);
+        }
+    }
+
+    /// The arguments from `-vf` to the value of `-force_key_frames`.
+    fn video_part(job: &EncoderJob) -> Vec<String> {
+        let args = build_args(job);
+        let from = args.iter().position(|arg| arg == "-vf").expect("-vf");
+        let key = args
+            .iter()
+            .position(|arg| arg == "-force_key_frames")
+            .expect("-force_key_frames");
+        args[from..=key + 1].to_vec()
+    }
+
+    #[test]
+    fn a_benchmark_encodes_as_the_stream_of_the_same_job_does() {
+        for encoder in ["libx264", "h264_nvenc", "h264_qsv", "h264_amf", "h264_vaapi"] {
+            let bench = bench_job(encoder);
+            let stream = EncoderJob {
+                destination: Destination::Rtmp(Target::new("rtmp://127.0.0.1:1935/live", "moonbase")),
+                ..bench.clone()
+            };
+            let (bench_video, stream_video) = (video_part(&bench), video_part(&stream));
+            assert_eq!(bench_video.last().map(String::as_str), Some("expr:gte(t,n_forced*2)"));
+            assert_eq!(bench_video, stream_video, "{encoder}");
+        }
+    }
+
+    #[test]
+    fn a_benchmark_hides_nothing_and_tells_no_address() {
+        assert_eq!(Destination::Discard.to_string(), "-");
+        assert_eq!(Destination::Discard.redact_text("a line"), "a line");
     }
 
     #[test]
