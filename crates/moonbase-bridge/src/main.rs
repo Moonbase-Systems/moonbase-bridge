@@ -26,8 +26,8 @@ use bridge_audio::{
 use bridge_contract::{
     CONTRACT_VERSION, Capabilities, Device, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_AUDIO_MIX,
     FEATURE_AUDIO_MONITOR, FEATURE_CAMERA_CAPTURE, FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW,
-    FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO, FEATURE_WINDOW_CAPTURE, MonitorStatePayload,
-    OverlayVoiceEnded, RendererInfo, ServerFrame,
+    FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO,
+    FEATURE_WINDOW_CAPTURE, MonitorStatePayload, OverlayVoiceEnded, RendererInfo, ServerFrame,
 };
 use bridge_encoder::{
     AudioClips, AudioFileSessions, FfmpegConfig, FfmpegOutput, Input, ShutdownTrigger, Telemetry, VideoSessions,
@@ -679,6 +679,9 @@ fn preview_and_features(render: Option<&Render>, assets: bool) -> (Vec<String>, 
     if preview.is_some() {
         features.push(FEATURE_PROGRAM_PREVIEW.to_owned());
     }
+    if render.is_some() {
+        features.push(FEATURE_SCENE_TRANSITIONS.to_owned());
+    }
     if render.is_some() && cfg!(windows) {
         features.push(FEATURE_SCREEN_CAPTURE.to_owned());
         features.push(FEATURE_WINDOW_CAPTURE.to_owned());
@@ -719,6 +722,22 @@ mod tests {
         let mut features = Vec::new();
         let _audio = AudioSetup::new(&cli, false, &mut features, files);
         features
+    }
+
+    #[test]
+    fn scene_transitions_are_advertised_with_a_renderer() {
+        let has = |features: &[String]| features.iter().any(|name| name == FEATURE_SCENE_TRANSITIONS);
+        assert!(!has(&preview_and_features(None, true).0));
+        let Ok(gpu) = bridge_render::Gpu::new() else {
+            return;
+        };
+        let render = Render {
+            compositor: Compositor::new(gpu, bridge_render::Size::new(200.0, 100.0)),
+            bus: FrameBus::new(),
+            sources: None,
+            setup: RendererSetup::new(None, false),
+        };
+        assert!(has(&preview_and_features(Some(&render), false).0));
     }
 
     fn files(ffmpeg: bool, assets: bool) -> AudioFiles {
