@@ -5,7 +5,7 @@
 //! draw, `held·(1−p) + new·p`, from reference frames of the two scenes. It prints the late
 //! frames, the mixed frames of each fade, the largest pixel error, the share of frame intervals
 //! within 2 ms of the period, and the private bytes and handles of the process at fade 5 and
-//! at the end. It exits non-zero when a limit is missed.
+//! after the last one. It exits non-zero when a limit is missed.
 //!
 //! `transition [seconds] [size] [fps]`: for example `transition 60 1080p 60`, `size` being
 //! `720p`, `1080p`, `4k` or `WIDTHxHEIGHT`.
@@ -47,6 +47,9 @@ const MAX_PIXEL_ERROR: u8 = 1;
 const MIN_INTERVALS_IN_TIME: f64 = 0.99;
 const INTERVAL_SLACK_MS: f64 = 2.0;
 const MAX_MEMORY_GROWTH: u64 = 2 * 1024 * 1024;
+/// Windows opens and closes a handle or two of its own (239 to 236 over 149 fades). A fade that
+/// leaks one passes this within four fades.
+const MAX_HANDLE_GROWTH: u64 = 3;
 
 fn scene_id(number: u32) -> SceneId {
     SceneId::from(format!("00000000-0000-4000-8000-{number:012}").as_str())
@@ -192,6 +195,8 @@ struct Report {
     worst: u8,
     intervals: Vec<f64>,
     at_fade_5: Option<(u64, u64)>,
+    /// After the last fade, so at the same moment of a fade as `at_fade_5`.
+    at_last_fade: Option<(u64, u64)>,
 }
 
 /// Frames to follow: the reference frames of both scenes and the fade that runs.
@@ -223,9 +228,11 @@ impl Watch {
                 if fading.mixed != self.expected || frame.seq != fading.first + u64::from(fading.mixed) {
                     self.report.wrong_count.push((self.report.fades, fading.mixed));
                 }
+                let counters = process_counters();
                 if self.report.fades == 5 {
-                    self.report.at_fade_5 = process_counters();
+                    self.report.at_fade_5 = counters;
                 }
+                self.report.at_last_fade = counters;
             }
             return;
         }
@@ -385,19 +392,12 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         std::thread::sleep(Duration::from_millis(1));
     }
     let late = renderer.stats().late_frames() - late_before.unwrap_or(0);
-    let at_end = process_counters();
     drop(renderer);
-    Ok(finish(&adapter, (width, height, fps), late, &watch, at_end))
+    Ok(finish(&adapter, (width, height, fps), late, &watch))
 }
 
 /// Prints the numbers and says whether every limit held.
-fn finish(
-    adapter: &str,
-    (width, height, fps): (u32, u32, f64),
-    late: u64,
-    watch: &Watch,
-    at_end: Option<(u64, u64)>,
-) -> bool {
+fn finish(adapter: &str, (width, height, fps): (u32, u32, f64), late: u64, watch: &Watch) -> bool {
     let report = &watch.report;
     let in_time = report
         .intervals
@@ -439,13 +439,15 @@ fn finish(
     if in_time < MIN_INTERVALS_IN_TIME {
         fail(format!("{:.2} % of the intervals in time", in_time * 100.0));
     }
-    match (report.at_fade_5, at_end) {
+    match (report.at_fade_5, report.at_last_fade) {
         (Some((memory_5, handles_5)), Some((memory, handles))) => {
-            println!("private bytes {memory_5} at fade 5, {memory} at the end; handles {handles_5} and {handles}");
+            println!(
+                "private bytes {memory_5} at fade 5, {memory} after the last fade; handles {handles_5} and {handles}"
+            );
             if memory > memory_5 + MAX_MEMORY_GROWTH {
                 fail(format!("private bytes grew by {} bytes", memory - memory_5));
             }
-            if handles != handles_5 {
+            if handles > handles_5 + MAX_HANDLE_GROWTH {
                 fail(format!("handles went from {handles_5} to {handles}"));
             }
         }

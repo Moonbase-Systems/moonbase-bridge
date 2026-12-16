@@ -120,9 +120,9 @@ Zamknięty na Windows 14 grudnia 2026: kamień milowy sprawdzony (RX 9070 XT), 2
 ## 10. Później w tym samym terminie
 
 - [ ] Klatki kamer dla MoonBase AI i komenda rekomendacji ujęcia. Awaria AI nie gasi RTMP.
-- [ ] Przejścia między scenami na programie.
+- [x] Przejścia między scenami na programie ([stage-10-transitions.md](./stage-10-transitions.md)).
 - [ ] Kreator konfiguracji w Studio, jak w OBS: wykrycie karty, koderów i łącza, propozycja rozdzielczości, klatkażu i kodera. Wybór karty renderera (`--gpu`, `capabilities.renderer.adapters` z etapu 8).
-- [ ] Nagrywanie na maszynie Bridge: katalog, `mkv` / `mov`, koder sprzętowy.
+- [x] Nagrywanie na maszynie Bridge: katalog, `mkv`, koder sprzętowy ([stage-10-recording.md](./stage-10-recording.md)). Zostaje dwugodzinne nagranie i NVENC, QSV.
 - [ ] Źródło `browser` (np. nakładki StreamElements) renderowane w Bridge poza ekranem. Do decyzji: CEF offscreen albo WebView2 / WebKitGTK.
 - [ ] Paczki release z CI (`windows-x64`, `windows-arm64`, `linux-x64`, `linux-arm64`). Link „Pobierz Bridge” w Studio przy trybie Standalone.
 
