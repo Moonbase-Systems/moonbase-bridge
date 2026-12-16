@@ -31,7 +31,7 @@ schema:
     UPDATE_SCHEMA=1 cargo nextest run -p bridge-contract -E 'test(schema)'
 
 # Publish the test pattern with the real ffmpeg to local MediaMTX and check it with ffprobe
-e2e-rtmp: rtmp-up
+e2e-rtmp: _rtmp-ready
     cargo nextest run -p bridge-encoder --test e2e --run-ignored only --no-capture
 
 # Regenerate the project fixtures from the sibling moonbase-studio-web checkout
@@ -296,6 +296,17 @@ rtmp-stop-native:
             kill "${pid}" || true
         fi
         rm -f "${pidfile}"
+    fi
+
+# Start MediaMTX only when nothing answers on port 1935. `rtmp-up` makes the container again, which
+# cuts every stream that runs.
+_rtmp-ready:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if timeout 2 bash -c '</dev/tcp/127.0.0.1/1935' 2>/dev/null; then
+        echo "Using the RTMP server on port 1935"
+    else
+        just rtmp-up
     fi
 
 # Start MediaMTX: Docker when available, otherwise a local binary
