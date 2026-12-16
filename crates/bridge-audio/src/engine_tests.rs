@@ -272,14 +272,10 @@ impl Harness {
     }
 
     fn start_writer(&mut self) {
-        self.start_writer_with_reserve(PROGRAM_RESERVE_FRAMES);
-    }
-
-    fn start_writer_with_reserve(&mut self, reserve: usize) {
         let rate = Rate { num: 30, den: 1 };
         let subscription = self
             .bus
-            .subscribe(reserve, samples_for_tick(rate, 0))
+            .subscribe(PROGRAM_RESERVE_FRAMES, samples_for_tick(rate, 0))
             .expect("subscription");
         self.writer = Some(Writer {
             subscription,
@@ -437,9 +433,7 @@ fn device_lost() -> LiveError {
 fn blocks_follow_the_clock_not_the_wake_ups() {
     let mut harness = Harness::new();
     harness.run(1.0);
-    // The wake-ups come up to 25 ms apart, more than the reserve of 960 frames covers (20 ms,
-    // step K), so this test keeps the 1760 frames the writer had before.
-    harness.start_writer_with_reserve(1_760);
+    harness.start_writer();
     harness.jitter = Some(7);
     harness.run(59.0);
     // One last wake-up on the minute, as the thread's next one would be.

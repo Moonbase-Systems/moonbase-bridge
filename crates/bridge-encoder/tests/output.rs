@@ -435,9 +435,7 @@ async fn audio_keeps_in_step(fps: f64, rate: Rate) {
     );
     assert!(audio.filled_frames <= 3200, "{audio:?}");
     assert!(audio.dropped_frames <= 3200, "{audio:?}");
-    // The reserve is 960 frames (step K), and the mixer writes blocks of 480: the bus holds that
-    // much less when a tick comes just before the next block.
-    assert!((480..=4000).contains(&audio.queued_frames), "{audio:?}");
+    assert!((960..=4000).contains(&audio.queued_frames), "{audio:?}");
 }
 
 #[tokio::test]

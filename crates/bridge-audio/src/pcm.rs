@@ -20,10 +20,13 @@ pub const IDLE_KEEP_FRAMES: usize = 4_800;
 /// Frames from a sample's capture to the bus without effects: the capture ring at its target
 /// reserve (30 ms) and the resampler.
 pub(crate) const BASE_LATENCY_FRAMES: usize = 1_440 + RESAMPLER_DELAY_FRAMES;
-/// The reserve the frame writer starts with and never goes below: two blocks. The writer lines
-/// the picture up with the sound, so the reserve no longer makes up for the audio path (step K).
-pub const PROGRAM_RESERVE_FRAMES: usize = 960;
-const MIN_RESERVE_FRAMES: usize = PROGRAM_RESERVE_FRAMES;
+/// The reserve the frame writer starts with and never goes below: 40 ms, four blocks. It covers
+/// a mixer that wakes late; an underrun is a whole tick of silence. The picture follows the sound
+/// (step K), so the reserve costs stream latency only, not sync.
+pub const PROGRAM_RESERVE_FRAMES: usize = 1_920;
+/// How much more than the expected level the bus may hold before the oldest are dropped: two
+/// blocks.
+const TRIM_MARGIN_FRAMES: usize = 960;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -261,7 +264,7 @@ impl PcmSubscription {
         };
         let available = consumer.slots() / CHANNELS;
         let expected = frames.saturating_add(self.reserve).saturating_add(late);
-        if available <= expected.saturating_add(MIN_RESERVE_FRAMES) {
+        if available <= expected.saturating_add(TRIM_MARGIN_FRAMES) {
             return 0;
         }
         let dropped = skip_down_to(consumer, &self.shared, expected);
@@ -286,7 +289,7 @@ impl PcmSubscription {
             let before = self.available_frames();
             self.skip(by);
             let skipped = before - self.available_frames();
-            self.reserve = self.reserve.saturating_sub(skipped).max(MIN_RESERVE_FRAMES);
+            self.reserve = self.reserve.saturating_sub(skipped).max(PROGRAM_RESERVE_FRAMES);
         } else {
             self.owed = self.owed.saturating_add(by);
             self.reserve = self.reserve.saturating_add(by);
@@ -384,8 +387,8 @@ mod tests {
     }
 
     #[test]
-    fn the_program_reserve_is_two_blocks() {
-        assert_eq!(PROGRAM_RESERVE_FRAMES, 960);
+    fn the_program_reserve_is_four_blocks() {
+        assert_eq!(PROGRAM_RESERVE_FRAMES, 1920);
     }
 
     /// A bus with its mixer end, filled with `frames` frames whose left sample is the frame index.
@@ -550,12 +553,12 @@ mod tests {
     #[test]
     fn a_positive_shift_skips_and_shrinks_the_reserve_not_below_the_smallest() {
         let (bus, _producer) = filled_bus(4800);
-        let mut subscription = bus.subscribe(1500, 0).expect("subscription");
+        let mut subscription = bus.subscribe(3000, 0).expect("subscription");
         let at = subscription.next_capture_ns().expect("capture time");
         subscription.shift(400);
-        assert_eq!(subscription.reserve_frames(), 1100);
+        assert_eq!(subscription.reserve_frames(), 2600);
         assert_eq!(subscription.next_capture_ns(), Some(at + frames_ns(400)));
-        subscription.shift(400);
+        subscription.shift(1000);
         assert_eq!(subscription.reserve_frames(), PROGRAM_RESERVE_FRAMES);
         assert_eq!(subscription.filled_frames(), 0);
         assert_eq!(subscription.dropped_frames(), 0, "a shift is not a drop");

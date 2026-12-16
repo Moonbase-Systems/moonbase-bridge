@@ -15,8 +15,12 @@ use std::sync::Arc;
 use bridge_audio::SAMPLE_RATE;
 use bridge_render::Frame;
 
-/// Frames the queue keeps. In steady state it holds about three.
-const QUEUE_MAX: usize = 12;
+/// The queue keeps the frames of this much time, and at least [`QUEUE_MIN_FRAMES`]. The sound a
+/// frame goes with is about 31 ms (capture ring and resampler) plus the reserve of 40 ms, a
+/// period, and the latency of the effects old; this is room for a chain of 100 ms and more.
+const QUEUE_SPAN_NS: u64 = 250_000_000;
+/// The fewest frames the queue keeps, for slow rates.
+const QUEUE_MIN_FRAMES: usize = 8;
 /// A shift of less than this is not made: 2 ms.
 const DEAD_ZONE_NS: u64 = 2_000_000;
 /// The picture holds the same frame at most this many ticks in a row for the sound, and then it
@@ -71,15 +75,20 @@ pub(crate) struct PictureQueue {
     /// Ticks in a row that sent the same frame for the sound.
     repeats: u32,
     period_ns: u64,
+    /// Frames kept: [`QUEUE_SPAN_NS`] of them, 8 at 30 fps and 15 at 60 fps.
+    max_frames: usize,
 }
 
 impl PictureQueue {
     pub(crate) fn new(period_ns: u64) -> Self {
         Self {
-            frames: VecDeque::with_capacity(QUEUE_MAX + 1),
+            frames: VecDeque::new(),
             last_ns: None,
             repeats: 0,
             period_ns,
+            max_frames: usize::try_from(QUEUE_SPAN_NS.div_ceil(period_ns.max(1)))
+                .unwrap_or(usize::MAX)
+                .max(QUEUE_MIN_FRAMES),
         }
     }
 
@@ -94,14 +103,14 @@ impl PictureQueue {
     }
 
     /// Keeps `frame` as the newest. A frame that is already the newest is ignored. The oldest
-    /// goes when there are more than [`QUEUE_MAX`].
+    /// goes when there are more than the queue keeps.
     pub(crate) fn push(&mut self, frame: Arc<Frame>) {
         if let Some(newest) = self.frames.back()
             && (Arc::ptr_eq(newest, &frame) || (frame.drawn_ns != 0 && frame.drawn_ns <= newest.drawn_ns))
         {
             return;
         }
-        if self.frames.len() >= QUEUE_MAX {
+        if self.frames.len() >= self.max_frames {
             self.frames.pop_front();
         }
         self.frames.push_back(frame);
@@ -169,6 +178,7 @@ impl PictureQueue {
 
 #[cfg(test)]
 mod tests {
+    use bridge_audio::PROGRAM_RESERVE_FRAMES;
     use bridge_project::Rate;
 
     use super::*;
@@ -345,7 +355,7 @@ mod tests {
         }
     }
 
-    const PROGRAM_RESERVE: usize = 960;
+    const PROGRAM_RESERVE: usize = PROGRAM_RESERVE_FRAMES;
 
     fn mean(values: &[i64]) -> f64 {
         #[expect(clippy::cast_precision_loss, reason = "a test")]
@@ -377,7 +387,7 @@ mod tests {
                     );
                     assert!(run.reserve_end >= PROGRAM_RESERVE);
                     let slack = frames_to_ns((run.reserve_end - PROGRAM_RESERVE) as u64);
-                    assert!(slack < p, "the reserve stays in [960, 960 + P): {slack} ns of slack");
+                    assert!(slack < p, "the reserve stays in [1920, 1920 + P): {slack} ns of slack");
                     assert!(run.most_held <= 8, "{} frames held", run.most_held);
                 }
             }
@@ -580,17 +590,45 @@ mod tests {
     }
 
     #[test]
-    fn the_queue_keeps_twelve_frames_and_ignores_a_repeat() {
-        let mut queue = PictureQueue::new(33_333_333);
-        let same = frame(START);
-        queue.push(Arc::clone(&same));
-        queue.push(Arc::clone(&same));
-        queue.push(frame(START));
-        assert_eq!(queue.len(), 1);
-        for k in 1..30 {
-            queue.push(frame(START + k * 33_333_333));
+    fn the_queue_keeps_a_quarter_second_and_ignores_a_repeat() {
+        for (period, kept) in [(33_333_333, 8), (16_666_667, 15), (41_666_667, 8)] {
+            let mut queue = PictureQueue::new(period);
+            let same = frame(START);
+            queue.push(Arc::clone(&same));
+            queue.push(Arc::clone(&same));
+            queue.push(frame(START));
+            assert_eq!(queue.len(), 1);
+            for k in 1..40 {
+                queue.push(frame(START + k * period));
+            }
+            assert_eq!(queue.len(), kept, "period {period}");
         }
-        assert_eq!(queue.len(), QUEUE_MAX);
+    }
+
+    #[test]
+    fn a_long_effect_chain_at_60_fps_still_sends_every_frame_once() {
+        // The sound is 31 ms + 40 ms + 60 ms of chain + a period old: 150 ms, nine frames.
+        let rate = Rate { num: 60, den: 1 };
+        let p = period(rate);
+        for phase in 0..10 {
+            let mut run = Run::new(rate, phase * p / 10, 150 * MS);
+            run.jitter_ns = 3 * MS;
+            run.readback_ns = 0;
+            let outcome = run.play(10_000);
+            let sent = &outcome.sent[100..9_900];
+            let gaps = sent
+                .windows(2)
+                .filter(|pair| pair[1] <= pair[0] || pair[1] - pair[0] > p + p / 2)
+                .count();
+            assert_eq!(gaps, 0, "phase {phase}: a frame was repeated or missed");
+            let worst = outcome.errors[100..]
+                .iter()
+                .map(|error| error.unsigned_abs())
+                .max()
+                .expect("errors");
+            assert!(worst <= p / 2 + 4 * MS, "phase {phase}: {worst} ns");
+            assert!(outcome.most_held <= 15, "{} frames held", outcome.most_held);
+        }
     }
 
     #[test]
