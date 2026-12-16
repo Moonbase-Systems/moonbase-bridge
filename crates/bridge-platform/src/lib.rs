@@ -21,6 +21,7 @@ mod audio_output_fake;
 mod audio_thread;
 mod camera;
 mod clock;
+mod film;
 mod frame;
 mod list;
 mod live;
@@ -50,6 +51,7 @@ pub use audio_output_fake::{FAKE_DEFAULT_ENDPOINT, FakeOutputScript, FakeOutputs
 pub use audio_thread::{AudioThreadPriority, pro_audio_thread};
 pub use camera::{CameraFormat, CameraMode, CameraRequest, nv12_to_bgra, pick_mode, yuy2_to_bgra};
 pub use clock::{MediaClock, Tick, TickHint};
+pub use film::{FilmAction, FilmHold, FilmShared, FilmState};
 pub use frame::{
     ColorInfo, ColorMatrix, ColorRange, FramePixels, GpuShare, NtHandle, PixelFormat, Plane, SLOTS, SharedFrame,
     SlotGuard, VideoFrame,
@@ -65,7 +67,7 @@ pub use sync_test::{
     next_edge, sync_test_key,
 };
 pub use video::VideoKey;
-pub use video_key::{animation_key, element_video_key, has_sound_channel, is_visual_source, scene_video_key};
+pub use video_key::{animation_key, element_video_key, film_key, has_sound_channel, is_visual_source, scene_video_key};
 pub use video_sound::{Attachment, SoundTarget, VideoSoundSessions, VideoSounds};
 pub use window::{SystemWindow, WINDOW_ID_PREFIX, WindowId, WindowMatch, match_window, picker_list};
 

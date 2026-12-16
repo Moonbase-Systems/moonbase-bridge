@@ -93,6 +93,18 @@ fn animation(project: &Project, source: &AnimationSource) -> Result<VideoKey, Li
     ))
 }
 
+/// The film `source` plays, or `None` when it is not an animation that is a video file with a
+/// stored file. This is what `media.control` acts on: the key without `sound`, so it is the same
+/// whether or not a mixer channel lists the source.
+pub fn film_key(project: &Project, source: &Source) -> Option<VideoKey> {
+    match &source.kind {
+        SourceKind::Animation(animation_source) if animation_source.media_kind == MediaKind::Video => {
+            animation(project, animation_source).ok()
+        }
+        _ => None,
+    }
+}
+
 /// Whether a mixer channel can carry the source: a video, or an animation that is a video file.
 /// A picture sequence (GIF, WebP, APNG) has no sound.
 pub fn is_visual_source(source: &Source) -> bool {
@@ -275,5 +287,24 @@ mod tests {
             .expect("shown")
             .expect_err("no file");
         assert_eq!(error.code, source_error_code::UNSUPPORTED);
+    }
+
+    #[test]
+    fn only_an_animation_that_is_a_video_has_a_film_and_sound_is_not_part_of_it() {
+        let gif = project(|_| {});
+        assert!(film_key(&gif, gif.source(&id(ANIMATION_SOURCE)).expect("source")).is_none());
+        let video = project(|project| {
+            make_video_animation(project);
+            channel_with(project, &[ANIMATION_SOURCE]);
+        });
+        let film = film_key(&video, video.source(&id(ANIMATION_SOURCE)).expect("source")).expect("a film");
+        assert!(!film.sound, "the film is the key without sound");
+        let key = scene_video_key(&video, &video.scenes[0], &id(ANIMATION_SOURCE))
+            .expect("shown")
+            .expect("key");
+        assert!(key.sound);
+        assert_eq!(key.film(), film);
+        // A `video` source has no buttons.
+        assert!(film_key(&video, video.source(&id(VIDEO_SOURCE)).expect("source")).is_none());
     }
 }

@@ -7,11 +7,12 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::camera::CameraRequest;
+use crate::film::{FilmAction, FilmHold, FilmState};
 use crate::live::{LiveError, LiveSink, LiveSource, LiveStatus};
 use crate::video::VideoKey;
 
@@ -80,6 +81,17 @@ pub trait Session: Send {
     ///
     /// Called with the manager locked: it must not block and must not call the manager.
     fn consumers_changed(&self, _count: usize) {}
+
+    /// The operator acted on the film of this session. Only a video file reacts.
+    ///
+    /// `Pause` and `Play` say that the hold in [`LiveSink::film`] changed or must be read again: the
+    /// session sets its clock from it, and never decides anything else. `Stop` and `Restart` say
+    /// that the film starts over (a stopped one stays at its first frame, as the hold says). The
+    /// manager has decided what an action means: an ended film that plays again gets `Restart`.
+    ///
+    /// Called with the manager locked, like [`Session::consumers_changed`]: it must not block and
+    /// must not call the manager.
+    fn film(&self, _action: FilmAction) {}
 }
 
 /// Opens sessions. Runs on the manager thread, never on the caller of `acquire`.
@@ -129,8 +141,25 @@ impl Entry {
     }
 }
 
+/// What the operator did to one film, and what the manager knows of its end. It outlives the
+/// sessions: a hold survives the linger, a failure and a change of `sound`.
+#[derive(Debug, Default, Clone, Copy)]
+struct FilmRecord {
+    hold: Option<FilmHold>,
+    /// The film reached its end. Copied from the open sessions, kept when they are gone.
+    ended: bool,
+    /// The film starts at the first frame the next time a session opens.
+    from_start: bool,
+}
+
 struct Inner {
     entries: Mutex<HashMap<SessionKey, Entry>>,
+    /// Always locked after `entries`.
+    films: Mutex<HashMap<VideoKey, FilmRecord>>,
+    /// What was last reported to `on_films_changed`.
+    reported: Mutex<HashMap<VideoKey, FilmState>>,
+    /// Told on the manager thread, without a lock, that the films that do not play changed.
+    films_changed: OnceLock<Arc<dyn Fn() + Send + Sync>>,
     factory: Box<dyn SessionFactory>,
     linger: Duration,
     retry: Duration,
@@ -142,6 +171,68 @@ impl Inner {
     fn lock(&self) -> MutexGuard<'_, HashMap<SessionKey, Entry>> {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn films_lock(&self) -> MutexGuard<'_, HashMap<VideoKey, FilmRecord>> {
+        self.films.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The entries that play `film`, with the keys of their sessions.
+fn film_entries<'a>(
+    entries: &'a mut HashMap<SessionKey, Entry>,
+    film: &'a VideoKey,
+) -> impl Iterator<Item = &'a mut Entry> {
+    entries
+        .iter_mut()
+        .filter(move |(key, _)| matches!(key, SessionKey::Video(video) if video.film() == *film))
+        .map(|(_, entry)| entry)
+}
+
+/// Copies the end of every open film session into the records, so it outlives the session, and
+/// forgets a start from the first frame that a session has taken.
+fn sync_films(entries: &HashMap<SessionKey, Entry>, films: &mut HashMap<VideoKey, FilmRecord>) {
+    let mut open: HashMap<VideoKey, (bool, bool)> = HashMap::new();
+    for (key, entry) in entries {
+        let SessionKey::Video(video) = key else {
+            continue;
+        };
+        if entry.session.is_none() {
+            continue;
+        }
+        let state = open.entry(video.film()).or_default();
+        state.0 |= entry.sink.film().ended();
+        state.1 |= entry.sink.film().from_start();
+    }
+    for (film, (ended, pending)) in open {
+        if let Some(record) = films.get_mut(&film) {
+            record.ended = ended;
+            record.from_start &= pending;
+        } else if ended {
+            films.insert(
+                film,
+                FilmRecord {
+                    ended,
+                    ..FilmRecord::default()
+                },
+            );
+        }
+    }
+    films.retain(|_, record| record.hold.is_some() || record.ended || record.from_start);
+}
+
+/// The films that do not play.
+fn film_report(films: &HashMap<VideoKey, FilmRecord>) -> HashMap<VideoKey, FilmState> {
+    films
+        .iter()
+        .filter_map(|(film, record)| {
+            let state = match record.hold {
+                Some(hold) => FilmState::Held(hold),
+                None if record.ended => FilmState::Ended,
+                None => return None,
+            };
+            Some((film.clone(), state))
+        })
+        .collect()
 }
 
 /// One shared capture session per key.
@@ -182,6 +273,9 @@ impl SourceManager {
         Self {
             inner: Arc::new(Inner {
                 entries: Mutex::new(HashMap::new()),
+                films: Mutex::new(HashMap::new()),
+                reported: Mutex::new(HashMap::new()),
+                films_changed: OnceLock::new(),
                 factory,
                 linger,
                 retry,
@@ -211,6 +305,14 @@ impl SourceManager {
             }
             let entry = entries.entry(key.clone()).or_insert_with(|| {
                 let (sink, source) = LiveSink::new();
+                if let SessionKey::Video(video) = &key
+                    && let Some(record) = self.inner.films_lock().get(&video.film())
+                {
+                    let film = sink.film();
+                    film.set_hold(record.hold);
+                    film.set_ended(record.ended);
+                    film.set_from_start(record.from_start);
+                }
                 Entry {
                     refs: 0,
                     idle_since: None,
@@ -358,6 +460,111 @@ impl SourceManager {
         self.inner.wake.notify_all();
     }
 
+    /// Does what the operator asked to the film `film` (a key; its `sound` does not matter).
+    ///
+    /// A film nobody has open takes the action too: a hold is stored and applied when it opens, and
+    /// a stop or a restart makes the next session start at the first frame. Every action is
+    /// idempotent, except that each `Restart` starts the film again.
+    ///
+    /// | Action | Effect |
+    /// | --- | --- |
+    /// | `Pause` | Hold `Paused`. A stopped or ended film stays as it is. |
+    /// | `Play` | Clears the hold. An ended film starts again. |
+    /// | `Stop` | Hold `Stopped`, at the first frame. Nothing when it is stopped already. |
+    /// | `Restart` | From `Stopped` the film just goes on; otherwise it starts again. |
+    pub fn film(&self, film: &VideoKey, action: FilmAction) {
+        let film = film.film();
+        {
+            let mut entries = self.inner.lock();
+            let mut films = self.inner.films_lock();
+            sync_films(&entries, &mut films);
+            let record = films.entry(film.clone()).or_default();
+            let (hold, restart) = match (action, record.hold) {
+                (FilmAction::Pause, None) if !record.ended => (Some(FilmHold::Paused), false),
+                (FilmAction::Pause, hold) => (hold, false),
+                (FilmAction::Play, Some(_)) | (FilmAction::Restart, Some(FilmHold::Stopped)) => (None, false),
+                (FilmAction::Play, None) => (None, record.ended),
+                (FilmAction::Stop, Some(FilmHold::Stopped)) => (Some(FilmHold::Stopped), false),
+                (FilmAction::Stop, _) => (Some(FilmHold::Stopped), true),
+                (FilmAction::Restart, _) => (None, true),
+            };
+            record.hold = hold;
+            let mut open = false;
+            for entry in film_entries(&mut entries, &film) {
+                let cell = entry.sink.film();
+                cell.set_hold(hold);
+                if restart {
+                    cell.set_ended(false);
+                }
+                match (&entry.session, restart) {
+                    (Some(session), true) => {
+                        open = true;
+                        session.film(if hold.is_some() {
+                            FilmAction::Stop
+                        } else {
+                            FilmAction::Restart
+                        });
+                    }
+                    (Some(session), false) => {
+                        open = true;
+                        session.film(if hold.is_some() {
+                            FilmAction::Pause
+                        } else {
+                            FilmAction::Play
+                        });
+                    }
+                    (None, true) => cell.set_from_start(true),
+                    (None, false) => {}
+                }
+            }
+            if restart {
+                record.ended = false;
+                record.from_start = !open;
+            }
+            films.retain(|_, record| record.hold.is_some() || record.ended || record.from_start);
+        }
+        // The manager thread reports the change, so a caller that holds a lock of its own is safe.
+        self.inner.wake.notify_all();
+    }
+
+    /// Forgets the holds of the films `keep` refuses: a new document no longer names them. A session
+    /// that is open for one goes on playing. An end stays, because the decoder still holds it.
+    pub fn retain_films(&self, keep: impl Fn(&VideoKey) -> bool) {
+        {
+            let mut entries = self.inner.lock();
+            let mut films = self.inner.films_lock();
+            sync_films(&entries, &mut films);
+            for (film, record) in films.iter_mut().filter(|(film, _)| !keep(film)) {
+                // The end is a fact about the decoder, so it stays: the film may come back.
+                record.hold = None;
+                record.from_start = false;
+                for entry in film_entries(&mut entries, film) {
+                    entry.sink.film().set_hold(None);
+                    entry.sink.film().set_from_start(false);
+                    if let Some(session) = &entry.session {
+                        session.film(FilmAction::Play);
+                    }
+                }
+            }
+            films.retain(|_, record| record.hold.is_some() || record.ended || record.from_start);
+        }
+        self.inner.wake.notify_all();
+    }
+
+    /// The films that do not play: held by the operator, or ended. Any other film plays.
+    pub fn film_states(&self) -> Vec<(VideoKey, FilmState)> {
+        let entries = self.inner.lock();
+        let mut films = self.inner.films_lock();
+        sync_films(&entries, &mut films);
+        film_report(&films).into_iter().collect()
+    }
+
+    /// Calls `notify` on the manager thread when [`SourceManager::film_states`] changed since the
+    /// last call, within a quarter of a second of the change. Set it once. The call holds no lock.
+    pub fn on_films_changed(&self, notify: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.inner.films_changed.set(notify);
+    }
+
     /// Keys and sources of every open or opening session, for `runtime.stats`.
     pub fn sessions(&self) -> Vec<(SessionKey, LiveSource)> {
         self.inner
@@ -382,6 +589,8 @@ fn sweep(inner: &Inner, now: Instant) {
     let mut opening: Vec<(SessionKey, LiveSink, u64)> = Vec::new();
     {
         let mut entries = inner.lock();
+        // The end of a film is copied before its session can close.
+        sync_films(&entries, &mut inner.films_lock());
         entries.retain(|_, entry| {
             let idle_too_long = entry.refs == 0
                 && !entry.opening
@@ -436,6 +645,22 @@ fn sweep(inner: &Inner, now: Instant) {
             if entry.generation == generation {
                 match result {
                     Ok(session) => {
+                        // The hold first: the clock must not run for a moment, and the consumers
+                        // below must not resume a held film. A film started while this opened is
+                        // read again, and a stop or restart that came in the meantime is applied.
+                        let film = sink.film();
+                        session.film(if film.hold().is_some() {
+                            FilmAction::Pause
+                        } else {
+                            FilmAction::Play
+                        });
+                        if film.take_from_start() {
+                            session.film(if film.hold().is_some() {
+                                FilmAction::Stop
+                            } else {
+                                FilmAction::Restart
+                            });
+                        }
                         entry.session = Some(session);
                         // The consumers may have left while it was opening.
                         entry.consumers_changed();
@@ -458,6 +683,28 @@ fn sweep(inner: &Inner, now: Instant) {
         }
         drop(stale);
     }
+    report_films(inner);
+}
+
+/// Tells the listener when the films that do not play changed.
+fn report_films(inner: &Inner) {
+    let Some(notify) = inner.films_changed.get() else {
+        return;
+    };
+    let now = {
+        let entries = inner.lock();
+        let mut films = inner.films_lock();
+        sync_films(&entries, &mut films);
+        film_report(&films)
+    };
+    {
+        let mut reported = inner.reported.lock().unwrap_or_else(PoisonError::into_inner);
+        if *reported == now {
+            return;
+        }
+        *reported = now;
+    }
+    notify();
 }
 
 /// A consumer's hold on a session. Dropping it starts the linger countdown when it was the last.
@@ -940,5 +1187,196 @@ mod tests {
         assert!(display().shares_with_renderer());
         assert!(window("Docs", true).shares_with_renderer());
         assert!(!camera(1280).shares_with_renderer());
+    }
+
+    /// Sessions that write every call they get into one log.
+    #[derive(Default)]
+    struct FilmLog {
+        calls: Mutex<Vec<String>>,
+        sinks: Mutex<Vec<LiveSink>>,
+    }
+
+    struct FilmFactory(Arc<FilmLog>);
+
+    struct FilmSession(Arc<FilmLog>);
+
+    impl Session for FilmSession {
+        fn consumers_changed(&self, count: usize) {
+            self.0.calls.lock().expect("log").push(format!("consumers {count}"));
+        }
+
+        fn film(&self, action: FilmAction) {
+            self.0.calls.lock().expect("log").push(format!("{action:?}"));
+        }
+    }
+
+    impl SessionFactory for FilmFactory {
+        fn open(&self, _: &SessionKey, sink: LiveSink) -> Result<Box<dyn Session>, LiveError> {
+            self.0.sinks.lock().expect("sinks").push(sink);
+            Ok(Box::new(FilmSession(Arc::clone(&self.0))))
+        }
+    }
+
+    fn film_key(sound: bool) -> VideoKey {
+        VideoKey {
+            sha256: "ab".repeat(32),
+            start_ms: 0,
+            end_ms: None,
+            looping: false,
+            rate_milli: 1000,
+            fps: bridge_project::Rate::from_fps(30.0),
+            restart_on_activate: false,
+            autoplay: true,
+            sound,
+        }
+    }
+
+    fn films() -> (SourceManager, Arc<FilmLog>) {
+        let log = Arc::new(FilmLog::default());
+        let manager = SourceManager::manual(
+            Box::new(FilmFactory(Arc::clone(&log))),
+            Duration::from_secs(10),
+            Duration::from_secs(2),
+        );
+        (manager, log)
+    }
+
+    fn calls(log: &FilmLog) -> Vec<String> {
+        std::mem::take(&mut *log.calls.lock().expect("log"))
+    }
+
+    #[test]
+    fn a_hold_is_applied_right_after_open_and_before_the_consumers() {
+        let (manager, log) = films();
+        manager.film(&film_key(false), FilmAction::Pause);
+        let _subscription = manager.acquire(SessionKey::Video(film_key(true)));
+        manager.sweep(Instant::now());
+        assert_eq!(calls(&log), ["Pause", "consumers 1"]);
+        assert_eq!(
+            manager.film_states(),
+            [(film_key(false), FilmState::Held(FilmHold::Paused))]
+        );
+    }
+
+    #[test]
+    fn a_hold_survives_the_linger_and_a_change_of_sound() {
+        let (manager, log) = films();
+        let first = manager.acquire(SessionKey::Video(film_key(false)));
+        manager.sweep(Instant::now());
+        manager.film(&film_key(false), FilmAction::Pause);
+        assert_eq!(calls(&log), ["Play", "consumers 1", "Pause"]);
+        drop(first);
+        manager.sweep(Instant::now() + Duration::from_secs(60));
+        assert!(manager.sessions().is_empty(), "the session closed");
+        // The film comes back with sound: another key, the same film.
+        let _second = manager.acquire(SessionKey::Video(film_key(true)));
+        manager.sweep(Instant::now() + Duration::from_secs(61));
+        assert_eq!(calls(&log), ["consumers 0", "Pause", "consumers 1"]);
+        assert_eq!(
+            manager.film_states(),
+            [(film_key(false), FilmState::Held(FilmHold::Paused))]
+        );
+    }
+
+    #[test]
+    fn a_film_that_ended_plays_again_with_play_and_restart_and_the_hold_ends_with_them() {
+        let (manager, log) = films();
+        let _subscription = manager.acquire(SessionKey::Video(film_key(false)));
+        manager.sweep(Instant::now());
+        calls(&log);
+        let sink = log.sinks.lock().expect("sinks")[0].clone();
+        sink.film().set_ended(true);
+        assert_eq!(manager.film_states(), [(film_key(false), FilmState::Ended)]);
+        manager.film(&film_key(false), FilmAction::Pause);
+        assert_eq!(calls(&log), ["Play"], "nothing to freeze, the film is still ended");
+        assert_eq!(sink.film().hold(), None);
+        manager.film(&film_key(false), FilmAction::Play);
+        assert_eq!(calls(&log), ["Restart"], "play on an ended film starts it again");
+        assert!(!sink.film().ended());
+        assert!(manager.film_states().is_empty());
+        // Restart always starts again.
+        manager.film(&film_key(false), FilmAction::Restart);
+        assert_eq!(calls(&log), ["Restart"]);
+    }
+
+    #[test]
+    fn stop_holds_the_first_frame_and_restart_from_stop_only_resumes() {
+        let (manager, log) = films();
+        let _subscription = manager.acquire(SessionKey::Video(film_key(false)));
+        manager.sweep(Instant::now());
+        calls(&log);
+        manager.film(&film_key(false), FilmAction::Stop);
+        manager.film(&film_key(false), FilmAction::Stop);
+        // The second stop changes nothing, but tells the session to read the hold again.
+        assert_eq!(calls(&log), ["Stop", "Pause"]);
+        manager.film(&film_key(false), FilmAction::Pause);
+        assert_eq!(
+            manager.film_states(),
+            [(film_key(false), FilmState::Held(FilmHold::Stopped))],
+            "a stopped film stays stopped"
+        );
+        calls(&log);
+        manager.film(&film_key(false), FilmAction::Restart);
+        assert_eq!(
+            calls(&log),
+            ["Play"],
+            "from stop it goes on at once, with the same decoder"
+        );
+        assert!(manager.film_states().is_empty());
+    }
+
+    #[test]
+    fn a_stop_or_restart_of_a_closed_film_makes_the_next_session_start_at_the_first_frame() {
+        let (manager, log) = films();
+        manager.film(&film_key(false), FilmAction::Restart);
+        let _subscription = manager.acquire(SessionKey::Video(film_key(false)));
+        assert!(log.sinks.lock().expect("sinks").is_empty());
+        manager.sweep(Instant::now());
+        // The session does not take the flag in this test, so the manager restarts it itself.
+        assert_eq!(calls(&log), ["Play", "Restart", "consumers 1"]);
+        // Once taken, a later session continues where the film was.
+        let (manager, log) = films();
+        manager.film(&film_key(false), FilmAction::Restart);
+        let first = manager.acquire(SessionKey::Video(film_key(false)));
+        manager.sweep(Instant::now());
+        calls(&log);
+        drop(first);
+        manager.sweep(Instant::now() + Duration::from_secs(60));
+        let _again = manager.acquire(SessionKey::Video(film_key(false)));
+        manager.sweep(Instant::now() + Duration::from_secs(61));
+        assert_eq!(calls(&log), ["consumers 0", "Play", "consumers 1"]);
+    }
+
+    #[test]
+    fn the_listener_hears_a_change_once_and_the_new_document_drops_the_holds() {
+        let (manager, log) = films();
+        let heard = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&heard);
+        manager.on_films_changed(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        let _subscription = manager.acquire(SessionKey::Video(film_key(false)));
+        manager.sweep(Instant::now());
+        assert_eq!(heard.load(Ordering::SeqCst), 0, "nothing changed yet");
+        manager.film(&film_key(false), FilmAction::Pause);
+        manager.sweep(Instant::now());
+        manager.sweep(Instant::now());
+        assert_eq!(heard.load(Ordering::SeqCst), 1);
+        // The film ends by itself: the session says so in its cell.
+        manager.film(&film_key(false), FilmAction::Play);
+        manager.sweep(Instant::now());
+        assert_eq!(heard.load(Ordering::SeqCst), 2, "it plays again");
+        log.sinks.lock().expect("sinks")[0].film().set_ended(true);
+        manager.sweep(Instant::now());
+        assert_eq!(heard.load(Ordering::SeqCst), 3, "played again, then ended");
+        log.sinks.lock().expect("sinks")[0].film().set_ended(false);
+        manager.film(&film_key(false), FilmAction::Pause);
+        manager.retain_films(|_| false);
+        manager.sweep(Instant::now());
+        assert!(
+            manager.film_states().is_empty(),
+            "the document no longer names the film"
+        );
+        assert_eq!(log.sinks.lock().expect("sinks")[0].film().hold(), None);
     }
 }

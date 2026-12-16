@@ -31,3 +31,15 @@ pub struct VideoKey {
     /// the mix. Turning sound on or off starts the decoder again; volume and mute never do.
     pub sound: bool,
 }
+
+impl VideoKey {
+    /// The film this key plays: the same key without `sound`. Turning the sound on or off starts
+    /// another session of the same film, which keeps the hold, the end and the place.
+    #[must_use]
+    pub fn film(&self) -> Self {
+        Self {
+            sound: false,
+            ..self.clone()
+        }
+    }
+}

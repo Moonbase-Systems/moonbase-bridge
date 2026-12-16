@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bridge_contract::capture_path_reason;
 use tokio::sync::watch;
 
+use crate::film::FilmShared;
 use crate::frame::VideoFrame;
 use crate::preview::{PreviewDemand, PreviewLease, PreviewPicture, PreviewShared};
 
@@ -133,6 +134,7 @@ pub struct LiveSink {
     /// The session failed because its GPU device was removed or reset (D12).
     device_reset: Arc<AtomicBool>,
     preview: Arc<PreviewShared>,
+    film: Arc<FilmShared>,
 }
 
 impl LiveSink {
@@ -152,6 +154,7 @@ impl LiveSink {
                 gpu_failed: Arc::clone(&gpu_failed),
                 device_reset: Arc::new(AtomicBool::new(false)),
                 preview: Arc::clone(&preview),
+                film: Arc::default(),
             },
             LiveSource {
                 frames: frames_rx,
@@ -162,6 +165,12 @@ impl LiveSink {
                 pictures: pictures_rx,
             },
         )
+    }
+
+    /// What the operator did to the film of this session, and where the session reports its end.
+    /// Only a video file reads it.
+    pub fn film(&self) -> &Arc<FilmShared> {
+        &self.film
     }
 
     /// Publishes the newest frame and marks the source live.
