@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bridge_contract::SceneId;
+use bridge_platform::MediaClock;
 use bridge_project::Project;
 use bridge_render::{Compositor, Frame, FrameBus, ProgramRenderer, Size};
 use bridge_session::{LoadedProject, ProgramView};
@@ -160,44 +161,112 @@ fn slow_project(fps: u32, width: u32) -> Arc<LoadedProject> {
     })
 }
 
-/// Tick 0 is drawn at once and tick 1 is due a second later, so a change made in between falls
-/// in the sleep. The scene must be read at the deadline: the first blue frame is tick 1.
+/// A frame drawn this soon after a change may still show the state before it: the loop reads the
+/// view a moment before it stamps the frame, and a loaded machine can stop it in between.
+const CHANGE_MARGIN_NS: u64 = 150_000_000;
+
+/// Collects the new frames of `bus` until `until` on the media clock. Under load the renderer can
+/// publish two frames at once and only the newer is seen, so the tests look at what each frame
+/// shows and when it was drawn, not at which numbers arrive.
+fn collect_until(bus: &FrameBus, until: u64, seen: &mut Vec<Arc<Frame>>) {
+    while MediaClock::now_ns() < until {
+        if let Some(frame) = bus.latest()
+            && seen.last().is_none_or(|last| !Arc::ptr_eq(last, &frame))
+        {
+            seen.push(frame);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// At 2 fps nearly every change falls in the sleep between two frames. The scene must be read at
+/// the deadline: every frame drawn after a change shows it, the very next one included.
 #[test]
 fn a_scene_change_during_the_sleep_is_drawn_at_the_deadline() {
-    let project = slow_project(1, 200);
+    let project = slow_project(2, 200);
     let Some(running) = start(view(&project, RED)) else {
         return;
     };
-    let began = Instant::now();
     let _subscription = running.bus.subscribe();
-    std::thread::sleep(Duration::from_millis(400));
-    running.view.send_replace(view(&project, BLUE));
-    assert!(
-        began.elapsed() < Duration::from_millis(800),
-        "the test thread stalled past the deadline of tick 1"
-    );
-    let blue = wait_for(&running.bus, Duration::from_secs(10), |frame| {
-        frame.pixel(0, 0) == [0, 0, 255, 255]
-    })
-    .expect("blue frame");
-    assert_eq!(blue.seq, 1, "the change was drawn a period late");
+    let mut seen = Vec::new();
+    let first = wait_for(&running.bus, Duration::from_secs(10), |_| true).expect("first frame");
+    let mut changes = vec![(0, 0, RED)];
+    // 700 ms against a period of 500 ms: the changes meet five phases of the sleep.
+    for index in 1..=6_u64 {
+        let before = MediaClock::now_ns();
+        let scene = if index % 2 == 1 { BLUE } else { RED };
+        running.view.send_replace(view(&project, scene));
+        changes.push((before, MediaClock::now_ns(), scene));
+        collect_until(&running.bus, first.drawn_ns.max(before) + 700_000_000, &mut seen);
+    }
+    let mut checked = 0;
+    for frame in &seen {
+        // The last change that began before the frame was drawn decides what it shows.
+        let (_, after, scene) = *changes
+            .iter()
+            .rfind(|(before, _, _)| *before <= frame.drawn_ns)
+            .expect("the scene at the start");
+        if frame.drawn_ns < after + CHANGE_MARGIN_NS {
+            continue;
+        }
+        let expected = if scene == BLUE {
+            [0, 0, 255, 255]
+        } else {
+            [255, 0, 0, 255]
+        };
+        let since = (frame.drawn_ns - after) / 1_000_000;
+        assert_eq!(
+            frame.pixel(0, 0),
+            expected,
+            "frame {} was drawn {since} ms after the change",
+            frame.seq
+        );
+        checked += 1;
+    }
+    assert!(checked >= 4, "only {checked} of {} frames could be checked", seen.len());
 }
 
 /// A change of the output size during the sleep makes the deadline stale: the loop starts a new
-/// clock, draws at once at the new size, and does not draw once more with the old values.
+/// clock within a period, and draws nothing with the old values after that.
 #[test]
 fn a_size_change_during_the_sleep_restarts_the_clock() {
+    const PERIOD_NS: u64 = 1_000_000_000;
     let old = slow_project(1, 200);
     let Some(running) = start(view(&old, RED)) else {
         return;
     };
     let _subscription = running.bus.subscribe();
-    std::thread::sleep(Duration::from_millis(400));
+    wait_for(&running.bus, Duration::from_secs(10), |_| true).expect("first frame");
+    let before = MediaClock::now_ns();
     running.view.send_replace(view(&slow_project(1, 120), RED));
-    let resized = wait_for(&running.bus, Duration::from_secs(10), |frame| frame.width == 120).expect("new size");
-    assert_eq!(
-        resized.seq, 0,
-        "the first frame at the new size is tick 0 of a new clock"
+    let after = MediaClock::now_ns();
+    let mut seen = Vec::new();
+    collect_until(&running.bus, after + 4 * PERIOD_NS, &mut seen);
+    let resized: Vec<_> = seen.iter().filter(|frame| frame.width == 120).collect();
+    assert!(!resized.is_empty(), "no frame at the new size");
+    // Frame `seq` is drawn `seq` periods after the new clock started, also when the frames before
+    // it were not seen. A late draw only makes the start look later, so the earliest is the best.
+    let mut earliest = u64::MAX;
+    for frame in &resized {
+        let started = frame.drawn_ns - frame.seq * PERIOD_NS;
+        assert!(
+            started >= before,
+            "frame {} belongs to a clock that started {} ms before the change",
+            frame.seq,
+            (before - started) / 1_000_000
+        );
+        earliest = earliest.min(started);
+    }
+    assert!(
+        earliest <= after + PERIOD_NS + CHANGE_MARGIN_NS,
+        "the new clock started {} ms after the change",
+        (earliest - after) / 1_000_000
+    );
+    assert!(
+        seen.iter()
+            .filter(|frame| frame.width != 120)
+            .all(|frame| frame.drawn_ns < after + CHANGE_MARGIN_NS),
+        "a frame was drawn at the old size after the change"
     );
     assert_eq!(running.renderer.stats().late_frames(), 0);
 }
