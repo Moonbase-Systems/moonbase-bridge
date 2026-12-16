@@ -1,0 +1,290 @@
+{
+  "formatVersion": 4,
+  "project": {
+    "id": "00000000-0000-4000-8000-000000000001",
+    "name": "Video sound",
+    "type": "broadcast",
+    "settings": {
+      "video": {},
+      "outputProfile": {
+        "id": "output-profile-1",
+        "name": "YouTube 1080p",
+        "width": 1920,
+        "height": 1080,
+        "frameRate": 30,
+        "originPresetId": "youtube-1080p"
+      },
+      "capture": {
+        "frameRate": 30
+      },
+      "preview": {
+        "frameRate": null
+      },
+      "audio": {
+        "sampleRate": 48000,
+        "channels": 2
+      },
+      "output": {},
+      "preferences": {}
+    },
+    "scenes": [
+      {
+        "id": "00000000-0000-4000-8000-000000000002",
+        "name": "Scene 1",
+        "settings": {
+          "defaultTransitionId": null
+        },
+        "background": {
+          "kind": "none"
+        },
+        "elements": [
+          {
+            "id": "00000000-0000-4000-8000-000000000008",
+            "name": "Clip",
+            "parentGroupId": null,
+            "transform": {
+              "x": 0,
+              "y": 0,
+              "width": 1280,
+              "height": 720,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 0,
+              "anchorX": 0.5,
+              "anchorY": 0.5,
+              "flipX": false,
+              "flipY": false,
+              "keepAspectRatio": false
+            },
+            "crop": {
+              "left": 0,
+              "right": 0,
+              "top": 0,
+              "bottom": 0
+            },
+            "appearance": {
+              "opacity": 1
+            },
+            "effects": [],
+            "visibility": true,
+            "locked": false,
+            "type": "animation",
+            "sourceId": "00000000-0000-4000-8000-000000000006",
+            "settings": {}
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000009",
+            "name": "Silent clip",
+            "parentGroupId": null,
+            "transform": {
+              "x": 0,
+              "y": 0,
+              "width": 1280,
+              "height": 720,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 0,
+              "anchorX": 0.5,
+              "anchorY": 0.5,
+              "flipX": false,
+              "flipY": false,
+              "keepAspectRatio": false
+            },
+            "crop": {
+              "left": 0,
+              "right": 0,
+              "top": 0,
+              "bottom": 0
+            },
+            "appearance": {
+              "opacity": 1
+            },
+            "effects": [],
+            "visibility": true,
+            "locked": false,
+            "type": "animation",
+            "sourceId": "00000000-0000-4000-8000-000000000007",
+            "settings": {}
+          }
+        ],
+        "groups": [],
+        "animations": {
+          "onEnter": null,
+          "onExit": null
+        }
+      },
+      {
+        "id": "00000000-0000-4000-8000-000000000003",
+        "name": "Scene 2",
+        "settings": {
+          "defaultTransitionId": null
+        },
+        "background": {
+          "kind": "none"
+        },
+        "elements": [
+          {
+            "id": "00000000-0000-4000-8000-000000000010",
+            "name": "Clip again",
+            "parentGroupId": null,
+            "transform": {
+              "x": 0,
+              "y": 0,
+              "width": 1280,
+              "height": 720,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 0,
+              "anchorX": 0.5,
+              "anchorY": 0.5,
+              "flipX": false,
+              "flipY": false,
+              "keepAspectRatio": false
+            },
+            "crop": {
+              "left": 0,
+              "right": 0,
+              "top": 0,
+              "bottom": 0
+            },
+            "appearance": {
+              "opacity": 1
+            },
+            "effects": [],
+            "visibility": true,
+            "locked": false,
+            "type": "animation",
+            "sourceId": "00000000-0000-4000-8000-000000000006",
+            "settings": {}
+          }
+        ],
+        "groups": [],
+        "animations": {
+          "onEnter": null,
+          "onExit": null
+        }
+      }
+    ],
+    "sources": [
+      {
+        "id": "00000000-0000-4000-8000-000000000006",
+        "name": "Clip",
+        "type": "animation",
+        "mediaKind": "video",
+        "format": "mp4",
+        "assetId": "00000000-0000-4000-8000-000000000004",
+        "startFrame": 0,
+        "startOffsetMs": 0,
+        "startPositionMs": 0,
+        "durationMs": null,
+        "trigger": "manual",
+        "intervalMs": null,
+        "playbackMode": "once",
+        "repeatCount": 1,
+        "playbackRate": 1,
+        "pauseOnHide": true,
+        "resetOnSceneStart": false,
+        "endBehavior": "hold",
+        "volume": 1
+      },
+      {
+        "id": "00000000-0000-4000-8000-000000000007",
+        "name": "Silent clip",
+        "type": "animation",
+        "mediaKind": "video",
+        "format": "mp4",
+        "assetId": "00000000-0000-4000-8000-000000000005",
+        "startFrame": 0,
+        "startOffsetMs": 0,
+        "startPositionMs": 0,
+        "durationMs": null,
+        "trigger": "manual",
+        "intervalMs": null,
+        "playbackMode": "once",
+        "repeatCount": 1,
+        "playbackRate": 1,
+        "pauseOnHide": true,
+        "resetOnSceneStart": false,
+        "endBehavior": "hold",
+        "volume": 1
+      }
+    ],
+    "assets": [
+      {
+        "id": "00000000-0000-4000-8000-000000000004",
+        "name": "clip.mp4",
+        "type": "video",
+        "location": {
+          "kind": "storageKey",
+          "key": "assets/clip.mp4"
+        },
+        "availability": "available",
+        "metadata": {
+          "mimeType": "video/mp4",
+          "byteSize": 81920,
+          "width": 1280,
+          "height": 720,
+          "sha256": "636c69702e6d7034000000000000000000000000000000000000000000000000"
+        }
+      },
+      {
+        "id": "00000000-0000-4000-8000-000000000005",
+        "name": "silent.mp4",
+        "type": "video",
+        "location": {
+          "kind": "storageKey",
+          "key": "assets/silent.mp4"
+        },
+        "availability": "available",
+        "metadata": {
+          "mimeType": "video/mp4",
+          "byteSize": 40960,
+          "width": 1280,
+          "height": 720,
+          "sha256": "73696c656e742e6d703400000000000000000000000000000000000000000000"
+        }
+      }
+    ],
+    "audioMixer": {
+      "master": {
+        "volume": 1,
+        "muted": false,
+        "effects": []
+      },
+      "channels": [
+        {
+          "id": "00000000-0000-4000-8000-000000000011",
+          "name": "Clip",
+          "sourceIds": [
+            "00000000-0000-4000-8000-000000000006"
+          ],
+          "trimDb": 2,
+          "faderDb": -6,
+          "pan": 0,
+          "muted": false,
+          "solo": false,
+          "monitoring": "monitor-and-output",
+          "syncOffsetMs": 0,
+          "global": false,
+          "filters": [],
+          "effects": []
+        }
+      ],
+      "presets": [],
+      "overlay": {
+        "faderDb": 0,
+        "muted": false,
+        "solo": false,
+        "monitoring": "off",
+        "effects": [],
+        "sceneChangePolicy": "continue",
+        "sounds": []
+      }
+    },
+    "transitions": [],
+    "metadata": {
+      "createdAt": "2026-01-01T00:00:00.000Z",
+      "updatedAt": "2026-01-01T00:00:00.000Z"
+    }
+  }
+}

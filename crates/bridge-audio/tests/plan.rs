@@ -564,3 +564,47 @@ fn a_video_in_two_channels_stays_in_the_first() {
         }]
     );
 }
+
+fn video_sound() -> Value {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../bridge-project/tests/fixtures/studio/video-sound.json");
+    serde_json::from_str(&fs::read_to_string(path).expect("fixture")).expect("json")
+}
+
+const CLIP_SOURCE: &str = "00000000-0000-4000-8000-000000000006";
+const CLIP_ELEMENT: &str = "00000000-0000-4000-8000-000000000008";
+
+#[test]
+fn the_video_sound_fixture_mixes_the_clip_and_not_the_silent_one() {
+    let doc = video_sound();
+    for scene in 0..2 {
+        let plan = plan(&doc, Some(&scene_id(&doc, scene)));
+        assert_eq!(plan.issues, [], "scene {scene}");
+        let [channel] = plan.channels.as_slice() else {
+            panic!("one channel");
+        };
+        // The one input is the clip, which is in a channel; the silent one is in none.
+        assert_eq!(
+            channel.sources.iter().map(|source| &source.input).collect::<Vec<_>>(),
+            [&SourceInput::Video(SourceId::from(CLIP_SOURCE))]
+        );
+        assert!(channel.enabled_in_scene, "scene {scene}: its layer is visible");
+        close(channel.program_send, 1.0);
+        close(channel.fader, db_to_gain(-6.0));
+        close(channel.trim, db_to_gain(2.0));
+        close(channel.mute, 1.0);
+    }
+}
+
+#[test]
+fn the_clip_of_the_video_sound_fixture_is_off_while_its_layer_is_hidden_or_gone() {
+    let mut doc = video_sound();
+    set_visibility(&mut doc, CLIP_ELEMENT, false);
+    let plan_hidden = plan(&doc, Some(&scene_id(&doc, 0)));
+    assert!(!first_channel(&plan_hidden).enabled_in_scene);
+    close(first_channel(&plan_hidden).program_send, 0.0);
+    // Scene 2 still shows the clip.
+    assert!(first_channel(&plan(&doc, Some(&scene_id(&doc, 1)))).enabled_in_scene);
+    // No Program scene: only global channels play, and this one is not.
+    assert!(!first_channel(&plan(&doc, None)).enabled_in_scene);
+}

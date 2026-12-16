@@ -11,8 +11,8 @@ use std::time::Instant;
 use bridge_contract::{DeviceId, ErrorCode, ErrorPayload, ProjectBlob, SourceId};
 use bridge_project::{
     AUTO_ENCODER, AudioEffectKind, CaptureTarget, DEFAULT_AUDIO_BITRATE_KBPS, EffectKind, ElementKind, FitMode, IdKind,
-    MissingRef, Monitoring, OverlayBus, ParseError, SceneBackground, SourceKind, StreamService, StreamVideoSettings,
-    TransitionKind, parse,
+    MediaKind, MissingRef, Monitoring, OverlayBus, ParseError, SceneBackground, SourceKind, StreamService,
+    StreamVideoSettings, TransitionKind, parse,
 };
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
@@ -177,6 +177,30 @@ fn reads_every_effect_transition_and_background() {
             .all(|effect| !matches!(effect.kind, AudioEffectKind::Unknown { .. }))
     );
     assert_eq!(mixer.project.audio_mixer.master.effects.len(), 1);
+}
+
+#[test]
+fn the_video_sound_fixture_has_video_clips_and_a_channel_that_lists_one() {
+    let parsed = parse(&blob(load("video-sound.json"))).expect("video sound");
+    let project = &parsed.project;
+    assert_eq!(parsed.issues, Vec::new());
+    let kinds: Vec<(String, bool)> = project
+        .sources
+        .iter()
+        .map(|source| match &source.kind {
+            SourceKind::Animation(animation) => (source.name.clone(), animation.media_kind == MediaKind::Video),
+            other => panic!("not an animation: {other:?}"),
+        })
+        .collect();
+    assert_eq!(kinds, [("Clip".to_owned(), true), ("Silent clip".to_owned(), true)]);
+    // One channel, for the first clip only: the second has no sound to mix.
+    let [channel] = project.audio_mixer.channels.as_slice() else {
+        panic!("one channel");
+    };
+    assert_eq!(channel.source_ids, [project.sources[0].id.clone()]);
+    assert!(!channel.global, "a visible layer turns it on");
+    assert!((channel.trim_db - 2.0).abs() < 1e-9 && (channel.fader_db + 6.0).abs() < 1e-9);
+    assert_eq!(project.scenes.len(), 2);
 }
 
 /// Fields Bridge keeps as raw JSON. Whatever is inside them stays, new fields included.
