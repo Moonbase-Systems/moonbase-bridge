@@ -39,3 +39,15 @@ Testy z atrapą pomiarów (czas wstrzymany): kolejność przebiegów, próg 89,9
 - Pomiar jest krótki (około 3 s na przebieg). Nie widzi dławienia termicznego ani pracy z jednoczesnym obciążeniem gry czy przeglądarki.
 - Kolejka, rura i procesor transmisji nie są mierzone razem: wynik kodera to górna granica, nie obietnica.
 - Zabicie dziecka po anulowaniu (`reap`) nie ma testu, który wykryłby jego brak poza czasem: `kill_on_drop` łapie ten sam przypadek.
+
+## Pierwszy pomiar na Windows (16 grudnia 2026)
+
+RX 9070 XT, wersja `debug` programu Bridge, kontrakt 1.10. Cały pomiar trwał 20,2 s i skończył się stanem `completed`.
+
+| Krok | 1920x1080 | 2560x1440 |
+| --- | --- | --- |
+| Renderer | 304 kl./s | 173 kl./s |
+| AMD AMF | 297 kl./s | 165 kl./s |
+| x264 (CPU) | 151 kl./s | 88 kl./s |
+
+Anulowanie, start transmisji i start nagrania w trakcie pomiaru nie były jeszcze sprawdzone na Windows. Zrobi to przypadek `bench` w `av-check`.
