@@ -59,7 +59,7 @@ Kanał z dokładnie jednym filmem niesie `positionMs`: miejsce w filmie dźwięk
 - Ten sam okres służy do pozycji wznowienia (`Player::offset`).
 
 **Kiedy nie ma pozycji (`positionMs` nie jest wysyłane).**
-- Pętla, której okres jeszcze nie jest zmierzony albo pomiar się nie udał: lepiej nic niż błąd rosnący z każdą pętlą.
+- Druga i dalsze pętle, gdy okres jeszcze nie jest zmierzony albo pomiar się nie udał: lepiej nic niż błąd rosnący z każdą pętlą. Pierwsza pętla okresu nie potrzebuje, więc ma pozycję od razu (do 200 ms przed końcem, który podaje plik). Bez tego obraz po wybraniu pliku dochodził do dźwięku dopiero po ok. 5 s.
 - Prędkość inna niż 1, przycięcie (`startMs`, `endMs`): płótno ich nie obsługuje.
 - Pauza, stop, restart, koniec, błąd dekodera, zamknięcie sesji: kotwica jest czyszczona. Po restarcie i po skoku dźwięku (starved wątek, przesunięcie zegara) nowy odcinek zaczyna się dopiero od swojego pierwszego dźwięku, więc stara pozycja nie jest przypisana nowemu.
 - Wejście filmu nie jest `live`, albo w kanale są dwa filmy.

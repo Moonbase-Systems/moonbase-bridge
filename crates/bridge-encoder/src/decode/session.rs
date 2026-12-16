@@ -61,6 +61,8 @@ const LOOK_EVERY: Duration = Duration::from_millis(10);
 /// A film that loops gets its period measured after this much of its sound played, so that the
 /// measurement never competes with the start of the film for the processor.
 const MEASURE_AFTER_FRAMES: u64 = 14_400;
+/// More than the length a file prints is ever off by (a tenth of a second in the files tried).
+const LENGTH_MARGIN: Duration = Duration::from_millis(200);
 /// The last part of a wait for a time is slept without the condvar. A condvar wait on Windows wakes
 /// up to one timer tick (15.6 ms) late, while `thread::sleep` uses a high-resolution timer. So the
 /// far part of a wait is the condvar's, and what is left within this much of the time is slept. A
@@ -900,13 +902,18 @@ impl Player {
     /// `start_ns`. `from_ns` is the first sound of the stretch the packet belongs to.
     fn film_run(&self, film: &FilmPlan, pos: u64, start_ns: u64, from_ns: u64) -> Option<FilmRun> {
         let period = if film.loops {
-            // A loop without a period has no position: the file's own length is off.
             let period = if pos >= MEASURE_AFTER_FRAMES {
                 self.period_or_measure()
             } else {
                 self.measured_period()
             };
-            Some(u64::try_from(period?.as_nanos()).ok()?)
+            match period {
+                Some(period) => Some(u64::try_from(period.as_nanos()).ok()?),
+                // The first loop needs no period: nothing has come round yet. After it a loop
+                // without a period has no position, because the file's own length is off.
+                None if u128::from(nanos_of(pos)) < film.first_loop.as_nanos() => None,
+                None => return None,
+            }
         } else {
             None
         };
@@ -980,6 +987,8 @@ struct FilmPlan {
     seek: Duration,
     /// `ffmpeg` loops the film itself: the position wraps at the period.
     loops: bool,
+    /// How much of the run is surely the first loop, by the length the file prints.
+    first_loop: Duration,
 }
 
 /// Clears the film clock of a session when the thread that plays its sound ends, however it ends.
@@ -1031,6 +1040,9 @@ impl Player {
             (self.key.rate_milli == 1000 && self.key.start_ms == 0 && self.key.end_ms.is_none()).then(|| FilmPlan {
                 seek: decode.seek,
                 loops: streams_loop(&self.key, decode.seek),
+                first_loop: decode.input.duration.map_or(Duration::ZERO, |length| {
+                    length.saturating_sub(decode.seek + LENGTH_MARGIN)
+                }),
             });
         let mut panicked = false;
         let frames = thread::scope(|scope| {

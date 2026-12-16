@@ -1335,6 +1335,36 @@ fn position_of(ring: &Ring) -> Option<f64> {
 }
 
 #[test]
+fn the_first_loop_has_a_position_before_the_period_is_known_and_only_the_first() {
+    let bench = bench_with_sound();
+    // One second, so the first 800 ms are surely the first loop. The measurement never ends.
+    bench.store('a', "fake-video 16x16 frames=25 sound period-hang=1");
+    let key = VideoKey {
+        looping: true,
+        ..sound_key('a')
+    };
+    let mut ring = bench.attach(&key);
+    let video = bench.play(key);
+    next_frame(video.source(), 0);
+    ring.reader();
+    let (position, at) = wait_position(&ring);
+    ring.drain();
+    let origin = ring.origin_ns();
+    let truth = ms_between(origin, at);
+    assert!((position - truth).abs() < 5.0, "{position} ms against {truth} ms");
+    // Past the first loop nobody knows where the film is.
+    while ms_between(origin, MediaClock::now_ns()) < 1_000.0 {
+        ring.drain();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..30 {
+        ring.drain();
+        assert_eq!(position_of(&ring), None);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
 fn a_loop_whose_period_cannot_be_measured_has_no_position() {
     let bench = bench_with_sound();
     bench.store('a', "fake-video 16x16 frames=5 sound period-fail=1");
