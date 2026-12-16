@@ -196,10 +196,12 @@ The `browser` source is a separate question. It needs an engine that renders a p
 - `program.setScene` swaps the draw list on the next tick. The process, the pipe, and the clock do not change.
 - Studio keeps its own editor preview in Pixi. Bridge serves the Program picture as MJPEG (`GET /program.mjpeg`, 1–15 fps, up to 1280 px wide), scaled on the GPU and encoded on the CPU, for a Program monitor next to the editor.
 
+A scene can come in with a fade (stage 10). The renderer keeps the last Program frame on the GPU and draws `held * (1 - p) + new * p` over the live new scene, with `p` from the number of the frame on the Program clock. The outgoing picture stands still during the fade, which saves a second set of live sources. `program.setScene` did not change; the fade comes from the document, and everything else cuts.
+
 **Why:**
 
 - Pixi blends in sRGB. Linear blending would make semi-transparent layers and gradients brighter on air than in the editor.
 - Numbers exported from the Studio code are a deterministic check that needs neither a GPU nor a browser. Pixel snapshots only guard the renderer against regressions.
 - A frame clock in the writer keeps the stream at a constant rate whatever the GPU does. An unbounded queue of frames would only turn a slow encoder into growing delay; the one that lines the picture up with the sound holds 250 ms at most, whatever the encoder does.
 - An editor that waits for Bridge for every drag would lag by a render, an encode, and a decode, and Studio must work without Bridge anyway. Professional mixers also pair an editing preview with a separate Program monitor. MJPEG into an `<img>` needs no decoder code and stays out of the WebSocket event queue. H.264 with WebCodecs can replace it behind the same panel if a full-rate monitor is needed.
-- Rendering a video file, cameras, blur, text outline and shadow, and transitions are later stages.
+- Rendering a video file, cameras, blur, and text outline and shadow came in stage 8, the fade in stage 10. Other transitions still cut.

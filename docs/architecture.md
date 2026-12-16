@@ -21,6 +21,8 @@ The transport is local (127.0.0.1). The command set, the session states, and the
 
 There is exactly one Program Output. It draws the active scene in `scene.elements` order (index 0 at the bottom), with visibility, transform, crop, opacity, and background. A group is drawn at the position of its lowest member in that order, and its members follow `group.elementIds`, as in the Studio preview (`buildSceneListRoots`). The group transform is the parent of each member's transform, and the opacities multiply. The same frame, together with the program mix, goes to the encoder. No second render path exists for the stream.
 
+A change of scene cuts, or fades when the new scene has a fade in the document: the last frame stays on the GPU and the new scene is mixed over it ([stage-10-transitions.md](./stage-10-transitions.md), Polish).
+
 Placement semantics (anchor, crop, flip, fit mode) follow the Studio preview in `moonbase-studio-web/layers/studio/app/infrastructure/pixi/`, so the editor preview and Program Output agree. Studio exports the layout of its fixtures, and `bridge-render` must match it (ADR-011).
 
 Program state and RTMP state are separate:
