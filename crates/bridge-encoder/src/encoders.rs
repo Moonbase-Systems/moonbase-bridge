@@ -207,6 +207,78 @@ pub(crate) fn video_args(id: &str) -> Vec<String> {
     }
 }
 
+/// Video encoder options for a recording: constant quality instead of a bitrate, no latency
+/// tuning. Keyframes are the caller's.
+pub(crate) fn recording_video_args(id: &str) -> Vec<String> {
+    match id {
+        "h264_nvenc" => strings(&[
+            "-c:v",
+            "h264_nvenc",
+            "-preset",
+            "p5",
+            "-tune",
+            "hq",
+            "-rc",
+            "vbr",
+            "-cq",
+            "20",
+            "-b:v",
+            "0",
+            "-profile:v",
+            "high",
+            "-pix_fmt",
+            "yuv420p",
+        ]),
+        "h264_qsv" => strings(&[
+            "-c:v",
+            "h264_qsv",
+            "-preset",
+            "medium",
+            "-global_quality",
+            "20",
+            "-profile:v",
+            "high",
+            "-pix_fmt",
+            "nv12",
+        ]),
+        "h264_amf" => strings(&[
+            "-c:v",
+            "h264_amf",
+            "-usage",
+            "transcoding",
+            "-quality",
+            "balanced",
+            "-rc",
+            "cqp",
+            "-qp_i",
+            "20",
+            "-qp_p",
+            "20",
+            // As for the stream: without it AMF makes plain I frames, not IDR.
+            "-forced_idr",
+            "1",
+            "-profile:v",
+            "high",
+            "-pix_fmt",
+            "yuv420p",
+        ]),
+        "h264_vaapi" => strings(&["-c:v", "h264_vaapi", "-rc_mode", "CQP", "-qp", "20"]),
+        LIBX264 => strings(&[
+            "-c:v",
+            LIBX264,
+            "-preset",
+            "veryfast",
+            "-crf",
+            "20",
+            "-profile:v",
+            "high",
+            "-pix_fmt",
+            "yuv420p",
+        ]),
+        other => strings(&["-c:v", other, "-pix_fmt", "yuv420p"]),
+    }
+}
+
 fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| (*item).to_owned()).collect()
 }

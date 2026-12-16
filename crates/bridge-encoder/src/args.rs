@@ -1,7 +1,7 @@
 //! The `ffmpeg` command line for one publication.
 
-use crate::encoders::{colour_args, global_args, video_args};
-use crate::target::Target;
+use crate::encoders::{colour_args, global_args, recording_video_args, video_args};
+use crate::target::Destination;
 use bridge_project::Rate;
 
 /// Where the picture and sound come from.
@@ -28,18 +28,19 @@ pub struct EncoderJob {
     pub rate: Rate,
     /// `ffmpeg` video encoder.
     pub encoder: String,
-    /// Video bitrate in kbit/s.
+    /// Video bitrate in kbit/s. A file job ignores it: a recording has constant quality.
     pub video_bitrate_kbps: u32,
     /// Seconds between keyframes.
     pub keyframe_interval_sec: f64,
-    /// AAC bitrate in kbit/s.
+    /// AAC bitrate in kbit/s. A file job ignores it, and the sample rate and channels below: a
+    /// recording is AAC at 192 kbit/s, 48 kHz, stereo.
     pub audio_bitrate_kbps: u32,
     /// Audio sample rate.
     pub sample_rate: u32,
     /// Audio channels.
     pub channels: u32,
-    /// RTMP address and key.
-    pub target: Target,
+    /// RTMP address and key, or the recording file.
+    pub destination: Destination,
     /// Port of Bridge's PCM listener on 127.0.0.1 for `Input::RawPipe`. `None`: silence from
     /// `anullsrc` (no mixer bus: tests, tools).
     pub pcm_port: Option<u16>,
@@ -65,16 +66,27 @@ const THREAD_QUEUE: &str = "1024";
 /// writer sends a tick of sound per frame it writes, so the two would wait for each other.
 const PCM_PROBE_BYTES: &str = "32";
 
-/// The arguments after `ffmpeg`. The last one is the address with the key.
+/// AAC bitrate of a recording.
+const FILE_AUDIO_KBPS: &str = "192";
+/// Matroska clusters hold at most this many milliseconds. A cluster is written whole, so a
+/// killed `ffmpeg` loses about this much and the file still plays.
+const FILE_CLUSTER_MS: &str = "1000";
+
+/// The arguments after `ffmpeg`. The last one is the address with the key, or `file:` and the path.
 pub fn build_args(job: &EncoderJob) -> Vec<String> {
-    let mut args = with_output(job, job.target.full());
+    let mut args = with_output(job, job.destination.full());
     args.shrink_to_fit();
     args
 }
 
 /// [`build_args`] with the address masked, for logs.
 pub fn redacted_args(job: &EncoderJob) -> Vec<String> {
-    with_output(job, job.target.redacted())
+    let output = match &job.destination {
+        Destination::Rtmp(_) => job.destination.redacted(),
+        // A path is no secret.
+        Destination::File(_) => job.destination.full(),
+    };
+    with_output(job, output)
 }
 
 fn with_output(job: &EncoderJob, output: String) -> Vec<String> {
@@ -149,9 +161,33 @@ fn with_output(job: &EncoderJob, output: String) -> Vec<String> {
     }
 
     args.extend(["-map", "0:v", "-map", "1:a"].map(str::to_owned));
-    args.extend(colour_args(&job.encoder).into_iter().chain(video_args(&job.encoder)));
-    let video = job.video_bitrate_kbps;
+    args.extend(colour_args(&job.encoder));
+    match job.destination {
+        Destination::Rtmp(_) => stream_output(job, &mut args),
+        Destination::File(_) => file_output(job, &mut args),
+    }
+    args.push(output);
+    args
+}
+
+/// Keyframes: `-g` alone is a hint some hardware encoders ignore. Forced keyframes keep the
+/// cadence a viewer who joins mid-stream depends on, and a cut point in a recording.
+fn keyframe_args(job: &EncoderJob) -> [String; 6] {
     let gop = job.gop().to_string();
+    [
+        "-g".to_owned(),
+        gop.clone(),
+        "-keyint_min".to_owned(),
+        gop,
+        "-force_key_frames".to_owned(),
+        format!("expr:gte(t,n_forced*{})", job.keyframe_interval_sec),
+    ]
+}
+
+/// Everything between the inputs and the address of a publication.
+fn stream_output(job: &EncoderJob, args: &mut Vec<String>) {
+    args.extend(video_args(&job.encoder));
+    let video = job.video_bitrate_kbps;
     args.extend([
         "-b:v".to_owned(),
         format!("{video}k"),
@@ -159,14 +195,9 @@ fn with_output(job: &EncoderJob, output: String) -> Vec<String> {
         format!("{video}k"),
         "-bufsize".to_owned(),
         format!("{}k", video.saturating_mul(2)),
-        "-g".to_owned(),
-        gop.clone(),
-        "-keyint_min".to_owned(),
-        gop,
-        // `-g` alone is a hint some hardware encoders ignore. Forced keyframes keep the cadence a
-        // viewer who joins mid-stream depends on.
-        "-force_key_frames".to_owned(),
-        format!("expr:gte(t,n_forced*{})", job.keyframe_interval_sec),
+    ]);
+    args.extend(keyframe_args(job));
+    args.extend([
         "-c:a".to_owned(),
         "aac".to_owned(),
         "-b:a".to_owned(),
@@ -179,9 +210,35 @@ fn with_output(job: &EncoderJob, output: String) -> Vec<String> {
         "flv".to_owned(),
         "-flvflags".to_owned(),
         "no_duration_filesize".to_owned(),
-        output,
     ]);
-    args
+}
+
+/// Everything between the inputs and the path of a recording. `-n` is the last guard against
+/// overwriting a file.
+fn file_output(job: &EncoderJob, args: &mut Vec<String>) {
+    args.extend(recording_video_args(&job.encoder));
+    args.extend(["-bf", "0"].map(str::to_owned));
+    args.extend(keyframe_args(job));
+    args.extend(
+        [
+            "-c:a",
+            "aac",
+            "-b:a",
+            &format!("{FILE_AUDIO_KBPS}k"),
+            "-ar",
+            PCM_RATE,
+            "-ac",
+            PCM_CHANNELS,
+            "-f",
+            "matroska",
+            "-cluster_time_limit",
+            FILE_CLUSTER_MS,
+            "-flush_packets",
+            "1",
+            "-n",
+        ]
+        .map(str::to_owned),
+    );
 }
 
 /// `ffmpeg` channel layout for a channel count.
@@ -198,6 +255,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+    use crate::target::Target;
 
     fn job(encoder: &str, fps: f64) -> EncoderJob {
         EncoderJob {
@@ -211,7 +269,7 @@ mod tests {
             audio_bitrate_kbps: 160,
             sample_rate: 48_000,
             channels: 2,
-            target: Target::new("rtmp://127.0.0.1:1935/live", "moonbase"),
+            destination: Destination::Rtmp(Target::new("rtmp://127.0.0.1:1935/live", "moonbase")),
             pcm_port: None,
         }
     }
@@ -274,6 +332,106 @@ mod tests {
              -force_key_frames expr:gte(t,n_forced*2) \
              -c:a aac -b:a 160k -ar 48000 -ac 2 \
              -f flv -flvflags no_duration_filesize rtmp://127.0.0.1:1935/live/moonbase"
+        );
+    }
+
+    const MOVIE: &str = "/home/ola/Wideo/Wywiad z Żółwiem 2026.mkv";
+
+    fn file_job(encoder: &str) -> EncoderJob {
+        EncoderJob {
+            destination: Destination::file(std::path::Path::new(MOVIE)).expect("utf-8"),
+            ..job(encoder, 29.97)
+        }
+    }
+
+    /// The arguments from `-map` on, where a recording differs from a stream.
+    fn from_map(job: &EncoderJob) -> String {
+        let args = build_args(job).join(" ");
+        args[args.find("-map").expect("-map")..].to_owned()
+    }
+
+    const SCALE: &str = "scale=out_color_matrix=bt709:out_range=tv";
+    const TAGS: &str = "-colorspace bt709 -color_primaries bt709 -color_trc bt709";
+    const FILE_COLOUR: &str = "-vf scale=out_color_matrix=bt709:out_range=tv \
+         -colorspace bt709 -color_primaries bt709 -color_trc bt709";
+    const FILE_KEYS: &str = "-bf 0 -g 60 -keyint_min 60 -force_key_frames expr:gte(t,n_forced*2) \
+         -c:a aac -b:a 192k -ar 48000 -ac 2 \
+         -f matroska -cluster_time_limit 1000 -flush_packets 1 -n";
+
+    #[test]
+    fn a_recording_is_constant_quality_matroska_with_a_path_that_may_have_spaces() {
+        let video = |filter: &str, codec: &str| {
+            format!("-map 0:v -map 1:a -vf {SCALE}{filter} {TAGS} {codec} {FILE_KEYS} file:{MOVIE}")
+        };
+        let cases = [
+            (
+                "libx264",
+                "",
+                "-c:v libx264 -preset veryfast -crf 20 -profile:v high -pix_fmt yuv420p",
+            ),
+            (
+                "h264_nvenc",
+                "",
+                "-c:v h264_nvenc -preset p5 -tune hq -rc vbr -cq 20 -b:v 0 -profile:v high -pix_fmt yuv420p",
+            ),
+            (
+                "h264_qsv",
+                "",
+                "-c:v h264_qsv -preset medium -global_quality 20 -profile:v high -pix_fmt nv12",
+            ),
+            (
+                "h264_amf",
+                "",
+                "-c:v h264_amf -usage transcoding -quality balanced -rc cqp -qp_i 20 -qp_p 20 -forced_idr 1 \
+                 -profile:v high -pix_fmt yuv420p",
+            ),
+            (
+                "h264_vaapi",
+                ",format=nv12,hwupload",
+                "-c:v h264_vaapi -rc_mode CQP -qp 20",
+            ),
+        ];
+        for (encoder, filter, codec) in cases {
+            assert_eq!(from_map(&file_job(encoder)), video(filter, codec), "{encoder}");
+        }
+    }
+
+    #[test]
+    fn a_recording_from_program_output_with_sound() {
+        let mut job = file_job("libx264");
+        job.input = Input::RawPipe;
+        job.pcm_port = Some(50123);
+        assert_eq!(
+            build_args(&job).join(" "),
+            format!(
+                "-hide_banner -loglevel warning -nostats -progress pipe:1 -stats_period 1 \
+                 -thread_queue_size 1024 -f rawvideo -pix_fmt rgba -s 1920x1080 -framerate 30000/1001 -i pipe:0 \
+                 -thread_queue_size 1024 -probesize 32 -f f32le -ar 48000 -ac 2 -i tcp://127.0.0.1:50123 \
+                 -map 0:v -map 1:a {FILE_COLOUR} \
+                 -c:v libx264 -preset veryfast -crf 20 -profile:v high -pix_fmt yuv420p {FILE_KEYS} file:{MOVIE}"
+            )
+        );
+    }
+
+    #[test]
+    fn a_recording_ignores_the_bitrates_and_the_audio_format_of_the_job() {
+        let mut other = file_job("libx264");
+        other.video_bitrate_kbps = 9000;
+        other.audio_bitrate_kbps = 320;
+        other.sample_rate = 44_100;
+        other.channels = 1;
+        assert_eq!(from_map(&other), from_map(&file_job("libx264")));
+    }
+
+    #[test]
+    fn a_recording_logs_its_path_and_a_stream_hides_its_key() {
+        assert_eq!(
+            redacted_args(&file_job("libx264")).last().map(String::as_str),
+            Some(format!("file:{MOVIE}").as_str())
+        );
+        assert_eq!(
+            redacted_args(&job("libx264", 30.0)).last().map(String::as_str),
+            Some("rtmp://127.0.0.1:1935/live/****")
         );
     }
 

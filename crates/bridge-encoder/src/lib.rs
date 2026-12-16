@@ -37,4 +37,4 @@ pub use output::{
 pub use probe::{probe_encoders, version};
 pub use process::{AudioTelemetry, Telemetry};
 pub use progress::{EncoderProgress, ProgressParser};
-pub use target::{MASK, Target};
+pub use target::{Destination, MASK, NotUtf8Path, Target};

@@ -17,7 +17,7 @@ use crate::args::{EncoderJob, Input};
 use crate::classify::FailureReason;
 use crate::encoders::pick;
 use crate::process::{ProgramFeed, RunEvent, Telemetry, Timing, failure, run};
-use crate::target::Target;
+use crate::target::{Destination, Target};
 use bridge_project::Rate;
 use bridge_render::{FrameBus, Size, frame_size};
 
@@ -314,7 +314,7 @@ impl Actor {
             audio_bitrate_kbps: settings.audio_bitrate_kbps,
             sample_rate: settings.sample_rate,
             channels: settings.channels,
-            target: Target::new(&settings.url, &settings.stream_key),
+            destination: Destination::Rtmp(Target::new(&settings.url, &settings.stream_key)),
             pcm_port: None,
         };
 

@@ -25,6 +25,7 @@ use crate::avsync::{PictureQueue, align_shift};
 use crate::child_guard;
 use crate::classify::{FailureReason, classify};
 use crate::progress::{EncoderProgress, ProgressParser};
+use crate::target::Destination;
 
 /// Lines of stderr kept for the error details.
 const STDERR_TAIL: usize = 30;
@@ -128,7 +129,11 @@ pub(crate) fn failure(
     }
     if let Some(job) = job {
         details.insert("encoder".to_owned(), Value::from(job.encoder.clone()));
-        details.insert("url".to_owned(), Value::from(job.target.redacted()));
+        let (key, value) = match &job.destination {
+            Destination::Rtmp(_) => ("url", job.destination.redacted()),
+            Destination::File(_) => ("file", job.destination.redacted()),
+        };
+        details.insert(key.to_owned(), Value::from(value));
     }
     if !stderr.is_empty() {
         details.insert("stderr".to_owned(), Value::from(stderr));
@@ -328,11 +333,11 @@ fn spawn_stderr_reader(
 ) -> Option<JoinHandle<()>> {
     child.stderr.take().map(|stderr| {
         let tail = Arc::clone(tail);
-        let target = job.target.clone();
+        let destination = job.destination.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                let line = target.redact_text(&line);
+                let line = destination.redact_text(&line);
                 tracing::debug!(target: "ffmpeg", "{line}");
                 let mut tail = tail.lock().unwrap_or_else(PoisonError::into_inner);
                 if tail.len() == STDERR_TAIL {
@@ -424,7 +429,7 @@ async fn supervise(
             Some(block) = blocks.recv() => {
                 if !live && block.wrote_output() {
                     live = true;
-                    tracing::info!(target = %job.target, encoder = %job.encoder, "publication is up");
+                    tracing::info!(destination = %job.destination, encoder = %job.encoder, "publication is up");
                     let _ = events.send(RunEvent::Live);
                 }
                 telemetry.send_modify(|telemetry| telemetry.progress = Some(block));
@@ -818,6 +823,38 @@ mod tests {
 
     fn ntsc() -> Rate {
         Rate { num: 30_000, den: 1001 }
+    }
+
+    #[test]
+    fn a_failed_run_names_its_destination_without_the_key() {
+        let job = |destination| EncoderJob {
+            input: Input::RawPipe,
+            width: 1280,
+            height: 720,
+            rate: ntsc(),
+            encoder: "libx264".to_owned(),
+            video_bitrate_kbps: 4500,
+            keyframe_interval_sec: 2.0,
+            audio_bitrate_kbps: 160,
+            sample_rate: 48_000,
+            channels: 2,
+            destination,
+            pcm_port: None,
+        };
+        let details = |destination| {
+            let job = job(destination);
+            let payload = failure(FailureReason::Exited, "gone".to_owned(), Some(&job), None, Vec::new());
+            payload.details.expect("details")
+        };
+        let stream = details(Destination::Rtmp(crate::target::Target::new(
+            "rtmp://a/live",
+            "secret-key",
+        )));
+        assert_eq!(stream["url"], "rtmp://a/live/****");
+        assert!(!stream.contains_key("file"));
+        let file = details(Destination::file(Path::new("/v/Wywiad z Żółwiem.mkv")).expect("utf-8"));
+        assert_eq!(file["file"], "/v/Wywiad z Żółwiem.mkv");
+        assert!(!file.contains_key("url"));
     }
 
     #[tokio::test]

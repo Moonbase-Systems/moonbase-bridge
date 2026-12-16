@@ -1,6 +1,8 @@
-//! The RTMP address with the stream key, and the form that may be logged.
+//! Where one `ffmpeg` run writes: the RTMP address with the stream key, or a file. The forms that
+//! may be logged.
 
 use std::fmt;
+use std::path::Path;
 
 /// Server address and stream key. `Debug` and `Display` hide the key.
 #[derive(Clone, PartialEq, Eq)]
@@ -65,6 +67,66 @@ impl fmt::Display for Target {
     }
 }
 
+/// A recording path that is not valid UTF-8. `ffmpeg` gets its arguments as text, and a lossy
+/// conversion would write the file somewhere else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotUtf8Path;
+
+impl fmt::Display for NotUtf8Path {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("the recording path is not valid UTF-8")
+    }
+}
+
+impl std::error::Error for NotUtf8Path {}
+
+/// What a run writes to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Destination {
+    /// A publication: address and stream key.
+    Rtmp(Target),
+    /// A recording: the path of the file, as text (see [`Destination::file`]).
+    File(String),
+}
+
+impl Destination {
+    /// A file destination. An error when `path` is not valid UTF-8.
+    pub fn file(path: &Path) -> Result<Self, NotUtf8Path> {
+        path.to_str().map(|path| Self::File(path.to_owned())).ok_or(NotUtf8Path)
+    }
+
+    /// The last argument of `ffmpeg`. A file gets `file:` in front, so a name like `a:b` or one
+    /// that starts with `-` is never read as a protocol or an option.
+    pub fn full(&self) -> String {
+        match self {
+            Self::Rtmp(target) => target.full(),
+            Self::File(path) => format!("file:{path}"),
+        }
+    }
+
+    /// The form for logs and `details`: the key and any password are masked. A path is no secret.
+    pub fn redacted(&self) -> String {
+        match self {
+            Self::Rtmp(target) => target.redacted(),
+            Self::File(path) => path.clone(),
+        }
+    }
+
+    /// Masks secrets wherever they appear in `text`, for `ffmpeg` output.
+    pub fn redact_text(&self, text: &str) -> String {
+        match self {
+            Self::Rtmp(target) => target.redact_text(text),
+            Self::File(_) => text.to_owned(),
+        }
+    }
+}
+
+impl fmt::Display for Destination {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.redacted())
+    }
+}
+
 /// The password in `scheme://user:password@host/...`, if any.
 fn password(url: &str) -> Option<&str> {
     let rest = &url[url.find("://")? + 3..];
@@ -109,6 +171,26 @@ mod tests {
             target.redact_text(line),
             "rtmps://user:****@ingest.example/app/****: Input/output error"
         );
+    }
+
+    #[test]
+    fn a_destination_masks_only_what_is_secret() {
+        let rtmp = Destination::Rtmp(Target::new("rtmp://live.twitch.tv/app", "live_123456_abc"));
+        assert_eq!(rtmp.full(), "rtmp://live.twitch.tv/app/live_123456_abc");
+        assert_eq!(rtmp.to_string(), "rtmp://live.twitch.tv/app/****");
+        let file = Destination::file(Path::new("/home/ola/Wideo/Wywiad z Żółwiem.mkv")).expect("utf-8");
+        assert_eq!(file.full(), "file:/home/ola/Wideo/Wywiad z Żółwiem.mkv");
+        assert_eq!(file.to_string(), "/home/ola/Wideo/Wywiad z Żółwiem.mkv");
+        assert_eq!(file.redact_text("a line"), "a line");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_utf8_is_refused() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(OsStr::from_bytes(b"/tmp/\xff.mkv"));
+        assert_eq!(Destination::file(path), Err(NotUtf8Path));
     }
 
     #[test]
