@@ -653,6 +653,8 @@ async fn publishes_a_fade_from_black_to_white() {
         .await
         .expect("report in time");
     assert_eq!(first, Some(OutputEvent::Live));
+    // The server lists the stream a moment after `Live`, and refuses a reader before that.
+    probe_streams(&url, KEY).await;
 
     let dir = tempfile::tempdir().expect("temp dir");
     let record = Command::new(&ffmpeg)
