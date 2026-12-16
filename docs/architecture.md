@@ -92,11 +92,11 @@ Studio ──command──► bridge-server ──► SessionApp ──► Sessi
 watch<LoadedProject> + watch<Program scene>
         │
         ▼
-ProgramRenderer ──► FrameBus (newest frame) ──┬──► frame writer in FfmpegOutput ──► ffmpeg stdin
+ProgramRenderer ──► FrameBus (last 4 frames) ─┬──► frame writer in FfmpegOutput ──► ffmpeg stdin
 (bridge-render, own thread)                   └──► GET /program.mjpeg
 ```
 
-`ProgramRenderer` reads the loaded project and the Program scene, draws on its own thread, and publishes the newest frame. The frame writer inside `FfmpegOutput` owns the stream clock (ADR-011).
+`ProgramRenderer` reads the loaded project and the Program scene, draws on its own thread, and publishes every frame in the order it was drawn. The bus remembers the last 4 for the frame writer, which needs each of them; the other consumers take the newest. The frame writer inside `FfmpegOutput` owns the stream clock (ADR-011).
 
 ## Program mix
 

@@ -687,7 +687,7 @@ impl FrameWriter {
         let mut mismatch_logged = false;
         let mut next_av_log: Option<tokio::time::Instant> = None;
         let mut watching = true;
-        self.take_frame(&mut queue, &mut mismatch_logged);
+        self.take_frames(&mut queue, &mut mismatch_logged);
         loop {
             let deadline = start + self.rate.frame_time(tick);
             loop {
@@ -695,9 +695,9 @@ impl FrameWriter {
                     () = tokio::time::sleep_until(deadline) => break,
                     open = self.frames.changed(), if watching => watching = open,
                 }
-                self.take_frame(&mut queue, &mut mismatch_logged);
+                self.take_frames(&mut queue, &mut mismatch_logged);
             }
-            self.take_frame(&mut queue, &mut mismatch_logged);
+            self.take_frames(&mut queue, &mut mismatch_logged);
             // The audio of a frame goes first. It only reaches the queue here, so `ffmpeg`
             // opening its audio input late cannot hold the first frame back.
             let live = self.live();
@@ -764,17 +764,15 @@ impl FrameWriter {
         }
     }
 
-    /// Puts the newest frame of the renderer into the queue, if it fits the stream.
-    fn take_frame(&mut self, queue: &mut PictureQueue, mismatch_logged: &mut bool) {
-        let Some(frame) = self.frames.latest() else {
-            return;
-        };
-        if frame.width == self.width && frame.height == self.height {
-            queue.push(frame);
-        } else if !*mismatch_logged {
+    /// Puts the frames the renderer made since the last call into the queue.
+    fn take_frames(&mut self, queue: &mut PictureQueue, mismatch_logged: &mut bool) {
+        let mismatch = queue_frames(&mut self.frames, queue, (self.width, self.height));
+        if let Some(size) = mismatch
+            && !*mismatch_logged
+        {
             // The profile changed after `stream.start`; the stream keeps its size.
             tracing::warn!(
-                frame = ?(frame.width, frame.height),
+                frame = ?size,
                 stream = ?(self.width, self.height),
                 "Program frame size differs from the stream, repeating the last frame"
             );
@@ -789,6 +787,21 @@ impl FrameWriter {
             .as_ref()
             .is_some_and(EncoderProgress::wrote_output)
     }
+}
+
+/// Queues every frame published since the last call that has the size `stream`, in order. Returns
+/// the size of one that does not.
+fn queue_frames(frames: &mut FrameSubscription, queue: &mut PictureQueue, stream: (u32, u32)) -> Option<(u32, u32)> {
+    let mut mismatch = None;
+    for frame in frames.take_new() {
+        let size = (frame.width, frame.height);
+        if size == stream {
+            queue.push(frame);
+        } else {
+            mismatch = Some(size);
+        }
+    }
+    mismatch
 }
 
 /// Opaque black, for the ticks before the renderer's first frame.
@@ -836,6 +849,47 @@ mod tests {
         let end = pump(listener, rx, Duration::from_millis(100)).await;
         assert_eq!(end, PumpEnd::NotConnected);
         assert!(started.elapsed() < Duration::from_millis(300));
+    }
+
+    #[test]
+    fn two_frames_published_at_once_are_both_sent() {
+        const PERIOD_NS: u64 = 33_333_333;
+        let frame = |number: u64, width: u32| {
+            Arc::new(Frame {
+                seq: number,
+                width,
+                height: 1,
+                drawn_ns: 1_000_000_000 + number * PERIOD_NS,
+                data: vec![0; width as usize * 4],
+            })
+        };
+        let bus = bridge_render::FrameBus::new();
+        let mut frames = bus.subscribe();
+        let mut queue = PictureQueue::new(PERIOD_NS);
+        let mut sent = Vec::new();
+        for number in 0..40 {
+            // The GPU gives the frames back in pairs: the writer wakes once for two.
+            bus.publish(Some(frame(number, 2)));
+            if number % 2 == 0 {
+                continue;
+            }
+            assert_eq!(queue_frames(&mut frames, &mut queue, (2, 1)), None);
+            // The sound of two ticks, two frames old.
+            for tick in [number - 1, number] {
+                let audio_ns = (1_000_000_000 + tick * PERIOD_NS) - 2 * PERIOD_NS - PERIOD_NS / 2;
+                sent.push(queue.choose(Some(audio_ns)).expect("frame").seq);
+            }
+        }
+        // The first frame waits for its sound, then every frame goes once.
+        assert_eq!(sent[2..], (0..38).collect::<Vec<u64>>());
+
+        // A frame of another size stays out and is reported; the one after it still goes in.
+        let held = queue.len();
+        bus.publish(Some(frame(40, 4)));
+        bus.publish(Some(frame(41, 2)));
+        assert_eq!(queue_frames(&mut frames, &mut queue, (2, 1)), Some((4, 1)));
+        assert_eq!(queue.len(), held + 1);
+        assert_eq!(queue.newest().map(|frame| frame.seq), Some(41));
     }
 
     #[test]
