@@ -17,7 +17,13 @@ use crate::live::{LiveError, LiveStatus};
 use crate::manager::{LINGER, RETRY};
 
 /// An open capture. Dropping it closes the device.
-pub trait AudioSession: Send {}
+pub trait AudioSession: Send {
+    /// The number of consumers changed, or the session was just opened. The session of a video
+    /// decoder holds the picture of its film while someone reads the sound.
+    ///
+    /// Called with the manager locked: it must not block and must not call this manager.
+    fn consumers_changed(&self, _count: usize) {}
+}
 
 /// Opens sessions. Runs on the manager thread, never on the caller of `acquire`.
 pub trait AudioSessionFactory: Send + Sync {
@@ -154,6 +160,9 @@ impl AudioManager {
             }
             entry.refs += 1;
             entry.idle_since = None;
+            if let Some(session) = &entry.session {
+                session.consumers_changed(entry.refs);
+            }
             entry.live.clone()
         };
         self.inner.wake.notify_all();
@@ -237,7 +246,10 @@ fn sweep(inner: &Inner, now: Instant) {
         };
         entry.opening = false;
         match result {
-            Ok(session) => entry.session = Some(session),
+            Ok(session) => {
+                session.consumers_changed(entry.refs);
+                entry.session = Some(session);
+            }
             Err(error) => {
                 // A device that stays away fails every `retry`: one warning says it.
                 let repeated = matches!(sink.status(), LiveStatus::Failed(last) if last.code == error.code);
@@ -280,6 +292,9 @@ impl Drop for AudioSubscription {
             entry.refs = entry.refs.saturating_sub(1);
             if entry.refs == 0 {
                 entry.idle_since = Some((self.inner.clock)());
+            }
+            if let Some(session) = &entry.session {
+                session.consumers_changed(entry.refs);
             }
         }
     }

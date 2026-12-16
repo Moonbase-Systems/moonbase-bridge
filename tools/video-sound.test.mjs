@@ -5,6 +5,9 @@ import test from 'node:test';
 import {
   LIMITS,
   beepPeaks,
+  beepsInLevels,
+  judgeBeepsInLevels,
+  judgeFloorInLevels,
   decoderLines,
   decoderPids,
   judgeSteps,
@@ -221,4 +224,43 @@ test('the steps of a fader, a mute and the way back', () => {
   assert.deepEqual(failed(judgeSteps('m', steps([-6, 4], [-18, 4], [-100, 4], [-4.5, 4]))), ['m: back at full']);
   assert.deepEqual(failed(judgeSteps('m', steps([-6, 4], [-18, 4], [-100, 4], [-5, 4]))), []);
   assert.equal(everyOk(judgeSteps('m', steps([-100, 12]))), false);
+});
+
+// Meters: 15 a second, a beep of 0.2 s every 2 s is 3 readings at -6 dB, the rest is the floor.
+const meters = (from, to, { silent = false } = {}) => {
+  const events = [];
+  for (let at = from; at < to; at += 1000 / 15) {
+    const inBeep = !silent && (at % 2000) < 200;
+    events.push({ at, db: inBeep ? -6 : -60 });
+  }
+  return events;
+};
+
+test('beeps are runs of readings above the floor, a beep apart', () => {
+  const events = meters(0, 10_000);
+  assert.equal(beepsInLevels(events, 0, 10_000), 5);
+  assert.equal(beepsInLevels(events, 0, 3_000), 2);
+  assert.equal(beepsInLevels(events, 5_000, 5_100), 0);
+  // One loud reading is one beep, and two close ones are the same.
+  assert.equal(beepsInLevels([{ at: 0, db: -6 }, { at: 100, db: -6 }, { at: 900, db: -6 }], 0, 1000), 2);
+});
+
+test('the film plays on the meters when beeps come and not when they do not', () => {
+  assert.deepEqual(failed(judgeBeepsInLevels('m', meters(0, 10_000), 0, 10_000, 4)), []);
+  assert.deepEqual(failed(judgeBeepsInLevels('m', meters(0, 10_000), 0, 10_000, 6)), ['m: beeps in the meters']);
+  assert.deepEqual(failed(judgeBeepsInLevels('m', meters(0, 10_000, { silent: true }), 0, 10_000, 4)), ['m: beeps in the meters']);
+  // A faint reading (-45 dB) is not a beep.
+  const faint = meters(0, 10_000).map((event) => ({ ...event, db: event.db > -60 ? -45 : -60 }));
+  assert.deepEqual(failed(judgeBeepsInLevels('m', faint, 0, 10_000, 4)), ['m: beeps in the meters']);
+});
+
+test('a hidden film is on the floor with enough readings', () => {
+  assert.deepEqual(failed(judgeFloorInLevels('h', meters(0, 6_000, { silent: true }), 0, 6_000)), []);
+  assert.deepEqual(failed(judgeFloorInLevels('h', meters(0, 6_000), 0, 6_000)), ['h: meters on the floor']);
+  // A leak just over the floor fails, half a dB is allowed for the rounding of the meter.
+  assert.deepEqual(failed(judgeFloorInLevels('h', meters(0, 6_000, { silent: true }).map((e) => ({ ...e, db: -59.6 })), 0, 6_000)), []);
+  assert.deepEqual(failed(judgeFloorInLevels('h', meters(0, 6_000, { silent: true }).map((e) => ({ ...e, db: -59 })), 0, 6_000)), ['h: meters on the floor']);
+  // No readings at all is no proof.
+  assert.deepEqual(failed(judgeFloorInLevels('h', [], 0, 6_000)), ['h: meters on the floor']);
+  assert.deepEqual(failed(judgeFloorInLevels('h', meters(0, 500, { silent: true }), 0, 500)), ['h: meters on the floor']);
 });

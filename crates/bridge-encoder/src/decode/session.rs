@@ -114,10 +114,12 @@ impl VideoSessions {
         };
         let path = self.library.assets.join(&key.sha256);
         if !path.is_file() {
-            return Err(failure(
+            let error = failure(
                 source_error_code::ASSET_MISSING,
                 "the video file is not in the Bridge cache",
-            ));
+            );
+            tell_the_mix(self.sounds.as_ref(), key, &error);
+            return Err(error);
         }
         // A reopened source still says why it failed, which would close this session at once.
         sink.set_status(LiveStatus::Starting);
@@ -151,6 +153,14 @@ impl SessionFactory for VideoSessions {
             SessionKey::Video(key) => self.open_video(key, sink),
             other => self.inner.open(other, sink),
         }
+    }
+}
+
+/// The mix reads the sound of this film and reports a failed decoder to Studio, also when the
+/// renderer sleeps: it hears of the failure on the sink of its sound.
+fn tell_the_mix(sounds: Option<&VideoSounds>, key: &VideoKey, error: &LiveError) {
+    if let Some(target) = sounds.and_then(|sounds| sounds.target(key)) {
+        target.sink.set_status(LiveStatus::Failed(error.clone()));
     }
 }
 
@@ -449,10 +459,12 @@ impl Player {
             return;
         }
         self.sink.clear_frame();
-        self.sink.set_status(LiveStatus::Failed(failure(
+        let error = failure(
             source_error_code::DECODE_FAILED,
             format!("ffmpeg cannot decode the video: {message}"),
-        )));
+        );
+        tell_the_mix(self.sounds.as_ref(), &self.key, &error);
+        self.sink.set_status(LiveStatus::Failed(error));
     }
 
     /// Starts `ffmpeg`, unless the session closes. A decode (not `probing`) also waits for a

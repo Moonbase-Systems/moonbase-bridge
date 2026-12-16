@@ -301,9 +301,10 @@ win-ffmpeg-beside: fetch-ffmpeg-win
 # `recordings` folder beside the script; each says FAIL when Bridge does not advertise `recording`.
 # The benchmark of the wizard (bench, bench-preempt, bench-refuse) runs without names too, in about a
 # minute with one encoder, and prints its numbers; each says FAIL when Bridge does not advertise `benchmark`.
-# The sound of video layers (video-sound, video-sound-fps (60 fps without `--fps`), video-sound-uneven, video-sound-hidden, video-sound-scene,
-# video-sound-twice, video-sound-mixer, video-sound-off) runs without names too, in about 10 minutes; each
-# says FAIL when Bridge does not advertise `visual_audio`. `video-sound-long` only by name:
+# The sound of video layers (video-sound, video-sound-fps (60 fps without `--fps`), video-sound-idle (nothing streamed: the film's meters), video-sound-uneven, video-sound-hidden, video-sound-scene,
+# video-sound-twice, video-sound-mixer, video-sound-off) runs without names too, in about 11 minutes; each
+# says FAIL when Bridge does not advertise `visual_audio`. `--monitor` lets Bridge play its monitor (on the PC's default output; for `video-sound-idle`).
+# `video-sound-long` only by name:
 #   just av-check-win video-sound-long --minutes 120 --fps 30 --size 1920x1080
 # `record-long` only by name. CPU, speed and GB per hour of the recorder at 1080p:
 #   just av-check-win record --size 1920x1080 --fps 30   (and --fps 60)

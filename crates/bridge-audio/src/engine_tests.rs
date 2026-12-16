@@ -2204,6 +2204,41 @@ fn an_error_of_the_picture_is_neither_reported_nor_cleared_by_the_mix() {
     assert_eq!(video_keys(&harness).len(), 1, "it plays again");
 }
 
+/// What a video decoder says on the sink of the film's sound when its file or its stream fails.
+fn missing_film() -> LiveError {
+    LiveError {
+        code: source_error_code::ASSET_MISSING,
+        message: "the video file is not in the Bridge cache".to_owned(),
+    }
+}
+
+#[test]
+fn a_film_whose_decoder_fails_is_reported_by_the_mix_once_and_its_recovery_too() {
+    let mut doc = fixture();
+    with_video(&mut doc, 0);
+    let mut harness = Harness::with_doc(doc);
+    let key = AudioKey::Video(picture_key(&harness, VIDEO_SOURCE).expect("a picture"));
+    harness.fake.set_open_error(&key, Some(missing_film()));
+    harness.run(6.0);
+    let events = harness.events();
+    assert_eq!(events.len(), 1, "once per cause and revision: {events:?}");
+    match &events[0] {
+        AudioSourceEvent::Error(error) => {
+            assert_eq!(error.source_id, SourceId::from(VIDEO_SOURCE));
+            assert_eq!(error.code, source_error_code::ASSET_MISSING);
+        }
+        other @ AudioSourceEvent::Recovered(_) => panic!("{other:?}"),
+    }
+    // The file arrives, the decoder plays and says so with its first packet.
+    harness.fake.set_open_error(&key, None);
+    harness.run(6.0);
+    let events = harness.events();
+    assert!(
+        matches!(events.as_slice(), [AudioSourceEvent::Recovered(recovered)] if recovered.source_id == SourceId::from(VIDEO_SOURCE)),
+        "{events:?}"
+    );
+}
+
 #[test]
 fn forty_video_layers_leave_the_microphone_its_slot() {
     let mut doc = fixture();

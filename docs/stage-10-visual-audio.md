@@ -18,6 +18,19 @@ Cel: warstwa wideo albo animacja z plikiem wideo gra swój dźwięk w miksie Pro
 - Błędy obrazu zgłasza renderer. Miks nie zgłasza błędów ani powrotów źródeł wideo, żeby nie powtarzać ich ani nie kasować.
 - Źródła zwykłe dostają miejsca w miksie przed źródłami wideo (`MAX_INPUTS`), więc mikrofon nigdy nie traci miejsca na rzecz warstwy.
 
+## Film bez renderera
+
+Gdy nikt nie ogląda Programu (brak strumienia, nagrania i podglądu), renderer śpi i nic nie subskrybuje filmu. Miks trzyma więc własny udział w tej samej sesji wideo (`SessionKey::Video` z tym samym `VideoKey`), dzięki czemu dekoder działa, a poziomy i monitor grają film.
+
+- Udział bierze sesja audio filmu (`Attachment` w `video_sound.rs`) w `consumers_changed`, które `AudioManager` woła przy `acquire`, po otwarciu sesji i przy zwolnieniu klucza. Źródłem prawdy jest `audio_key`: klucz `AudioKey::Video` istnieje tylko dla widocznego filmu z kanałem w scenie Program, więc bez takiego filmu nic się nie dekoduje.
+- Udział kończy się od razu, gdy miks puści klucz, a nie po czasie `LINGER` sesji audio. Ukryty film nadal się wstrzymuje i milknie, a `restart_on_activate` działa jak dotąd, bo liczba odbiorców spada do 0.
+- To jedna sesja: renderer dołącza i odchodzi bez restartu, przerwy i drugiego `ffmpeg`. Dołączenie renderera po śnie to co najwyżej jedno ponowne wyrównanie fazy (poprzedni wskaźnik taktu jest stary, ale leży na swojej siatce).
+- `VideoSounds` trzyma słaby wskaźnik na `SourceManager` (sesje trzymają `VideoSounds`, więc silny zrobiłby cykl). `acquire` nie czeka: sesję otwiera wątek menedżera, a blokada audio i blokada menedżera obrazu nigdy nie są brane w odwrotnej kolejności.
+- Brak pliku assetu po stronie dekodera jest ponawiany jak dotąd (`a_missing_file_is_looked_for_again`). Odzyskanie po utracie GPU nie dotyka udziału miksu.
+- Błędy: gdy dekoder filmu zawiedzie (`asset_missing` przy braku pliku w cache, `decode_failed`), mówi to też na sinku dźwięku (`tell_the_mix`), a miks wysyła `source.error` raz na przyczynę i rewizję, także gdy renderer śpi, i `source.recovered` przy pierwszym pakiecie. Inne błędy dźwięku wideo dalej nie są błędami źródła. Gdy zgłoszą to i renderer, i miks, Studio dostaje jedno zgłoszenie: `OneReport` w `main.rs` odrzuca błąd, który drugi zgłaszający już wysłał (to samo źródło i kod, bez powrotu), i drugi powrót. Studio wysyła brakujący plik dopiero po takim zgłoszeniu.
+- Film z `playbackMode: once` gra teraz od `session.load`, choć nikt nie słucha, i zostaje „zakończony” (`REMEMBERED` w `decode/session.rs`) do końca życia Bridge, także po przeładowaniu Studio. Tego tu nie zmieniamy. Restart przez operatora przyjdzie z `media.control` (druga gałąź). Udział miksu nie spala jednorazowego przebiegu przed czasem: istnieje dopiero z kluczem `AudioKey::Video` (widoczny film z kanałem i digestem), a brak pliku kończy się błędem, który nie zapamiętuje pozycji (test `a_film_without_its_file_tells_the_mix_and_is_not_started_before_the_file_comes`).
+- Test na Windows: `just av-check-win video-sound-idle`. Film w pętli, zero odbiorców renderera, poziomy kanału z `audio.levels` przez 30 s (widoczny, ukryty, znów widoczny), potem start strumienia w tym samym przebiegu. Z `--monitor` Bridge startuje bez `--no-monitor` i film słychać na domyślnym wyjściu; domyślnie nic nie gra.
+
 ## Limity
 
 - Dźwięk wideo nigdy nie wstrzymuje obrazu: brakujący dźwięk to cisza, spóźniony jest odrzucany. Spóźniona klatka jest odrzucana, dopóki dźwięk jest na czas (najwyżej 8 pod rząd), potem zegar się opóźnia, jak bez dźwięku.
