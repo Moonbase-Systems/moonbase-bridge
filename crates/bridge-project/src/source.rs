@@ -86,7 +86,7 @@ pub struct BrowserSource {
     pub width: f64,
     /// Page height in pixels.
     pub height: f64,
-    /// Page zoom. Studio's default is 1.
+    /// Page zoom. Studio no longer writes it, and the default is 1.
     #[serde(default = "one")]
     pub zoom: f64,
     /// Mix the page audio.

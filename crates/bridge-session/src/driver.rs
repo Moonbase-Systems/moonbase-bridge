@@ -409,7 +409,7 @@ impl<O: Output> Shared<O> {
         }
     }
 
-    /// `overlay.voice.*`. Studio keeps the triggers and limits, so the session only checks the
+    /// `overlay.voice.*`. Studio decides when a sound plays, so the session only checks the
     /// command against the document and hands it to the mixer.
     fn overlay_voice(&self, frame: ClientFrame) -> Result<(), ErrorPayload> {
         let fail = |code, message: &str| {

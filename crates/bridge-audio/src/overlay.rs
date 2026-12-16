@@ -954,8 +954,7 @@ mod tests {
             }));
             sounds.push(json!({
                 "id": format!("sound-{index}"), "name": "s", "assetId": id, "volumeDb": 0,
-                "muted": false, "enabled": true, "loop": false, "startTimeSec": 0, "playbackRate": 1,
-                "maxInstances": 1, "cooldownMs": 0, "restartPolicy": "allow"
+                "muted": false, "loop": false, "startTimeSec": 0, "playbackRate": 1
             }));
         }
         doc["project"]["audioMixer"]["overlay"]["sounds"] = json!(sounds);

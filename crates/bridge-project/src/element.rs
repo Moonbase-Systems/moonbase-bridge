@@ -107,7 +107,7 @@ pub enum ElementKind {
     Animation(SourceRef),
     /// `audioVisual`: an audio meter bound to a mixer channel.
     AudioVisual(ChannelRef),
-    /// `overlay`: lower third, alert, counter.
+    /// `overlay`: lower third, counter.
     Overlay(OverlayElement),
     /// A type this Bridge does not know. Program Output skips it.
     Unknown {
@@ -159,7 +159,7 @@ pub struct ChannelRef {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlayElement {
-    /// `lower-third`, `alert`, `counter`, `custom`, or a newer kind.
+    /// `lower-third`, `counter`, `custom`, or a newer kind.
     pub overlay_kind: String,
     /// Kind-specific content.
     pub content: Map<String, Value>,

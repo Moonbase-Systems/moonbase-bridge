@@ -505,7 +505,6 @@ fn reads_the_overlay_bus_and_the_monitor_device() {
     assert_eq!(sound.name, "Sting");
     assert!((sound.volume_db - -6.0).abs() < f64::EPSILON);
     assert!(sound.looping);
-    assert!(sound.enabled);
     assert!(!sound.muted);
     assert!((sound.start_time_sec - 0.5).abs() < f64::EPSILON);
     assert_eq!(sound.end_time_sec, Some(2.0));
@@ -537,7 +536,6 @@ fn an_overlay_sound_takes_the_studio_defaults() {
     doc["project"]["audioMixer"]["overlay"]["sounds"] = json!([{ "id": "s-1", "name": "Bare", "assetId": asset }]);
     let project = parse(&blob(doc)).expect("accepted").project;
     let sound = &project.audio_mixer.overlay.sounds[0];
-    assert!(sound.enabled);
     assert!(!sound.looping);
     assert!(!sound.muted);
     assert!((sound.playback_rate - 1.0).abs() < f64::EPSILON);
@@ -565,4 +563,30 @@ fn an_overlay_sound_with_a_missing_asset_is_an_issue() {
         MissingRef::Asset(bridge_project::AssetId::from("gone"))
     );
     assert!(parsed.issues[0].location.starts_with("overlay sound"));
+}
+
+/// Studio no longer writes the alert fields (and the browser `zoom`, whose default Bridge keeps). A document that still has them parses to the same
+/// project as one without them: Bridge reads none of them.
+#[test]
+fn an_old_document_with_the_removed_overlay_fields_parses_equal_to_a_new_one() {
+    let new = load("audio-mixer.json");
+    let mut old = new.clone();
+    let overlay = &mut old["project"]["audioMixer"]["overlay"];
+    overlay["triggers"] = json!([{ "id": "t-1", "event": "shown", "soundId": "s-1" }]);
+    overlay["maxInstances"] = json!(16);
+    overlay["sceneChangePolicy"] = json!("stop-scene-sounds");
+    for sound in overlay["sounds"].as_array_mut().expect("sounds") {
+        sound["enabled"] = json!(false);
+        sound["maxInstances"] = json!(1);
+        sound["cooldownMs"] = json!(500);
+        sound["restartPolicy"] = json!("queue");
+    }
+    let parse_overlay = |doc: Value| parse(&blob(doc)).expect("accepted").project.audio_mixer.overlay;
+    assert!(
+        !new["project"]["audioMixer"]["overlay"]["sounds"]
+            .as_array()
+            .expect("sounds")
+            .is_empty()
+    );
+    assert_eq!(parse_overlay(old), parse_overlay(new));
 }

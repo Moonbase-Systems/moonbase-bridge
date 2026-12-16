@@ -77,10 +77,8 @@
         "solo": false,
         "monitoring": "off",
         "effects": [],
-        "maxInstances": 16,
         "sceneChangePolicy": "continue",
-        "sounds": [],
-        "triggers": []
+        "sounds": []
       }
     },
     "transitions": [

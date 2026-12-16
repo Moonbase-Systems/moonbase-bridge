@@ -268,7 +268,7 @@ pub(crate) fn document(width: u32, height: u32) -> ProjectBlob {
             "master": { "volume": 1, "muted": false, "effects": [] }, "channels": [], "presets": [],
             "overlay": {
                 "faderDb": 0, "muted": false, "solo": false, "monitoring": "off", "effects": [],
-                "maxInstances": 16, "sceneChangePolicy": "continue", "sounds": [], "triggers": []
+                "sounds": []
             }
         },
         "transitions": [],

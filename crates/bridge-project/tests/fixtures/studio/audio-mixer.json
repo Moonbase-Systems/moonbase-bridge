@@ -284,7 +284,6 @@
             "id": "00000000-0000-4000-8000-000000000015"
           }
         ],
-        "maxInstances": 16,
         "sceneChangePolicy": "continue",
         "sounds": [
           {
@@ -293,17 +292,13 @@
             "assetId": "00000000-0000-4000-8000-000000000016",
             "volumeDb": -6,
             "muted": false,
-            "enabled": true,
             "loop": true,
             "startTimeSec": 0.5,
             "endTimeSec": 2,
             "playbackRate": 1.25,
-            "maxInstances": 4,
-            "cooldownMs": 0,
             "restartPolicy": "allow"
           }
-        ],
-        "triggers": []
+        ]
       }
     },
     "transitions": [],

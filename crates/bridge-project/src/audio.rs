@@ -23,7 +23,9 @@ pub struct AudioMixer {
 
 /// `audioMixer.overlay`.
 ///
-/// Triggers, instance limits, cooldown, and the scene policy stay in Studio.
+/// Bridge reads the fader, mute, solo, monitoring, effects and sounds. Studio no longer writes
+/// triggers, instance limits, a cooldown or a scene policy, and an old document that has them
+/// parses the same: the fields are not read.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct OverlayBus {
@@ -71,9 +73,6 @@ pub struct OverlaySound {
     /// Muted.
     #[serde(default)]
     pub muted: bool,
-    /// A disabled sound is not triggered. Studio decides, Bridge only keeps it.
-    #[serde(default = "enabled_default")]
-    pub enabled: bool,
     /// Play again from `start_time_sec` at the end.
     #[serde(default, rename = "loop")]
     pub looping: bool,
@@ -85,10 +84,6 @@ pub struct OverlaySound {
     /// Playback speed, 0.25 to 4.
     #[serde(default = "playback_rate_default")]
     pub playback_rate: f64,
-}
-
-const fn enabled_default() -> bool {
-    true
 }
 
 const fn playback_rate_default() -> f64 {
