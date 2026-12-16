@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 use crate::device::DeviceKind;
 use crate::error::{ErrorCode, ErrorPayload};
-use crate::ids::SceneId;
+use crate::ids::{SceneId, SourceId};
 
 /// Project document as JSON.
 ///
@@ -72,6 +72,33 @@ pub struct DevicesList {
     /// Kinds to include. Omitted means every kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kinds: Option<Vec<DeviceKind>>,
+}
+
+/// What `media.control` does to a film.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaAction {
+    /// Let the film run. After a stop or a pause it goes on, and at the end of a `once` it starts again.
+    Play,
+    /// Freeze the picture and the sound where they are.
+    Pause,
+    /// Go back to the first frame and hold there.
+    Stop,
+    /// Start from the beginning and play.
+    Restart,
+}
+
+/// Body of `media.control`. Added in 1.12.
+///
+/// Acts on an `animation` source whose `mediaKind` is `video` and that has a file digest. Any other
+/// source is `invalid_payload`. Play, pause and stop are idempotent. Each `restart` starts again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaControl {
+    /// Source to act on. It need not be in Program: the hold is stored and applied when the film opens.
+    pub source_id: SourceId,
+    /// What to do.
+    pub action: MediaAction,
 }
 
 #[cfg(test)]

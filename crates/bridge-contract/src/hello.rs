@@ -70,6 +70,11 @@ pub const FEATURE_BENCHMARK: &str = "benchmark";
 /// a visible element of the Program scene shows the source. Added in 1.11.
 pub const FEATURE_VISUAL_AUDIO: &str = "visual_audio";
 
+/// `capabilities.features` value: `media.control` plays, pauses, stops and restarts the film of an
+/// `animation` source, and `media.state` is sent. Needs a renderer, the asset store and `ffmpeg`,
+/// not the mix. Added in 1.12.
+pub const FEATURE_MEDIA_CONTROL: &str = "media_control";
+
 /// A GPU adapter Bridge can render with. Added in 1.5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

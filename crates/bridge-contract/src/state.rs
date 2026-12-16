@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ErrorPayload;
-use crate::ids::SceneId;
+use crate::ids::{SceneId, SourceId};
 
 /// Lifecycle of the loaded project inside Bridge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -254,6 +254,37 @@ pub struct BenchmarkStatePayload {
     /// The numbers. Present when `state` is `completed`, and only then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<BenchmarkResult>,
+}
+
+/// How the operator holds a film.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaHoldState {
+    /// Frozen where it was.
+    Paused,
+    /// Back at the first frame and frozen there.
+    Stopped,
+}
+
+/// One film the operator holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaHold {
+    /// Source of the film.
+    pub source_id: SourceId,
+    /// How it is held.
+    pub state: MediaHoldState,
+}
+
+/// Body of a `media.state` event. Added in 1.12.
+///
+/// It lists every film the operator holds, so Studio replaces what it knew. A source that is not
+/// listed plays, or has reached its end, by itself. It carries no position and no "ended".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaStatePayload {
+    /// Films held by `media.control`, in no particular order.
+    pub held: Vec<MediaHold>,
 }
 
 #[cfg(test)]

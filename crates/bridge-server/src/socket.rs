@@ -420,7 +420,8 @@ fn request_id(frame: &ClientFrame) -> &RequestId {
         | ClientFrame::RecordingStart { id, .. }
         | ClientFrame::RecordingStop { id, .. }
         | ClientFrame::BenchmarkStart { id, .. }
-        | ClientFrame::BenchmarkCancel { id, .. } => id,
+        | ClientFrame::BenchmarkCancel { id, .. }
+        | ClientFrame::MediaControl { id, .. } => id,
     }
 }
 
@@ -443,6 +444,7 @@ fn command_name(frame: &ClientFrame) -> &'static str {
         ClientFrame::RecordingStop { .. } => "recording.stop",
         ClientFrame::BenchmarkStart { .. } => "benchmark.start",
         ClientFrame::BenchmarkCancel { .. } => "benchmark.cancel",
+        ClientFrame::MediaControl { .. } => "media.control",
     }
 }
 

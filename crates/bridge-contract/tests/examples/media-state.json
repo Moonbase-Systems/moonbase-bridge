@@ -1,0 +1,9 @@
+{
+  "type": "media.state",
+  "payload": {
+    "held": [
+      { "sourceId": "src-intro", "state": "paused" },
+      { "sourceId": "src-outro", "state": "stopped" }
+    ]
+  }
+}

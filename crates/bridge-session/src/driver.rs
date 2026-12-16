@@ -387,6 +387,14 @@ impl<O: Output> Shared<O> {
                 details: None,
             });
         }
+        if let ClientFrame::MediaControl { .. } = frame {
+            // The film port arrives with step 5; until then no Bridge holds a film.
+            return Err(ErrorPayload {
+                code: ErrorCode::NotSupported,
+                message: "this Bridge does not control films".to_owned(),
+                details: None,
+            });
+        }
         let Some(command) = Command::from_frame(frame) else {
             return Err(ErrorPayload {
                 code: ErrorCode::Internal,

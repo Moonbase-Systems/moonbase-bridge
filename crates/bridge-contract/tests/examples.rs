@@ -159,3 +159,15 @@ fn the_health_and_hello_examples_name_the_current_version() {
     assert_eq!(read("health.json")["contract"], version, "health.json");
     assert_eq!(read("hello.json")["payload"]["contract"], version, "hello.json");
 }
+
+#[test]
+fn media_control_reads_its_four_actions_and_rejects_others() {
+    let frame = |action: &str| {
+        format!(r#"{{"type":"media.control","id":"c-1","payload":{{"sourceId":"s-1","action":"{action}"}}}}"#)
+    };
+    for action in ["play", "pause", "stop", "restart"] {
+        parse_client_frame(frame(action).as_bytes()).unwrap_or_else(|error| panic!("{action}: {error}"));
+    }
+    let error = parse_client_frame(frame("rewind").as_bytes()).expect_err("unknown action");
+    assert_eq!(error.code(), ErrorCode::InvalidPayload);
+}

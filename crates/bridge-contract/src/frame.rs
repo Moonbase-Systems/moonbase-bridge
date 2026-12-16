@@ -9,7 +9,8 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::command::{
-    DevicesList, OverlayVoiceGain, OverlayVoiceStart, OverlayVoiceStop, ProgramSetScene, ProjectUpdate, SessionLoad,
+    DevicesList, MediaControl, OverlayVoiceGain, OverlayVoiceStart, OverlayVoiceStop, ProgramSetScene, ProjectUpdate,
+    SessionLoad,
 };
 use crate::error::{ErrorCode, ErrorPayload};
 use crate::event::{
@@ -18,7 +19,8 @@ use crate::event::{
 use crate::hello::{BridgeHello, ClientHello};
 use crate::ids::RequestId;
 use crate::state::{
-    BenchmarkStatePayload, MonitorStatePayload, RecordingStatePayload, RtmpStatePayload, SessionStatePayload,
+    BenchmarkStatePayload, MediaStatePayload, MonitorStatePayload, RecordingStatePayload, RtmpStatePayload,
+    SessionStatePayload,
 };
 
 /// Largest frame the transport accepts, in bytes.
@@ -52,6 +54,7 @@ pub const CLIENT_COMMANDS: &[&str] = &[
     "recording.stop",
     "benchmark.start",
     "benchmark.cancel",
+    "media.control",
 ];
 
 /// Payload of a command that takes no parameters.
@@ -135,6 +138,10 @@ pub enum ClientFrame {
     /// End a running benchmark. `ack` when none runs. Added in 1.10.
     #[serde(rename = "benchmark.cancel")]
     BenchmarkCancel { id: RequestId, payload: Empty },
+    /// Play, pause, stop or restart the film of one `animation` source. Sent with `media_control`
+    /// only. Added in 1.12.
+    #[serde(rename = "media.control")]
+    MediaControl { id: RequestId, payload: MediaControl },
 }
 
 /// A frame Bridge sends.
@@ -194,6 +201,9 @@ pub enum ServerFrame {
     /// What the benchmark is doing. Sent with `benchmark` only. Added in 1.10.
     #[serde(rename = "benchmark.state")]
     BenchmarkState { payload: BenchmarkStatePayload },
+    /// The films the operator holds. Sent with `media_control` only. Added in 1.12.
+    #[serde(rename = "media.state")]
+    MediaState { payload: MediaStatePayload },
 }
 
 /// Failure of [`parse_client_frame`].

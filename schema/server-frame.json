@@ -720,6 +720,55 @@
       ],
       "type": "object"
     },
+    "MediaHold": {
+      "description": "One film the operator holds.",
+      "properties": {
+        "sourceId": {
+          "$ref": "#/$defs/SourceId",
+          "description": "Source of the film."
+        },
+        "state": {
+          "$ref": "#/$defs/MediaHoldState",
+          "description": "How it is held."
+        }
+      },
+      "required": [
+        "sourceId",
+        "state"
+      ],
+      "type": "object"
+    },
+    "MediaHoldState": {
+      "description": "How the operator holds a film.",
+      "oneOf": [
+        {
+          "const": "paused",
+          "description": "Frozen where it was.",
+          "type": "string"
+        },
+        {
+          "const": "stopped",
+          "description": "Back at the first frame and frozen there.",
+          "type": "string"
+        }
+      ]
+    },
+    "MediaStatePayload": {
+      "description": "Body of a `media.state` event. Added in 1.12.\n\nIt lists every film the operator holds, so Studio replaces what it knew. A source that is not\nlisted plays, or has reached its end, by itself. It carries no position and no \"ended\".",
+      "properties": {
+        "held": {
+          "description": "Films held by `media.control`, in no particular order.",
+          "items": {
+            "$ref": "#/$defs/MediaHold"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "held"
+      ],
+      "type": "object"
+    },
     "MonitorState": {
       "description": "What the headphone monitor Bridge plays is doing.",
       "oneOf": [
@@ -1588,9 +1637,9 @@
       "type": "object"
     }
   },
-  "$id": "bridge-contract://server-frame/1.11",
+  "$id": "bridge-contract://server-frame/1.12",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Frames Bridge sends to Studio. Contract 1.11.",
+  "description": "Frames Bridge sends to Studio. Contract 1.12.",
   "oneOf": [
     {
       "description": "The command was accepted. The effect arrives later as an event.",
@@ -1852,6 +1901,23 @@
         },
         "type": {
           "const": "benchmark.state",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The films the operator holds. Sent with `media_control` only. Added in 1.12.",
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/MediaStatePayload"
+        },
+        "type": {
+          "const": "media.state",
           "type": "string"
         }
       },
