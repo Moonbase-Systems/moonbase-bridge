@@ -16,7 +16,7 @@ use tokio::task::JoinHandle;
 use crate::args::{EncoderJob, Input};
 use crate::classify::FailureReason;
 use crate::encoders::pick;
-use crate::process::{ProgramFeed, RunEvent, Telemetry, Timing, failure, run};
+use crate::process::{ProgramFeed, RunEnd, RunEvent, Telemetry, Timing, failure, run};
 use crate::target::{Destination, Target};
 use bridge_project::Rate;
 use bridge_render::{FrameBus, Size, frame_size};
@@ -170,7 +170,7 @@ impl Output for FfmpegOutput {
 struct Run {
     generation: u64,
     stop: oneshot::Sender<()>,
-    task: JoinHandle<std::io::Result<()>>,
+    task: JoinHandle<std::io::Result<RunEnd>>,
 }
 
 struct Actor {
@@ -355,7 +355,8 @@ impl Actor {
         };
         let _ = run.stop.send(());
         match run.task.await {
-            Ok(result) => result,
+            // The stream does not care how the run ended: it reports through the events.
+            Ok(result) => result.map(|_end| ()),
             Err(error) => Err(std::io::Error::other(error)),
         }
     }

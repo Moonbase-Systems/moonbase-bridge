@@ -69,6 +69,16 @@ pub struct Telemetry {
     pub audio: Option<AudioTelemetry>,
 }
 
+/// How a run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunEnd {
+    /// It ended on its own, or failed to start, and a [`RunEvent::Failed`] told why.
+    Reported,
+    /// It was asked to stop. `clean` is false when `ffmpeg` had to be killed after the grace
+    /// period, or exited with an error: for a recording that means the file may lack its trailer.
+    Stopped { clean: bool },
+}
+
 /// Limits for one run.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Timing {
@@ -148,7 +158,7 @@ pub(crate) fn failure(
 /// Runs `ffmpeg` until it ends or `stop` fires.
 ///
 /// Reports `Live` once, and `Failed` when the process ends on its own or does not connect in
-/// time. A requested stop reports nothing and returns whether the process could be ended.
+/// time. A requested stop reports nothing and returns how the process ended.
 pub(crate) async fn run(
     ffmpeg: &Path,
     mut job: EncoderJob,
@@ -157,7 +167,7 @@ pub(crate) async fn run(
     stop: oneshot::Receiver<()>,
     telemetry: watch::Sender<Telemetry>,
     program: Option<ProgramFeed>,
-) -> io::Result<()> {
+) -> io::Result<RunEnd> {
     let (frames, pcm) = match program {
         Some(feed) => (Some(feed.frames), feed.pcm),
         None => (None, None),
@@ -177,7 +187,7 @@ pub(crate) async fn run(
                     None,
                     Vec::new(),
                 )));
-                return Ok(());
+                return Ok(RunEnd::Reported);
             }
         }
     } else {
@@ -206,7 +216,7 @@ pub(crate) async fn run(
                 None,
                 Vec::new(),
             )));
-            return Ok(());
+            return Ok(RunEnd::Reported);
         }
     };
     child_guard::attach(&child);
@@ -262,7 +272,7 @@ fn start_audio(
     let pump = tokio::spawn(pump(listener, queue_rx, accept));
     let subscription = bus.subscribe(PROGRAM_RESERVE_FRAMES, samples_for_tick(job.rate, 0));
     if subscription.is_none() {
-        tracing::warn!("another stream still holds the program mix; this run sends silence");
+        tracing::warn!("another run still reads the program mix; this run sends silence");
     }
     let out = AudioOut {
         pcm: subscription,
@@ -376,7 +386,7 @@ async fn supervise(
     mut stop: oneshot::Receiver<()>,
     telemetry: &watch::Sender<Telemetry>,
     tasks: Tasks,
-) -> io::Result<()> {
+) -> io::Result<RunEnd> {
     let Tasks { writer, mut pump } = tasks;
     let tail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL)));
     let stderr_task = spawn_stderr_reader(child, job, &tail);
@@ -414,7 +424,11 @@ async fn supervise(
                 }
                 let stderr: Vec<String> = tail.lock().unwrap_or_else(PoisonError::into_inner).iter().cloned().collect();
                 let reason = classify(&stderr);
-                let when = if live { "after the publication was up" } else { "before the publication was up" };
+                let what = match job.destination {
+                    Destination::Rtmp(_) => "publication",
+                    Destination::File(_) => "recording",
+                };
+                let when = if live { format!("after the {what} was up") } else { format!("before the {what} was up") };
                 let code = status.and_then(|status| status.code()).map_or_else(|| "a signal".to_owned(), |code| format!("code {code}"));
                 tracing::warn!(reason = reason.as_str(), stderr = ?stderr, "ffmpeg exited with {code} {when}");
                 let _ = events.send(RunEvent::Failed(failure(
@@ -424,12 +438,12 @@ async fn supervise(
                     status,
                     stderr,
                 )));
-                return Ok(());
+                return Ok(RunEnd::Reported);
             }
             Some(block) = blocks.recv() => {
                 if !live && block.wrote_output() {
                     live = true;
-                    tracing::info!(destination = %job.destination, encoder = %job.encoder, "publication is up");
+                    tracing::info!(destination = %job.destination, encoder = %job.encoder, "output is up");
                     let _ = events.send(RunEvent::Live);
                 }
                 telemetry.send_modify(|telemetry| telemetry.progress = Some(block));
@@ -447,7 +461,7 @@ async fn supervise(
                         None,
                         stderr,
                     )));
-                    return Ok(());
+                    return Ok(RunEnd::Reported);
                 }
                 // The connection closed. If `ffmpeg` died, the exit branch reports it.
             }
@@ -463,7 +477,7 @@ async fn supervise(
                     None,
                     stderr,
                 )));
-                return Ok(());
+                return Ok(RunEnd::Reported);
             }
         }
     }
@@ -482,7 +496,7 @@ async fn stop_tasks(writer: Option<JoinHandle<()>>, pump: Option<JoinHandle<Pump
 }
 
 /// Asks `ffmpeg` to finish with `q`, then kills it after `grace`.
-async fn graceful_stop(child: &mut Child, stdin: Option<ChildStdin>, grace: Duration) -> io::Result<()> {
+async fn graceful_stop(child: &mut Child, stdin: Option<ChildStdin>, grace: Duration) -> io::Result<RunEnd> {
     if let Some(mut stdin) = stdin {
         let _ = stdin.write_all(b"q\n").await;
         let _ = stdin.flush().await;
@@ -490,14 +504,19 @@ async fn graceful_stop(child: &mut Child, stdin: Option<ChildStdin>, grace: Dura
     finish(child, grace).await
 }
 
-/// Waits `grace` for `ffmpeg` to finish, then kills it.
-async fn finish(child: &mut Child, grace: Duration) -> io::Result<()> {
+/// Waits `grace` for `ffmpeg` to finish, then kills it. The end is clean only when it finished
+/// by itself with a success status: the muxer then wrote its trailer.
+async fn finish(child: &mut Child, grace: Duration) -> io::Result<RunEnd> {
     if let Ok(status) = tokio::time::timeout(grace, child.wait()).await {
-        tracing::info!(status = ?status.ok(), "ffmpeg stopped");
-        return Ok(());
+        let status = status.ok();
+        tracing::info!(?status, "ffmpeg stopped");
+        return Ok(RunEnd::Stopped {
+            clean: status.is_some_and(|status| status.success()),
+        });
     }
     tracing::warn!(?grace, "ffmpeg did not finish, killing it");
-    child.kill().await
+    child.kill().await?;
+    Ok(RunEnd::Stopped { clean: false })
 }
 
 /// Feeds Program frames to `ffmpeg` on the stream clock (D6).
@@ -823,6 +842,111 @@ mod tests {
 
     fn ntsc() -> Rate {
         Rate { num: 30_000, den: 1001 }
+    }
+
+    /// A child that runs `script` in `sh`, with a pipe for stdin.
+    #[cfg(unix)]
+    fn shell(script: &str) -> Child {
+        Command::new("sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("sh")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_is_clean_only_when_ffmpeg_finishes_by_itself_with_success() {
+        let grace = Duration::from_secs(10);
+        assert_eq!(
+            finish(&mut shell("exit 0"), grace).await.expect("end"),
+            RunEnd::Stopped { clean: true }
+        );
+        assert_eq!(
+            finish(&mut shell("exit 3"), grace).await.expect("end"),
+            RunEnd::Stopped { clean: false }
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ffmpeg_that_ignores_the_stop_is_killed_and_the_end_is_not_clean() {
+        let mut child = shell("exec sleep 30");
+        let started = std::time::Instant::now();
+        let end = finish(&mut child, Duration::from_millis(100)).await.expect("end");
+        assert_eq!(end, RunEnd::Stopped { clean: false });
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "it was killed after the grace"
+        );
+        assert!(child.try_wait().expect("status").is_some(), "the process is gone");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn q_on_stdin_ends_a_run_that_answers_it() {
+        let grace = Duration::from_secs(10);
+        for (script, clean) in [("read line; exit 0", true), ("read line; exit 1", false)] {
+            let mut child = shell(script);
+            let stdin = child.stdin.take();
+            let end = graceful_stop(&mut child, stdin, grace).await.expect("end");
+            assert_eq!(end, RunEnd::Stopped { clean }, "{script}");
+        }
+    }
+
+    #[cfg(unix)]
+    async fn run_to_the_end(ffmpeg: &str) -> (RunEnd, Vec<RunEvent>) {
+        let job = EncoderJob {
+            input: Input::TestPattern,
+            width: 320,
+            height: 180,
+            rate: ntsc(),
+            encoder: "libx264".to_owned(),
+            video_bitrate_kbps: 1000,
+            keyframe_interval_sec: 2.0,
+            audio_bitrate_kbps: 128,
+            sample_rate: 48_000,
+            channels: 2,
+            destination: Destination::Rtmp(crate::target::Target::new("rtmp://127.0.0.1:1/live", "key")),
+            pcm_port: None,
+        };
+        let timing = Timing {
+            connect_timeout: Duration::from_secs(5),
+            stop_grace: Duration::from_secs(1),
+            pcm_accept: Duration::from_secs(1),
+        };
+        let (events_tx, mut events) = mpsc::unbounded_channel();
+        let (_stop, stop_rx) = oneshot::channel();
+        let end = run(
+            Path::new(ffmpeg),
+            job,
+            timing,
+            events_tx,
+            stop_rx,
+            watch::channel(Telemetry::default()).0,
+            None,
+        )
+        .await
+        .expect("run");
+        let mut reported = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            reported.push(event);
+        }
+        (end, reported)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_that_ends_on_its_own_or_cannot_start_is_reported() {
+        for ffmpeg in ["/bin/false", "/nonexistent/ffmpeg"] {
+            let (end, events) = run_to_the_end(ffmpeg).await;
+            assert_eq!(end, RunEnd::Reported, "{ffmpeg}");
+            assert!(
+                matches!(events.as_slice(), [RunEvent::Failed(_)]),
+                "{ffmpeg}: {events:?}"
+            );
+        }
     }
 
     #[test]
