@@ -9,6 +9,7 @@ mod avi;
 mod pace;
 mod probe;
 mod session;
+mod sound;
 
 pub use args::{decode_args, decode_args_for};
 pub use audio::{AudioClips, AudioFileSessions};

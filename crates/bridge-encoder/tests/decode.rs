@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use bridge_encoder::{Rate, VideoSessions};
 use bridge_platform::{
-    CapturePath, CpuReason, FramePixels, LiveError, LiveSink, LiveSource, LiveStatus, PixelFormat, Session,
-    SessionFactory, SessionKey, SourceManager, Subscription, VideoFrame, VideoKey,
+    Attachment, AudioLive, AudioReader, AudioSink, CapturePath, CpuReason, FramePixels, LiveError, LiveSink,
+    LiveSource, LiveStatus, PixelFormat, Session, SessionFactory, SessionKey, SourceManager, Subscription, VideoFrame,
+    VideoKey, VideoSounds,
 };
 use pretty_assertions::assert_eq;
 
@@ -30,23 +31,36 @@ const PERIOD_NS: u64 = 40_000_000;
 struct Bench {
     dir: tempfile::TempDir,
     manager: SourceManager,
+    /// Where the sound of videos goes. Only a bench made with [`bench_with_sound`] gives it to the
+    /// sessions.
+    sounds: VideoSounds,
 }
 
 fn bench() -> Bench {
-    bench_with(Some(PathBuf::from(env!("CARGO_BIN_EXE_fake-ffmpeg"))))
+    bench_with(Some(PathBuf::from(env!("CARGO_BIN_EXE_fake-ffmpeg"))), false)
 }
 
-fn bench_with(ffmpeg: Option<PathBuf>) -> Bench {
+/// Like [`bench`], and the sessions decode the sound of keys that ask for it.
+fn bench_with_sound() -> Bench {
+    bench_with(Some(PathBuf::from(env!("CARGO_BIN_EXE_fake-ffmpeg"))), true)
+}
+
+fn bench_with(ffmpeg: Option<PathBuf>, sound: bool) -> Bench {
     let dir = tempfile::tempdir().expect("dir");
-    let sessions = VideoSessions::new(
+    let sounds = VideoSounds::default();
+    let mut sessions = VideoSessions::new(
         ffmpeg,
         dir.path().to_owned(),
         Box::new(NoDevices),
         Arc::new(AtomicU64::new(0)),
     );
+    if sound {
+        sessions = sessions.with_sounds(sounds.clone());
+    }
     Bench {
         dir,
         manager: SourceManager::manual(Box::new(sessions), Duration::from_secs(10), Duration::from_secs(2)),
+        sounds,
     }
 }
 
@@ -66,6 +80,11 @@ fn key(id: char) -> VideoKey {
         autoplay: true,
         sound: false,
     }
+}
+
+/// The key of a video whose sound the mix plays.
+fn sound_key(id: char) -> VideoKey {
+    VideoKey { sound: true, ..key(id) }
 }
 
 impl Bench {
@@ -325,8 +344,440 @@ fn a_file_that_is_no_video_fails_to_decode() {
 
 #[test]
 fn without_ffmpeg_videos_are_unsupported() {
-    let bench = bench_with(None);
+    let bench = bench_with(None, false);
     bench.store('a', "fake-video 16x16");
     let video = bench.play(key('a'));
     assert_eq!(failure(video.source()).expect("failed").code, "unsupported");
+}
+
+// --- Sound ---------------------------------------------------------------------------------
+
+/// The ring of the mixer that the audio session of a key registered, and what was read from it.
+struct Ring {
+    _attachment: Attachment,
+    live: AudioLive,
+    reader: Option<AudioReader>,
+    /// The first channel of everything read so far. The fake decoder writes the position of a
+    /// sound frame as its value.
+    read: Vec<f32>,
+}
+
+impl Bench {
+    /// What an audio session of `key` does when it opens: registers its sink.
+    fn attach(&self, key: &VideoKey) -> Ring {
+        let (sink, live) = AudioSink::new();
+        Ring {
+            _attachment: self.sounds.attach(key.clone(), sink),
+            live,
+            reader: None,
+            read: Vec::new(),
+        }
+    }
+}
+
+impl Ring {
+    /// The reader, once the decoder opened the ring.
+    fn reader(&mut self) -> &mut AudioReader {
+        let until = Instant::now() + Duration::from_secs(5);
+        while self.reader.is_none() {
+            self.reader = self.live.take_reader();
+            assert!(Instant::now() < until, "the decoder never opened the ring");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.reader.as_mut().expect("a reader")
+    }
+
+    /// Reads all sound that is there. Mono: one value for each frame.
+    fn drain(&mut self) {
+        let mut buffer = vec![0.0; 4800];
+        let mut taken = Vec::new();
+        let reader = self.reader();
+        loop {
+            let frames = reader.read(&mut buffer);
+            if frames == 0 {
+                break;
+            }
+            taken.extend_from_slice(&buffer[..frames]);
+        }
+        self.read.extend(taken);
+    }
+
+    /// Where the first sample of the run is on the media clock, by the stamp of the newest packet
+    /// and the frames written: the median of a few looks, because the writer stamps a packet a
+    /// moment before it counts it.
+    fn origin_ns(&mut self) -> u64 {
+        let reader = self.reader();
+        let mut looks = Vec::new();
+        for _ in 0..9 {
+            let written = reader.written_frames();
+            let end = reader.last_packet_end_ns().expect("a stamp");
+            if reader.written_frames() == written {
+                looks.push(end.saturating_sub(written * 1_000_000_000 / 48_000));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        looks.sort_unstable();
+        looks[looks.len() / 2]
+    }
+}
+
+/// Whether `values` count up by one from `from`, as the fake decoder writes its sound.
+#[expect(clippy::float_cmp, clippy::cast_precision_loss, reason = "whole numbers below 2^24")]
+fn is_ramp(values: &[f32], from: usize) -> bool {
+    values
+        .iter()
+        .enumerate()
+        .all(|(at, value)| *value == (from + at) as f32)
+}
+
+/// Whether `values` are all zero.
+fn is_silence(values: &[f32]) -> bool {
+    values.iter().all(|value| *value == 0.0)
+}
+
+/// What the fake decoder wrote as the first byte of a picture: its number in the run, modulo 256.
+fn number(frame: &VideoFrame) -> u8 {
+    let FramePixels::Cpu { data, .. } = &frame.pixels else {
+        panic!("a frame in memory");
+    };
+    data[0]
+}
+
+/// Every new picture for `time`: its number, `captured_ns`, and `seq`.
+fn collect(source: &LiveSource, time: Duration) -> Vec<(u8, u64, u64)> {
+    let until = Instant::now() + time;
+    let mut seen: Vec<(u8, u64, u64)> = Vec::new();
+    while Instant::now() < until {
+        if let Some(frame) = newest(source)
+            && seen.last().is_none_or(|last| frame.seq > last.2)
+        {
+            seen.push((number(&frame), frame.captured_ns, frame.seq));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    seen
+}
+
+#[test]
+fn a_video_with_sound_comes_as_one_avi_and_without_it_as_before() {
+    let bench = bench_with_sound();
+    bench.store('a', "fake-video 16x16 frames=3 sound");
+    bench.store('b', "fake-video 16x16 frames=3 sound");
+    bench.store('c', "fake-video 16x16 frames=3");
+    let _ring = bench.attach(&sound_key('a'));
+    let with = bench.play(sound_key('a'));
+    let without = bench.play(key('b'));
+    let no_track = bench.play(sound_key('c'));
+    for video in [&with, &without, &no_track] {
+        all_frames(video.source());
+    }
+    let avi = bench.decodes('a');
+    assert!(
+        avi[0].contains("-f avi pipe:1") && avi[0].contains("min_hard_comp=0.005"),
+        "{avi:?}"
+    );
+    // The key does not ask for sound, or the file has none: the arguments are the old ones.
+    for id in ['b', 'c'] {
+        let decodes = bench.decodes(id);
+        assert!(
+            decodes[0].contains("-an ") && decodes[0].ends_with("-f rawvideo pipe:1"),
+            "{decodes:?}"
+        );
+        assert!(!decodes[0].contains("filter_complex"), "{decodes:?}");
+    }
+}
+
+#[test]
+fn the_first_sample_of_a_picture_has_the_time_of_that_picture() {
+    let bench = bench_with_sound();
+    bench.store('a', "fake-video 16x16 frames=10 sound");
+    let mut ring = bench.attach(&sound_key('a'));
+    let video = bench.play(sound_key('a'));
+    let frames = all_frames(video.source());
+    assert_eq!(frames.len(), 10);
+    // Wait for the sound of the whole clip: 10 pictures of 40 ms.
+    let until = Instant::now() + Duration::from_secs(5);
+    while ring.reader().written_frames() < 19_200 {
+        assert!(Instant::now() < until, "the sound did not come");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let origin = ring.origin_ns();
+    // Picture 0 and sound frame 0 are the same moment: the picture is due at `captured_ns`.
+    let drift = origin.abs_diff(frames[0].captured_ns);
+    assert!(drift <= 1_000_000, "the sound starts {drift} ns from the picture");
+    // And so are picture 5 and sound frame 5 * 1920.
+    ring.drain();
+    assert_eq!(ring.read.len(), 19_200, "no silence was added");
+    assert!(is_ramp(&ring.read, 0), "a ramp in order");
+    assert_eq!(frames[5].captured_ns - frames[0].captured_ns, 5 * PERIOD_NS);
+}
+
+#[test]
+fn a_pause_stops_picture_and_sound_and_both_go_on_together() {
+    let bench = bench_with_sound();
+    bench.store('a', "fake-video 16x16 frames=1000 sound");
+    let mut ring = bench.attach(&sound_key('a'));
+    let video = bench.play(sound_key('a'));
+    let source = video.source().clone();
+    let first = next_frame(&source, 0);
+    next_frame(&source, first.seq + 6);
+    let until = Instant::now() + Duration::from_secs(5);
+    while ring.reader().written_frames() < 4800 {
+        assert!(Instant::now() < until, "the sound did not come");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    drop(video);
+    std::thread::sleep(Duration::from_millis(150));
+    let (picture, sound) = (newest(&source).expect("a frame").seq, ring.reader().written_frames());
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(newest(&source).expect("a frame").seq, picture, "the picture went on");
+    assert_eq!(ring.reader().written_frames(), sound, "the sound went on");
+
+    let again = bench.play(sound_key('a'));
+    next_frame(again.source(), picture + 5);
+    let until = Instant::now() + Duration::from_secs(5);
+    while ring.reader().written_frames() < sound + 4800 {
+        assert!(Instant::now() < until, "the sound did not go on");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Both read one clock, so the first sample of the run is where picture 0 is, as before the pause.
+    let frame = next_frame(again.source(), 0);
+    let from_picture = frame.captured_ns - (frame.seq - 1) * PERIOD_NS;
+    let drift = ring.origin_ns().abs_diff(from_picture);
+    assert!(
+        drift <= 2_000_000,
+        "after the pause the sound is {drift} ns from the picture"
+    );
+    assert!(ring.reader().discontinuities() >= 1, "the pause was not marked");
+}
+
+#[test]
+fn missing_sound_does_not_stop_the_picture() {
+    let bench = bench_with_sound();
+    // The sound track ends after two packets of the stream.
+    bench.store('a', "fake-video 16x16 frames=10 sound sound-frames=960");
+    let mut ring = bench.attach(&sound_key('a'));
+    let video = bench.play(sound_key('a'));
+    let frames = all_frames(video.source());
+    assert_eq!(frames.len(), 10);
+    for pair in frames.windows(2) {
+        let gap = pair[1].captured_ns - pair[0].captured_ns;
+        assert!(gap.abs_diff(PERIOD_NS) <= 5_000_000, "{gap} ns between two frames");
+    }
+    ring.drain();
+    // The track has 960 frames. What the picture needed after them is silence, never a wait.
+    assert!(ring.read.len() >= 960, "{}", ring.read.len());
+    assert!(is_ramp(&ring.read[..960], 0));
+    assert!(is_silence(&ring.read[960..]));
+}
+
+#[test]
+fn a_video_without_any_sound_in_the_stream_still_plays() {
+    let bench = bench_with_sound();
+    bench.store('a', "fake-video 16x16 frames=10 sound sound-frames=0");
+    let _ring = bench.attach(&sound_key('a'));
+    let video = bench.play(sound_key('a'));
+    assert_eq!(all_frames(video.source()).len(), 10);
+    assert_eq!(*video.source().status.borrow(), LiveStatus::Live);
+}
+
+#[test]
+fn a_late_picture_is_dropped_while_the_sound_is_on_time() {
+    let bench = bench_with_sound();
+    // Pictures of 64 KiB hold the decoder back, so that it cannot run ahead of the clock. The
+    // sound runs six pictures ahead of the picture, and picture 20 comes 600 ms late.
+    bench.store(
+        'a',
+        "fake-video 256x256 frames=60 sound sound-lead=60 stall-at=20 stall-ms=400",
+    );
+    let _ring = bench.attach(&sound_key('a'));
+    let video = bench.play(sound_key('a'));
+    let seen = collect(video.source(), Duration::from_millis(3200));
+    assert!(seen.len() > 30, "{} pictures", seen.len());
+    // The clock was not moved: every picture sits on the grid of the first.
+    let (first_number, first_time, _) = seen[0];
+    assert_eq!(first_number, 0);
+    for (index, captured, _) in &seen {
+        let want = first_time + u64::from(*index) * PERIOD_NS;
+        assert!(
+            captured.abs_diff(want) <= 2_000_000,
+            "picture {index} is {} ns off",
+            captured.abs_diff(want)
+        );
+    }
+    // Some pictures that came late were dropped.
+    let numbers: Vec<u8> = seen.iter().map(|picture| picture.0).collect();
+    assert!(
+        numbers.windows(2).any(|pair| pair[1] > pair[0] + 1),
+        "no picture was dropped: {numbers:?}"
+    );
+}
+
+#[test]
+fn a_late_picture_with_late_sound_delays_the_clock_as_before() {
+    let bench = bench_with_sound();
+    // The sound is not ahead of the picture: both stop for 600 ms.
+    bench.store('a', "fake-video 256x256 frames=60 sound stall-at=20 stall-ms=600");
+    let mut ring = bench.attach(&sound_key('a'));
+    let video = bench.play(sound_key('a'));
+    let seen = collect(video.source(), Duration::from_millis(3200));
+    let (_, first_time, _) = seen[0];
+    let shift = |(index, captured, _): &(u8, u64, u64)| *captured - first_time - u64::from(*index) * PERIOD_NS;
+    let before = seen
+        .iter()
+        .filter(|picture| picture.0 < 19)
+        .map(shift)
+        .max()
+        .unwrap_or(0);
+    let after = seen
+        .iter()
+        .filter(|picture| picture.0 > 24 && picture.0 < 50)
+        .map(shift)
+        .collect::<Vec<_>>();
+    assert!(before <= 2_000_000, "{before}");
+    assert!(!after.is_empty());
+    // The pictures after the stall sit one delay later than the grid, all by the same.
+    assert!(after.iter().all(|late| *late >= 100_000_000), "{after:?}");
+    let spread = after.iter().max().unwrap_or(&0) - after.iter().min().unwrap_or(&0);
+    assert!(spread <= 4_000_000, "{after:?}");
+    assert!(ring.reader().discontinuities() >= 1, "the sound was not told");
+}
+
+#[test]
+fn without_a_sink_the_picture_plays_and_a_sink_that_comes_later_gets_the_sound() {
+    let bench = bench_with_sound();
+    bench.store('a', "fake-video 16x16 frames=1000 sound");
+    // No audio session has registered its sink yet.
+    let video = bench.play(sound_key('a'));
+    let source = video.source().clone();
+    let first = next_frame(&source, 0);
+    let later = next_frame(&source, first.seq + 10);
+    assert!(later.seq > first.seq);
+    assert!(failure(&source).is_none());
+
+    let mut ring = bench.attach(&sound_key('a'));
+    let until = Instant::now() + Duration::from_secs(5);
+    while ring.reader().written_frames() < 960 {
+        assert!(Instant::now() < until, "the sound did not come");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(failure(&source).is_none());
+    next_frame(&source, later.seq + 10);
+}
+
+#[test]
+fn a_sink_registered_again_gets_a_ring_of_its_own() {
+    let bench = bench_with_sound();
+    bench.store('a', "fake-video 16x16 frames=1000 sound");
+    let mut first = bench.attach(&sound_key('a'));
+    let video = bench.play(sound_key('a'));
+    next_frame(video.source(), 0);
+    let until = Instant::now() + Duration::from_secs(5);
+    while first.reader().written_frames() < 960 {
+        assert!(Instant::now() < until, "the sound did not come");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(first);
+    let mut second = bench.attach(&sound_key('a'));
+    let until = Instant::now() + Duration::from_secs(5);
+    while second.reader().written_frames() < 960 {
+        assert!(Instant::now() < until, "the sound did not reach the new sink");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(failure(video.source()).is_none());
+}
+
+#[test]
+fn a_looping_video_loops_its_sound_with_its_picture() {
+    let bench = bench_with_sound();
+    bench.store('a', "fake-video 16x16 frames=5 sound");
+    let mut ring = bench.attach(&VideoKey {
+        looping: true,
+        ..sound_key('a')
+    });
+    let video = bench.play(VideoKey {
+        looping: true,
+        ..sound_key('a')
+    });
+    let seen = collect(video.source(), Duration::from_millis(900));
+    // Pictures go 0 to 4 and again, and the sound goes on from its end into the next loop.
+    assert!(seen.iter().any(|picture| picture.0 == 4));
+    assert!(seen.windows(2).any(|pair| pair[0].0 == 4 && pair[1].0 == 0), "{seen:?}");
+    ring.drain();
+    assert!(ring.read.len() > 2 * 9600, "{}", ring.read.len());
+    assert!(is_ramp(&ring.read, 0), "a ramp that goes on");
+    assert_eq!(bench.decodes('a').len(), 1, "ffmpeg loops the file itself");
+}
+
+#[test]
+fn a_trimmed_loop_goes_on_in_the_same_ring() {
+    let bench = bench_with_sound();
+    bench.store('a', "fake-video 16x16 frames=3 sound");
+    let trimmed = VideoKey {
+        start_ms: 1000,
+        end_ms: Some(1120),
+        looping: true,
+        ..sound_key('a')
+    };
+    let mut ring = bench.attach(&trimmed);
+    let video = bench.play(trimmed);
+    let first = next_frame(video.source(), 0);
+    next_frame(video.source(), first.seq + 9);
+    assert!(bench.decodes('a').len() >= 3);
+    ring.drain();
+    // Each run starts its sound again from 0, so the ring got three or more short runs and was
+    // told that it jumped. It was opened once.
+    assert!(ring.reader().discontinuities() >= 2);
+    assert!(ring.reader().written_frames() >= 3 * 5760 - 480);
+    assert!(!ring.reader().is_abandoned());
+}
+
+#[test]
+fn closing_the_session_ends_the_threads_and_the_child() {
+    let bench = bench_with_sound();
+    bench.store('a', "fake-video 16x16 frames=5 sound");
+    let looping = VideoKey {
+        looping: true,
+        ..sound_key('a')
+    };
+    let mut ring = bench.attach(&looping);
+    let video = bench.play(looping);
+    let first = next_frame(video.source(), 0);
+    next_frame(video.source(), first.seq + 3);
+    ring.reader();
+    let alive = |bench: &Bench| {
+        std::fs::read_to_string(bench.dir.path().join(format!("{}.alive", digest('a')))).unwrap_or_default()
+    };
+    assert!(!alive(&bench).is_empty(), "the child writes");
+
+    drop(video);
+    let (done, closed) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // Past the linger time: the session closes, and closing waits for its threads.
+            bench.manager.sweep(Instant::now() + Duration::from_secs(11));
+            let _ = done.send(());
+        });
+        closed
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the session closed");
+    });
+    assert!(bench.manager.sessions().is_empty());
+    assert!(ring.reader().is_abandoned(), "the writer is gone");
+    // The child is gone: it writes no more.
+    let before = alive(&bench);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(alive(&bench), before, "the child still writes");
+}
+
+#[test]
+fn a_picture_of_the_wrong_length_in_the_stream_is_a_decode_error() {
+    let bench = bench_with_sound();
+    // The probe says 16x16, the stream is cut into pictures of that size, and this one is not.
+    bench.store('a', "fake-video 16x16 frames=10 sound short-picture-at=4");
+    let _ring = bench.attach(&sound_key('a'));
+    let video = bench.play(sound_key('a'));
+    wait_until("decode_failed", || failure(video.source()).is_some());
+    assert_eq!(failure(video.source()).expect("failed").code, "decode_failed");
 }

@@ -53,7 +53,21 @@
 //! | `alpha` | a `WebM` with an alpha channel, half transparent |
 //! | `crash-after=N` | after `N` frames, an error on stderr and exit 1 |
 //!
+//! | `sound` | the file has a sound track; with `-f avi … pipe:1` the picture and the sound come as an AVI |
+//! | `sound-channels=1\|2` | channels of that sound, 1 by default |
+//! | `sound-frames=N` | frames of sound of one decode, 1920 for every picture by default |
+//! | `sound-lead=N` | the sound runs this many pictures ahead of the picture in the stream |
+//! | `short-picture-at=N` | the picture `N` has one byte too few |
+//! | `stall-at=K` `stall-ms=M` | before the picture `K` of the first decode, sleep `M` ms |
+//!
 //! Every run appends its arguments as one line to `FILE.log`.
+//!
+//! The AVI of a decode with sound has a `JUNK` chunk of odd size, `LIST movi`, then pictures
+//! (`00dc`) and sound (`01wb`, 1024 frames each, the last one shorter). The first byte of the
+//! picture `n` of a decode is `n % 256`. Each sound frame has its position in the decode, counted
+//! from 0 and going on over loops, as the value of every channel. It is a ramp, not a sound. The
+//! sound is written for the first `sound-frames` frames of every loop. It writes as fast as the
+//! pipe takes it, and `FILE.alive` holds the number of pictures written.
 //!
 //! With `-f f32le … pipe:1` it pretends to decode audio. `FILE` starts with `fake-audio`:
 //!
@@ -205,6 +219,9 @@ fn decode(args: &[String], file: &str) -> ExitCode {
         if alpha {
             eprintln!("    Metadata:\n      alpha_mode      : 1");
         }
+        if video.split_whitespace().any(|word| word == "sound") {
+            eprintln!("  Stream #0:1: Audio: opus, 48000 Hz, stereo, fltp");
+        }
         eprintln!("At least one output file must be specified");
         return ExitCode::FAILURE;
     }
@@ -226,9 +243,18 @@ fn decode(args: &[String], file: &str) -> ExitCode {
         frame.extend([nv12[1], nv12[2]].repeat(width.div_ceil(2) * height.div_ceil(2)));
         ("nv12(tv, bt709, progressive)", frame)
     };
+    let looping = args.iter().any(|arg| arg == "-stream_loop");
+    if args.windows(2).any(|pair| pair[0] == "-f" && pair[1] == "avi") {
+        let picture = Picture {
+            pixels,
+            width,
+            height,
+            frame: &frame,
+        };
+        return decode_avi(file, &video, &picture, frames, looping);
+    }
     eprintln!("Output #0, rawvideo, to 'pipe:1':");
     eprintln!("  Stream #0:0: Video: rawvideo (RAW), {pixels}, {width}x{height} [SAR 1:1], q=2-31, 30 fps");
-    let looping = args.iter().any(|arg| arg == "-stream_loop");
     let mut stdout = std::io::stdout().lock();
     let mut written = 0;
     while looping || written < frames {
@@ -242,6 +268,141 @@ fn decode(args: &[String], file: &str) -> ExitCode {
         written += 1;
     }
     ExitCode::SUCCESS
+}
+
+/// A picture the fake decodes to.
+struct Picture<'a> {
+    /// The pixel format and its colour tags, as `ffmpeg` prints them.
+    pixels: &'a str,
+    width: usize,
+    height: usize,
+    frame: &'a [u8],
+}
+
+/// One chunk of an AVI: the name, the size, the data, and a padding byte for an odd size.
+fn avi_chunk(name: [u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut chunk = name.to_vec();
+    chunk.extend(u32::try_from(data.len()).unwrap_or(u32::MAX).to_le_bytes());
+    chunk.extend(data);
+    if data.len() % 2 == 1 {
+        chunk.push(0);
+    }
+    chunk
+}
+
+/// The writer of the AVI of a decode with sound.
+struct AviOut<'a> {
+    out: std::io::StdoutLock<'a>,
+    has_sound: bool,
+    channels: usize,
+    /// Frames of sound in one loop.
+    sound_frames: usize,
+    /// Frames of the loop written, and the loops finished before it.
+    in_loop: usize,
+    loops: usize,
+}
+
+impl AviOut<'_> {
+    fn write(&mut self, bytes: &[u8]) -> bool {
+        self.out.write_all(bytes).and_then(|()| self.out.flush()).is_ok()
+    }
+
+    /// Sound of the loop up to the frame `upto`, in chunks of 1024.
+    #[expect(clippy::cast_precision_loss, reason = "a position the test reads back is below 2^24")]
+    fn sound_to(&mut self, upto: usize) -> bool {
+        let upto = upto.min(self.sound_frames);
+        while self.has_sound && self.in_loop < upto {
+            let count = 1024.min(upto - self.in_loop);
+            let mut data = Vec::with_capacity(count * self.channels * 4);
+            for at in 0..count {
+                let position = (self.loops * self.sound_frames + self.in_loop + at) as f32;
+                for _ in 0..self.channels {
+                    data.extend(position.to_le_bytes());
+                }
+            }
+            self.in_loop += count;
+            if !self.write(&avi_chunk(*b"01wb", &data)) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// The decode of `FILE` as the AVI of a decode with sound. See the table at the top.
+fn decode_avi(file: &str, video: &str, picture: &Picture<'_>, frames: u32, looping: bool) -> ExitCode {
+    let value = |name: &str| -> Option<usize> {
+        video
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .and_then(|count| count.parse().ok())
+    };
+    let channels = value("sound-channels=").unwrap_or(1);
+    let lead = value("sound-lead=").unwrap_or(0);
+    let stall = value("stall-at=").zip(value("stall-ms="));
+    let short = value("short-picture-at=");
+    let has_sound = video.split_whitespace().any(|word| word == "sound");
+    eprintln!("Output #0, avi, to 'pipe:1':");
+    eprintln!(
+        "  Stream #0:0: Video: rawvideo (NV12 / 0x3231564E), {}, {}x{} [SAR 1:1], q=2-31, 30 fps, 30 tbn",
+        picture.pixels, picture.width, picture.height
+    );
+    if has_sound {
+        let layout = if channels == 1 { "mono" } else { "stereo" };
+        eprintln!("  Stream #0:1: Audio: pcm_f32le ([3][0][0][0] / 0x0003), 48000 Hz, {layout}, flt, 1536 kb/s");
+    }
+    let mut avi = AviOut {
+        out: std::io::stdout().lock(),
+        has_sound,
+        channels,
+        sound_frames: value("sound-frames=").unwrap_or(frames as usize * 1920),
+        in_loop: 0,
+        loops: 0,
+    };
+    let mut head = b"RIFF".to_vec();
+    head.extend(u32::MAX.to_le_bytes());
+    head.extend(b"AVI ");
+    head.extend(avi_chunk(*b"JUNK", &[0; 3]));
+    head.extend(b"LIST");
+    head.extend(u32::MAX.to_le_bytes());
+    head.extend(b"movi");
+    if !avi.write(&head) {
+        return ExitCode::FAILURE;
+    }
+    let mut pictures = 0_u64;
+    loop {
+        for n in 0..frames as usize {
+            if avi.loops == 0
+                && let Some((at, ms)) = stall
+                && at == n
+            {
+                thread::sleep(Duration::from_millis(ms as u64));
+            }
+            // The sound is ahead of the picture by `lead` pictures.
+            if !avi.sound_to((n + 1 + lead) * 1920) {
+                return ExitCode::FAILURE;
+            }
+            let mut data = picture.frame.to_vec();
+            data[0] = u8::try_from(n % 256).unwrap_or(0);
+            if short == Some(n) {
+                data.pop();
+            }
+            if !avi.write(&avi_chunk(*b"00dc", &data)) {
+                return ExitCode::FAILURE;
+            }
+            pictures += 1;
+            let _ = std::fs::write(format!("{file}.alive"), pictures.to_string());
+        }
+        // The rest of the sound of the loop.
+        if !avi.sound_to(usize::MAX) {
+            return ExitCode::FAILURE;
+        }
+        avi.loops += 1;
+        avi.in_loop = 0;
+        if !looping {
+            return ExitCode::SUCCESS;
+        }
+    }
 }
 
 /// The audio decode of `FILE`, whose text is `video`.

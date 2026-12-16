@@ -7,7 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -15,13 +15,15 @@ use std::time::Duration;
 
 use bridge_contract::source_error_code;
 use bridge_platform::{
-    CapturePath, CpuReason, FramePixels, LiveError, LiveSink, LiveStatus, MediaClock, PixelFormat, Plane, Session,
-    SessionFactory, SessionKey, VideoFrame, VideoKey,
+    AudioFormat, AudioWriter, CapturePath, CpuReason, FramePixels, LiveError, LiveSink, LiveStatus, MediaClock,
+    PixelFormat, Plane, Session, SessionFactory, SessionKey, VideoFrame, VideoKey, VideoSounds,
 };
 
-use super::args::{decode_args, streams_loop};
+use super::args::{decode_args_for, streams_loop};
+use super::avi::{AviReader, Chunk};
 use super::pace::{PlayClock, align};
-use super::probe::{OutputStream, ProbedInput, parse_input, parse_output_stream};
+use super::probe::{OutputStream, ProbedInput, parse_input, parse_output_sound, parse_output_stream};
+use super::sound::{PACKET_FRAMES, SAMPLE_RATE, SoundQueue, frames_at, nanos_of};
 use crate::child_guard;
 
 /// How long `ffmpeg` may take to read a file or to start writing frames.
@@ -34,12 +36,29 @@ const REMEMBERED: usize = 64;
 const SEEK_BACK: Duration = Duration::from_secs(1);
 /// No picture is larger than this on a side.
 const MAX_SIDE: u32 = 16_384;
+/// Pictures the reader of a decode with sound holds ahead of the one on screen.
+const PICTURE_QUEUE: usize = 4;
+/// A decode with sound starts with this much sound in the queue, or with [`START_FRAMES`] pictures,
+/// or with the end of the file.
+const START_SOUND_FRAMES: u64 = 2880;
+/// See [`START_SOUND_FRAMES`].
+const START_FRAMES: usize = 3;
+/// A packet this much later than its time was missed because the thread was starved: the sound
+/// goes on from where it is now.
+const MAX_LATE_NS: u64 = 100_000_000;
+/// A picture that is late is dropped, while the sound is on time, at most this many times in a
+/// row. A decoder that cannot keep up must not freeze the picture: after this the clock is
+/// delayed, as it is without sound.
+const MAX_DROPPED_IN_A_ROW: u32 = 8;
+/// How long a thread of a decode with sound sleeps at most before it looks at the run again.
+const LOOK_EVERY: Duration = Duration::from_millis(10);
 
 /// Opens video files itself and every other session with `inner`.
 pub struct VideoSessions {
     ffmpeg: Option<PathBuf>,
     inner: Box<dyn SessionFactory>,
     library: Arc<Library>,
+    sounds: Option<VideoSounds>,
 }
 
 impl std::fmt::Debug for VideoSessions {
@@ -72,7 +91,16 @@ impl VideoSessions {
                 probes: Mutex::default(),
                 positions: Mutex::default(),
             }),
+            sounds: None,
         }
+    }
+
+    /// Decodes the sound of videos whose key asks for it (`VideoKey::sound`) and writes it to the
+    /// sinks registered in `sounds`. Without this, every video plays without sound.
+    #[must_use]
+    pub fn with_sounds(mut self, sounds: VideoSounds) -> Self {
+        self.sounds = Some(sounds);
+        self
     }
 
     fn open_video(&self, key: &VideoKey, sink: LiveSink) -> Result<Box<dyn Session>, LiveError> {
@@ -100,6 +128,8 @@ impl VideoSessions {
             sink,
             library: Arc::clone(&self.library),
             control: Arc::clone(&control),
+            sounds: self.sounds.clone(),
+            sound_out: Mutex::new(None),
         };
         let thread = thread::Builder::new()
             .name("video".to_owned())
@@ -283,6 +313,44 @@ struct Player {
     sink: LiveSink,
     library: Arc<Library>,
     control: Arc<Control>,
+    /// Where the sound of this key goes, when the session plays sound at all.
+    sounds: Option<VideoSounds>,
+    /// The ring the sound goes into. It stays over runs, like the one of an audio file.
+    sound_out: Mutex<Option<SoundOut>>,
+}
+
+/// A ring of the mixer that this decoder writes into.
+struct SoundOut {
+    /// Which registration of the key the ring belongs to.
+    generation: u64,
+    sink: bridge_platform::AudioSink,
+    writer: AudioWriter,
+    /// The status is `Live` since the first packet.
+    announced: bool,
+}
+
+/// What the thread that reads the pipe and the thread that plays share, for one run.
+struct SoundShared {
+    queue: Mutex<SoundQueue>,
+    /// The reader has read the stream to its end.
+    ended: AtomicBool,
+    /// The reader stopped at something that is not a stream of `ffmpeg`.
+    broken: AtomicBool,
+}
+
+/// What the stream of a decode with sound looks like.
+struct Described {
+    output: OutputStream,
+    /// Channels of the sound stream. Only asked for with sound.
+    channels: Option<u16>,
+}
+
+/// What [`Player::wait_due`] decides about a picture.
+enum Due {
+    /// Show it, stamped with this time.
+    At(u64),
+    /// It is late and the sound is not: drop it and go on with the next.
+    Drop,
 }
 
 impl Player {
@@ -441,8 +509,19 @@ impl Player {
     /// One run of `ffmpeg` from `seek`, publishing its frames as they come due.
     fn decode(&self, input: &ProbedInput, seek: Duration, position: &mut Position) -> Run {
         let alpha = input.alpha();
+        // Sound plays while the video plays: not for the last frame of one that ended, and not for
+        // one that holds its first frame.
+        let with_sound =
+            self.sounds.is_some() && self.key.sound && self.key.autoplay && !position.ended && input.has_audio;
         let mut command = Command::new(&self.ffmpeg);
-        command.args(decode_args(&self.path, &self.key, seek, alpha, input.decoder()));
+        command.args(decode_args_for(
+            &self.path,
+            &self.key,
+            seek,
+            alpha,
+            input.decoder(),
+            with_sound,
+        ));
         let Spawned { mut stdout, stderr } = match self.spawn(&mut command, false) {
             Ok(spawned) => spawned,
             Err(run) => return run,
@@ -451,7 +530,7 @@ impl Player {
         let (sender, output) = mpsc::sync_channel(1);
         let errors = {
             let tail = Arc::clone(&tail);
-            thread::spawn(move || read_errors(stderr, &tail, &sender))
+            thread::spawn(move || read_errors(stderr, &tail, &sender, with_sound))
         };
         let finish = |frames, kill| {
             let clean = self.reap(kill);
@@ -467,8 +546,8 @@ impl Player {
                 Run::Failed(lock(&tail).iter().cloned().collect::<Vec<_>>().join("\n"))
             }
         };
-        let output = match output.recv_timeout(START_TIMEOUT) {
-            Ok(output) => output,
+        let Described { output, channels } = match output.recv_timeout(START_TIMEOUT) {
+            Ok(described) => described,
             Err(RecvTimeoutError::Disconnected) => return finish(0, false),
             Err(RecvTimeoutError::Timeout) => {
                 lock(&tail).push_back("no picture within 5 s".to_owned());
@@ -479,6 +558,21 @@ impl Player {
             lock(&tail).push_back(format!("a picture of {}x{}", output.width, output.height));
             return finish(0, true);
         };
+        if with_sound {
+            let Some(format) = channels.and_then(|channels| AudioFormat::new(SAMPLE_RATE, channels)) else {
+                lock(&tail).push_back("no sound stream in the output".to_owned());
+                return finish(0, true);
+            };
+            let decode = SoundDecode {
+                input,
+                seek,
+                output,
+                alpha,
+                length,
+                format,
+            };
+            return self.decode_with_sound(&decode, stdout, &tail, position, finish);
+        }
 
         // A video that had ended only needs its last frame: the others are read over.
         let catching_up = position.ended;
@@ -524,6 +618,21 @@ impl Player {
     /// Waits until frame `n` of the run is due and returns that time. `None` when the run must
     /// end first. The first frame starts the clock.
     fn wait_until_due(&self, n: u64) -> Option<u64> {
+        match self.wait_due(n, None)? {
+            Due::At(time) => Some(time),
+            // Only a run with sound drops pictures.
+            Due::Drop => None,
+        }
+    }
+
+    /// Waits until frame `n` of the run is due. `None` when the run must end first. The first
+    /// frame starts the clock.
+    ///
+    /// A frame more than two periods late means the decoder fell behind. Without sound the clock
+    /// goes on from now. With sound (`sound`) the clock, which the sound follows, stays and the
+    /// frame is dropped, as long as the sound is on time and fewer than [`MAX_DROPPED_IN_A_ROW`]
+    /// frames went before it.
+    fn wait_due(&self, n: u64, sound: Option<&Dropping<'_>>) -> Option<Due> {
         let period = u64::try_from(self.key.fps.frame_time(1).as_nanos()).unwrap_or(u64::MAX);
         let mut state = lock(&self.control.state);
         if state.clock.is_none() {
@@ -534,6 +643,8 @@ impl Player {
                 clock.pause(now);
             }
             state.clock = Some(clock);
+            // The sound of the run waits for the clock.
+            self.control.changed.notify_all();
         }
         loop {
             if state.interrupted() {
@@ -549,11 +660,18 @@ impl Player {
                 if now >= due {
                     let late = now - due;
                     if late <= period.saturating_mul(2) {
-                        return Some(due);
+                        return Some(Due::At(due));
+                    }
+                    if let Some(dropping) = sound
+                        && dropping.in_a_row < MAX_DROPPED_IN_A_ROW
+                        && lock(&dropping.shared.queue).ahead_of(frames_at(now.saturating_sub(clock.at(0))))
+                            >= PACKET_FRAMES as u64
+                    {
+                        return Some(Due::Drop);
                     }
                     // The decoder fell behind: go on from here instead of rushing.
                     clock.delay(late);
-                    return Some(now);
+                    return Some(Due::At(now));
                 }
                 Some(Duration::from_nanos(due - now))
             };
@@ -620,23 +738,328 @@ impl Player {
     }
 }
 
-/// Keeps the last lines of `ffmpeg`'s errors and sends the description of its output.
-fn read_errors(stderr: ChildStderr, tail: &Mutex<VecDeque<String>>, output: &mpsc::SyncSender<OutputStream>) {
+impl SoundShared {
+    /// Whether at least `frames` of sound are here.
+    fn holds(&self, frames: u64) -> bool {
+        lock(&self.queue).ahead_of(0) >= frames
+    }
+}
+
+/// What a late picture is judged against: the sound of the run.
+struct Dropping<'a> {
+    shared: &'a SoundShared,
+    /// Pictures dropped just before this one.
+    in_a_row: u32,
+}
+
+/// What the run of a decode with sound needs besides the pipe.
+struct SoundDecode<'a> {
+    input: &'a ProbedInput,
+    seek: Duration,
+    output: OutputStream,
+    alpha: bool,
+    /// Bytes of one picture.
+    length: usize,
+    /// The format of the sound the stream carries: 48 kHz, mono or stereo.
+    format: AudioFormat,
+}
+
+impl Player {
+    /// One run of `ffmpeg` that writes picture and sound into one AVI stream.
+    ///
+    /// Three threads share it. The reader (`video-read`) cuts the pipe into pictures, in a queue of
+    /// [`PICTURE_QUEUE`], and sound, in a queue of 20 s. This one shows the pictures as they come
+    /// due, like a decode without sound. The sound thread (`video-sound`) writes the sound in
+    /// packets of 10 ms into the mixer's ring, by the same clock. Neither of them ever waits for
+    /// the other: a full queue holds only the reader, and the pipe holds `ffmpeg`.
+    fn decode_with_sound(
+        &self,
+        decode: &SoundDecode<'_>,
+        stdout: ChildStdout,
+        tail: &Arc<Mutex<VecDeque<String>>>,
+        position: &mut Position,
+        finish: impl FnOnce(u64, bool) -> Run,
+    ) -> Run {
+        let shared = SoundShared {
+            queue: Mutex::new(SoundQueue::new(decode.format.channels)),
+            ended: AtomicBool::new(false),
+            broken: AtomicBool::new(false),
+        };
+        let (pictures, queued) = mpsc::sync_channel::<Vec<u8>>(PICTURE_QUEUE);
+        let mut panicked = false;
+        let frames = thread::scope(|scope| {
+            let shared = &shared;
+            let length = decode.length;
+            let reader = thread::Builder::new()
+                .name("video-read".to_owned())
+                .spawn_scoped(scope, move || read_stream(stdout, length, &pictures, shared, tail));
+            let sound = thread::Builder::new()
+                .name("video-sound".to_owned())
+                .spawn_scoped(scope, || self.play_sound(shared, decode.format));
+            let frames = if reader.is_ok() && sound.is_ok() {
+                self.show_pictures(decode, &queued, shared, position)
+            } else {
+                panicked = true;
+                0
+            };
+            // The pictures are over: the stream ended, or the run must end, and then `ffmpeg`
+            // goes, which frees the reader from the pipe.
+            {
+                let mut state = lock(&self.control.state);
+                if state.interrupted() || panicked || shared.broken.load(Ordering::Acquire) {
+                    state.kill();
+                }
+            }
+            drop(queued);
+            for thread in [reader, sound] {
+                match thread {
+                    Ok(thread) => panicked |= thread.join().is_err(),
+                    Err(error) => lock(tail).push_back(format!("cannot start a thread: {error}")),
+                }
+            }
+            frames
+        });
+        if panicked {
+            lock(tail).push_back("a thread of the decode failed".to_owned());
+        }
+        let interrupted = lock(&self.control.state).interrupted();
+        let broken = shared.broken.load(Ordering::Acquire);
+        let run = finish(frames, interrupted || panicked || broken);
+        // `ffmpeg` may have exited well before the stream was found to be wrong.
+        if broken && matches!(run, Run::Ended { .. }) {
+            return Run::Failed(lock(tail).iter().cloned().collect::<Vec<_>>().join("\n"));
+        }
+        run
+    }
+
+    /// Shows the pictures of `queued` as they come due. Returns the pictures that went by.
+    fn show_pictures(
+        &self,
+        decode: &SoundDecode<'_>,
+        queued: &mpsc::Receiver<Vec<u8>>,
+        shared: &SoundShared,
+        position: &mut Position,
+    ) -> u64 {
+        let mut ready: VecDeque<Vec<u8>> = VecDeque::new();
+        // The run starts with a picture and, so that the sound has something to play from the
+        // first packet, 60 ms of sound, or [`START_FRAMES`] pictures, or the end of the file.
+        let Ok(first) = queued.recv() else {
+            return 0;
+        };
+        ready.push_back(first);
+        // One lock after the other, never both: the sound thread takes them in the other order.
+        while ready.len() < START_FRAMES && !self.interrupted() && !shared.holds(START_SOUND_FRAMES) {
+            match queued.recv_timeout(Duration::from_millis(2)) {
+                Ok(picture) => ready.push_back(picture),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let (mut frames, mut dropped) = (0_u64, 0_u32);
+        while self.wait_while_idle() {
+            let Some(data) = ready.pop_front().or_else(|| queued.recv().ok()) else {
+                break;
+            };
+            let judge = Dropping {
+                shared,
+                in_a_row: dropped,
+            };
+            let Some(due) = self.wait_due(frames, Some(&judge)) else {
+                break;
+            };
+            match due {
+                Due::At(due) => {
+                    dropped = 0;
+                    self.publish(decode.output, decode.alpha, data, due);
+                }
+                Due::Drop => dropped += 1,
+            }
+            position.offset = self.offset(decode.input, decode.seek, frames);
+            frames += 1;
+        }
+        frames
+    }
+
+    /// Plays the sound of the run into the mixer's ring: a packet of 10 ms when it is over on the
+    /// clock of the run, stamped with the time of its first sample.
+    ///
+    /// A packet whose sound has not come is silence, and what comes late is dropped, so the
+    /// picture is never held for the sound. The thread ends when the run is interrupted, or when
+    /// the stream is read to its end and all its sound played.
+    fn play_sound(&self, shared: &SoundShared, format: AudioFormat) {
+        let mut packet = vec![0.0_f32; PACKET_FRAMES * usize::from(format.channels)];
+        let mut pos = 0_u64;
+        let mut seen: Option<u32> = None;
+        let mut first = true;
+        while let Some(ready) = self.next_packet(shared, pos) {
+            let mut start = ready.start_ns;
+            let mut jumped = seen.is_some_and(|shifts| shifts != ready.shifts) || (first && self.has_ring());
+            seen = Some(ready.shifts);
+            first = false;
+            if ready.late_ns > MAX_LATE_NS {
+                // This thread was starved: go on from where the clock is, never in a burst.
+                let skipped = frames_at(ready.late_ns);
+                pos += skipped;
+                start += nanos_of(skipped);
+                jumped = true;
+            }
+            lock(&shared.queue).take(pos, PACKET_FRAMES, &mut packet);
+            self.write_sound(format, &packet, start, jumped);
+            pos += PACKET_FRAMES as u64;
+        }
+    }
+
+    /// Whether the run must end.
+    fn interrupted(&self) -> bool {
+        lock(&self.control.state).interrupted()
+    }
+
+    /// Whether a ring from an earlier run is open: this run goes on in it.
+    fn has_ring(&self) -> bool {
+        lock(&self.sound_out).is_some()
+    }
+
+    /// Waits until the packet at `pos` is over on the clock of the run. `None` when the run ends
+    /// first, or the stream is read and the sound at `pos` is gone. A paused clock waits.
+    fn next_packet(&self, shared: &SoundShared, pos: u64) -> Option<ReadyPacket> {
+        let mut state = lock(&self.control.state);
+        loop {
+            if state.interrupted() {
+                return None;
+            }
+            if shared.ended.load(Ordering::Acquire) && lock(&shared.queue).end() <= pos {
+                return None;
+            }
+            let now = MediaClock::now_ns();
+            let wait = match state.clock.as_ref() {
+                Some(clock) if !clock.paused() => {
+                    let over = clock.at(nanos_of(pos + PACKET_FRAMES as u64));
+                    if now >= over {
+                        return Some(ReadyPacket {
+                            start_ns: clock.at(nanos_of(pos)),
+                            shifts: clock.shifts(),
+                            late_ns: now - over,
+                        });
+                    }
+                    Duration::from_nanos(over - now).min(LOOK_EVERY)
+                }
+                _ => LOOK_EVERY,
+            };
+            state = self
+                .control
+                .changed
+                .wait_timeout(state, wait)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// Writes one packet into the ring of the sink the audio session registered for this key. The
+    /// packet is dropped when there is none: the picture plays without a mixer channel to take
+    /// the sound. A sink that was registered again gets a ring of its own.
+    fn write_sound(&self, format: AudioFormat, samples: &[f32], start_ns: u64, jumped: bool) {
+        let target = self.sounds.as_ref().and_then(|sounds| sounds.target(&self.key));
+        let mut out = lock(&self.sound_out);
+        let Some(target) = target else {
+            *out = None;
+            return;
+        };
+        if out
+            .as_ref()
+            .is_none_or(|out| out.generation != target.generation || out.writer.format() != format)
+        {
+            *out = Some(SoundOut {
+                generation: target.generation,
+                writer: target.sink.start(format),
+                sink: target.sink,
+                announced: false,
+            });
+        }
+        let Some(out) = out.as_mut() else {
+            return;
+        };
+        if jumped {
+            out.writer.mark_discontinuity();
+        }
+        out.writer.write(samples, Some(start_ns));
+        if !out.announced {
+            out.announced = true;
+            out.sink.set_status(LiveStatus::Live);
+        }
+    }
+}
+
+/// A packet of sound that is over on the clock.
+struct ReadyPacket {
+    /// Time of its first sample.
+    start_ns: u64,
+    /// The clock's [`PlayClock::shifts`] now.
+    shifts: u32,
+    /// How long ago it was over.
+    late_ns: u64,
+}
+
+/// Cuts the pipe of a decode with sound into pictures and sound, until the stream ends or nobody
+/// takes pictures any more.
+fn read_stream(
+    stdout: ChildStdout,
+    picture_len: usize,
+    pictures: &mpsc::SyncSender<Vec<u8>>,
+    shared: &SoundShared,
+    tail: &Mutex<VecDeque<String>>,
+) {
+    let mut stream = AviReader::new(BufReader::with_capacity(64 * 1024, stdout), picture_len);
+    loop {
+        match stream.next_chunk() {
+            Ok(Some(Chunk::Picture(data))) => {
+                // Waits while the queue is full. The receiver is gone when the run ends.
+                if pictures.send(data).is_err() {
+                    break;
+                }
+            }
+            Ok(Some(Chunk::Sound(bytes))) => lock(&shared.queue).push(&bytes),
+            Ok(None) => break,
+            Err(error) => {
+                let mut tail = lock(tail);
+                if tail.len() == TAIL_LINES {
+                    tail.pop_front();
+                }
+                tail.push_back(error.to_string());
+                shared.broken.store(true, Ordering::Release);
+                break;
+            }
+        }
+    }
+    shared.ended.store(true, Ordering::Release);
+}
+
+/// Keeps the last lines of `ffmpeg`'s errors and sends the description of its output: the picture,
+/// and with `sound` the sound stream that follows it.
+fn read_errors(stderr: ChildStderr, tail: &Mutex<VecDeque<String>>, output: &mpsc::SyncSender<Described>, sound: bool) {
     let mut reader = BufReader::new(stderr);
     let mut line = Vec::new();
     let mut in_output = false;
     let mut sent = false;
+    let mut picture = None;
     while matches!(reader.read_until(b'\n', &mut line), Ok(1..)) {
         let text = String::from_utf8_lossy(&line).trim_end().to_owned();
         line.clear();
         in_output |= text.starts_with("Output #0");
-        if in_output
-            && !sent
-            && let Some(stream) = parse_output_stream(&text)
-        {
-            // The receiver is gone when the run already ended.
-            let _ = output.send(stream);
-            sent = true;
+        if in_output && !sent {
+            if picture.is_none() {
+                picture = parse_output_stream(&text);
+            }
+            let channels = if sound { parse_output_sound(&text) } else { None };
+            if let Some(stream) = picture
+                && (!sound || channels.is_some())
+            {
+                // The receiver is gone when the run already ended.
+                let _ = output.send(Described {
+                    output: stream,
+                    channels,
+                });
+                sent = true;
+            }
         }
         let mut tail = lock(tail);
         if tail.len() == TAIL_LINES {

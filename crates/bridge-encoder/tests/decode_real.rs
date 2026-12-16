@@ -8,8 +8,11 @@ use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use bridge_contract::ProjectBlob;
-use bridge_encoder::VideoSessions;
-use bridge_platform::{LiveError, LiveSink, LiveStatus, Session, SessionFactory, SessionKey, SourceManager};
+use bridge_encoder::{Rate, VideoSessions};
+use bridge_platform::{
+    AudioSink, FramePixels, LiveError, LiveSink, LiveStatus, Session, SessionFactory, SessionKey, SourceManager,
+    VideoKey, VideoSounds,
+};
 use bridge_project::Project;
 use bridge_render::{Compositor, Frame, Gpu, Size, layout};
 use serde_json::{Value, json};
@@ -241,4 +244,180 @@ fn an_odd_sized_file_without_alpha_is_drawn() {
     }
     let project = project(&digest, true);
     bench.expect_colour(&project, [0, 255, 0, 255]);
+}
+
+// --- Sound ---------------------------------------------------------------------------------
+
+/// The major version of `ffmpeg`, `None` for a build that does not say (a git build).
+fn major_version(ffmpeg: &Path) -> Option<u32> {
+    let output = Command::new(ffmpeg).arg("-version").output().ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let version = text.lines().next()?.split_whitespace().nth(2)?.to_owned();
+    version.split('.').next()?.trim_start_matches('n').parse().ok()
+}
+
+/// A 0.6 s clip, 64x36 at 30 fps, with a white picture and a 1 kHz beep in its first 0.2 s and
+/// black and silence after. The sound track is `sound_seconds` long.
+fn flash_and_beep(ffmpeg: &Path, dir: &Path, sha256: &str, sound_seconds: f64) -> Option<()> {
+    let status = Command::new(ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("color=c=black:s=64x36:r=30:d=0.6,drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill:enable='lt(t,0.2)'")
+        .args(["-f", "lavfi", "-i"])
+        .arg(format!(
+            "sine=f=1000:r=48000:d={sound_seconds},volume=volume=0:enable='gte(t,0.2)'"
+        ))
+        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-f", "mp4"])
+        .arg(dir.join(sha256))
+        .status()
+        .expect("ffmpeg runs");
+    if status.success() {
+        Some(())
+    } else {
+        skip("this ffmpeg cannot make the test clip")
+    }
+}
+
+#[expect(clippy::cast_precision_loss, reason = "times of some seconds in ns")]
+/// For each loop, the time in ms from the white picture to the beep, over `loops` loops of the
+/// clip played by the real `ffmpeg` and the real sound path.
+fn flash_to_beep(ffmpeg: &Path, sound_seconds: f64, loops: usize) -> Option<Vec<f64>> {
+    let dir = tempfile::tempdir().expect("dir");
+    let digest = "b".repeat(64);
+    flash_and_beep(ffmpeg, dir.path(), &digest, sound_seconds)?;
+    let sounds = VideoSounds::default();
+    let sessions = VideoSessions::new(
+        Some(ffmpeg.to_owned()),
+        dir.path().to_owned(),
+        Box::new(NoDevices),
+        Arc::new(AtomicU64::new(0)),
+    )
+    .with_sounds(sounds.clone());
+    let manager = SourceManager::manual(Box::new(sessions), Duration::from_secs(10), Duration::from_secs(2));
+    let key = VideoKey {
+        sha256: digest,
+        start_ms: 0,
+        end_ms: None,
+        looping: true,
+        rate_milli: 1000,
+        fps: Rate::from_fps(30.0),
+        restart_on_activate: false,
+        autoplay: true,
+        sound: true,
+    };
+    let (sink, live) = AudioSink::new();
+    let _attachment = sounds.attach(key.clone(), sink);
+    let video = manager.acquire(SessionKey::Video(key));
+    manager.sweep(Instant::now());
+    let source = video.source();
+
+    // Rising edges of the picture: the time of the first frame that is white after a black one.
+    let (mut flashes, mut was_white, mut last_seq) = (Vec::new(), false, 0);
+    let mut reader = None;
+    let mut samples: Vec<f32> = Vec::new();
+    let mut buffer = vec![0.0; 4800];
+    let mut origin = None;
+    let until = Instant::now() + Duration::from_secs(40);
+    while flashes.len() < loops && Instant::now() < until {
+        if let Some(frame) = source.frames.borrow().clone()
+            && frame.seq > last_seq
+        {
+            last_seq = frame.seq;
+            if let FramePixels::Cpu { data, .. } = &frame.pixels {
+                let white = data[0] > 128;
+                if white && !was_white {
+                    flashes.push(frame.captured_ns);
+                }
+                was_white = white;
+            }
+        }
+        if reader.is_none() {
+            reader = live.take_reader();
+        }
+        if let Some(reader) = reader.as_mut() {
+            loop {
+                let frames = reader.read(&mut buffer);
+                if frames == 0 {
+                    break;
+                }
+                samples.extend_from_slice(&buffer[..frames]);
+            }
+            if origin.is_none() && reader.written_frames() > 0 {
+                // The time of the first sample: the end of the newest packet, less what was written.
+                let written = reader.written_frames();
+                if let Some(end) = reader.last_packet_end_ns()
+                    && reader.written_frames() == written
+                {
+                    origin = Some(end.saturating_sub(written * 1_000_000_000 / 48_000));
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    drop(video);
+    let origin = origin?;
+    // Onsets of the beep: the first frame above the threshold after at least 50 ms below it.
+    let (mut onsets, mut quiet) = (Vec::new(), 4800_usize);
+    for (at, sample) in samples.iter().enumerate() {
+        if sample.abs() > 0.03 {
+            if quiet >= 2400 {
+                onsets.push(origin + at as u64 * 1_000_000_000 / 48_000);
+            }
+            quiet = 0;
+        } else {
+            quiet += 1;
+        }
+    }
+    // The loops of the sound that is shown are paired with the flashes in order.
+    let pairs: Vec<f64> = flashes
+        .iter()
+        .zip(&onsets)
+        .map(|(flash, onset)| (*onset as f64 - *flash as f64) / 1e6)
+        .collect();
+    Some(pairs)
+}
+
+#[test]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "times of some seconds in ns and a count of ten"
+)]
+fn flash_and_beep_stay_together_over_ten_loops_when_the_tracks_are_equal() {
+    let Some(ffmpeg) = bridge_encoder::locate(None) else {
+        let _: Option<()> = skip("no ffmpeg on PATH");
+        return;
+    };
+    let Some(pairs) = flash_to_beep(&ffmpeg, 0.6, 10) else {
+        return;
+    };
+    eprintln!("flash to beep, ms: {pairs:.1?}");
+    assert!(pairs.len() >= 8, "only {} beeps matched a flash", pairs.len());
+    // The plan's limit is 40 ms, with no growth from the first loops to the last.
+    assert!(pairs.iter().all(|pair| pair.abs() <= 40.0), "{pairs:?}");
+    let third = pairs.len() / 3;
+    let mean = |part: &[f64]| part.iter().sum::<f64>() / part.len() as f64;
+    let drift = mean(&pairs[pairs.len() - third..]) - mean(&pairs[..third]);
+    assert!(
+        drift.abs() <= 16.0,
+        "the beep moved {drift} ms against the flash: {pairs:?}"
+    );
+}
+
+#[test]
+fn flash_and_beep_stay_together_when_the_sound_is_shorter_than_the_picture() {
+    let Some(ffmpeg) = bridge_encoder::locate(None) else {
+        let _: Option<()> = skip("no ffmpeg on PATH");
+        return;
+    };
+    // Looping a file whose tracks differ in length drifts on ffmpeg before 8 (the sound of the
+    // second loop is cut), so this runs only where the fix is.
+    let Some(major) = major_version(&ffmpeg).filter(|major| *major >= 8) else {
+        eprintln!("skipping: uneven tracks loop together only on ffmpeg 8 or later");
+        return;
+    };
+    let Some(pairs) = flash_to_beep(&ffmpeg, 0.5, 10) else {
+        return;
+    };
+    eprintln!("ffmpeg {major}, flash to beep, ms: {pairs:.1?}");
+    assert!(pairs.len() >= 8, "only {} beeps matched a flash", pairs.len());
+    assert!(pairs.iter().all(|pair| pair.abs() <= 40.0), "{pairs:?}");
 }
