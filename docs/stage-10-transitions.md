@@ -47,20 +47,22 @@ Jedna komenda ustawia przejście wejściowe sceny w jednym kroku historii. Inter
 
 Bridge:
 
-- [ ] 0. Ten dokument.
-- [ ] 1. Kontrakt 1.8: `FEATURE_SCENE_TRANSITIONS`, wersja, przykłady, schemat, `contract.md`.
-- [ ] 2. `bridge-render/src/transition.rs`: czysta decyzja (`fade_progress`, `Mix`, `TransitionTracker`) z testami.
-- [ ] 3. Mieszanie na GPU: `FadeLayer`, `Gpu::submit_mixed`, testy pikseli.
-- [ ] 4. Pętla Program: tracker w `Loop`, `ProgramStats::transitions()`, testy.
-- [ ] 5. Utrata urządzenia w środku przejścia.
-- [ ] 6. Ogłoszenie funkcji w `main.rs`.
-- [ ] 7. Test e2e przez strumień (`bridge-encoder/tests/e2e.rs`); przypadek `fade` w `tools/av-check.mjs` po zamknięciu etapu 9.
-- [ ] 8. Przykład `bridge-render/examples/transition.rs`; przepis `transition-win` w `justfile` po zamknięciu etapu 9.
+- [x] 0. Ten dokument.
+- [x] 1. Kontrakt 1.8: `FEATURE_SCENE_TRANSITIONS`, wersja, przykłady, schemat, `contract.md`.
+- [x] 2. `bridge-render/src/transition.rs`: czysta decyzja (`fade_progress`, `Mix`, `TransitionTracker`) z testami.
+- [x] 3. Mieszanie na GPU: `FadeLayer`, `Gpu::submit_mixed`, testy pikseli.
+- [x] 4. Pętla Program: tracker w `Loop`, `ProgramStats::transitions()`, testy.
+- [x] 5. Utrata urządzenia w środku przejścia.
+- [x] 6. Ogłoszenie funkcji w `main.rs`.
+- [x] 7. Test e2e przez strumień (`bridge-encoder/tests/e2e.rs`, napisany, jeszcze niewykonany).
+- [ ] 7b. Przypadek `fade` w `tools/av-check.mjs` po zamknięciu etapu 9.
+- [x] 8. Przykład `bridge-render/examples/transition.rs`.
+- [ ] 8b. Przepis `transition-win` w `justfile` po zamknięciu etapu 9.
 
 Studio:
 
-- [ ] 9. Typy kontraktu 1.8 i `playsTransitions`.
-- [ ] 10. Komenda `setSceneEntryTransition` i podmenu „Przejście”.
+- [x] 9. Typy kontraktu 1.8 i `playsTransitions`.
+- [x] 10. Komenda `setSceneEntryTransition` i podmenu „Przejście”.
 - [ ] 11. Dokumenty: `plan.md`, ADR-011, `architecture.md`, sekcja „Stan” tutaj.
 
 ## Kamień milowy
