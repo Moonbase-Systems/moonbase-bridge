@@ -55,9 +55,9 @@ Bridge:
 - [x] 5. Utrata urządzenia w środku przejścia.
 - [x] 6. Ogłoszenie funkcji w `main.rs`.
 - [x] 7. Test e2e przez strumień (`bridge-encoder/tests/e2e.rs`, napisany, jeszcze niewykonany).
-- [ ] 7b. Przypadek `fade` w `tools/av-check.mjs` po zamknięciu etapu 9.
+- [x] 7b. Przypadek `fade` w `tools/av-check.mjs`. Sprawdzony na Linuksie z własnym Bridge i MediaMTX; na Windows (AMF) jeszcze nie uruchomiony.
 - [x] 8. Przykład `bridge-render/examples/transition.rs`.
-- [ ] 8b. Przepis `transition-win` w `justfile` po zamknięciu etapu 9.
+- [x] 8b. Przepis `transition-win` w `justfile`. Jeszcze nie uruchomiony.
 
 Studio:
 
