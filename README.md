@@ -40,6 +40,9 @@ Both systems have the same feature set. Device ids are platform-specific, so a p
 
   # Git hooks
   cargo binstall prek
+
+  # Third-party notices (`just notices`), exactly this version
+  cargo install --locked cargo-about --version 0.9.3 --features cli
   ```
 
 ### Running
@@ -135,10 +138,22 @@ Windows locks a running `.exe`, so a build fails with "Access is denied" while a
 
 For a native debugger (breakpoints in Media Foundation code), clone the repository on the Windows drive, for example `C:\dev\moonbase-bridge`, and build there with rustup and the Visual Studio Build Tools. Do not build a clone in `/mnt/c` from WSL. It is very slow.
 
+### Release package
+
+The Windows x64 package (exe, `ffmpeg.exe`, notices, README) is built from WSL. The plan and the open decisions are in [`docs/stage-10-release.md`](./docs/stage-10-release.md). Nothing is published by these recipes.
+
+```bash
+just package-win https://studio.example  # real package: Studio's origin is compiled in
+just package-win                         # -dev package: works only with http://localhost:3000
+just notices                             # write THIRD-PARTY-NOTICES.txt (needs cargo-about)
+```
+
+`MOONBASE_BRIDGE_DEFAULT_ORIGINS` is the build-time variable the recipe sets. It replaces the dev origins inside the exe. `--origin` and `MOONBASE_BRIDGE_ORIGIN` still win at run time. Each origin must be exactly what a browser sends: no trailing slash, no path. The output is in `target/package/`, and `tools/check-package.mjs` checks it. A version tag (`v*`) starts [`release.yaml`](./.github/workflows/release.yaml), which makes a draft release from the repository variable `STUDIO_ORIGIN`.
+
 ### Checks
 
 ```bash
-just lint      # rustfmt, clippy (-D warnings), taplo, typos
+just lint      # rustfmt, clippy (-D warnings), taplo, typos, notices, tool tests
 just test      # nextest + doc tests
 just deny      # licenses, advisories, bans, sources
 just schema    # regenerate schema/*.json from bridge-contract
@@ -168,6 +183,7 @@ prek install
 - Conventional Commits check on pull request commits
 - `cargo deny`
 - tests on Linux and Windows
+- third-party notices regenerated with cargo-about and compared
 
 On `main` it also builds release packages on native runners for `linux-x64`, `linux-arm64`, `windows-x64`, and `windows-arm64`, and uploads them as workflow artifacts.
 
