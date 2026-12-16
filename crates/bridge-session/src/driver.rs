@@ -9,14 +9,15 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use bridge_contract::{
-    ClientFrame, Device, DevicesChanged, ErrorCode, ErrorPayload, SceneId, ServerFrame, SessionState, WindowInfo,
-    WindowsListed,
+    ClientFrame, Device, DevicesChanged, ErrorCode, ErrorPayload, RecordingState, SceneId, ServerFrame, SessionState,
+    WindowInfo, WindowsListed,
 };
 use bridge_project::{AssetId, AssetKind, Scene};
 use bridge_server::{Application, Publisher, Snapshot};
 use tokio::sync::{mpsc, watch};
 
 use crate::overlay::{OverlayVoices, VoiceRequest};
+use crate::recording::{Recorder, RecorderEvent};
 use crate::session::{Command, Effect, LoadedProject, OutputCommand, OutputEvent, ProgramChange, Session};
 
 /// Where the program goes: `ffmpeg` from stage 6, a simulation before that.
@@ -51,6 +52,23 @@ impl Reporter {
 
     /// Queues a report. A report after shutdown is dropped.
     pub fn report(&self, event: OutputEvent) {
+        let _ = self.0.send(event);
+    }
+}
+
+/// Sends recorder reports to the session.
+#[derive(Debug, Clone)]
+pub struct RecorderReporter(mpsc::UnboundedSender<RecorderEvent>);
+
+impl RecorderReporter {
+    /// A reporter and the receiving end, for a recorder tested without a session.
+    pub fn channel() -> (Self, mpsc::UnboundedReceiver<RecorderEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Self(tx), rx)
+    }
+
+    /// Queues a report. A report after shutdown is dropped.
+    pub fn report(&self, event: RecorderEvent) {
         let _ = self.0.send(event);
     }
 }
@@ -163,6 +181,7 @@ struct Shared<O> {
     project: watch::Sender<Option<Arc<LoadedProject>>>,
     program: watch::Sender<ProgramView>,
     state: watch::Sender<SessionState>,
+    recording: watch::Sender<RecordingState>,
     clock: Clock,
     /// Devices the platform backend lists. Empty until [`SessionApp::with_devices`].
     devices: OnceLock<watch::Receiver<Vec<Device>>>,
@@ -170,6 +189,8 @@ struct Shared<O> {
     windows: OnceLock<WindowLister>,
     /// Plays overlay sounds. Without it `overlay.voice.*` is `not_supported`.
     overlay: OnceLock<Arc<dyn OverlayVoices>>,
+    /// Writes Program to a file. Without it `recording.*` is `not_supported`.
+    recorder: OnceLock<Arc<dyn Recorder>>,
 }
 
 /// Lists the windows Studio can pick (D4). Blocks for a few milliseconds, so it runs on a
@@ -201,16 +222,19 @@ impl<O: Output> SessionApp<O> {
         let (project, _) = watch::channel(None);
         let (program, _) = watch::channel(ProgramView::default());
         let (state, _) = watch::channel(session.state());
+        let (recording, _) = watch::channel(session.recording_state());
         let shared = Arc::new(Shared {
             core: Mutex::new(Core { session, output }),
             publisher,
             project,
             program,
             state,
+            recording,
             clock,
             devices: OnceLock::new(),
             windows: OnceLock::new(),
             overlay: OnceLock::new(),
+            recorder: OnceLock::new(),
         });
 
         let weak = Arc::downgrade(&shared);
@@ -265,6 +289,31 @@ impl<O: Output> SessionApp<O> {
         let _ = self.shared.overlay.set(voices);
     }
 
+    /// Records with the recorder `build` makes. Call it once, right after [`SessionApp::new`],
+    /// inside a Tokio runtime. `build` gets the [`RecorderReporter`] the recorder reports
+    /// through. Without it Bridge answers `recording.*` with `not_supported`, and sends no
+    /// `recording.state`.
+    pub fn set_recorder(&self, build: impl FnOnce(RecorderReporter) -> Arc<dyn Recorder>) {
+        if self.shared.recorder.get().is_some() {
+            return;
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let recorder = build(RecorderReporter(tx));
+        if self.shared.recorder.set(recorder).is_err() {
+            return;
+        }
+        lock(&self.shared.core).session.set_recorder_available(true);
+        let weak = Arc::downgrade(&self.shared);
+        tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                let Some(shared) = weak.upgrade() else {
+                    break;
+                };
+                shared.on_recorder(event);
+            }
+        });
+    }
+
     /// The loaded document. Render and mix subscribe to this from later stages.
     pub fn project(&self) -> watch::Receiver<Option<Arc<LoadedProject>>> {
         self.shared.project.subscribe()
@@ -273,6 +322,11 @@ impl<O: Output> SessionApp<O> {
     /// The document and the Program scene, changed together. Program Output reads this.
     pub fn program(&self) -> watch::Receiver<ProgramView> {
         self.shared.program.subscribe()
+    }
+
+    /// Recording state as it changes.
+    pub fn recording_state(&self) -> watch::Receiver<RecordingState> {
+        self.shared.recording.subscribe()
     }
 
     /// Session state as it changes. The runtime-stats sampler reads this.
@@ -417,6 +471,14 @@ impl<O: Output> Shared<O> {
         self.apply(&mut core, effects);
     }
 
+    fn on_recorder(&self, event: RecorderEvent) {
+        let mut core = lock(&self.core);
+        let now = (self.clock)();
+        tracing::debug!(?event, "recorder report");
+        let effects = core.session.on_recorder(event, &now);
+        self.apply(&mut core, effects);
+    }
+
     fn apply(&self, core: &mut Core<O>, effects: Vec<Effect>) {
         let mut program: Option<ProgramView> = None;
         for effect in effects {
@@ -425,6 +487,13 @@ impl<O: Output> Shared<O> {
                     log_state(&frame);
                     if let ServerFrame::SessionState { payload } = &frame {
                         self.state.send_if_modified(|state| {
+                            let changed = *state != payload.state;
+                            *state = payload.state;
+                            changed
+                        });
+                    }
+                    if let ServerFrame::RecordingState { payload } = &frame {
+                        self.recording.send_if_modified(|state| {
                             let changed = *state != payload.state;
                             *state = payload.state;
                             changed
@@ -457,6 +526,11 @@ impl<O: Output> Shared<O> {
                     program.get_or_insert_with(|| self.program.borrow().clone()).scene_id = scene_id;
                 }
                 Effect::Output(command) => core.output.command(command),
+                Effect::Recorder(command) => {
+                    if let Some(recorder) = self.recorder.get() {
+                        recorder.command(command);
+                    }
+                }
             }
         }
         if let Some(program) = program {
@@ -473,6 +547,14 @@ fn log_state(frame: &ServerFrame) {
         ServerFrame::RtmpState { payload } => {
             tracing::info!(state = ?payload.state, error = ?payload.error.as_ref().map(|e| &e.message), "rtmp state");
         }
+        ServerFrame::RecordingState { payload } => {
+            tracing::info!(
+                state = ?payload.state,
+                file = ?payload.file,
+                error = ?payload.error.as_ref().map(|e| &e.message),
+                "recording state"
+            );
+        }
         _ => {}
     }
 }
@@ -480,6 +562,13 @@ fn log_state(frame: &ServerFrame) {
 impl<O: Output> Application for SessionApp<O> {
     fn snapshot(&self) -> impl Future<Output = Snapshot> + Send {
         let core = lock(&self.shared.core);
+        // The new socket is already subscribed, so this reaches it after the snapshot. It goes out
+        // under the core lock, so no later change of the state can overtake it.
+        if self.shared.recorder.get().is_some() {
+            self.shared.publisher.publish(&ServerFrame::RecordingState {
+                payload: core.session.recording_payload(),
+            });
+        }
         std::future::ready(Snapshot {
             session: core.session.session_payload(),
             rtmp: core.session.rtmp_payload(),

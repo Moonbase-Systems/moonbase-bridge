@@ -57,6 +57,10 @@ pub const FEATURE_OVERLAY_SOUNDS: &str = "overlay_sounds";
 /// `fade` fades in. Added in 1.8.
 pub const FEATURE_SCENE_TRANSITIONS: &str = "scene_transitions";
 
+/// `capabilities.features` value: `recording.start` and `recording.stop` write Program to a file
+/// in Bridge's folder, and `recording.state` is sent. Added in 1.9.
+pub const FEATURE_RECORDING: &str = "recording";
+
 /// A GPU adapter Bridge can render with. Added in 1.5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

@@ -115,6 +115,43 @@ pub struct MonitorStatePayload {
     pub echo_risk: bool,
 }
 
+/// What the recording to a file in Bridge's folder is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingState {
+    /// Nothing is recorded.
+    Idle,
+    /// The file is opening, or a new one opens after a change of the output profile.
+    Starting,
+    /// Data is going into the file.
+    Recording,
+    /// The file is being finished.
+    Stopping,
+    /// The recording failed or could not start. The session and RTMP are not affected.
+    Error,
+}
+
+/// Body of a `recording.state` event. Added in 1.9.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingStatePayload {
+    /// What the recording is doing now.
+    pub state: RecordingState,
+    /// RFC 3339 time of the transition into `state`.
+    pub since: String,
+    /// Folder Bridge writes to. Absent until a recording has opened its file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// Name of the file, without the folder. After `stopping` it still names the last file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// The disk is running low. The recording goes on, and stops cleanly when it gets too low.
+    pub low_disk: bool,
+    /// Present when `state` is `error`. Its `code` is `recording_failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorPayload>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,6 +165,10 @@ mod tests {
         assert_eq!(
             serde_json::to_value(RtmpState::Connecting).expect("rtmp state"),
             "connecting"
+        );
+        assert_eq!(
+            serde_json::to_value(RecordingState::Recording).expect("recording state"),
+            "recording"
         );
     }
 }

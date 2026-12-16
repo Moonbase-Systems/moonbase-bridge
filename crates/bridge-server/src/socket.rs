@@ -416,7 +416,9 @@ fn request_id(frame: &ClientFrame) -> &RequestId {
         | ClientFrame::WindowsList { id, .. }
         | ClientFrame::OverlayVoiceStart { id, .. }
         | ClientFrame::OverlayVoiceStop { id, .. }
-        | ClientFrame::OverlayVoiceGain { id, .. } => id,
+        | ClientFrame::OverlayVoiceGain { id, .. }
+        | ClientFrame::RecordingStart { id, .. }
+        | ClientFrame::RecordingStop { id, .. } => id,
     }
 }
 
@@ -435,6 +437,8 @@ fn command_name(frame: &ClientFrame) -> &'static str {
         ClientFrame::OverlayVoiceStart { .. } => "overlay.voice.start",
         ClientFrame::OverlayVoiceStop { .. } => "overlay.voice.stop",
         ClientFrame::OverlayVoiceGain { .. } => "overlay.voice.gain",
+        ClientFrame::RecordingStart { .. } => "recording.start",
+        ClientFrame::RecordingStop { .. } => "recording.stop",
     }
 }
 

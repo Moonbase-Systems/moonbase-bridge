@@ -7,11 +7,13 @@ use std::fmt;
 use std::sync::Arc;
 
 use bridge_contract::{
-    ClientFrame, ErrorCode, ErrorPayload, ProjectUpdate, RtmpState, RtmpStatePayload, SceneId, ServerFrame,
-    SessionLoad, SessionState, SessionStatePayload,
+    ClientFrame, ErrorCode, ErrorPayload, ProjectUpdate, RecordingState, RecordingStatePayload, RtmpState,
+    RtmpStatePayload, SceneId, ServerFrame, SessionLoad, SessionState, SessionStatePayload,
 };
 use bridge_project::{Parsed, Project, ProjectIssue};
 use serde_json::{Map, Value};
+
+use crate::recording::{RecorderCommand, RecorderEvent, RecordingSettings};
 
 /// A command that changes the session or the publication.
 ///
@@ -32,6 +34,10 @@ pub enum Command {
     Pause,
     /// `stream.resume`.
     Resume,
+    /// `recording.start`.
+    RecordStart,
+    /// `recording.stop`.
+    RecordStop,
 }
 
 impl Command {
@@ -45,6 +51,8 @@ impl Command {
             ClientFrame::StreamStop { .. } => Self::Stop,
             ClientFrame::StreamPause { .. } => Self::Pause,
             ClientFrame::StreamResume { .. } => Self::Resume,
+            ClientFrame::RecordingStart { .. } => Self::RecordStart,
+            ClientFrame::RecordingStop { .. } => Self::RecordStop,
             ClientFrame::Hello { .. }
             | ClientFrame::DevicesList { .. }
             | ClientFrame::WindowsList { .. }
@@ -66,6 +74,8 @@ impl Command {
             Self::Stop => "stream.stop",
             Self::Pause => "stream.pause",
             Self::Resume => "stream.resume",
+            Self::RecordStart => "recording.start",
+            Self::RecordStop => "recording.stop",
         }
     }
 }
@@ -273,6 +283,8 @@ pub enum Effect {
     },
     /// Drive the output.
     Output(OutputCommand),
+    /// Drive the recorder.
+    Recorder(RecorderCommand),
 }
 
 /// Session state, RTMP state, the loaded project, and the Program scene.
@@ -285,6 +297,8 @@ pub struct Session {
     program: Option<SceneId>,
     output_available: bool,
     unavailable_reason: Option<&'static str>,
+    recording: RecordingStatePayload,
+    recorder_available: bool,
 }
 
 impl Session {
@@ -304,7 +318,21 @@ impl Session {
             program: None,
             output_available,
             unavailable_reason: None,
+            recording: RecordingStatePayload {
+                state: RecordingState::Idle,
+                since: now.to_owned(),
+                folder: None,
+                file: None,
+                low_disk: false,
+                error: None,
+            },
+            recorder_available: false,
         }
+    }
+
+    /// Tells the session a recorder exists. Without one `recording.start` is `not_supported`.
+    pub fn set_recorder_available(&mut self, available: bool) {
+        self.recorder_available = available;
     }
 
     /// Names why there is no output, as `details.reason` of `not_supported`.
@@ -322,6 +350,16 @@ impl Session {
     /// RTMP state now.
     pub const fn rtmp_state(&self) -> RtmpState {
         self.rtmp.state
+    }
+
+    /// Recording state now.
+    pub const fn recording_state(&self) -> RecordingState {
+        self.recording.state
+    }
+
+    /// `recording.state` payload for events and the repeat after the snapshot.
+    pub fn recording_payload(&self) -> RecordingStatePayload {
+        self.recording.clone()
     }
 
     /// The loaded document, if any.
@@ -354,13 +392,15 @@ impl Session {
     /// Runs one command. `Ok` becomes `ack`, `Err` becomes `error`. An error changes nothing.
     pub fn handle(&mut self, command: Command, now: &str) -> Result<Vec<Effect>, ErrorPayload> {
         match command {
-            Command::Load(load) => self.load(&load),
-            Command::Update(update) => self.update(&update),
+            Command::Load(load) => self.load(&load, now),
+            Command::Update(update) => self.update(&update, now),
             Command::SetScene(scene_id) => self.set_scene(scene_id),
             Command::Start => self.start(now),
             Command::Stop => self.stop(now),
             Command::Pause => self.pause(now),
             Command::Resume => self.resume(now),
+            Command::RecordStart => self.record_start(now),
+            Command::RecordStop => self.record_stop(now),
         }
     }
 
@@ -381,7 +421,145 @@ impl Session {
         }
     }
 
-    fn load(&mut self, load: &SessionLoad) -> Result<Vec<Effect>, ErrorPayload> {
+    /// Applies a report from the recorder. A report that no longer fits the state is ignored.
+    pub fn on_recorder(&mut self, event: RecorderEvent, now: &str) -> Vec<Effect> {
+        use RecordingState::{Error, Idle, Recording, Starting, Stopping};
+        match (event, self.recording.state) {
+            (RecorderEvent::Opening { folder, file }, Starting | Stopping) => {
+                self.recording.folder = Some(folder);
+                self.recording.file = Some(file);
+                vec![self.publish_recording()]
+            }
+            (RecorderEvent::Started, Starting) => vec![self.set_recording(Recording, now)],
+            (RecorderEvent::LowDisk(low), Starting | Recording) if low != self.recording.low_disk => {
+                self.recording.low_disk = low;
+                vec![self.publish_recording()]
+            }
+            (RecorderEvent::Stopped, Stopping) => self.end_recording(Idle, None, now),
+            (RecorderEvent::Failed(error), Starting | Recording | Stopping) => {
+                self.end_recording(Error, Some(error), now)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn recording_active(&self) -> bool {
+        matches!(
+            self.recording.state,
+            RecordingState::Starting | RecordingState::Recording | RecordingState::Stopping
+        )
+    }
+
+    fn set_recording(&mut self, state: RecordingState, now: &str) -> Effect {
+        self.recording.state = state;
+        now.clone_into(&mut self.recording.since);
+        self.publish_recording()
+    }
+
+    fn publish_recording(&self) -> Effect {
+        Effect::Publish(ServerFrame::RecordingState {
+            payload: self.recording.clone(),
+        })
+    }
+
+    /// A recording ends, in `idle` or `error`. The session state goes out again, unchanged: a tab
+    /// that waited for the end of a recording on air retries on a session event.
+    fn end_recording(&mut self, state: RecordingState, error: Option<ErrorPayload>, now: &str) -> Vec<Effect> {
+        self.recording.low_disk = false;
+        self.recording.error = error;
+        vec![self.set_recording(state, now), self.publish_session()]
+    }
+
+    fn record_start(&mut self, now: &str) -> Result<Vec<Effect>, ErrorPayload> {
+        self.recorder_needed("recording.start")?;
+        let (Some(loaded), SessionState::Ready | SessionState::Running | SessionState::Stopping) =
+            (&self.loaded, self.state)
+        else {
+            return Err(self.invalid_recording_state("recording.start"));
+        };
+        if !matches!(self.recording.state, RecordingState::Idle | RecordingState::Error) {
+            return Err(self.invalid_recording_state("recording.start"));
+        }
+        let settings = RecordingSettings::from_project(&loaded.project)?;
+        self.recording.folder = None;
+        self.recording.file = None;
+        self.recording.low_disk = false;
+        self.recording.error = None;
+        Ok(vec![
+            self.set_recording(RecordingState::Starting, now),
+            Effect::Recorder(RecorderCommand::Start(settings)),
+        ])
+    }
+
+    fn record_stop(&mut self, now: &str) -> Result<Vec<Effect>, ErrorPayload> {
+        self.recorder_needed("recording.stop")?;
+        if !matches!(
+            self.recording.state,
+            RecordingState::Starting | RecordingState::Recording
+        ) {
+            return Err(self.invalid_recording_state("recording.stop"));
+        }
+        Ok(vec![
+            self.set_recording(RecordingState::Stopping, now),
+            Effect::Recorder(RecorderCommand::Stop),
+        ])
+    }
+
+    fn recorder_needed(&self, command: &str) -> Result<(), ErrorPayload> {
+        if self.recorder_available {
+            return Ok(());
+        }
+        Err(ErrorPayload {
+            code: ErrorCode::NotSupported,
+            message: format!("{command} needs a recorder; this Bridge has none"),
+            details: None,
+        })
+    }
+
+    /// A recording needs the project it started with: another one would change the picture and
+    /// the name under it.
+    fn refuse_foreign_project(&self, parsed: &Parsed, command: &str) -> Result<(), ErrorPayload> {
+        let same = self
+            .loaded
+            .as_ref()
+            .is_none_or(|loaded| loaded.project.id == parsed.project.id);
+        if self.recording_active() && !same {
+            return Err(self.invalid_recording_state(command));
+        }
+        Ok(())
+    }
+
+    /// After a new document is installed: a recording in `starting` or `recording` goes on in a
+    /// new file when the picture has another size or rate. When the new profile cannot be recorded
+    /// the recording is stopped instead.
+    fn restart_recording(&mut self, before: Option<&RecordingSettings>, now: &str) -> Vec<Effect> {
+        let (Some(before), Some(loaded)) = (before, &self.loaded) else {
+            return Vec::new();
+        };
+        if !matches!(
+            self.recording.state,
+            RecordingState::Starting | RecordingState::Recording
+        ) {
+            return Vec::new();
+        }
+        match RecordingSettings::from_project(&loaded.project) {
+            Ok(after) if after.same_picture(before) => Vec::new(),
+            Ok(after) => {
+                self.recording.file = None;
+                self.recording.low_disk = false;
+                vec![
+                    self.set_recording(RecordingState::Starting, now),
+                    Effect::Recorder(RecorderCommand::Restart(after)),
+                ]
+            }
+            Err(_) => vec![
+                self.set_recording(RecordingState::Stopping, now),
+                Effect::Recorder(RecorderCommand::Stop),
+            ],
+        }
+    }
+
+    fn load(&mut self, load: &SessionLoad, now: &str) -> Result<Vec<Effect>, ErrorPayload> {
         if !matches!(
             self.state,
             SessionState::Connected | SessionState::Ready | SessionState::Error
@@ -389,12 +567,13 @@ impl Session {
             return Err(self.invalid_state("session.load"));
         }
         let parsed = bridge_project::parse(&load.project)?;
-        let mut effects = self.install(load.revision, parsed, ProgramChange::Loaded);
+        self.refuse_foreign_project(&parsed, "session.load")?;
+        let mut effects = self.install(load.revision, parsed, ProgramChange::Loaded, now);
         effects.push(self.set_session(SessionState::Ready, None));
         Ok(effects)
     }
 
-    fn update(&mut self, update: &ProjectUpdate) -> Result<Vec<Effect>, ErrorPayload> {
+    fn update(&mut self, update: &ProjectUpdate, now: &str) -> Result<Vec<Effect>, ErrorPayload> {
         let (Some(loaded), SessionState::Ready | SessionState::Running | SessionState::Stopping) =
             (&self.loaded, self.state)
         else {
@@ -424,13 +603,18 @@ impl Session {
             });
         }
         let parsed = bridge_project::parse(&update.project)?;
-        let mut effects = self.install(update.revision, parsed, ProgramChange::SceneRemoved);
+        self.refuse_foreign_project(&parsed, "project.update")?;
+        let mut effects = self.install(update.revision, parsed, ProgramChange::SceneRemoved, now);
         effects.push(self.publish_session());
         Ok(effects)
     }
 
     /// Replaces the loaded document. Program keeps its scene when the document still has it.
-    fn install(&mut self, revision: u64, parsed: Parsed, lost: ProgramChange) -> Vec<Effect> {
+    fn install(&mut self, revision: u64, parsed: Parsed, lost: ProgramChange, now: &str) -> Vec<Effect> {
+        let before = self
+            .loaded
+            .as_ref()
+            .and_then(|loaded| RecordingSettings::from_project(&loaded.project).ok());
         let loaded = Arc::new(LoadedProject {
             revision,
             project: parsed.project,
@@ -457,6 +641,7 @@ impl Session {
             }
         }
         self.loaded = Some(loaded);
+        effects.extend(self.restart_recording(before.as_ref(), now));
         effects
     }
 
@@ -558,6 +743,24 @@ impl Session {
         Effect::Publish(ServerFrame::RtmpState {
             payload: self.rtmp.clone(),
         })
+    }
+
+    fn invalid_recording_state(&self, command: &str) -> ErrorPayload {
+        ErrorPayload {
+            code: ErrorCode::InvalidState,
+            message: format!(
+                "{command} is not valid in session {} with recording {}",
+                name(&self.state),
+                name(&self.recording.state)
+            ),
+            details: Some(details([
+                ("session", serde_json::to_value(self.state).unwrap_or(Value::Null)),
+                (
+                    "recording",
+                    serde_json::to_value(self.recording.state).unwrap_or(Value::Null),
+                ),
+            ])),
+        }
     }
 
     fn invalid_state(&self, command: &str) -> ErrorPayload {

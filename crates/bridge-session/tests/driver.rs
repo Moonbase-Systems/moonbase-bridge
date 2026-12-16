@@ -9,10 +9,13 @@ use std::time::Duration;
 use bridge_contract::{
     CONTRACT_VERSION, Capabilities, ClientFrame, ClientHello, ClientInfo, DevicePlatform, DevicesList, Empty,
     ErrorCode, OverlayVoiceGain, OverlayVoiceStart, OverlayVoiceStop, ProgramSetScene, ProjectBlob, ProjectUpdate,
-    RtmpState, SceneId, ServerFrame, SessionLoad, SessionState, WindowInfo,
+    RecordingState, RtmpState, SceneId, ServerFrame, SessionLoad, SessionState, WindowInfo,
 };
 use bridge_server::{Config, Server};
-use bridge_session::{Clock, NoOutput, OverlayVoices, ProgramView, SessionApp, SimulatedOutput, VoiceRequest};
+use bridge_session::{
+    Clock, NoOutput, OverlayVoices, ProgramView, RecorderCommand, RecorderEvent, RecorderReporter, SessionApp,
+    SimulatedOutput, VoiceRequest,
+};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::net::TcpStream;
@@ -730,4 +733,153 @@ async fn windows_list_answers_with_what_the_lister_finds() {
         ServerFrame::WindowsListed { payload } => assert_eq!(payload.windows, vec![chrome]),
         other => panic!("expected windows.listed, got {other:?}"),
     }
+}
+
+// --- The recorder behind the socket ----------------------------------------------------------
+
+/// A recorder that writes down what it is told, and lets the test report back.
+#[derive(Default)]
+struct FakeRecorder {
+    commands: Mutex<Vec<RecorderCommand>>,
+}
+
+impl bridge_session::Recorder for FakeRecorder {
+    fn command(&self, command: RecorderCommand) {
+        self.commands.lock().expect("commands").push(command);
+    }
+}
+
+struct Recording {
+    running: Running,
+    recorder: Arc<FakeRecorder>,
+    reporter: RecorderReporter,
+}
+
+async fn start_recording(with_recorder: bool) -> Recording {
+    let recorder = Arc::new(FakeRecorder::default());
+    let reporter = Arc::new(Mutex::new(None));
+    let (server, _) = Server::bind(config(), {
+        let recorder = Arc::clone(&recorder);
+        let reporter = Arc::clone(&reporter);
+        move |publisher| {
+            let app = SessionApp::new(publisher, test_clock(), |reporter| {
+                SimulatedOutput::new(reporter, Duration::from_millis(30))
+            });
+            if with_recorder {
+                app.set_recorder(|made| {
+                    *reporter.lock().expect("reporter") = Some(made);
+                    recorder
+                });
+            }
+            app
+        }
+    })
+    .await
+    .expect("bind");
+    let addr = server.local_addr();
+    let (stop, stopped) = oneshot::channel();
+    tokio::spawn(async move {
+        let _ = server
+            .serve(async move {
+                let _ = stopped.await;
+            })
+            .await;
+    });
+    let reporter = reporter
+        .lock()
+        .expect("reporter")
+        .take()
+        .unwrap_or_else(|| RecorderReporter::channel().0);
+    Recording {
+        running: Running {
+            addr,
+            stop: Some(stop),
+            program: None,
+        },
+        recorder,
+        reporter,
+    }
+}
+
+fn recording_command(kind: &'static str) -> impl FnOnce(bridge_contract::RequestId) -> ClientFrame {
+    move |id| match kind {
+        "start" => ClientFrame::RecordingStart { id, payload: Empty {} },
+        _ => ClientFrame::RecordingStop { id, payload: Empty {} },
+    }
+}
+
+impl Client {
+    async fn recording(&mut self) -> bridge_contract::RecordingStatePayload {
+        match self.frame().await {
+            ServerFrame::RecordingState { payload } => payload,
+            other => panic!("expected recording.state, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_recording_cycle_reaches_every_tab_and_leaves_the_session_alone() {
+    let rec = start_recording(true).await;
+    let (mut studio, _) = Client::open(&rec.running).await;
+    assert_eq!(
+        studio.recording().await.state,
+        RecordingState::Idle,
+        "repeated after the snapshot"
+    );
+    studio.command(load(1, document())).await;
+    assert_eq!(studio.session().await.state, SessionState::Ready);
+    let (mut watcher, _) = Client::open(&rec.running).await;
+    assert_eq!(watcher.recording().await.state, RecordingState::Idle);
+    // The repeat goes to every socket, as `monitor.state` does: it is the same state again.
+    assert_eq!(studio.recording().await.state, RecordingState::Idle);
+
+    studio.command(recording_command("start")).await;
+    for tab in [&mut studio, &mut watcher] {
+        assert_eq!(tab.recording().await.state, RecordingState::Starting);
+    }
+    assert!(matches!(
+        rec.recorder.commands.lock().expect("commands").as_slice(),
+        [RecorderCommand::Start(settings)] if settings.width == 1920
+    ));
+    rec.reporter.report(RecorderEvent::Opening {
+        folder: "/v".to_owned(),
+        file: "a.mkv".to_owned(),
+    });
+    rec.reporter.report(RecorderEvent::Started);
+    for tab in [&mut studio, &mut watcher] {
+        assert_eq!(tab.recording().await.file.as_deref(), Some("a.mkv"));
+        assert_eq!(tab.recording().await.state, RecordingState::Recording);
+    }
+
+    // A tab that comes while it records gets the state after the snapshot, and the snapshot says
+    // `ready`.
+    let (mut late, snapshot) = Client::open(&rec.running).await;
+    assert!(matches!(&snapshot[0], ServerFrame::SessionState { payload } if payload.state == SessionState::Ready));
+    assert_eq!(late.recording().await.state, RecordingState::Recording);
+    for tab in [&mut studio, &mut watcher] {
+        assert_eq!(tab.recording().await.state, RecordingState::Recording, "the repeat");
+    }
+
+    studio.command(recording_command("stop")).await;
+    assert_eq!(studio.recording().await.state, RecordingState::Stopping);
+    rec.reporter.report(RecorderEvent::Stopped);
+    assert_eq!(studio.recording().await.state, RecordingState::Idle);
+    assert_eq!(
+        studio.session().await.state,
+        SessionState::Ready,
+        "session.state is sent again"
+    );
+    let id = studio.send(recording_command("stop")).await;
+    studio.expect_error(&id, ErrorCode::InvalidState).await;
+}
+
+#[tokio::test]
+async fn without_a_recorder_there_is_no_extra_frame_and_start_is_not_supported() {
+    let rec = start_recording(false).await;
+    let (mut studio, _) = Client::open(&rec.running).await;
+    studio.command(load(1, document())).await;
+    studio.session().await;
+    // The next frame is the answer: no `recording.state` came after the snapshot.
+    let id = studio.send(recording_command("start")).await;
+    studio.expect_error(&id, ErrorCode::NotSupported).await;
 }

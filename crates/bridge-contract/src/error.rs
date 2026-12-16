@@ -39,6 +39,11 @@ pub enum ErrorCode {
     /// Arrives in `rtmp.state.error`. `details.reason` is a stable string, for example
     /// `connection_refused`.
     OutputFailed,
+    /// A recording could not start, or ended with an error. Added in 1.9.
+    ///
+    /// Arrives in `recording.state.error`, and as the answer to `recording.start` when the
+    /// project cannot be recorded. `details.reason` is a stable string, for example `disk_low`.
+    RecordingFailed,
 }
 
 /// Body of an `error` frame.

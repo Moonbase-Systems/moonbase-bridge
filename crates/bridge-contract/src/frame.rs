@@ -17,7 +17,7 @@ use crate::event::{
 };
 use crate::hello::{BridgeHello, ClientHello};
 use crate::ids::RequestId;
-use crate::state::{MonitorStatePayload, RtmpStatePayload, SessionStatePayload};
+use crate::state::{MonitorStatePayload, RecordingStatePayload, RtmpStatePayload, SessionStatePayload};
 
 /// Largest frame the transport accepts, in bytes.
 ///
@@ -46,6 +46,8 @@ pub const CLIENT_COMMANDS: &[&str] = &[
     "overlay.voice.start",
     "overlay.voice.stop",
     "overlay.voice.gain",
+    "recording.start",
+    "recording.stop",
 ];
 
 /// Payload of a command that takes no parameters.
@@ -116,6 +118,12 @@ pub enum ClientFrame {
     /// Change the gain of an overlay voice. Added in 1.6.
     #[serde(rename = "overlay.voice.gain")]
     OverlayVoiceGain { id: RequestId, payload: OverlayVoiceGain },
+    /// Record Program and the mix to a file in Bridge's folder. Added in 1.9.
+    #[serde(rename = "recording.start")]
+    RecordingStart { id: RequestId, payload: Empty },
+    /// Finish the recording. Added in 1.9.
+    #[serde(rename = "recording.stop")]
+    RecordingStop { id: RequestId, payload: Empty },
 }
 
 /// A frame Bridge sends.
@@ -169,6 +177,9 @@ pub enum ServerFrame {
     /// What the headphone monitor is doing. Sent with `audio_monitor` only. Added in 1.7.
     #[serde(rename = "monitor.state")]
     MonitorState { payload: MonitorStatePayload },
+    /// What the recording is doing. Sent with `recording` only. Added in 1.9.
+    #[serde(rename = "recording.state")]
+    RecordingState { payload: RecordingStatePayload },
 }
 
 /// Failure of [`parse_client_frame`].
