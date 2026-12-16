@@ -367,8 +367,10 @@ async fn ffmpeg_in(ffmpeg: &std::path::Path, dir: &std::path::Path, args: &[&str
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
-/// A mixer that plays only a 1 kHz tone from a fake session, silent in the `gaps`.
-fn tone_mixer(view: watch::Receiver<ProgramView>, gaps: [(u64, u64); 3]) -> (Mixer, PcmBus) {
+/// A mixer that plays only a 1 kHz tone from a fake session, silent in the `mutes`. The device
+/// keeps sending packets there, as a microphone does; a gap would make the tone late (the mixer
+/// primes its ring again).
+fn tone_mixer(view: watch::Receiver<ProgramView>, mutes: [(u64, u64); 3]) -> (Mixer, PcmBus) {
     let fake = FakeAudioSessions::real_time();
     let key = test_tone_key();
     fake.script(
@@ -394,8 +396,8 @@ fn tone_mixer(view: watch::Receiver<ProgramView>, gaps: [(u64, u64); 3]) -> (Mix
         voices: None,
     })
     .expect("mixer");
-    for (from, to) in gaps {
-        fake.gap(&key, from, to);
+    for (from, to) in mutes {
+        fake.mute(&key, from, to);
     }
     (mixer, pcm)
 }
@@ -447,7 +449,7 @@ async fn publishes_program_audio_with_the_picture() {
     };
     let (view_tx, view_rx) = watch::channel(view(BLACK_SCENE));
 
-    // The tone sounds in two windows only: the gaps cover everything else. They are set before
+    // The tone sounds in two windows only: the mutes cover everything else. They are set before
     // the stream starts, so the times are fixed up front.
     let t1 = MediaClock::now_ns() + 9 * SECOND;
     let t2 = t1 + 4 * SECOND;

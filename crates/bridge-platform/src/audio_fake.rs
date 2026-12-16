@@ -75,6 +75,7 @@ pub struct FakeAudio {
     packets: u64,
     frames: u64,
     gaps: Vec<(u64, u64)>,
+    mutes: Vec<(u64, u64)>,
     sink: AudioSink,
     buffer: Vec<f32>,
 }
@@ -89,6 +90,7 @@ impl FakeAudio {
             packets: 0,
             frames: 0,
             gaps: Vec::new(),
+            mutes: Vec::new(),
             sink,
             buffer: Vec::new(),
         }
@@ -96,8 +98,9 @@ impl FakeAudio {
 
     /// Writes every packet whose end time is not after `now_ns`. Packet `k` ends at
     /// `start + (k + 1) * packet_frames / (rate * (1 + ppm * 1e-6))` seconds, where `start` is the
-    /// first `now_ns`. A packet that starts inside a gap is skipped, not written. The first packet
-    /// written sets the status to `Live`.
+    /// first `now_ns`. A packet that starts inside a gap is skipped, not written. A packet that
+    /// starts inside a mute is written as silence. The first packet written sets the status to
+    /// `Live`.
     pub fn pump(&mut self, now_ns: u64) {
         let start = *self.start_ns.get_or_insert(now_ns);
         let format = self.script.format;
@@ -117,7 +120,9 @@ impl FakeAudio {
                 continue;
             }
             let frames = usize::try_from(packet_frames).unwrap_or(0);
+            let muted = self.mutes.iter().any(|(from, to)| (*from..*to).contains(&captured_ns));
             let written = match self.script.signal {
+                _ if muted => self.writer.write_silence(frames, Some(captured_ns)),
                 FakeSignal::Silence => self.writer.write_silence(frames, Some(captured_ns)),
                 FakeSignal::Constant(level) => {
                     self.buffer.clear();
@@ -146,6 +151,12 @@ impl FakeAudio {
     /// No packets from `from_ns` to `to_ns`.
     pub fn add_gap(&mut self, from_ns: u64, to_ns: u64) {
         self.gaps.push((from_ns, to_ns));
+    }
+
+    /// Silence from `from_ns` to `to_ns`: packets with the same sizes and times as the signal's,
+    /// which the device keeps sending. The signal's phase goes on underneath.
+    pub fn add_mute(&mut self, from_ns: u64, to_ns: u64) {
+        self.mutes.push((from_ns, to_ns));
     }
 
     /// Tells the reader that samples were lost.
@@ -241,6 +252,7 @@ type Running = Arc<Mutex<FakeAudio>>;
 struct FakeShared {
     scripts: Mutex<HashMap<AudioKey, FakeScript>>,
     gaps: Mutex<HashMap<AudioKey, Vec<(u64, u64)>>>,
+    mutes: Mutex<HashMap<AudioKey, Vec<(u64, u64)>>>,
     running: Mutex<Vec<(u64, AudioKey, Running)>>,
     next_id: AtomicUsize,
     opens: AtomicUsize,
@@ -292,6 +304,21 @@ impl FakeAudioSessions {
         for (_, running_key, audio) in lock(&self.shared.running).iter() {
             if running_key == key {
                 lock(audio).add_gap(from_ns, to_ns);
+            }
+        }
+    }
+
+    /// Silence from `from_ns` to `to_ns`. The device keeps sending packets at their times, with
+    /// zeros in them, as a microphone does in a quiet room. Use [`gap`](Self::gap) for packets that
+    /// get lost.
+    pub fn mute(&self, key: &AudioKey, from_ns: u64, to_ns: u64) {
+        lock(&self.shared.mutes)
+            .entry(key.clone())
+            .or_default()
+            .push((from_ns, to_ns));
+        for (_, running_key, audio) in lock(&self.shared.running).iter() {
+            if running_key == key {
+                lock(audio).add_mute(from_ns, to_ns);
             }
         }
     }
@@ -371,6 +398,7 @@ impl AudioSessionFactory for FakeAudioSessions {
         let writer = sink.start(script.format);
         let mut audio = FakeAudio::new(writer, sink, script);
         audio.gaps = lock(&self.shared.gaps).get(key).cloned().unwrap_or_default();
+        audio.mutes = lock(&self.shared.mutes).get(key).cloned().unwrap_or_default();
         let audio: Running = Arc::new(Mutex::new(audio));
         let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst) as u64;
         lock(&self.shared.running).push((id, key.clone(), Arc::clone(&audio)));
@@ -465,6 +493,37 @@ mod tests {
         // 2 s of audio minus 0.5 s of gap.
         assert_eq!(total, 72_000);
         assert_eq!(*subscription.live().status.borrow(), LiveStatus::Live);
+    }
+
+    #[test]
+    fn a_mute_writes_the_same_packets_as_zeros() {
+        let fake = FakeAudioSessions::manual();
+        let (_manager, mut reader, _subscription) = open(&fake);
+        fake.mute(&mic(), 500_000_000, 1_000_000_000);
+        let mut scratch = [0.0_f32; 480];
+        let (mut total, mut loud, mut quiet) = (0, 0, 0);
+        for step in 0..=200_u64 {
+            fake.pump(step * 10_000_000);
+            loop {
+                let frames = reader.read(&mut scratch);
+                if frames == 0 {
+                    break;
+                }
+                total += frames;
+                let peak = scratch[..frames]
+                    .iter()
+                    .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+                if step * 10_000_000 <= 500_000_000 || step * 10_000_000 > 1_010_000_000 {
+                    loud += usize::from(peak > 0.1);
+                } else {
+                    quiet += usize::from(peak == 0.0);
+                }
+            }
+        }
+        // 2 s of audio, none of it lost.
+        assert_eq!(total, 96_000);
+        assert!(loud > 100, "{loud} loud reads");
+        assert!(quiet >= 45, "{quiet} silent reads inside the mute");
     }
 
     #[test]
