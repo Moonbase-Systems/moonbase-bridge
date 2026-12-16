@@ -1874,10 +1874,15 @@ function checkSkipped(label, luma, fps, flashes) {
 }
 
 // Frames in a file against what the time asked for.
-function checkFrameCount(label, luma, fps, seconds) {
+// `startUpMs`: the count starts at the request of a recording, and ffmpeg may take its first frame that
+// much later. A lost end looks the same here; `record` tells the two apart with its change of scene.
+function checkFrameCount(label, luma, fps, seconds, startUpMs = 0) {
   const want = fps * seconds;
   const n = luma.values.length;
-  check(`${label}: frames`, `${n}`, `${f1(want)} +/-${LIMITS.recordFramesPct}%`, Math.abs(n - want) <= (want * LIMITS.recordFramesPct) / 100);
+  const margin = (want * LIMITS.recordFramesPct) / 100;
+  const late = (fps * startUpMs) / 1000;
+  const limit = `${f1(want)} +/-${LIMITS.recordFramesPct}%${late ? `, and up to ${f1(late)} fewer for the start-up` : ''}`;
+  check(`${label}: frames`, `${n}`, limit, n >= want - margin - late && n <= want + margin);
 }
 
 // Seconds of picture and of sound that a file decodes to, also when it has no index (a killed file).
@@ -2029,7 +2034,7 @@ async function caseRecordStream(env) {
       const label = `file ${i + 1}`;
       const measured = await measureSync(recording.file, `record-stream-${i + 1}`);
       checkPicture(label, await probeFile(recording.file), { width, height, fps });
-      checkFrameCount(label, measured.luma, fps, CYCLE_SECONDS);
+      checkFrameCount(label, measured.luma, fps, CYCLE_SECONDS, LIMITS.recordStartUpMs);
       checkSkipped(label, measured.luma, fps, measured.matched);
       checkSync(label, measured, { fps, seconds: CYCLE_SECONDS });
     }
@@ -2064,7 +2069,7 @@ async function caseRecordRtmpKilled(env) {
     check('recording.state while the stream died and came back', states.join(', '), 'recording, nothing else', states.every((state) => state === 'starting' || state === 'recording'));
     check('recording ended', ended.state.state, 'idle', ended.state.state === 'idle');
     const measured = await measureSync(recording.file, 'record-rtmp-killed');
-    checkFrameCount('file', measured.luma, fps, 20);
+    checkFrameCount('file', measured.luma, fps, 20, LIMITS.recordStartUpMs);
     checkSkipped('file', measured.luma, fps, measured.matched);
     checkSync('file', measured, { fps, seconds: 20 });
   });
