@@ -515,6 +515,7 @@ mod tests {
         let mut board = MeterBoard::for_plan(&plan, None);
         board.connect_inputs(&plan, &inputs, &films);
         let levels = board.take(now, 2_000 * MS, 50 * MS);
+        #[expect(clippy::cast_precision_loss, reason = "a few thousand frames")]
         let mix_ms = (BASE_LATENCY_FRAMES + effects) as f64 * 1000.0 / 48_000.0;
         let position = levels.channels[0].position_ms.expect("a film position");
         assert!((position - (1_000.0 - 50.0 - mix_ms)).abs() < 0.001, "{position}");

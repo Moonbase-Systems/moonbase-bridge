@@ -2351,7 +2351,9 @@ fn a_film_channel_reports_the_position_of_the_sound_at_the_ear_and_only_while_th
     let position = host(&levels).expect("a film position");
     // Without a monitor the latency is 50 ms, the mix adds 30.7 ms, and the host has effects only
     // in the effects fixture.
+    #[expect(clippy::cast_precision_loss, reason = "a few seconds in nanoseconds")]
     let low = (before as f64 / 1e6) - 50.0 - 31.0;
+    #[expect(clippy::cast_precision_loss, reason = "a few seconds in nanoseconds")]
     let high = (after as f64 / 1e6) - 50.0 - 30.0;
     assert!(
         position >= low - 0.5 && position <= high + 0.5,
