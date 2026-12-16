@@ -15,14 +15,15 @@ use std::time::Duration;
 
 use bridge_contract::source_error_code;
 use bridge_platform::{
-    AudioFormat, AudioWriter, CapturePath, CpuReason, FilmAction, FilmShared, FramePixels, LiveError, LiveSink,
-    LiveStatus, MediaClock, PixelFormat, Plane, Session, SessionFactory, SessionKey, TickHint, VideoFrame, VideoKey,
-    VideoSounds,
+    AudioFormat, AudioWriter, CapturePath, CpuReason, FilmAction, FilmRun, FilmShared, FramePixels, LiveError,
+    LiveSink, LiveStatus, MediaClock, PixelFormat, Plane, Session, SessionFactory, SessionKey, TickHint, VideoFrame,
+    VideoKey, VideoSounds,
 };
 
 use super::args::{decode_args_for, streams_loop};
 use super::avi::{AviReader, Chunk};
 use super::pace::{PlayClock, align, correction, on_grid};
+use super::period::{Measurement, Outcome};
 use super::probe::{OutputStream, ProbedInput, parse_input, parse_output_sound, parse_output_stream};
 use super::sound::{PACKET_FRAMES, SAMPLE_RATE, SoundQueue, frames_at, nanos_of};
 use crate::child_guard;
@@ -57,6 +58,9 @@ const MAX_LATE_NS: u64 = 100_000_000;
 const MAX_DROPPED_IN_A_ROW: u32 = 8;
 /// How long a thread of a decode with sound sleeps at most before it looks at the run again.
 const LOOK_EVERY: Duration = Duration::from_millis(10);
+/// A film that loops gets its period measured after this much of its sound played, so that the
+/// measurement never competes with the start of the film for the processor.
+const MEASURE_AFTER_FRAMES: u64 = 14_400;
 /// The last part of a wait for a time is slept without the condvar. A condvar wait on Windows wakes
 /// up to one timer tick (15.6 ms) late, while `thread::sleep` uses a high-resolution timer. So the
 /// far part of a wait is the condvar's, and what is left within this much of the time is slept. A
@@ -96,6 +100,7 @@ impl VideoSessions {
                 ticks,
                 seq: AtomicU64::new(1),
                 probes: Mutex::default(),
+                periods: Mutex::default(),
                 positions: Mutex::default(),
             }),
             sounds: None,
@@ -140,6 +145,7 @@ impl VideoSessions {
             control: Arc::clone(&control),
             sounds: self.sounds.clone(),
             sound_out: Mutex::new(None),
+            measurement: Mutex::new(None),
         };
         let thread = thread::Builder::new()
             .name("video".to_owned())
@@ -186,8 +192,21 @@ struct Library {
     seq: AtomicU64,
     /// What each file is, by digest.
     probes: Mutex<HashMap<String, ProbedInput>>,
+    /// How long each file takes to come round when `ffmpeg` loops it, by digest.
+    periods: Mutex<HashMap<String, PeriodState>>,
     /// Where each video stopped, the newest last.
     positions: Mutex<Vec<(VideoKey, Position)>>,
+}
+
+/// What is known about the loop period of a file.
+#[derive(Debug, Clone, Copy)]
+enum PeriodState {
+    /// A session measures it now.
+    Measuring,
+    /// Measured.
+    Known(Duration),
+    /// It could not be measured, and another try would not do better.
+    Failed,
 }
 
 /// Where a video stopped.
@@ -373,6 +392,9 @@ struct Player {
     sounds: Option<VideoSounds>,
     /// The ring the sound goes into. It stays over runs, like the one of an audio file.
     sound_out: Mutex<Option<SoundOut>>,
+    /// The measurement of the loop period that this session runs, if it does. Dropping it ends
+    /// `ffmpeg`, so the measurement never outlives the session.
+    measurement: Mutex<Option<Measurement>>,
 }
 
 /// The next step of a wait.
@@ -679,7 +701,7 @@ impl Player {
                     break;
                 };
                 self.publish(output, alpha, std::mem::replace(&mut data, vec![0; length]), due);
-                position.offset = self.offset(input, seek, frames);
+                position.offset = self.offset(input, seek, frames, None);
                 if !self.key.autoplay {
                     // The picture is here: `ffmpeg` has nothing more to do.
                     finish(1, true);
@@ -690,7 +712,7 @@ impl Player {
         }
         if catching_up && frames > 0 && !lock(&self.control.state).interrupted() {
             self.publish(output, alpha, last, MediaClock::now_ns());
-            position.offset = self.offset(input, seek, frames - 1);
+            position.offset = self.offset(input, seek, frames - 1, None);
         }
         // The pipe is closed or nobody wants more. A partial frame counts as the end.
         let interrupted = lock(&self.control.state).interrupted();
@@ -815,19 +837,92 @@ impl Player {
         }
     }
 
-    /// Where in the file frame `n` of a run from `seek` is.
-    fn offset(&self, input: &ProbedInput, seek: Duration, n: u64) -> Duration {
+    /// Where in the file frame `n` of a run from `seek` is. `period` is how long `ffmpeg` takes
+    /// to loop a film with its sound, when it is known: the length the file prints is off by
+    /// milliseconds, which adds up over the loops.
+    fn offset(&self, input: &ProbedInput, seek: Duration, n: u64, period: Option<Duration>) -> Duration {
         let played = self.key.fps.frame_time(n).as_nanos() * u128::from(self.key.rate_milli) / 1000;
         let offset = seek + Duration::from_nanos(u64::try_from(played).unwrap_or(u64::MAX));
         if !streams_loop(&self.key, seek) {
             return offset;
         }
-        match input.duration.map(|duration| duration.as_nanos()) {
+        match period.or(input.duration).map(|duration| duration.as_nanos()) {
             Some(duration) if duration > 0 => {
                 Duration::from_nanos(u64::try_from(offset.as_nanos() % duration).unwrap_or(0))
             }
             // Without a length there is no telling where the loop is.
             _ => Duration::ZERO,
+        }
+    }
+
+    /// How long `ffmpeg` takes to loop this film with its sound, once it is measured.
+    fn measured_period(&self) -> Option<Duration> {
+        match lock(&self.library.periods).get(&self.key.sha256) {
+            Some(PeriodState::Known(period)) => Some(*period),
+            _ => None,
+        }
+    }
+
+    /// Measures the loop period of this film in the background, unless it is known, failed, or
+    /// measured by another session. Returns the period when it is known.
+    fn period_or_measure(&self) -> Option<Duration> {
+        let mut periods = lock(&self.library.periods);
+        match periods.get(&self.key.sha256) {
+            Some(PeriodState::Known(period)) => return Some(*period),
+            Some(PeriodState::Failed | PeriodState::Measuring) => return None,
+            None => {}
+        }
+        let library = Arc::clone(&self.library);
+        let digest = self.key.sha256.clone();
+        periods.insert(digest.clone(), PeriodState::Measuring);
+        drop(periods);
+        let measurement = Measurement::start(self.ffmpeg.clone(), &self.path, move |outcome| {
+            let mut periods = lock(&library.periods);
+            match outcome {
+                Outcome::Measured(period) => {
+                    periods.insert(digest, PeriodState::Known(period));
+                }
+                Outcome::Failed => {
+                    tracing::warn!("the loop period of a film could not be measured, so it has no position");
+                    periods.insert(digest, PeriodState::Failed);
+                }
+                // The session closed first: another one may try.
+                Outcome::Cancelled => {
+                    periods.remove(&digest);
+                }
+            }
+        });
+        *lock(&self.measurement) = Some(measurement);
+        None
+    }
+
+    /// Where the sound of this film is in the film, for the packet at `pos` that starts at
+    /// `start_ns`. `from_ns` is the first sound of the stretch the packet belongs to.
+    fn film_run(&self, film: &FilmPlan, pos: u64, start_ns: u64, from_ns: u64) -> Option<FilmRun> {
+        let period = if film.loops {
+            // A loop without a period has no position: the file's own length is off.
+            let period = if pos >= MEASURE_AFTER_FRAMES {
+                self.period_or_measure()
+            } else {
+                self.measured_period()
+            };
+            Some(u64::try_from(period?.as_nanos()).ok()?)
+        } else {
+            None
+        };
+        Some(FilmRun {
+            start_ns: start_ns.checked_sub(nanos_of(pos))?,
+            seek_ns: u64::try_from(film.seek.as_nanos()).ok()?,
+            period_ns: period,
+            from_ns,
+            to_ns: start_ns.saturating_add(nanos_of(PACKET_FRAMES as u64)),
+        })
+    }
+
+    /// Says that the sound is not a stretch of the film any more.
+    fn clear_film(&self) {
+        if let Some(out) = lock(&self.sound_out).as_ref() {
+            out.sink.film_clock().clear();
         }
     }
 
@@ -879,6 +974,23 @@ struct Dropping<'a> {
     in_a_row: u32,
 }
 
+/// What a run says about where its sound is in the film.
+struct FilmPlan {
+    /// Where in the file the run started.
+    seek: Duration,
+    /// `ffmpeg` loops the film itself: the position wraps at the period.
+    loops: bool,
+}
+
+/// Clears the film clock of a session when the thread that plays its sound ends, however it ends.
+struct ClearOnExit<'a>(&'a Player);
+
+impl Drop for ClearOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.clear_film();
+    }
+}
+
 /// What the run of a decode with sound needs besides the pipe.
 struct SoundDecode<'a> {
     input: &'a ProbedInput,
@@ -913,6 +1025,13 @@ impl Player {
             broken: AtomicBool::new(false),
         };
         let (pictures, queued) = mpsc::sync_channel::<Vec<u8>>(PICTURE_QUEUE);
+        // The canvas ignores trim and rate, so it is told a position only for a film that plays
+        // as it is in the file.
+        let film =
+            (self.key.rate_milli == 1000 && self.key.start_ms == 0 && self.key.end_ms.is_none()).then(|| FilmPlan {
+                seek: decode.seek,
+                loops: streams_loop(&self.key, decode.seek),
+            });
         let mut panicked = false;
         let frames = thread::scope(|scope| {
             let shared = &shared;
@@ -922,7 +1041,7 @@ impl Player {
                 .spawn_scoped(scope, move || read_stream(stdout, length, &pictures, shared, tail));
             let sound = thread::Builder::new()
                 .name("video-sound".to_owned())
-                .spawn_scoped(scope, || self.play_sound(shared, decode.format));
+                .spawn_scoped(scope, || self.play_sound(shared, decode.format, film.as_ref()));
             let frames = if reader.is_ok() && sound.is_ok() {
                 self.show_pictures(decode, &queued, shared, position)
             } else {
@@ -1001,7 +1120,7 @@ impl Player {
                 }
                 Due::Drop => dropped += 1,
             }
-            position.offset = self.offset(decode.input, decode.seek, frames);
+            position.offset = self.offset(decode.input, decode.seek, frames, self.measured_period());
             frames += 1;
         }
         frames
@@ -1013,8 +1132,14 @@ impl Player {
     /// A packet whose sound has not come is silence, and what comes late is dropped, so the
     /// picture is never held for the sound. The thread ends when the run is interrupted, or when
     /// the stream is read to its end and all its sound played.
-    fn play_sound(&self, shared: &SoundShared, format: AudioFormat) {
+    ///
+    /// With a `film` plan the thread also says where in the film the sound is, with every packet,
+    /// and clears it when the sound ends, in a pause, a restart or the end of the run.
+    fn play_sound(&self, shared: &SoundShared, format: AudioFormat, film: Option<&FilmPlan>) {
+        let _clear = ClearOnExit(self);
         let mut packet = vec![0.0_f32; PACKET_FRAMES * usize::from(format.channels)];
+        // The first sound of the stretch that has no pause, restart or skip in it.
+        let mut from_ns = 0;
         let mut pos = 0_u64;
         let mut seen: Option<u32> = None;
         let mut first = true;
@@ -1027,7 +1152,7 @@ impl Player {
                     let mut jumped = seen.is_some_and(|shifts| shifts != ready.shifts) || (first && self.has_ring());
                     seen = Some(ready.shifts);
                     first = false;
-                    ended = false;
+                    let begins = std::mem::replace(&mut ended, false);
                     if ready.late_ns > MAX_LATE_NS {
                         // This thread was starved: go on from where the clock is, never in a burst.
                         let skipped = frames_at(ready.late_ns);
@@ -1036,16 +1161,27 @@ impl Player {
                         jumped = true;
                     }
                     lock(&shared.queue).take(pos, PACKET_FRAMES, &mut packet);
-                    self.write_sound(format, &packet, start, jumped);
+                    // A step in the sound is a new stretch: what was heard before it is not on
+                    // this line.
+                    if begins || jumped {
+                        from_ns = start;
+                        if film.is_some() {
+                            self.clear_film();
+                        }
+                    }
+                    let run = film.and_then(|film| self.film_run(film, pos, start, from_ns));
+                    self.write_sound(format, &packet, start, jumped, run);
                     pos += PACKET_FRAMES as u64;
                 }
                 // The clock paused: the sound ends here, and goes on from `pos` when it runs again.
                 Next::Pause(start) => {
+                    self.clear_film();
                     pos += self.end_sound(shared, format, pos, start);
                     ended = true;
                 }
                 // The run starts over: its sound ends the same way, and the next run marks the jump.
                 Next::Restart(start) => {
+                    self.clear_film();
                     if !ended && let Some(start) = start {
                         self.end_sound(shared, format, pos, start);
                     }
@@ -1063,11 +1199,11 @@ impl Player {
         let mut packet = vec![0.0_f32; PACKET_FRAMES * usize::from(format.channels)];
         lock(&shared.queue).take(pos, PACKET_FRAMES, &mut packet);
         fade_out(&mut packet, usize::from(format.channels));
-        self.write_sound(format, &packet, start_ns, false);
+        self.write_sound(format, &packet, start_ns, false, None);
         packet.fill(0.0);
         for index in 1..=TAIL_SILENCE_PACKETS {
             let at = start_ns + nanos_of(index * PACKET_FRAMES as u64);
-            self.write_sound(format, &packet, at, false);
+            self.write_sound(format, &packet, at, false, None);
         }
         PACKET_FRAMES as u64
     }
@@ -1128,17 +1264,25 @@ impl Player {
     /// Writes one packet into the ring of the sink the audio session registered for this key. The
     /// packet is dropped when there is none: the picture plays without a mixer channel to take
     /// the sound. A sink that was registered again gets a ring of its own.
-    fn write_sound(&self, format: AudioFormat, samples: &[f32], start_ns: u64, jumped: bool) {
+    ///
+    /// `film` says where in the film this packet is, when it is a plain stretch of one.
+    fn write_sound(&self, format: AudioFormat, samples: &[f32], start_ns: u64, jumped: bool, film: Option<FilmRun>) {
         let target = self.sounds.as_ref().and_then(|sounds| sounds.target(&self.key));
         let mut out = lock(&self.sound_out);
         let Some(target) = target else {
-            *out = None;
+            if let Some(old) = out.take() {
+                old.sink.film_clock().clear();
+            }
             return;
         };
         if out
             .as_ref()
             .is_none_or(|out| out.generation != target.generation || out.writer.format() != format)
         {
+            // A sink that is left has no run that nobody ends.
+            if let Some(old) = out.as_ref() {
+                old.sink.film_clock().clear();
+            }
             *out = Some(SoundOut {
                 generation: target.generation,
                 writer: target.sink.start(format),
@@ -1153,6 +1297,9 @@ impl Player {
             out.writer.mark_discontinuity();
         }
         out.writer.write(samples, Some(start_ns));
+        if let Some(run) = film {
+            out.sink.film_clock().set(run);
+        }
         if !out.announced {
             out.announced = true;
             out.sink.set_status(LiveStatus::Live);

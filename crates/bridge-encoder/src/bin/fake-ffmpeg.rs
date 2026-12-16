@@ -74,6 +74,17 @@
 //!
 //! Every run appends its arguments as one line to `FILE.log`.
 //!
+//! With `-f framecrc pipe:1` it measures the loop period of the sound (three loops of it, and one
+//! more pass of the file as a second input), as `ffmpeg` prints it. Its arguments go to
+//! `FILE.period.log`.
+//!
+//! | Word | Meaning |
+//! | --- | --- |
+//! | `period-samples=N` | ticks of 1/48000 between two loops, `sound-frames` by default |
+//! | `period-skew=N` | the loops after the first are this many ticks late, as `Opus` has it |
+//! | `period-fail=1` | the measurement exits with an error |
+//! | `period-hang=1` | the measurement sleeps for ten minutes |
+//!
 //! The AVI of a decode with sound has a `JUNK` chunk of odd size, `LIST movi`, then pictures
 //! (`00dc`) and sound (`01wb`, 1024 frames each, the last one shorter). The first byte of the
 //! picture `n` of a decode is `n % 256`. Each sound frame has its position in the decode, counted
@@ -262,6 +273,9 @@ fn decode_input(args: &[String]) -> Option<String> {
 
 fn decode(args: &[String], file: &str) -> ExitCode {
     let video = std::fs::read_to_string(file).unwrap_or_default();
+    if args.windows(2).any(|pair| pair[0] == "-f" && pair[1] == "framecrc") {
+        return measure_period(args, file, &video);
+    }
     if let Ok(mut log) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -476,6 +490,59 @@ fn decode_avi(file: &str, video: &str, picture: &Picture<'_>, frames: u32, loopi
             return ExitCode::SUCCESS;
         }
     }
+}
+
+/// The measurement of the loop period of `FILE`: the framecrc of three loops of its sound, as
+/// `ffmpeg` writes it, and the sound of one loop as a second stream. See the table at the top.
+/// Its arguments go to `FILE.period.log`, not to `FILE.log`, which only decodes write.
+fn measure_period(args: &[String], file: &str, video: &str) -> ExitCode {
+    use std::fmt::Write as _;
+
+    if let Ok(mut log) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(format!("{file}.period.log"))
+    {
+        let _ = writeln!(log, "{}", args.join(" "));
+    }
+    let word = |name: &str| video.split_whitespace().find_map(|word| word.strip_prefix(name));
+    let number = |name: &str| word(name).and_then(|count| count.parse::<usize>().ok());
+    if video.split_whitespace().any(|word| word == "period-hang=1") {
+        thread::sleep(Duration::from_secs(600));
+    }
+    if !video.starts_with("fake-video")
+        || !video.split_whitespace().any(|word| word == "sound")
+        || video.split_whitespace().any(|word| word == "period-fail=1")
+    {
+        eprintln!("{file}: Stream map '0:a:0' matches no streams");
+        return ExitCode::FAILURE;
+    }
+    let frames = number("frames=").unwrap_or(10);
+    let sound_frames = number("sound-frames=").unwrap_or(frames * 1920);
+    // The distance of the loops, in ticks of 1/48000, and how late the loops after the first are.
+    let period = number("period-samples=").unwrap_or(sound_frames);
+    let skew = number("period-skew=").unwrap_or(0);
+    let mut out = String::from("#format: frame checksums\n#version: 2\n#hash: CRC32\n");
+    for (index, kind, base) in [(0, "video", "1/25"), (1, "audio", "1/48000"), (2, "audio", "1/48000")] {
+        let _ = write!(out, "#tb {index}: {base}\n#media_type {index}: {kind}\n");
+    }
+    for loop_number in 0..3 {
+        let mut at = 0;
+        while at < sound_frames {
+            let length = 1024.min(sound_frames - at);
+            let pts = loop_number * period + at + if loop_number > 0 { skew } else { 0 };
+            let _ = writeln!(out, "1, {pts}, {pts}, {length}, {}, 0x0", length * 4);
+            if loop_number == 0 {
+                let _ = writeln!(out, "2, {pts}, {pts}, {length}, {}, 0x0", length * 4);
+            }
+            at += length;
+        }
+    }
+    let mut stdout = std::io::stdout().lock();
+    if stdout.write_all(out.as_bytes()).and_then(|()| stdout.flush()).is_err() {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
 /// The audio decode of `FILE`, whose text is `video`.

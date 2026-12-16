@@ -7,6 +7,7 @@ mod args;
 mod audio;
 mod avi;
 mod pace;
+mod period;
 mod probe;
 mod session;
 mod sound;

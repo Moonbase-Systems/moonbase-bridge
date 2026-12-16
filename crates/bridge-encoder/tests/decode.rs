@@ -1242,3 +1242,211 @@ fn a_film_that_does_not_decode_tells_the_mix_too() {
         || matches!(&*sound.live().status.borrow(), LiveStatus::Failed(error) if error.code == "decode_failed"),
     );
 }
+
+// --- Position in the film ------------------------------------------------------------------
+
+impl Bench {
+    /// The arguments of every measurement of the loop period of the video.
+    fn periods(&self, id: char) -> Vec<String> {
+        std::fs::read_to_string(self.dir.path().join(format!("{}.period.log", digest(id))))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// The position in the film of the sound written 30 ms ago, in milliseconds.
+fn position(ring: &Ring) -> Option<f64> {
+    ring.live
+        .film_clock()
+        .position_ms(MediaClock::now_ns().saturating_sub(30_000_000))
+}
+
+/// Waits for a position, and returns it with the time it was asked for.
+fn wait_position(ring: &Ring) -> (f64, u64) {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let at = MediaClock::now_ns().saturating_sub(30_000_000);
+        if let Some(position) = ring.live.film_clock().position_ms(at) {
+            return (position, at);
+        }
+        assert!(Instant::now() < until, "no position came");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_film_that_plays_once_has_a_position_and_no_period_is_measured() {
+    let bench = bench_with_sound();
+    bench.store('a', "fake-video 16x16 frames=100 sound");
+    let mut ring = bench.attach(&sound_key('a'));
+    let video = bench.play(sound_key('a'));
+    next_frame(video.source(), 0);
+    ring.reader();
+    let (position, at) = wait_position(&ring);
+    ring.drain();
+    let origin = ring.origin_ns();
+    let truth = ms_between(origin, at);
+    assert!((position - truth).abs() < 5.0, "{position} ms against {truth} ms");
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(bench.periods('a').is_empty(), "a film that plays once needs no period");
+}
+
+#[test]
+fn a_loop_has_a_position_only_when_its_period_is_measured_and_wraps_at_it() {
+    let bench = bench_with_sound();
+    // 5 pictures, but the loop is 9 000 ticks off the sound's length: 187.5 ms.
+    bench.store('a', "fake-video 16x16 frames=5 sound period-samples=9000");
+    let key = VideoKey {
+        looping: true,
+        ..sound_key('a')
+    };
+    let mut ring = bench.attach(&key);
+    let video = bench.play(key);
+    next_frame(video.source(), 0);
+    ring.reader();
+    let (position, at) = wait_position(&ring);
+    ring.drain();
+    let origin = ring.origin_ns();
+    let truth = (ms_between(origin, at)) % 187.5;
+    let off = (position - truth).abs();
+    // The origin has its own jitter, and the wrap may fall between the two.
+    assert!(off < 5.0 || (187.5 - off) < 5.0, "{position} ms against {truth} ms");
+    assert!((0.0..187.5).contains(&position), "{position}");
+    assert_eq!(bench.periods('a').len(), 1, "one measurement: {:?}", bench.periods('a'));
+    // One run, in one ring, with positions that wrap and never leave the loop.
+    for _ in 0..40 {
+        if let Some(position) = position_of(&ring) {
+            assert!((0.0..187.5).contains(&position), "{position}");
+        }
+        std::thread::sleep(Duration::from_millis(13));
+    }
+}
+
+/// Milliseconds from `from` to `to` on the media clock.
+#[expect(clippy::cast_precision_loss, reason = "a few seconds in nanoseconds")]
+fn ms_between(from: u64, to: u64) -> f64 {
+    (to - from) as f64 / 1e6
+}
+
+fn position_of(ring: &Ring) -> Option<f64> {
+    position(ring)
+}
+
+#[test]
+fn a_loop_whose_period_cannot_be_measured_has_no_position() {
+    let bench = bench_with_sound();
+    bench.store('a', "fake-video 16x16 frames=5 sound period-fail=1");
+    let key = VideoKey {
+        looping: true,
+        ..sound_key('a')
+    };
+    let mut ring = bench.attach(&key);
+    let video = bench.play(key);
+    next_frame(video.source(), 0);
+    ring.reader();
+    let until = Instant::now() + Duration::from_secs(5);
+    while bench.periods('a').is_empty() {
+        assert!(Instant::now() < until, "no measurement started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for _ in 0..60 {
+        ring.drain();
+        assert_eq!(position(&ring), None);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(bench.periods('a').len(), 1, "a failed measurement is not tried again");
+}
+
+#[test]
+fn a_film_without_sound_is_not_measured() {
+    let bench = bench_with_sound();
+    bench.store('a', "fake-video 16x16 frames=5");
+    let key = VideoKey {
+        looping: true,
+        ..sound_key('a')
+    };
+    let _ring = bench.attach(&key);
+    let video = bench.play(key);
+    next_frame(video.source(), 0);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(bench.periods('a').is_empty());
+}
+
+#[test]
+fn a_pause_takes_the_position_away_and_play_goes_on_from_where_it_was() {
+    let bench = bench_with_sound();
+    bench.store('a', "fake-video 16x16 frames=1000 sound");
+    let mut ring = bench.attach(&sound_key('a'));
+    let video = bench.play(sound_key('a'));
+    next_frame(video.source(), 0);
+    ring.reader();
+    wait_position(&ring);
+    bench.manager.film(&key('a'), FilmAction::Pause);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(position(&ring), None, "a paused film has no position");
+    std::thread::sleep(Duration::from_millis(400));
+    bench.manager.film(&key('a'), FilmAction::Play);
+    let (position, _) = wait_position(&ring);
+    // The sound went on from where it stopped: under 300 ms of film were played before the pause,
+    // and the 400 ms of the pause did not count.
+    assert!(position < 300.0, "{position} ms after a pause of 400 ms");
+    assert!(position > 0.0);
+}
+
+#[test]
+fn a_restart_gives_no_position_until_the_new_run_is_heard_and_then_starts_near_zero() {
+    let bench = bench_with_sound();
+    bench.store('a', "fake-video 16x16 frames=1000 sound");
+    let mut ring = bench.attach(&sound_key('a'));
+    let video = bench.play(sound_key('a'));
+    next_frame(video.source(), 0);
+    ring.reader();
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(position(&ring).expect("a position") > 400.0);
+    bench.manager.film(&key('a'), FilmAction::Restart);
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut seen_gap = false;
+    loop {
+        ring.drain();
+        match position(&ring) {
+            None => seen_gap = true,
+            Some(position) if position < 300.0 => break,
+            // The old run's sound is not claimed to be the new run's.
+            Some(position) => assert!(position > 400.0 && !seen_gap, "{position} after a restart"),
+        }
+        assert!(Instant::now() < until, "the new run never had a position");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn closing_the_session_ends_a_measurement_that_hangs() {
+    let bench = bench_with_sound();
+    bench.store('a', "fake-video 16x16 frames=5 sound period-hang=1");
+    let key = VideoKey {
+        looping: true,
+        ..sound_key('a')
+    };
+    let mut ring = bench.attach(&key);
+    let video = bench.play(key);
+    next_frame(video.source(), 0);
+    ring.reader();
+    let until = Instant::now() + Duration::from_secs(5);
+    while bench.periods('a').is_empty() {
+        assert!(Instant::now() < until, "no measurement started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(video);
+    let (done, closed) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            bench.manager.sweep(Instant::now() + Duration::from_secs(11));
+            let _ = done.send(());
+        });
+        closed
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the session closed without waiting for the measurement");
+    });
+}
