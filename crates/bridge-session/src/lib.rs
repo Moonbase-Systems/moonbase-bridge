@@ -8,6 +8,7 @@
 //! feeds reports from the [`Output`] back into the session.
 
 mod driver;
+mod films;
 mod overlay;
 mod recording;
 mod session;
@@ -16,6 +17,7 @@ pub use driver::{
     Clock, NoOutput, Output, ProgramView, RecorderReporter, Reporter, SessionApp, SimulatedOutput, WindowLister,
 };
 
+pub use films::Films;
 pub use overlay::{OverlayVoices, VoiceRequest};
 pub use recording::{Recorder, RecorderCommand, RecorderEvent, RecordingSettings};
 pub use session::{Command, Effect, LoadedProject, OutputCommand, OutputEvent, ProgramChange, Session, StreamSettings};

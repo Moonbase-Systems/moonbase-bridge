@@ -9,13 +9,14 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use bridge_contract::{
-    ClientFrame, Device, DevicesChanged, ErrorCode, ErrorPayload, RecordingState, SceneId, ServerFrame, SessionState,
-    WindowInfo, WindowsListed,
+    ClientFrame, Device, DevicesChanged, ErrorCode, ErrorPayload, MediaFilm, MediaStatePayload, RecordingState,
+    SceneId, ServerFrame, SessionState, SourceId, WindowInfo, WindowsListed,
 };
-use bridge_project::{AssetId, AssetKind, Scene};
+use bridge_project::{AssetId, AssetKind, AssetLocation, MediaKind, Project, Scene, SourceKind};
 use bridge_server::{Application, Publisher, Snapshot};
 use tokio::sync::{mpsc, watch};
 
+use crate::films::Films;
 use crate::overlay::{OverlayVoices, VoiceRequest};
 use crate::recording::{Recorder, RecorderEvent};
 use crate::session::{Command, Effect, LoadedProject, OutputCommand, OutputEvent, ProgramChange, Session};
@@ -191,6 +192,10 @@ struct Shared<O> {
     overlay: OnceLock<Arc<dyn OverlayVoices>>,
     /// Writes Program to a file. Without it `recording.*` is `not_supported`.
     recorder: OnceLock<Arc<dyn Recorder>>,
+    /// Plays, pauses and stops films. Without it `media.control` is `not_supported`.
+    films: OnceLock<Arc<dyn Films>>,
+    /// The films last reported in `media.state`, in the order of the sources of the document.
+    reported_films: Mutex<Vec<MediaFilm>>,
 }
 
 /// Lists the windows Studio can pick (D4). Blocks for a few milliseconds, so it runs on a
@@ -235,6 +240,8 @@ impl<O: Output> SessionApp<O> {
             windows: OnceLock::new(),
             overlay: OnceLock::new(),
             recorder: OnceLock::new(),
+            films: OnceLock::new(),
+            reported_films: Mutex::new(Vec::new()),
         });
 
         let weak = Arc::downgrade(&shared);
@@ -287,6 +294,25 @@ impl<O: Output> SessionApp<O> {
     /// [`SessionApp::new`]. Without it Bridge answers them `not_supported`.
     pub fn set_overlay(&self, voices: Arc<dyn OverlayVoices>) {
         let _ = self.shared.overlay.set(voices);
+    }
+
+    /// Controls films with `films`. Call it once, right after [`SessionApp::new`]. Without it Bridge
+    /// answers `media.control` with `not_supported`, and sends no `media.state`.
+    pub fn set_films(&self, films: Arc<dyn Films>) {
+        if self.shared.films.set(films).is_err() {
+            return;
+        }
+        let Some(films) = self.shared.films.get() else {
+            return;
+        };
+        let weak = Arc::downgrade(&self.shared);
+        films.on_change(Arc::new(move || {
+            if let Some(shared) = weak.upgrade() {
+                // Under the core lock, like every other event, so it cannot overtake a newer state.
+                let _core = lock(&shared.core);
+                shared.publish_films(false);
+            }
+        }));
     }
 
     /// Records with the recorder `build` makes. Call it once, right after [`SessionApp::new`],
@@ -387,13 +413,8 @@ impl<O: Output> Shared<O> {
                 details: None,
             });
         }
-        if let ClientFrame::MediaControl { .. } = frame {
-            // The film port arrives with step 5; until then no Bridge holds a film.
-            return Err(ErrorPayload {
-                code: ErrorCode::NotSupported,
-                message: "this Bridge does not control films".to_owned(),
-                details: None,
-            });
+        if let ClientFrame::MediaControl { payload, .. } = frame {
+            return self.media_control(&payload.source_id, payload.action);
         }
         let Some(command) = Command::from_frame(frame) else {
             return Err(ErrorPayload {
@@ -479,6 +500,59 @@ impl<O: Output> Shared<O> {
         Ok(())
     }
 
+    /// `media.control`. The session finds the source in the document, and the port finds its film.
+    fn media_control(&self, source_id: &SourceId, action: bridge_contract::MediaAction) -> Result<(), ErrorPayload> {
+        let fail = |code, message: &str| {
+            Err(ErrorPayload {
+                code,
+                message: message.to_owned(),
+                details: None,
+            })
+        };
+        let Some(films) = self.films.get() else {
+            return fail(ErrorCode::NotSupported, "this Bridge cannot control films");
+        };
+        if !matches!(
+            *self.state.borrow(),
+            SessionState::Ready | SessionState::Running | SessionState::Stopping
+        ) {
+            return fail(ErrorCode::InvalidState, "no document is loaded");
+        }
+        let project = self.project.borrow().clone();
+        let Some(loaded) = project.filter(|loaded| is_film_source(&loaded.project, source_id)) else {
+            return fail(
+                ErrorCode::InvalidPayload,
+                "the source is not an animation that is a video file with a stored file",
+            );
+        };
+        films.control(&loaded.project, source_id, action);
+        Ok(())
+    }
+
+    /// Sends `media.state` when the films that do not play changed, or always with `force`. The
+    /// caller holds the core lock, so the event cannot overtake a newer one.
+    fn publish_films(&self, force: bool) {
+        let Some(films) = self.films.get() else {
+            return;
+        };
+        let state = self
+            .project
+            .borrow()
+            .as_ref()
+            .map(|loaded| films.state(&loaded.project))
+            .unwrap_or_default();
+        {
+            let mut reported = lock(&self.reported_films);
+            if !force && *reported == state {
+                return;
+            }
+            reported.clone_from(&state);
+        }
+        self.publisher.publish(&ServerFrame::MediaState {
+            payload: MediaStatePayload { films: state },
+        });
+    }
+
     fn on_output(&self, event: OutputEvent) {
         let mut core = lock(&self.core);
         let now = (self.clock)();
@@ -497,6 +571,7 @@ impl<O: Output> Shared<O> {
 
     fn apply(&self, core: &mut Core<O>, effects: Vec<Effect>) {
         let mut program: Option<ProgramView> = None;
+        let mut films_loaded = false;
         for effect in effects {
             match effect {
                 Effect::Publish(frame) => {
@@ -530,7 +605,12 @@ impl<O: Output> Shared<O> {
                         tracing::warn!(%issue, "project issue");
                     }
                     program.get_or_insert_with(|| self.program.borrow().clone()).project = Some(Arc::clone(&loaded));
-                    self.project.send_replace(Some(loaded));
+                    self.project.send_replace(Some(Arc::clone(&loaded)));
+                    if let Some(films) = self.films.get() {
+                        films.retain(&loaded.project);
+                        // After the other events of this command, so `session.state` comes first.
+                        films_loaded = true;
+                    }
                 }
                 Effect::ProgramChanged { scene_id, reason } => {
                     let scene = scene_id.as_ref().map_or("none", AsRef::as_ref);
@@ -552,7 +632,26 @@ impl<O: Output> Shared<O> {
         if let Some(program) = program {
             self.program.send_replace(program);
         }
+        if films_loaded {
+            self.publish_films(true);
+        }
     }
+}
+
+/// Whether `source_id` is an animation that is a video file with a stored file: what a film is.
+fn is_film_source(project: &Project, source_id: &SourceId) -> bool {
+    let Some(source) = project.source(source_id) else {
+        return false;
+    };
+    let SourceKind::Animation(animation) = &source.kind else {
+        return false;
+    };
+    animation.media_kind == MediaKind::Video
+        && animation
+            .asset_id
+            .as_ref()
+            .and_then(|id| project.asset(id))
+            .is_some_and(|asset| matches!(asset.location, AssetLocation::StorageKey(_)) && asset.sha256().is_some())
 }
 
 fn log_state(frame: &ServerFrame) {
@@ -584,6 +683,9 @@ impl<O: Output> Application for SessionApp<O> {
             self.shared.publisher.publish(&ServerFrame::RecordingState {
                 payload: core.session.recording_payload(),
             });
+        }
+        if self.shared.films.get().is_some() {
+            self.shared.publish_films(true);
         }
         std::future::ready(Snapshot {
             session: core.session.session_payload(),

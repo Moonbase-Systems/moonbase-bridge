@@ -8,12 +8,13 @@ use std::time::Duration;
 
 use bridge_contract::{
     CONTRACT_VERSION, Capabilities, ClientFrame, ClientHello, ClientInfo, DevicePlatform, DevicesList, Empty,
-    ErrorCode, OverlayVoiceGain, OverlayVoiceStart, OverlayVoiceStop, ProgramSetScene, ProjectBlob, ProjectUpdate,
-    RecordingState, RtmpState, SceneId, ServerFrame, SessionLoad, SessionState, WindowInfo,
+    ErrorCode, MediaAction, MediaControl, MediaFilm, MediaFilmState, OverlayVoiceGain, OverlayVoiceStart,
+    OverlayVoiceStop, ProgramSetScene, ProjectBlob, ProjectUpdate, RecordingState, RtmpState, SceneId, ServerFrame,
+    SessionLoad, SessionState, WindowInfo,
 };
 use bridge_server::{Config, Server};
 use bridge_session::{
-    Clock, NoOutput, OverlayVoices, ProgramView, RecorderCommand, RecorderEvent, RecorderReporter, SessionApp,
+    Clock, Films, NoOutput, OverlayVoices, ProgramView, RecorderCommand, RecorderEvent, RecorderReporter, SessionApp,
     SimulatedOutput, VoiceRequest,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -119,6 +120,10 @@ impl OverlayVoices for Recorder {
 }
 
 async fn start_with(simulate: bool, overlay: Option<Arc<Recorder>>) -> Running {
+    start_all(simulate, overlay, None).await
+}
+
+async fn start_all(simulate: bool, overlay: Option<Arc<Recorder>>, films: Option<Arc<FakeFilms>>) -> Running {
     let mut program = None;
     let (server, _) = if simulate {
         let (server, publisher) = Server::bind(config(), |publisher| {
@@ -127,6 +132,9 @@ async fn start_with(simulate: bool, overlay: Option<Arc<Recorder>>) -> Running {
             });
             if let Some(overlay) = overlay {
                 app.set_overlay(overlay);
+            }
+            if let Some(films) = films {
+                app.set_films(films);
             }
             program = Some(app.program());
             app
@@ -896,4 +904,197 @@ async fn the_session_alone_has_no_benchmark() {
         .send(|id| ClientFrame::BenchmarkCancel { id, payload: Empty {} })
         .await;
     studio.expect_error(&id, ErrorCode::NotSupported).await;
+}
+
+const FILM_SOURCE: &str = "00000000-0000-4000-8000-000000000006";
+const OTHER_FILM_SOURCE: &str = "00000000-0000-4000-8000-000000000007";
+
+fn film_document() -> Value {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../bridge-project/tests/fixtures/studio/video-sound.json");
+    serde_json::from_str(&fs::read_to_string(path).expect("fixture")).expect("json")
+}
+
+/// What the film port was asked, and what it says is not playing.
+#[derive(Default)]
+struct FakeFilms {
+    calls: Mutex<Vec<String>>,
+    held: Mutex<Vec<MediaFilm>>,
+    notify: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl FakeFilms {
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().expect("calls").clone()
+    }
+
+    /// The decoders changed something, as the manager thread would say.
+    fn change(&self, held: Vec<MediaFilm>) {
+        *self.held.lock().expect("held") = held;
+        let notify = self
+            .notify
+            .lock()
+            .expect("notify")
+            .clone()
+            .expect("the session set a listener");
+        notify();
+    }
+}
+
+impl Films for FakeFilms {
+    fn control(&self, _: &bridge_project::Project, source: &bridge_contract::SourceId, action: MediaAction) {
+        self.calls
+            .lock()
+            .expect("calls")
+            .push(format!("control {source} {action:?}"));
+    }
+
+    fn retain(&self, project: &bridge_project::Project) {
+        self.calls
+            .lock()
+            .expect("calls")
+            .push(format!("retain {} sources", project.sources.len()));
+    }
+
+    fn state(&self, _: &bridge_project::Project) -> Vec<MediaFilm> {
+        self.held.lock().expect("held").clone()
+    }
+
+    fn on_change(&self, notify: Arc<dyn Fn() + Send + Sync>) {
+        *self.notify.lock().expect("notify") = Some(notify);
+    }
+}
+
+fn film_held(source: &str, state: MediaFilmState) -> MediaFilm {
+    MediaFilm {
+        source_id: source.into(),
+        state,
+    }
+}
+
+fn media(source: &str, action: MediaAction) -> impl FnOnce(bridge_contract::RequestId) -> ClientFrame {
+    let payload = MediaControl {
+        source_id: source.into(),
+        action,
+    };
+    move |id| ClientFrame::MediaControl { id, payload }
+}
+
+impl Client {
+    async fn media_state(&mut self) -> Vec<MediaFilm> {
+        match self.frame().await {
+            ServerFrame::MediaState { payload } => payload.films,
+            other => panic!("expected media.state, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn without_a_film_port_media_control_is_not_supported() {
+    let running = start(true).await;
+    let (mut studio, _) = Client::open(&running).await;
+    studio.command(load(1, film_document())).await;
+    studio.session().await;
+    let id = studio.send(media(FILM_SOURCE, MediaAction::Pause)).await;
+    studio.expect_error(&id, ErrorCode::NotSupported).await;
+}
+
+#[tokio::test]
+async fn media_control_needs_a_document_and_a_film_source() {
+    let films = Arc::new(FakeFilms::default());
+    let running = start_all(true, None, Some(Arc::clone(&films))).await;
+    let (mut studio, snapshot) = Client::open(&running).await;
+    assert_eq!(snapshot.len(), 3);
+    // The handshake sends media.state after the snapshot, even with no document.
+    assert_eq!(studio.media_state().await, Vec::<MediaFilm>::new());
+    let id = studio.send(media(FILM_SOURCE, MediaAction::Play)).await;
+    studio.expect_error(&id, ErrorCode::InvalidState).await;
+
+    studio.command(load(1, film_document())).await;
+    studio.session().await;
+    assert_eq!(studio.media_state().await, Vec::<MediaFilm>::new(), "after the load");
+    for source in ["not-a-source", "00000000-0000-4000-8000-0000000000ff"] {
+        let id = studio.send(media(source, MediaAction::Play)).await;
+        studio.expect_error(&id, ErrorCode::InvalidPayload).await;
+    }
+    assert_eq!(films.calls(), ["retain 2 sources"], "nothing reached the decoders");
+}
+
+#[tokio::test]
+async fn media_control_reaches_the_port_and_changes_nothing_else() {
+    let films = Arc::new(FakeFilms::default());
+    let running = start_all(true, None, Some(Arc::clone(&films))).await;
+    let (mut studio, _) = Client::open(&running).await;
+    studio.media_state().await;
+    studio.command(load(1, film_document())).await;
+    studio.session().await;
+    studio.media_state().await;
+
+    for action in [
+        MediaAction::Pause,
+        MediaAction::Stop,
+        MediaAction::Restart,
+        MediaAction::Play,
+    ] {
+        studio.command(media(FILM_SOURCE, action)).await;
+    }
+    assert_eq!(
+        films.calls(),
+        [
+            "retain 2 sources".to_owned(),
+            format!("control {FILM_SOURCE} Pause"),
+            format!("control {FILM_SOURCE} Stop"),
+            format!("control {FILM_SOURCE} Restart"),
+            format!("control {FILM_SOURCE} Play"),
+        ]
+    );
+    // The decoders say what changed, and that is the only event: no session.state, no project.
+    films.change(vec![
+        film_held(FILM_SOURCE, MediaFilmState::Paused),
+        film_held(OTHER_FILM_SOURCE, MediaFilmState::Ended),
+    ]);
+    assert_eq!(
+        studio.media_state().await,
+        vec![
+            film_held(FILM_SOURCE, MediaFilmState::Paused),
+            film_held(OTHER_FILM_SOURCE, MediaFilmState::Ended)
+        ]
+    );
+    // The same state again is not sent twice.
+    films.change(vec![
+        film_held(FILM_SOURCE, MediaFilmState::Paused),
+        film_held(OTHER_FILM_SOURCE, MediaFilmState::Ended),
+    ]);
+    films.change(Vec::new());
+    assert_eq!(studio.media_state().await, Vec::<MediaFilm>::new());
+}
+
+#[tokio::test]
+async fn a_new_socket_and_a_new_document_get_the_films_that_do_not_play() {
+    let films = Arc::new(FakeFilms::default());
+    let running = start_all(true, None, Some(Arc::clone(&films))).await;
+    let (mut studio, _) = Client::open(&running).await;
+    studio.media_state().await;
+    studio.command(load(1, film_document())).await;
+    studio.session().await;
+    studio.media_state().await;
+    *films.held.lock().expect("held") = vec![film_held(FILM_SOURCE, MediaFilmState::Stopped)];
+
+    let (mut second, _) = Client::open(&running).await;
+    assert_eq!(
+        second.media_state().await,
+        vec![film_held(FILM_SOURCE, MediaFilmState::Stopped)],
+        "a second Studio hears it after its handshake"
+    );
+    // The repeat goes to every connected Studio, so the first one hears it too.
+    assert_eq!(studio.media_state().await.len(), 1);
+    // A document that comes in prunes the holds of the port, and is answered with the list.
+    studio.command(update(1, 2, film_document())).await;
+    studio.session().await;
+    assert_eq!(studio.media_state().await.len(), 1);
+    assert_eq!(
+        films.calls(),
+        ["retain 2 sources", "retain 2 sources"],
+        "each document is offered to the port"
+    );
 }
