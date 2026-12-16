@@ -189,6 +189,14 @@ screen-win seconds="5":
     cargo xwin build --target {{ win_target }} -p bridge-render --example screen
     ./target/{{ win_target }}/debug/examples/screen.exe {{ seconds }} screen
 
+# Play 500 ms fades between two scenes through the Program loop and measure them; exits non-zero when
+# a limit is missed (pass criteria in docs/stage-10-transitions.md). Needs a GPU, so it runs on Windows.
+# Arguments: seconds (10, one switch a second), size (1080p; 720p, 1080p, 4k or WIDTHxHEIGHT), fps (60).
+[linux]
+transition-win seconds="10" size="1080p" fps="60":
+    cargo xwin build --target {{ win_target }} -p bridge-render --example transition
+    ./target/{{ win_target }}/debug/examples/transition.exe {{ seconds }} {{ size }} {{ fps }}
+
 # Run the tests as Windows binaries
 [linux]
 test-win:
@@ -235,8 +243,9 @@ win-ffmpeg-beside: fetch-ffmpeg-win
 # %LOCALAPPDATA%/MoonBase/Bridge/av-check and stops only that one. Needs MediaMTX (`just rtmp-up`)
 # and the Windows Node. The RTMP address is the WSL one; pass `--rtmp rtmp://host:1935/live` to change it.
 # Arguments: case names (file, file-missing, overlay, overlay-policy, routing, ffmpeg-killed, sync,
-# sync-effects, sync-offset run without names, in about 10 minutes; sync-long only by name; the sync
-# cases start Bridge with `--av-sync-test`), `--minutes N` for `file` and `sync-long` (3 or more),
+# sync-effects, sync-offset, fade run without names, in about 11 minutes; sync-long only by name; the
+# sync cases start Bridge with `--av-sync-test`; `fade` needs the feature scene_transitions and
+# says FAIL when Bridge does not advertise it), `--minutes N` for `file` and `sync-long` (3 or more),
 # `--fps N` for the sync cases, `--size WxH` for `sync-long`.
 # The two-hour soak: just av-check-win sync-long --minutes 120 --fps 30 --size 1920x1080
 [linux]
