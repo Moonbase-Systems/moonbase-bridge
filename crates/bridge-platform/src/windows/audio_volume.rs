@@ -103,8 +103,13 @@ mod tests {
             volume.endpoint_db <= 0.0 && volume.endpoint_db.is_finite(),
             "{volume:?}"
         );
-        // This process has not played, so it has no session.
-        assert_eq!(volume.session, None);
+        // The tests next to this one open the output, which can give this process a session.
+        if let Some(session) = volume.session {
+            assert!((0.0..=1.0).contains(&session.scalar), "{session:?}");
+        }
+        // No process has this id (they are multiples of 4), so it has no session.
+        let nobody = read(default.id.as_ref(), u32::MAX).unwrap();
+        assert_eq!(nobody.session, None);
     }
 
     #[test]
