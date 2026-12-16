@@ -69,7 +69,7 @@ Kanał z dokładnie jednym filmem niesie `positionMs`: miejsce w filmie dźwięk
 - Opóźnienie Bluetooth (zwykle 100 do 250 ms) nie jest znane Bridge'owi: cel dotyczy wyjść przewodowych.
 - 10 ms silnika systemu to założenie, a bufor urządzenia jest wartością z ostatniego napełnienia.
 - Na `WebM` z Opusem dźwięk w pętlach od drugiej leży o ok. 23 ms za linią czasu obrazu (zmierzone `ffmpeg` 6.1 w teście dekodowania). `positionMs` mówi, gdzie na linii czasu pliku jest dźwięk, nie gdzie jest sama treść. Nie sprawdzono, czy to samo dotyczy `ffmpeg` 8.1.4.
-- Okres zmierzony jest dokładny do mikrosekund dla MP4 z AAC i WebM z Opusem (porównanie z odstępem kliknięć w prawdziwym dekodowaniu, test `the_period_is_what_the_decode_of_the_loop_plays`).
+- Okres zmierzony zgadza się do 1 ms dla MP4 z AAC i WebM z Opusem, dźwięk krótszy i dłuższy od obrazu (porównanie z odstępem kliknięć w prawdziwym dekodowaniu, test `the_period_is_what_the_decode_of_the_loop_plays`).
 
 **Czego nie sprawdzono.**
 - Pomiaru od końca do końca (obraz na płótnie wobec raportu i prawdziwego dźwięku, przypadek `film-sync` w `tools/av-check.mjs`): robi właściciel na Windows.
