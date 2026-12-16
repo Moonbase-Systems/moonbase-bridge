@@ -263,6 +263,9 @@ mod tests {
         on_arrival: bool,
         /// The renderer wakes with the stream: no frame is older than the first tick.
         cold_start: bool,
+        /// The renderer starts a new clock: no frame is drawn from tick `.0` for `.1` ticks, and
+        /// the ones after that have the phase `.2` in nanoseconds.
+        restart: Option<(u64, u64, u64)>,
     }
 
     impl Run {
@@ -278,6 +281,7 @@ mod tests {
                 align_ticks: 3,
                 on_arrival: true,
                 cold_start: false,
+                restart: None,
             }
         }
 
@@ -291,9 +295,15 @@ mod tests {
             // Frames drawn from 2 s before the start, with their arrival times.
             let before = if self.cold_start { 0 } else { 2_000_000_000 };
             let first_frame = START - before + self.phase_ns;
-            let mut arrivals: Vec<(u64, u64)> = (0..(ticks + 200))
-                .map(|k| {
-                    let drawn = shifted(first_frame + exact(k), jitter.next(self.jitter_ns));
+            let mut drawn: Vec<u64> = (0..(ticks + 200)).map(|k| first_frame + exact(k)).collect();
+            if let Some((tick, gap, phase_ns)) = self.restart {
+                drawn.retain(|drawn| *drawn < START + exact(tick));
+                drawn.extend((tick + gap..ticks).map(|k| START + phase_ns + exact(k)));
+            }
+            let mut arrivals: Vec<(u64, u64)> = drawn
+                .into_iter()
+                .map(|drawn| {
+                    let drawn = shifted(drawn, jitter.next(self.jitter_ns));
                     (drawn + self.readback_ns, drawn)
                 })
                 .collect();
@@ -498,6 +508,44 @@ mod tests {
             .max()
             .expect("errors");
         assert!(worst <= p / 2 + MS, "{worst} ns after the stall");
+    }
+
+    #[test]
+    fn the_picture_follows_the_sound_again_after_the_renderer_starts_a_new_clock() {
+        // A lost GPU device: no frame from tick 100 to 160, then frames a third of a period off the
+        // old ones. The sound goes on, and the stream is live, so it is not shifted for them.
+        for rate in rates() {
+            let p = period(rate);
+            for phase in 0..10 {
+                let phase_ns = phase * p / 10;
+                let mut run = Run::new(rate, phase_ns, 56 * MS);
+                run.restart = Some((100, 60, phase_ns + p / 3));
+                let outcome = run.play(400);
+                let sent = &outcome.sent;
+                let name = format!("{rate:?} phase {phase}");
+                assert_eq!(sent.len(), 400, "{name}: every tick sends a frame");
+                assert!(
+                    sent.windows(2).all(|pair| pair[0] <= pair[1]),
+                    "{name}: never back in time"
+                );
+                // The sound reaches the last frame a few ticks into the gap. It stays until the end.
+                assert!(
+                    sent[110..160].iter().all(|drawn| *drawn == sent[110]),
+                    "{name}: the last frame repeats"
+                );
+                // `errors` begins after the ticks of the alignment.
+                let worst = outcome.errors[160 + 30 - 3..]
+                    .iter()
+                    .map(|error| error.unsigned_abs())
+                    .max()
+                    .expect("errors");
+                assert!(worst <= p / 2 + MS, "{name}: {worst} ns after the gap");
+                let back = sent.iter().position(|drawn| *drawn > sent[110]).expect("new frames");
+                assert!(back <= 170, "{name}: the picture moves again at tick {back}");
+                let longest = longest_run(&sent[back..]);
+                assert!(longest <= 4, "{name}: a frame was sent {longest} times in a row");
+            }
+        }
     }
 
     #[test]
