@@ -33,8 +33,9 @@
 //   They print the measured numbers as INFO. `bench-preempt` and `bench-refuse` need `recording` as well;
 //   every one says FAIL when Bridge does not advertise `benchmark`.
 //
-//   The sound of video layers (stage 10, step 8) has seven cases that run without names, in about 9
-//   minutes: video-sound (a 2 s clip with sound in a loop for a minute), video-sound-uneven (sound of
+//   The sound of video layers (stage 10, step 8) has eight cases that run without names, in about 10
+//   minutes: video-sound (a 2 s clip with sound in a loop for a minute), video-sound-fps (the same at the
+//   rate of `--fps`, 60 without it, with a project update in the middle), video-sound-uneven (sound of
 //   1.5 s and of 2.5 s with 2 s of picture; it needs ffmpeg 8 or later in Bridge), video-sound-hidden,
 //   video-sound-scene (by a cut and by a fade), video-sound-twice, video-sound-mixer and video-sound-off.
 //   `video-sound-long` is the soak of `sync-long` with such a clip, by name only. Their judging is in
@@ -2536,11 +2537,11 @@ function needVisualAudio(env) {
 }
 
 // A video of `seconds` with a sound track of `soundSeconds`. It is an asset with an id and a digest.
-async function makeVideoClip(name, assetId, { seconds = 2, soundSeconds = seconds } = {}) {
+async function makeVideoClip(name, assetId, { seconds = 2, soundSeconds = seconds, fps = FRAME_RATE } = {}) {
   const file = path.join(WORK_DIR, `${name}.mp4`);
-  const picture = `color=c=black:s=${FRAME_SIZE.width}x${FRAME_SIZE.height}:r=${FRAME_RATE}:d=${seconds},drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill:enable='lt(t,0.2)'`;
+  const picture = `color=c=black:s=${FRAME_SIZE.width}x${FRAME_SIZE.height}:r=${fps}:d=${seconds},drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill:enable='lt(t,0.2)'`;
   const sound = `sine=frequency=1000:sample_rate=48000:duration=${soundSeconds},volume=4,volume=0:enable='gte(t,0.2)'`;
-  await ffmpeg(['-f', 'lavfi', '-i', picture, '-f', 'lavfi', '-i', sound, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '15', '-c:a', 'aac', '-b:a', '128k', '-f', 'mp4', `${name}.mp4`]);
+  await ffmpeg(['-f', 'lavfi', '-i', picture, '-f', 'lavfi', '-i', sound, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', String(Math.round(fps / 2)), '-c:a', 'aac', '-b:a', '128k', '-f', 'mp4', `${name}.mp4`]);
   const data = fs.readFileSync(file);
   return { name, file, bytes: data.length, sha256: createHash('sha256').update(data).digest('hex'), data, durationMs: seconds * 1000, assetId };
 }
@@ -2636,6 +2637,40 @@ async function loopStream(env, tag, clip, seconds) {
     checkGrowth(tag, from, to);
     checkNoSourceError(client, tag);
     reportStats(client);
+  });
+}
+
+// The faults of the phase of the pictures show at a Program of 60 fps first: half a period is 8.3 ms there
+// and a picture published a timer tick (15.6 ms on Windows) late is a whole frame late. The clip has the
+// rate of the Program (`--fps`, 60 without it), and the project is updated once in the middle, which
+// restarts the renderer's clock at another phase. The limits are the ones of 30 fps, in milliseconds:
+// the mean of 16 ms is one frame at 60 fps and half a frame at 30, and the pair limit of 40 ms is 2.4
+// frames at 60 against 1.2 at 30, so a frame of error at 60 fps passes the pair limit and not
+// the mean. The picture is checked before and after the update by itself, in each part.
+async function caseVideoSoundFps(env) {
+  if (!needVisualAudio(env)) return;
+  const fps = env.fps ?? 60;
+  const clip = await makeVideoClip('video-sound-fps', uuid(210), { fps });
+  await uploadAsset(clip);
+  const make = () => buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0 }], channels: [{ sources: [0] }], frameRate: fps });
+  await videoStream(env, 'video-sound-fps', make(), 120, async (client, recorder) => {
+    const from = await startCounters(client);
+    await sleep(15000);
+    await updateProject(client, make());
+    await sleep(15000);
+    await recorder.stop();
+    const to = counters(client);
+    const measured = await measureVideoSound(recorder.file, 'video-sound-fps');
+    report(judgeLoops(`${fps} fps`, measured.flashes, measured.beeps, measured.offsets));
+    report(judgeRhythm(`${fps} fps`, measured.flashes, fps));
+    // The update was at about 15 s: the parts before and after it, 3 s away from it on either side.
+    const at = measured.flashes[0] + 15;
+    judgeParts(measured, [
+      ['before the update', 0, at - 3],
+      ['after the update', at + 3, Infinity],
+    ]);
+    checkGrowth('video-sound-fps', from, to);
+    checkNoSourceError(client, 'video-sound-fps');
   });
 }
 
@@ -2828,6 +2863,7 @@ const CASES = {
   'record-profile': { run: caseRecordProfile, default: true, sync: true },
   'record-long': { run: caseRecordLong, default: false, sync: true },
   'video-sound': { run: caseVideoSound, default: true },
+  'video-sound-fps': { run: caseVideoSoundFps, default: true },
   'video-sound-uneven': { run: caseVideoSoundUneven, default: true },
   'video-sound-hidden': { run: caseVideoSoundHidden, default: true },
   'video-sound-scene': { run: caseVideoSoundScene, default: true },
