@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bridge_contract::{SceneId, source_error_code};
-use bridge_platform::{LiveError, LiveSink, Session, SessionFactory, SessionKey, SourceManager, VideoFrame};
+use bridge_platform::{
+    LiveError, LiveSink, MediaClock, Session, SessionFactory, SessionKey, SourceManager, VideoFrame,
+};
 use bridge_project::Project;
 use bridge_render::{
     AssetDir, Compositor, Frame, FrameBus, Gpu, ProgramHooks, ProgramRenderer, RenderError, RendererSetup, Size,
@@ -134,6 +136,84 @@ fn a_lost_device_is_rebuilt_and_the_bus_never_empties() {
         frame.seq > before.seq + 3 && frame.pixel(0, 0) == RED_PIXEL
     });
     assert!(after.is_some(), "no new frames after the rebuild");
+}
+
+/// The two scenes, both entered with a 10 s linear fade, so a fade is still running when the
+/// device goes.
+fn fading_scenes() -> Arc<LoadedProject> {
+    const FADE: &str = "00000000-0000-4000-8000-000000000020";
+    let plain = |number, color: &str| {
+        let mut scene = scene(number, json!({ "kind": "color", "color": color }), vec![], &[]);
+        scene["settings"]["defaultTransitionId"] = json!(FADE);
+        scene
+    };
+    let mut document = document_with(vec![plain(RED, "#ff0000"), plain(BLUE, "#0000ff")]);
+    document["project"]["transitions"] = json!([{ "id": FADE, "durationMs": 10000, "easing": "linear", "type": "fade", "settings": { "curve": "linear" } }]);
+    loaded(parse(document))
+}
+
+/// The device is lost in the middle of a fade. The new device has no held picture, so what it
+/// draws is the plain new scene, and no frame shows a mix of the old device.
+#[test]
+fn a_device_lost_in_the_middle_of_a_fade_comes_back_with_the_plain_scene() {
+    let Some(gpu) = gpu() else { return };
+    let project = fading_scenes();
+    let compositor = Compositor::new(gpu, Size::new(WIDTH, HEIGHT));
+    let trigger = compositor.loss_trigger();
+    let (view_sender, receiver) = watch::channel(view(&project, RED));
+    let bus = FrameBus::new();
+    let renderer = ProgramRenderer::spawn_with(
+        compositor,
+        receiver,
+        bus.clone(),
+        ProgramHooks {
+            rebuild: Some(Box::new(fresh)),
+            delays: Some(delays()),
+            ..ProgramHooks::default()
+        },
+    )
+    .expect("thread");
+    let _subscription = bus.subscribe();
+    wait_for(&bus, Duration::from_secs(5), |frame| frame.pixel(100, 50) == RED_PIXEL).expect("red");
+
+    view_sender.send_replace(view(&project, BLUE));
+    let mixed = wait_for(&bus, Duration::from_secs(5), |frame| {
+        let [red, _, blue, _] = frame.pixel(100, 50);
+        red > 20 && blue > 20
+    });
+    assert!(mixed.is_some(), "the fade did not start");
+    assert_eq!(renderer.stats().transitions(), 1);
+
+    trigger.destroy();
+    bus_never_empties(&bus, Duration::from_secs(10), || renderer.stats().device_resets() == 1);
+    let rebuilt = MediaClock::now_ns();
+    let mut seen = Vec::new();
+    while MediaClock::now_ns() < rebuilt + 500_000_000 {
+        if let Some(frame) = bus.latest()
+            && seen.last().is_none_or(|last| !Arc::ptr_eq(last, &frame))
+        {
+            seen.push(frame);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Frames drawn after the rebuild came from the new device.
+    let new: Vec<_> = seen.iter().filter(|frame| frame.drawn_ns > rebuilt).collect();
+    assert!(new.len() >= 5, "only {} frames after the rebuild", new.len());
+    for frame in new {
+        assert_eq!(
+            frame.pixel(100, 50),
+            BLUE_PIXEL,
+            "frame {} carries stale pixels",
+            frame.seq
+        );
+        assert_eq!(
+            frame.pixel(5, 5),
+            BLUE_PIXEL,
+            "frame {} carries stale pixels",
+            frame.seq
+        );
+    }
+    assert_eq!(renderer.stats().transitions(), 1, "the fade started again");
 }
 
 #[test]
