@@ -357,6 +357,13 @@ impl Frame {
     }
 }
 
+/// Puts the finished slots `(drawn_ns, seq, slot)` in the order they were drawn. `seq` alone is not
+/// enough: the Program clock starts at 0 again after a change of the rate, and a frame from before
+/// the change can still be on its way back.
+fn ready_order(ready: &mut [(u64, u64, usize)]) {
+    ready.sort_unstable();
+}
+
 /// Uniform block of `shape.wgsl`. Every field is 16 bytes, so the Rust and WGSL layouts agree.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -885,24 +892,23 @@ impl Compositor {
 
     /// Draws `list` and waits for its pixels.
     pub fn render(&mut self, list: &DrawList<'_>) -> Result<Frame, RenderError> {
-        let mut newest = self.submit(list, 0)?;
-        if let Some(frame) = self.flush()? {
-            newest = Some(frame);
-        }
-        newest.ok_or_else(|| RenderError::Readback("no frame came back".to_owned()))
+        let submitted = self.submit(list, 0)?.pop();
+        self.flush()?
+            .or(submitted)
+            .ok_or_else(|| RenderError::Readback("no frame came back".to_owned()))
     }
 
     /// Draws `list` as frame `seq` and starts its readback without waiting for it.
     ///
-    /// Returns the newest frame that has come back meanwhile, if any. Waits only when all
-    /// [`RING`] buffers are still in flight.
-    pub fn submit(&mut self, list: &DrawList<'_>, seq: u64) -> Result<Option<Frame>, RenderError> {
+    /// Returns every frame that has come back meanwhile, oldest first: on a fast GPU often none
+    /// in one call and two in the next. Waits only when all [`RING`] buffers are still in flight.
+    pub fn submit(&mut self, list: &DrawList<'_>, seq: u64) -> Result<Vec<Frame>, RenderError> {
         let index = self.target.next;
         self.target.next = (index + 1) % RING;
-        let mut newest = None;
+        let mut frames = Vec::new();
         if let Some(pending) = &self.target.slots[index].pending {
             self.wait(&pending.submission)?;
-            newest = self.collect()?;
+            frames = self.collect()?;
         }
 
         let mut encoder = self.draw(list);
@@ -950,7 +956,9 @@ impl Compositor {
             .device
             .poll(wgpu::PollType::Poll)
             .map_err(|error| RenderError::Readback(error.to_string()))?;
-        Ok(self.collect()?.or(newest))
+        frames.extend(self.collect()?);
+        frames.sort_by_key(|frame| (frame.drawn_ns, frame.seq));
+        Ok(frames)
     }
 
     /// Scales the frame into the preview target when one was requested and none is in flight.
@@ -1099,7 +1107,7 @@ impl Compositor {
             .device
             .poll(wgpu::PollType::wait_indefinitely())
             .map_err(|error| RenderError::Readback(error.to_string()))?;
-        self.collect()
+        Ok(self.collect()?.pop())
     }
 
     fn wait(&self, submission: &wgpu::SubmissionIndex) -> Result<(), RenderError> {
@@ -1113,24 +1121,24 @@ impl Compositor {
             .map_err(|error| RenderError::Readback(error.to_string()))
     }
 
-    /// Takes every slot whose map finished; keeps only the newest frame.
-    fn collect(&mut self) -> Result<Option<Frame>, RenderError> {
-        let mut ready: Vec<(u64, usize)> = self
+    /// Takes every slot whose map finished, oldest frame first.
+    fn collect(&mut self) -> Result<Vec<Frame>, RenderError> {
+        let mut ready: Vec<(u64, u64, usize)> = self
             .target
             .slots
             .iter()
             .enumerate()
             .filter_map(|(index, slot)| {
                 let pending = slot.pending.as_ref()?;
-                pending.mapped.get().is_some().then_some((pending.seq, index))
+                pending
+                    .mapped
+                    .get()
+                    .is_some()
+                    .then_some((pending.drawn_ns, pending.seq, index))
             })
             .collect();
-        ready.sort_unstable();
-        let mut newest = None;
-        for (_, index) in ready {
-            newest = Some(self.target.take(index)?);
-        }
-        Ok(newest)
+        ready_order(&mut ready);
+        ready.into_iter().map(|(_, _, index)| self.target.take(index)).collect()
     }
 
     /// Records the draw of `list` into the target.
@@ -1861,6 +1869,18 @@ mod tests {
         assert_eq!(frame_size(Size::new(1920.0, 1080.0)), (1920, 1080));
         assert_eq!(frame_size(Size::new(1081.0, 1349.6)), (1080, 1350));
         assert_eq!(frame_size(Size::new(0.0, 1.0)), (2, 2));
+    }
+
+    #[test]
+    fn finished_frames_go_in_the_order_they_were_drawn() {
+        // Frame 100 of the old clock is older than frame 0 of the new one.
+        let mut ready = [(9, 0, 1), (5, 100, 0)];
+        ready_order(&mut ready);
+        assert_eq!(ready, [(5, 100, 0), (9, 0, 1)]);
+        // Without a draw time the number decides.
+        let mut ready = [(0, 8, 0), (0, 7, 2), (0, 9, 1)];
+        ready_order(&mut ready);
+        assert_eq!(ready, [(0, 7, 2), (0, 8, 0), (0, 9, 1)]);
     }
 
     #[test]

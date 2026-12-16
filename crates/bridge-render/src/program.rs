@@ -2,11 +2,11 @@
 //!
 //! The loop runs on an OS thread because `wgpu` waits for the GPU by blocking. It reads the
 //! document and the Program scene from the session's [`ProgramView`], draws one frame per tick
-//! of the output profile's [`Rate`], and puts the newest frame on the [`FrameBus`]. It sleeps
+//! of the output profile's [`Rate`], and puts every frame on the [`FrameBus`]. It sleeps
 //! while nobody subscribes to the bus, so an idle Bridge does not keep the GPU busy.
 
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -28,13 +28,39 @@ use crate::textures::TextureStatus;
 /// How long the loop waits before looking again when no document is loaded.
 const IDLE_POLL: Duration = Duration::from_millis(50);
 
-/// Newest Program frame, for every consumer. Consumers take the newest frame; nothing queues.
+/// How many publications the bus remembers. The GPU often gives two frames back at once, so at
+/// 60 fps this covers a consumer that wakes 33 ms late.
+const RECENT_FRAMES: usize = 4;
+
+/// Newest Program frame, for every consumer. Most consumers take the newest frame. The frame
+/// writer needs every frame: the bus remembers the last [`RECENT_FRAMES`] for
+/// [`FrameSubscription::take_new`]. Nothing else queues, and a slow consumer never holds the loop.
 #[derive(Debug, Clone)]
 pub struct FrameBus {
     frames: watch::Sender<Option<Arc<Frame>>>,
+    recent: Arc<Mutex<Recent>>,
     /// Downscaled copy for `GET /program.mjpeg`.
     preview: watch::Sender<Option<Arc<Frame>>>,
     demand: Arc<Demand>,
+}
+
+/// The last frames on the bus, oldest first.
+#[derive(Debug, Default)]
+struct Recent {
+    /// Frames published since the start. The last one in `frames` is number `published - 1`.
+    published: u64,
+    frames: VecDeque<Arc<Frame>>,
+}
+
+impl Recent {
+    /// The number of the oldest frame in `frames`.
+    fn first(&self) -> u64 {
+        self.published - self.frames.len() as u64
+    }
+}
+
+fn lock_recent(recent: &Mutex<Recent>) -> MutexGuard<'_, Recent> {
+    recent.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[derive(Debug, Default)]
@@ -74,6 +100,7 @@ impl FrameBus {
     pub fn new() -> Self {
         Self {
             frames: watch::Sender::new(None),
+            recent: Arc::default(),
             preview: watch::Sender::new(None),
             demand: Arc::default(),
         }
@@ -84,6 +111,8 @@ impl FrameBus {
         self.demand.update(|state| state.consumers += 1);
         FrameSubscription {
             frames: self.frames.subscribe(),
+            recent: Arc::clone(&self.recent),
+            taken: lock_recent(&self.recent).first(),
             demand: Arc::clone(&self.demand),
         }
     }
@@ -98,7 +127,22 @@ impl FrameBus {
         self.frames.borrow().clone()
     }
 
-    fn publish(&self, frame: Option<Arc<Frame>>) {
+    /// Puts `frame` on the bus, or clears the bus. The loop calls it, and tests.
+    #[doc(hidden)]
+    pub fn publish(&self, frame: Option<Arc<Frame>>) {
+        // `recent` goes first: a consumer that `frames` wakes always finds the frame there.
+        // What leaves is freed after the lock is released.
+        let _gone = {
+            let mut recent = lock_recent(&self.recent);
+            if let Some(frame) = &frame {
+                recent.published += 1;
+                recent.frames.push_back(Arc::clone(frame));
+                let over = recent.frames.len().saturating_sub(RECENT_FRAMES);
+                recent.frames.drain(..over).collect()
+            } else {
+                std::mem::take(&mut recent.frames)
+            }
+        };
         self.frames.send_replace(frame);
     }
 
@@ -166,6 +210,9 @@ impl Drop for PreviewSubscription {
 #[derive(Debug)]
 pub struct FrameSubscription {
     frames: watch::Receiver<Option<Arc<Frame>>>,
+    recent: Arc<Mutex<Recent>>,
+    /// Frames before this number were taken with [`take_new`](Self::take_new).
+    taken: u64,
     demand: Arc<Demand>,
 }
 
@@ -173,6 +220,16 @@ impl FrameSubscription {
     /// The newest frame, marking it seen.
     pub fn latest(&mut self) -> Option<Arc<Frame>> {
         self.frames.borrow_and_update().clone()
+    }
+
+    /// The frames published since the last call, oldest first, marking them seen. A consumer that
+    /// was away for more than [`RECENT_FRAMES`] publications gets the newest of them.
+    pub fn take_new(&mut self) -> Vec<Arc<Frame>> {
+        self.frames.borrow_and_update();
+        let recent = lock_recent(&self.recent);
+        let seen = usize::try_from(self.taken.saturating_sub(recent.first())).unwrap_or(usize::MAX);
+        self.taken = recent.published;
+        recent.frames.iter().skip(seen).cloned().collect()
     }
 
     /// Waits for a frame newer than the last one seen. `false` when the bus is gone.
@@ -564,13 +621,13 @@ impl Loop {
         check_sources(compositor, &mut self.reports, &list, project.revision);
         compositor.request_preview(self.bus.preview_width());
         match compositor.submit(&list, seq) {
-            Ok(frame) => {
+            Ok(frames) => {
                 // A readback after a removal holds stale or zero pixels: it must not go out.
                 if let Some(why) = compositor.device_problem() {
                     return Err(why);
                 }
                 self.failing = false;
-                if let Some(frame) = frame {
+                for frame in frames {
                     self.stats.counters.frames.fetch_add(1, Ordering::Relaxed);
                     self.bus.publish(Some(Arc::new(frame)));
                 }
@@ -937,4 +994,66 @@ fn check_masks<'a>(
         }
     }
     failed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(seq: u64) -> Arc<Frame> {
+        Arc::new(Frame {
+            seq,
+            width: 1,
+            height: 1,
+            drawn_ns: 0,
+            data: vec![0; 4],
+        })
+    }
+
+    fn numbers(frames: &[Arc<Frame>]) -> Vec<u64> {
+        frames.iter().map(|frame| frame.seq).collect()
+    }
+
+    #[test]
+    fn a_reader_gets_every_frame_published_since_it_looked() {
+        let bus = FrameBus::new();
+        let mut reader = bus.subscribe();
+        let mut newest_only = bus.subscribe();
+        for seq in 0..3 {
+            bus.publish(Some(frame(seq)));
+        }
+        assert_eq!(numbers(&reader.take_new()), [0, 1, 2]);
+        assert!(reader.take_new().is_empty());
+        // The other consumers still see only the newest.
+        assert_eq!(newest_only.latest().map(|frame| frame.seq), Some(2));
+        assert_eq!(bus.latest().map(|frame| frame.seq), Some(2));
+        // A pair, as the GPU gives them back.
+        bus.publish(Some(frame(3)));
+        bus.publish(Some(frame(4)));
+        assert_eq!(numbers(&reader.take_new()), [3, 4]);
+    }
+
+    #[test]
+    fn a_reader_that_was_away_gets_the_newest_the_bus_remembers() {
+        let bus = FrameBus::new();
+        let mut reader = bus.subscribe();
+        for seq in 0..6 {
+            bus.publish(Some(frame(seq)));
+        }
+        assert_eq!(numbers(&reader.take_new()), [2, 3, 4, 5]);
+        // A new subscriber starts with what is on the bus.
+        assert_eq!(numbers(&bus.subscribe().take_new()), [2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn clearing_the_bus_leaves_nothing_to_take() {
+        let bus = FrameBus::new();
+        let mut reader = bus.subscribe();
+        bus.publish(Some(frame(0)));
+        bus.publish(None);
+        assert!(bus.latest().is_none());
+        assert!(reader.take_new().is_empty());
+        bus.publish(Some(frame(1)));
+        assert_eq!(numbers(&reader.take_new()), [1]);
+    }
 }
