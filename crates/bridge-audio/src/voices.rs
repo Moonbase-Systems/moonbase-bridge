@@ -81,6 +81,10 @@ pub(crate) struct Voice {
     looping: bool,
     gain: Ramp,
     stopping: bool,
+    /// Frames a stopped voice plays on before its fade begins, so that the stop meets the picture
+    /// of its moment as a start does, and a sound that starts in its place follows without a gap.
+    /// `None` when no stop waits.
+    stop_in: Option<usize>,
     /// Nothing is left to play. The voice waits for room in the finished queue.
     done: bool,
     /// Tells this voice from the one that had its slot before.
@@ -115,6 +119,7 @@ impl Voice {
             looping: settings.looping,
             gain: Ramp::new(voice_gain(settings.volume_db, settings.muted)),
             stopping: false,
+            stop_in: None,
             // A start at or past the end of the clip has nothing to play.
             done: from >= to,
             generation,
@@ -177,11 +182,19 @@ impl Voice {
                 let (a, b) = (&samples[index * 2..index * 2 + 2], &samples[next * 2..next * 2 + 2]);
                 (a[0] + (b[0] - a[0]) * fraction, a[1] + (b[1] - a[1]) * fraction)
             };
+            match &mut self.stop_in {
+                Some(0) => {
+                    self.stop_in = None;
+                    self.gain.set(0.0);
+                }
+                Some(left) => *left -= 1,
+                None => {}
+            }
             let gain = self.gain.next();
             frame[0] += left * gain;
             frame[1] += right * gain;
             self.position += self.step;
-            if self.stopping && self.gain.is_steady() {
+            if self.stopping && self.stop_in.is_none() && self.gain.is_steady() {
                 finished = true;
                 break;
             }
@@ -196,7 +209,8 @@ impl Voice {
 pub(crate) enum VoiceCommand {
     /// Plays `voice` in `slot`.
     Start { slot: usize, voice: Box<Voice> },
-    /// Fades the voice out and ends it. Ignored when the slot holds another generation.
+    /// Fades the voice out, as long after the command as a start waits, and ends it. A voice that
+    /// reaches its end before that ends there. Ignored when the slot holds another generation.
     Stop { slot: usize, generation: u64 },
     /// Moves the voice to a new linear gain over 10 ms.
     Gain { slot: usize, generation: u64, gain: f32 },
@@ -250,7 +264,8 @@ pub(crate) fn voice_bank() -> (VoiceBank, VoiceLink) {
 
 impl VoiceBank {
     /// Applies the queued commands and renders one block of every voice, mixed. The block is
-    /// silent without voices. A voice started now waits `wait_frames` before it sounds. Real time.
+    /// silent without voices. A voice started now waits `wait_frames` before it sounds, and one
+    /// stopped now sounds that long before it fades. Real time.
     pub(crate) fn render(&mut self, wait_frames: usize) -> &[f32] {
         self.drain_commands(wait_frames);
         self.block.fill(0.0);
@@ -309,7 +324,7 @@ impl VoiceBank {
                             // It has not sounded yet: there is nothing to fade out.
                             voice.done = true;
                         } else {
-                            voice.gain.set(0.0);
+                            voice.stop_in = Some(wait_frames);
                         }
                     }
                 }
@@ -956,5 +971,154 @@ mod tests {
             }
         });
         assert_eq!(bench.finished().len(), 9);
+    }
+
+    // --- Step K: a stop waits as long as a start -------------------------------------------
+
+    #[test]
+    fn a_restart_in_one_block_leaves_no_gap_and_starts_the_new_voice_as_the_old_one_fades() {
+        for wait in [0, 1, 479, 480, 481, 1_472, 1_760, 2_000] {
+            let mut bench = Bench::new();
+            let old = bench.start(0, &constant_clip(48_000, 1, 1.0), &settings());
+            bench.left(1);
+            bench.stop(0, old);
+            bench.start(1, &constant_clip(48_000, 1, 0.25), &settings());
+            let left = bench.left_after_wait(8, wait);
+            assert!(left[..wait].iter().all(|sample| same(*sample, 1.0)), "wait {wait}");
+            // The new voice begins on the first frame of the fade.
+            assert!(left[wait] > 1.24 && left[wait] < 1.25, "wait {wait}: {}", left[wait]);
+            assert!(
+                left[wait..wait + 480].windows(2).all(|pair| pair[0] > pair[1]),
+                "wait {wait}"
+            );
+            assert!(
+                left[wait + 479..].iter().all(|sample| same(*sample, 0.25)),
+                "wait {wait}"
+            );
+            assert_eq!(bench.finished(), vec![(0, old, false)], "wait {wait}");
+        }
+    }
+
+    #[test]
+    fn a_second_stop_and_a_gain_change_do_not_move_a_stop_that_waits() {
+        let mut bench = Bench::new();
+        let generation = bench.start(0, &constant_clip(48_000, 1, 1.0), &settings());
+        bench.left(1);
+        bench.stop(0, generation);
+        let mut left = bench.left_after_wait(1, 1_472);
+        bench.stop(0, generation);
+        bench.gain(0, generation, 0.5);
+        left.extend(bench.left_after_wait(7, 1_472));
+        assert!(left[..1_472].iter().all(|sample| same(*sample, 1.0)));
+        assert!(left[1_472] < 1.0 && left[1_472 + 478] > 0.0);
+        assert!(silent(&left[1_472 + 479..]));
+        assert_eq!(bench.finished(), vec![(0, generation, false)], "reported once");
+    }
+
+    #[test]
+    fn a_gain_ramp_before_a_stop_goes_on_and_the_fade_starts_from_it() {
+        let mut bench = Bench::new();
+        let clip = constant_clip(48_000, 1, 1.0);
+        let generation = bench.start(0, &clip, &settings());
+        bench.left(1);
+        bench.gain(0, generation, 0.5);
+        bench.stop(0, generation);
+        let left = bench.left_after_wait(5, 1_472);
+        assert!(left[479..1_472].iter().all(|sample| same(*sample, 0.5)));
+        assert!(left[1_472] < 0.5 && left[1_472] > 0.49);
+        assert!(silent(&left[1_472 + 479..]));
+        // A muted voice has nothing to fade: it ends with the wait.
+        let muted = bench.start(
+            1,
+            &clip,
+            &VoiceSettings {
+                muted: true,
+                ..settings()
+            },
+        );
+        bench.left(1);
+        assert_eq!(bench.finished(), vec![(0, generation, false)]);
+        bench.stop(1, muted);
+        bench.left_after_wait(3, 1_472);
+        assert!(bench.finished().is_empty(), "the stop still waits");
+        bench.left(1);
+        assert_eq!(bench.finished(), vec![(1, muted, false)]);
+    }
+
+    #[test]
+    fn a_clip_that_ends_while_its_stop_waits_ends_there_and_once() {
+        let mut bench = Bench::new();
+        let generation = bench.start(0, &constant_clip(1_000, 1, 0.5), &settings());
+        bench.left(1);
+        bench.stop(0, generation);
+        let left = bench.left_after_wait(8, 1_472);
+        assert!(left[..520].iter().all(|sample| same(*sample, 0.5)));
+        assert!(silent(&left[520..]));
+        assert_eq!(bench.finished(), vec![(0, generation, false)]);
+    }
+
+    #[test]
+    fn a_loop_wraps_on_while_its_stop_waits() {
+        let mut bench = Bench::new();
+        let clip = Arc::new(AudioClip {
+            channels: 1,
+            samples: (1..=100).map(frame_number).collect(),
+        });
+        let looping = VoiceSettings {
+            looping: true,
+            ..settings()
+        };
+        let generation = bench.start(0, &clip, &looping);
+        bench.left(1);
+        bench.stop(0, generation);
+        let left = bench.left_after_wait(6, 1_472);
+        for (index, sample) in left[..1_472].iter().enumerate() {
+            assert!(same(*sample, frame_number((480 + index) % 100 + 1)), "frame {index}");
+        }
+        assert!(silent(&left[1_472 + 479..]));
+        assert_eq!(bench.finished(), vec![(0, generation, false)]);
+    }
+
+    #[test]
+    fn a_full_bank_whose_stops_wait_lets_every_voice_go_once_and_allocates_nothing() {
+        let mut bench = Bench::new();
+        let clip = constant_clip(48_000, 2, 0.01);
+        let generations: Vec<u64> = (0..MAX_VOICES)
+            .map(|slot| bench.start(slot, &clip, &settings()))
+            .collect();
+        bench.left(1);
+        for (slot, generation) in generations.iter().enumerate() {
+            bench.stop(slot, *generation);
+        }
+        // 1472 frames of wait and 480 of fade end in the fifth block.
+        assert_no_alloc(|| {
+            for _ in 0..4 {
+                std::hint::black_box(bench.bank.render(1_472));
+            }
+        });
+        assert!(
+            bench.finished().is_empty(),
+            "the voices hold their slots until they are silent"
+        );
+        assert_no_alloc(|| {
+            std::hint::black_box(bench.bank.render(1_472));
+        });
+        assert_eq!(bench.finished().len(), MAX_VOICES);
+        // The slots are free again.
+        bench.start(0, &clip, &settings());
+        assert!(!silent(&bench.left(1)));
+        assert!(bench.finished().is_empty());
+    }
+
+    #[test]
+    fn aborting_a_voice_whose_stop_waits_reports_it_once() {
+        let mut bench = Bench::new();
+        let generation = bench.start(0, &constant_clip(48_000, 1, 0.5), &settings());
+        bench.left(1);
+        bench.stop(0, generation);
+        bench.left_after_wait(1, 1_472);
+        bench.bank.abort_all();
+        bench.left(8);
+        assert_eq!(bench.finished(), vec![(0, generation, true)]);
     }
 }

@@ -859,6 +859,21 @@ mod tests {
     }
 
     #[test]
+    fn a_clip_that_ends_while_its_stop_waits_is_told_as_stopped_once() {
+        let mut bench = bench();
+        bench.loader.serve("a", 1_000, 0.5);
+        bench.warm("a");
+        bench.desk.start(request("v1", "a"));
+        assert!(bench.sounds());
+        bench.desk.stop("v1");
+        // The clip has 520 frames left, less than the stop waits.
+        bench.bank.render(1_472);
+        assert_eq!(bench.event(), ended("v1", VoiceEndReason::Stopped, None));
+        bench.pump_until("the slot to be free", |bench, _| bench.busy_slots() == 0);
+        bench.no_event_for(100);
+    }
+
+    #[test]
     fn a_stop_while_the_clip_decodes_removes_the_waiting_start() {
         let mut bench = bench();
         bench.loader.serve("a", 480_000, 0.5);

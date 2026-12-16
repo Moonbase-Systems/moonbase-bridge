@@ -1482,6 +1482,79 @@ fn a_voice_meets_the_picture_through_channel_overlay_and_master_effects() {
     assert!((capture - started).abs() <= 21_000, "{} ns off", capture - started);
 }
 
+/// The fixture with both channels muted, the overlay fader at 0 dB and no effects at all.
+fn voices_only_without_effects() -> Value {
+    let mut doc = fixture();
+    for channel in mixer(&mut doc)["channels"].as_array_mut().expect("channels") {
+        channel["muted"] = json!(true);
+    }
+    mixer(&mut doc)["overlay"]["faderDb"] = json!(0);
+    doc
+}
+
+#[test]
+fn a_stop_is_heard_with_the_picture_of_its_moment() {
+    // With the 528 frames of the host channel and the 240 of the master, and without effects. The
+    // overlay compressor would hide the first frame of the fade.
+    let mut with_effects = voices_only();
+    mixer(&mut with_effects)["overlay"]["effects"] = json!([]);
+    for doc in [voices_only_without_effects(), with_effects] {
+        let mut harness = Harness::with_doc(doc);
+        harness.core.tap = None;
+        harness.run(1.0);
+        let mut subscription = harness.bus.subscribe(0, 0).expect("subscription");
+        let voice = harness.play(&constant_clip(480_000, 0.2), &voice());
+        let mut out = vec![0.0; 480 * 2];
+        let mut at = harness.now;
+        for _ in 0..50 {
+            at += 10 * MS;
+            harness.run_until(at);
+            subscription.read(&mut out);
+        }
+        let level = out[0];
+        assert!(level > 0.1, "the voice sounds: {level}");
+        let stopped = i128::from(harness.core.next_due_ns() - crate::block::BLOCK_NS);
+        harness.stop_voice(voice);
+        let mut fades = None;
+        for _ in 0..20 {
+            at += 10 * MS;
+            harness.run_until(at);
+            let capture = subscription.next_capture_ns().expect("capture time");
+            subscription.read(&mut out);
+            if let Some(frame) = left(&out).position(|sample| sample < level - 1e-5) {
+                fades = Some(i128::from(capture) + i128::try_from(frame).expect("frame") * 1_000_000_000 / 48_000);
+                break;
+            }
+        }
+        let fades = fades.expect("the voice fades");
+        assert!((fades - stopped).abs() <= 21_000, "{} ns off", fades - stopped);
+        harness.run(0.2);
+        assert_eq!(harness.ended_voices(), vec![(voice.0, voice.1, false)]);
+    }
+}
+
+#[test]
+fn a_restart_of_a_sound_leaves_no_silence_on_the_program() {
+    for doc in [voices_only_without_effects(), voices_only()] {
+        let mut harness = Harness::with_doc(doc);
+        harness.run(0.2);
+        let old = harness.play(&constant_clip(480_000, 0.2), &voice());
+        harness.run(0.3);
+        // What Studio sends for a restart.
+        harness.stop_voice(old);
+        harness.play(&constant_clip(480_000, 0.2), &voice());
+        harness.run(0.5);
+        let mut gap = 0;
+        let mut longest = 0;
+        for sample in left(harness.program(0.4, 0.95)) {
+            gap = if sample.abs() < 0.01 { gap + 1 } else { 0 };
+            longest = longest.max(gap);
+        }
+        assert!(longest <= 480, "{longest} silent frames");
+        assert_eq!(harness.ended_voices(), vec![(old.0, old.1, false)]);
+    }
+}
+
 /// A limiter with this lookahead.
 fn limiter(id: u32, lookahead_ms: u64) -> Value {
     json!({ "id": format!("00000000-0000-4000-8000-{id:012}"), "name": "Limiter", "type": "limiter", "enabled": true,
