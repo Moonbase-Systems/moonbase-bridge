@@ -172,7 +172,7 @@ impl MixStats {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()?
-            .take();
+            .take(self.counters.now_ns.load(Ordering::Relaxed));
         levels.reductions = self
             .reductions()
             .into_iter()

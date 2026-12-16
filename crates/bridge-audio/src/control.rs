@@ -293,13 +293,23 @@ impl Control {
                 Some((source.source_id.clone(), hold.slot))
             })
             .collect();
+        let input_of: HashMap<SourceId, Arc<InputStats>> = self
+            .sources
+            .iter()
+            .filter_map(|source| {
+                let hold = self.holds.get(source.key.as_ref()?)?;
+                Some((source.source_id.clone(), Arc::clone(&hold.stats)))
+            })
+            .collect();
         let board = plan.as_ref().map(|plan| {
             let previous = self
                 .stats
                 .meters
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            MeterBoard::for_plan(plan, previous.as_ref())
+            let mut board = MeterBoard::for_plan(plan, previous.as_ref());
+            board.connect_inputs(plan, &input_of);
+            board
         });
         let graph = plan.map(|plan| {
             let mut graph = build_graph(&plan, &slot_of, &self.graph_channels);

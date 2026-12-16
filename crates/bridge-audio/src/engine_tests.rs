@@ -1109,6 +1109,51 @@ fn a_fader_drag_leaves_the_meter_steady() {
     }
 }
 
+fn live(levels: &AudioLevels, id: &str) -> bool {
+    levels
+        .channels
+        .iter()
+        .find(|channel| channel.channel_id == id)
+        .expect("channel")
+        .live
+}
+
+#[test]
+fn a_channel_is_live_while_its_input_delivers_packets_and_not_200_ms_after() {
+    let mut harness = Harness::with_doc(fixture());
+    harness.run(2.0);
+    let levels = harness.stats.take_levels().expect("levels");
+    assert!(live(&levels, HOST_CHANNEL), "the microphone delivers");
+    harness.fake.fail(&mic("mic-1"), &device_lost());
+    harness.run(0.1);
+    assert!(
+        live(&harness.stats.take_levels().expect("levels"), HOST_CHANNEL),
+        "packets came 100 ms ago"
+    );
+    harness.run(0.3);
+    assert!(
+        !live(&harness.stats.take_levels().expect("levels"), HOST_CHANNEL),
+        "no packet for 300 ms"
+    );
+}
+
+#[test]
+fn an_input_of_silent_packets_is_live() {
+    // A film that plays a quiet passage, or has a track of zeros, still delivers its packets.
+    let mut harness = Harness::with_doc(fixture());
+    harness.fake.script(
+        mic("mic-1"),
+        FakeScript {
+            signal: FakeSignal::Silence,
+            ..FakeScript::default()
+        },
+    );
+    harness.run(2.0);
+    let levels = harness.stats.take_levels().expect("levels");
+    assert_db(channel(&levels, HOST_CHANNEL), (-60.0, -60.0), 0.0);
+    assert!(live(&levels, HOST_CHANNEL));
+}
+
 #[test]
 fn a_lost_microphone_reads_silence_within_100_ms() {
     let mut harness = Harness::with_doc(fixture());

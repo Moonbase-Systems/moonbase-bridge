@@ -71,6 +71,8 @@ const LEVEL_TAU_S: f64 = 1.0;
 const BLOCK_S: f64 = 0.01;
 /// How far ahead of the last delivered packet the device may have captured, in nanoseconds.
 const UNDELIVERED_MAX_NS: u64 = 20_000_000;
+/// An input is live when it delivered packets within this long: 200 ms.
+pub(crate) const LIVE_WINDOW_NS: u64 = 200_000_000;
 /// The resampler may move the ratio this far from the nominal one in either direction.
 const MAX_RELATIVE_RATIO: f64 = 1.01;
 
@@ -82,6 +84,8 @@ pub(crate) struct InputStats {
     underruns: AtomicU64,
     overflows: AtomicU64,
     silent_blocks: AtomicU64,
+    /// End of the newest block in which the input delivered packets, on the media clock. 0: never.
+    delivered_ns: AtomicU64,
 }
 
 impl InputStats {
@@ -103,6 +107,13 @@ impl InputStats {
     /// Times the ring held too much and was skipped down.
     pub(crate) fn overflows(&self) -> u64 {
         self.overflows.load(Ordering::Relaxed)
+    }
+
+    /// Whether the input delivered packets within [`LIVE_WINDOW_NS`] before `now_ns`. Packets of
+    /// silence count: it is the input that is live, not the sound.
+    pub(crate) fn live(&self, now_ns: u64) -> bool {
+        let delivered = self.delivered_ns.load(Ordering::Relaxed);
+        delivered != 0 && now_ns.saturating_sub(delivered) <= LIVE_WINDOW_NS
     }
 
     /// Blocks rendered as silence, for any reason.
@@ -160,6 +171,8 @@ pub(crate) struct DriftCompensator {
     /// The next block fades in: a source that starts (or starts again) must not click.
     fade_in: bool,
     seen_discontinuities: u64,
+    /// Frames the writer had written when the last block looked.
+    last_written: u64,
     stats: Arc<InputStats>,
     spec: CompensatorSpec,
     out_frames: usize,
@@ -216,6 +229,7 @@ impl DriftCompensator {
             primed: false,
             fade_in: false,
             seen_discontinuities,
+            last_written: 0,
             stats,
             spec,
             out_frames,
@@ -250,6 +264,11 @@ impl DriftCompensator {
     /// allocates, locks, or logs.
     pub(crate) fn render(&mut self, block_end_ns: u64, out: &mut [f32]) {
         let out = &mut out[..self.out_frames * self.channels];
+        let written = self.reader.written_frames();
+        if written != self.last_written {
+            self.last_written = written;
+            self.stats.delivered_ns.store(block_end_ns, Ordering::Relaxed);
+        }
         let discontinuities = self.reader.discontinuities();
         if discontinuities != self.seen_discontinuities {
             self.seen_discontinuities = discontinuities;

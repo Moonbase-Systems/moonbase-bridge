@@ -4,12 +4,15 @@
 //! takes the cells through [`MeterBoard::take`]. Nothing here allocates or locks after
 //! construction.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use bridge_contract::SourceId;
 use bridge_contract::{AudioLevels, ChannelLevel, LevelReading};
 use bridge_project::ChannelId;
 
+use crate::drift::InputStats;
 use crate::plan::MixPlan;
 
 /// Samples the RMS is taken over: about 43 ms at 48 kHz.
@@ -126,6 +129,8 @@ fn reading(level: CellReading) -> LevelReading {
 #[derive(Debug)]
 pub(crate) struct MeterBoard {
     pub(crate) channels: Vec<(ChannelId, Arc<LevelCell>)>,
+    /// The inputs of each channel, in the order of `channels`: what `live` is read from.
+    inputs: Vec<Vec<Arc<InputStats>>>,
     pub(crate) master: Arc<LevelCell>,
     /// The overlay bus. It reads the floor while no voice plays.
     pub(crate) overlay: Arc<LevelCell>,
@@ -146,24 +151,45 @@ impl MeterBoard {
                     (channel.id.clone(), kept.unwrap_or_default())
                 })
                 .collect(),
+            inputs: vec![Vec::new(); plan.channels.len()],
             master: previous.map_or_else(Arc::default, |board| Arc::clone(&board.master)),
             overlay: previous.map_or_else(Arc::default, |board| Arc::clone(&board.overlay)),
         }
     }
 
+    /// Says which inputs each channel of `plan` reads, for the `live` flag of its reading.
+    pub(crate) fn connect_inputs(&mut self, plan: &MixPlan, input_of: &HashMap<SourceId, Arc<InputStats>>) {
+        self.inputs = plan
+            .channels
+            .iter()
+            .map(|channel| {
+                channel
+                    .sources
+                    .iter()
+                    .filter_map(|source| input_of.get(&source.source_id).cloned())
+                    .collect()
+            })
+            .collect();
+    }
+
     /// The readings since the last call, without reductions (the compressors publish those).
-    pub(crate) fn take(&self) -> AudioLevels {
+    /// `now_ns` is the end of the newest block, on the media clock.
+    pub(crate) fn take(&self, now_ns: u64) -> AudioLevels {
         AudioLevels {
             channels: self
                 .channels
                 .iter()
-                .map(|(id, cell)| {
+                .enumerate()
+                .map(|(index, (id, cell))| {
                     let level = reading(cell.take());
                     ChannelLevel {
                         channel_id: id.to_string(),
                         peak_db: level.peak_db,
                         rms_db: level.rms_db,
-                        live: false,
+                        live: self
+                            .inputs
+                            .get(index)
+                            .is_some_and(|inputs| inputs.iter().any(|input| input.live(now_ns))),
                     }
                 })
                 .collect(),

@@ -53,6 +53,9 @@ pub(crate) struct MonitorPort {
 #[derive(Debug, Default)]
 pub(crate) struct MixCounters {
     pub(crate) blocks: AtomicU64,
+    /// The nominal end of the newest block on the media clock: what "now" is for a reading of the
+    /// meters, in a mixer that runs on virtual time too.
+    pub(crate) now_ns: AtomicU64,
     pub(crate) late_blocks: AtomicU64,
     pub(crate) pcm_overflow_frames: AtomicU64,
     /// Like `pcm_overflow_frames`, for the recorder's bus.
@@ -175,6 +178,7 @@ impl MixerCore {
         while self.produced < due {
             let block_end = start + (self.produced + 1) * BLOCK_NS;
             self.make_block(block_end);
+            self.counters.now_ns.store(block_end, Ordering::Relaxed);
             self.produced += 1;
             self.counters.blocks.fetch_add(1, Ordering::Relaxed);
         }
