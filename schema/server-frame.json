@@ -398,6 +398,11 @@
           "description": "Mixer channel the reading is about.",
           "type": "string"
         },
+        "live": {
+          "default": false,
+          "description": "The input of the channel delivered real packets in the last 200 ms. Added in 1.12.\n\nA paused, stopped, ended, hidden, missing, or failed film is not live. A film that plays a\nquiet passage is live, and so is one whose file has a track with samples that are zero.\nAbsent from a Bridge before 1.12, which reads as `false`.",
+          "type": "boolean"
+        },
         "peakDb": {
           "description": "Highest absolute sample since the previous `audio.levels`, in dB.",
           "format": "double",
@@ -720,16 +725,16 @@
       ],
       "type": "object"
     },
-    "MediaHold": {
-      "description": "One film the operator holds.",
+    "MediaFilm": {
+      "description": "One film that does not play.",
       "properties": {
         "sourceId": {
           "$ref": "#/$defs/SourceId",
           "description": "Source of the film."
         },
         "state": {
-          "$ref": "#/$defs/MediaHoldState",
-          "description": "How it is held."
+          "$ref": "#/$defs/MediaFilmState",
+          "description": "Why it does not play."
         }
       },
       "required": [
@@ -738,34 +743,39 @@
       ],
       "type": "object"
     },
-    "MediaHoldState": {
-      "description": "How the operator holds a film.",
+    "MediaFilmState": {
+      "description": "What a film is doing, when it does not simply play.",
       "oneOf": [
         {
           "const": "paused",
-          "description": "Frozen where it was.",
+          "description": "Frozen where it was, by the operator.",
           "type": "string"
         },
         {
           "const": "stopped",
-          "description": "Back at the first frame and frozen there.",
+          "description": "Back at the first frame and frozen there, by the operator.",
+          "type": "string"
+        },
+        {
+          "const": "ended",
+          "description": "It reached its end by itself and holds the last frame. `play` or `restart` starts it again.",
           "type": "string"
         }
       ]
     },
     "MediaStatePayload": {
-      "description": "Body of a `media.state` event. Added in 1.12.\n\nIt lists every film the operator holds, so Studio replaces what it knew. A source that is not\nlisted plays, or has reached its end, by itself. It carries no position and no \"ended\".",
+      "description": "Body of a `media.state` event. Added in 1.12.\n\nIt lists every film that is paused, stopped, or ended, so Studio replaces what it knew. A\nsource that is not listed plays. It carries no position. Sources that share one file share one\nfilm in Bridge, so they are listed together.",
       "properties": {
-        "held": {
-          "description": "Films held by `media.control`, in no particular order.",
+        "films": {
+          "description": "Films that do not play, in no particular order.",
           "items": {
-            "$ref": "#/$defs/MediaHold"
+            "$ref": "#/$defs/MediaFilm"
           },
           "type": "array"
         }
       },
       "required": [
-        "held"
+        "films"
       ],
       "type": "object"
     },

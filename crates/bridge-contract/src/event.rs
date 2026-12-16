@@ -156,6 +156,13 @@ pub struct ChannelLevel {
     pub peak_db: f64,
     /// RMS of the last 2048 samples, in dB.
     pub rms_db: f64,
+    /// The input of the channel delivered real packets in the last 200 ms. Added in 1.12.
+    ///
+    /// A paused, stopped, ended, hidden, missing, or failed film is not live. A film that plays a
+    /// quiet passage is live, and so is one whose file has a track with samples that are zero.
+    /// Absent from a Bridge before 1.12, which reads as `false`.
+    #[serde(default)]
+    pub live: bool,
 }
 
 /// Gain reduction of one compressor, in dB (≤ 0, as `DynamicsCompressorNode.reduction`). Added in 1.6.

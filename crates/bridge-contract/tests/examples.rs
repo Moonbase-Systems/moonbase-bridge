@@ -171,3 +171,13 @@ fn media_control_reads_its_four_actions_and_rejects_others() {
     let error = parse_client_frame(frame("rewind").as_bytes()).expect_err("unknown action");
     assert_eq!(error.code(), ErrorCode::InvalidPayload);
 }
+
+#[test]
+fn a_channel_level_without_live_reads_as_not_live() {
+    let text = r#"{"type":"audio.levels","payload":{"channels":[{"channelId":"c","peakDb":-6.0,"rmsDb":-9.0}],
+        "master":{"peakDb":-6.0,"rmsDb":-9.0},"overlay":{"peakDb":-60.0,"rmsDb":-60.0},"reductions":[]}}"#;
+    let ServerFrame::AudioLevels { payload } = serde_json::from_str(text).expect("a 1.11 frame") else {
+        panic!("not audio.levels");
+    };
+    assert!(!payload.channels[0].live);
+}

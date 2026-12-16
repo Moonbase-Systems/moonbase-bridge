@@ -1210,6 +1210,7 @@ fn levels_frame(channels: usize) -> ServerFrame {
                     channel_id: format!("00000000-0000-4000-8000-{index:012}"),
                     peak_db: -12.345_678_9,
                     rms_db: -18.765_432_1,
+                    live: false,
                 })
                 .collect(),
             master: LevelReading {

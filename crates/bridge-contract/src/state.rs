@@ -256,35 +256,38 @@ pub struct BenchmarkStatePayload {
     pub result: Option<BenchmarkResult>,
 }
 
-/// How the operator holds a film.
+/// What a film is doing, when it does not simply play.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum MediaHoldState {
-    /// Frozen where it was.
+pub enum MediaFilmState {
+    /// Frozen where it was, by the operator.
     Paused,
-    /// Back at the first frame and frozen there.
+    /// Back at the first frame and frozen there, by the operator.
     Stopped,
+    /// It reached its end by itself and holds the last frame. `play` or `restart` starts it again.
+    Ended,
 }
 
-/// One film the operator holds.
+/// One film that does not play.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct MediaHold {
+pub struct MediaFilm {
     /// Source of the film.
     pub source_id: SourceId,
-    /// How it is held.
-    pub state: MediaHoldState,
+    /// Why it does not play.
+    pub state: MediaFilmState,
 }
 
 /// Body of a `media.state` event. Added in 1.12.
 ///
-/// It lists every film the operator holds, so Studio replaces what it knew. A source that is not
-/// listed plays, or has reached its end, by itself. It carries no position and no "ended".
+/// It lists every film that is paused, stopped, or ended, so Studio replaces what it knew. A
+/// source that is not listed plays. It carries no position. Sources that share one file share one
+/// film in Bridge, so they are listed together.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaStatePayload {
-    /// Films held by `media.control`, in no particular order.
-    pub held: Vec<MediaHold>,
+    /// Films that do not play, in no particular order.
+    pub films: Vec<MediaFilm>,
 }
 
 #[cfg(test)]

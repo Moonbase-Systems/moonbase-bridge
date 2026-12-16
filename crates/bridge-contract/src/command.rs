@@ -78,7 +78,7 @@ pub struct DevicesList {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaAction {
-    /// Let the film run. After a stop or a pause it goes on, and at the end of a `once` it starts again.
+    /// Let the film run. After a stop or a pause it goes on, and an ended film starts again.
     Play,
     /// Freeze the picture and the sound where they are.
     Pause,

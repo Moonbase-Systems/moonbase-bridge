@@ -163,6 +163,7 @@ impl MeterBoard {
                         channel_id: id.to_string(),
                         peak_db: level.peak_db,
                         rms_db: level.rms_db,
+                        live: false,
                     }
                 })
                 .collect(),

@@ -86,7 +86,7 @@
       "oneOf": [
         {
           "const": "play",
-          "description": "Let the film run. After a stop or a pause it goes on, and at the end of a `once` it starts again.",
+          "description": "Let the film run. After a stop or a pause it goes on, and an ended film starts again.",
           "type": "string"
         },
         {

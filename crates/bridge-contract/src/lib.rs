@@ -45,8 +45,8 @@ pub use hello::{
 };
 pub use ids::{DeviceId, RequestId, SceneId, SourceId};
 pub use state::{
-    BenchmarkKind, BenchmarkProgress, BenchmarkResult, BenchmarkState, BenchmarkStatePayload, EncoderSpeed, MediaHold,
-    MediaHoldState, MediaStatePayload, MonitorState, MonitorStatePayload, RecordingState, RecordingStatePayload,
+    BenchmarkKind, BenchmarkProgress, BenchmarkResult, BenchmarkState, BenchmarkStatePayload, EncoderSpeed, MediaFilm,
+    MediaFilmState, MediaStatePayload, MonitorState, MonitorStatePayload, RecordingState, RecordingStatePayload,
     RtmpState, RtmpStatePayload, SessionState, SessionStatePayload, SpeedSample,
 };
 pub use version::{CONTRACT_VERSION, Version};
