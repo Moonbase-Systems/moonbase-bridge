@@ -2,7 +2,7 @@
 
 Bridge to proces w Rust bez okna. Studio edytuje dokument, Bridge go wykonuje: jeden Program Output, miks, RTMP przez FFmpeg. Termin to 18 grudnia 2026. Zadania są w Linearze, projekt **MoonBase Bridge**. Zasady są w [architecture.md](./architecture.md), [decisions.md](./decisions.md) i w ADR-010 w `moonbase-studio-web`.
 
-Dziś jest transport, kontrakt `1.1`, model projektu (`bridge-project`) i automat sesji (`bridge-session`). Studio wysyła dokument do Bridge i steruje transmisją, która do etapu 6 jest symulowana (`--simulate-output`). Nie ma renderu, encodera ani urządzeń.
+Stan na 16 grudnia 2026: na Windows działają kontrakt `1.7`, renderer, kamery i ekrany, miks programu z odsłuchem i RTMP przez FFmpeg (etapy 1–9). Z etapu 9 zostało sprawdzenie z operatorem ([stage-9-audio.md](./stage-9-audio.md)). Urządzeń na Linuksie jeszcze nie ma ([linux-plan.md](./linux-plan.md)).
 
 Kolejność idzie dwoma szkieletami „od końca do końca”. Najpierw Studio widzi żywy Bridge. Potem Bridge publikuje planszę testową na RTMP. Render, kamery i miks wchodzą dopiero do działającej rury.
 

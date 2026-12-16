@@ -110,7 +110,7 @@ Tekst nie wchodzi do testu liczbowego poza pudełkiem i wyrównaniem bloku: łam
 - `ProgramRenderer` działa na własnym wątku systemowym (nie w tokio), bo `wgpu` czeka na GPU blokująco.
 - Wejście: `watch<ProgramView>` z `SessionApp` (D11): dokument i scena programu razem. Każdy tik czyta oba, przelicza `DrawList` tylko po zmianie rewizji, sceny albo rozmiaru źródła.
 - Zegar: tik co `1/rate` z `Rate` (ułamek z `bridge-encoder`, przeniesiony do `bridge-contract` albo do `bridge-render`). Numer klatki liczony od startu (`start + n * period`), więc 29.97 nie dryfuje.
-- Wyjście: `FrameBus` = `watch<Option<Arc<Frame>>>`, `Frame { seq, pts, width, height, format, data: Bytes }`. Konsumenci (encoder, podgląd) biorą najnowszą klatkę. Brak kolejek w rendererze.
+- Wyjście: `FrameBus` = `watch<Option<Arc<Frame>>>`, `Frame { seq, pts, width, height, format, data: Bytes }`. Konsumenci (encoder, podgląd) biorą najnowszą klatkę. Brak kolejek w rendererze. (Od etapu 9, krok K, pisarz dostaje każdą klatkę i dobiera ją do dźwięku.)
 - Odczyt: pierścień 3 buforów `MAP_READ`. Klatka `n` jest kopiowana do bufora, a mapowana jest klatka `n-2`. Opóźnienie 2 klatek, bez czekania na GPU w każdym tiku. Wiersze mają wyrównanie 256 B, kopiujemy je do ciągłego `Bytes`.
 - Spóźniony tik (GPU za wolne): pomijamy go i liczymy `renderer.late`. Encoder i tak dostaje stały klatkaż (D6).
 - Renderer pracuje, gdy jest wczytany projekt i jest konsument: transmisja w `running` albo otwarty podgląd. Inaczej śpi. Nie grzeje GPU w `ready` bez podglądu.

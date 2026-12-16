@@ -228,7 +228,7 @@ Kandydaci:
   - W trybie połączonym Studio dostaje adapter portu `OverlayAudioPort`, który wysyła komendy zamiast grać w WebAudio. Bridge zgłasza koniec głosu zdarzeniem.
   - Pliki nakładek już są w cache Bridge, bo Studio wysyła wszystkie assety z `sha256` (`application/bridge-asset-upload.ts:30-45`).
   - Bridge dekoduje plik raz do pamięci (f32 48 kHz) i trzyma go w cache w pamięci do 256 MB (LRU).
-  - Głos: gain `dbToGain(volumeDb)` z rampą 20 ms przy zmianie, `playbackRate` przez interpolację, `loop`, `startTimeSec` i `endTimeSec` jak w `overlay-voice.ts`. Wchodzi na szynę nakładek (D8).
+  - Głos: gain `dbToGain(volumeDb)` z rampą 10 ms przy zmianie (J4), `playbackRate` przez interpolację, `loop`, `startTimeSec` i `endTimeSec` jak w `overlay-voice.ts`. Wchodzi na szynę nakładek (D8).
   - Alerty z adresu `https` (`playUrl`) w etapie 9 nie grają w Bridge.
 
 ### D8. Graf miksu jak w Studio
@@ -288,7 +288,7 @@ ADR-002 już to rozstrzyga: `fundsp` odpadł. Bridge ma własny kod, mały i tes
 
 - Wyjście to `settings.audio.monitorDeviceId`, a bez pola domyślne wyjście systemu, śledzone przez listę urządzeń. `bridge-project` dostaje pole w kroku A, bez zmiany `formatVersion`.
 - WASAPI do odtwarzania, tryb współdzielony sterowany zdarzeniami, MMCSS, pierścień z kompensacją dryfu (D3). Docelowe opóźnienie odsłuchu to około 45-60 ms: blok miksera 10 ms, zapas 20 ms i bufor urządzenia około 20 ms (H5).
-- Odsłuch **nie** jest opóźniany dla synchronizacji z obrazem (D13). Operator słyszy na żywo.
+- Odsłuch **nie** jest opóźniany dla synchronizacji z obrazem (D13). Operator słyszy na żywo. Wyjątkiem są dźwięki nakładek (K5).
 - Utrata wyjścia: ponowna próba co 2 s, log i brak `source.error`, bo odsłuch nie jest źródłem. Program i RTMP grają dalej. Zmiana urządzenia w dokumencie przełącza odsłuch w trakcie.
 - Przy `audio_monitor` przeglądarka milczy tylko tam, gdzie odsłuch gra Bridge (pytanie 12, rozstrzygnięte w kroku H: bramka per kanał, H1). Utrata wyjścia daje `monitor.state` (kontrakt 1.7, H6).
 
@@ -318,16 +318,16 @@ Kandydaci:
 - **Pominięty tik** (`ffmpeg` nie nadąża) pomija też jego dźwięk. Synchronizacja zostaje, a przerwa słyszalna jest tylko tam, gdzie i tak widać zacięcie.
 - **Przed `live`** zegar przesuwa się dla obu naraz (`process.rs:343-348`).
 - **Brak próbek w `PcmBus`** (mikser się spóźnił albo nie działa): pisarz dopełnia ciszą i liczy `audioFilledMs`. RTMP nigdy nie stoi z powodu dźwięku.
-- **Za dużo próbek** (powyżej docelowego zapasu z D13 plus 2 bloki): nadmiar jest wyrzucany i liczony.
+- **Za dużo próbek** (powyżej docelowego zapasu 40 ms plus 2 bloki, K3): nadmiar jest wyrzucany i liczony.
 - **Zatrzymanie:** zamknięcie gniazda razem ze stdin.
 - `--test-pattern` zostaje przy `sine`.
 
 ### D13. Synchronizacja obrazu z dźwiękiem
 
 - Obraz w strumieniu jest starszy od chwili tiku o dwa tiki odczytu (`RING = 3`) i o czas przechwycenia źródła. Dźwięk mikrofonu jest starszy o około 20–40 ms (okres WASAPI i zapas).
-- **Opóźnienie programu.** `PcmBus` dla enkodera trzyma docelowy zapas `D = 2·okres klatki − opóźnienie toru audio`, czyli około 30–50 ms przy 30 kl./s, najmniej 2 bloki. Ten sam zapas wchłania drgania między blokami 10 ms a tikami 33 ms.
-- **`syncOffsetMs` kanału** jest stosowany: dodatnia wartość to linia opóźniająca kanału (przydzielona na 1 s). Ujemna oznacza „dźwięk wcześniej”. Tego nie da się zrobić bez opóźnienia obrazu, więc Bridge przyjmuje 0 i loguje raz (pytanie 6). Opóźnienie dotyczy tylko programu, nie odsłuchu.
-- Stała zostaje sprawdzona pomiarem w kroku K: klaśnięcie przed kamerą i mikrofonem, nagranie z RTMP, przesunięcie klatka po klatce. Cel to |Δ| < 1 klatki.
+- **Dźwięk prowadzi, obraz idzie za nim (od kroku K, K1).** Pisarz wie, kiedy przechwycono próbkę, którą właśnie wysyła, i dobiera do niej klatkę narysowaną w tym samym czasie. `PcmBus` trzyma stały zapas 40 ms. Pierwotny plan był odwrotny: stały zapas `D = 2·okres klatki − opóźnienie toru audio` i zawsze najnowsza klatka.
+- **`syncOffsetMs` kanału** jest stosowany: dodatnia wartość to linia opóźniająca kanału (przydzielona na 1 s). Ujemna oznacza „dźwięk wcześniej”. Bridge przyjmuje wtedy 0 i loguje raz (pytanie 6), a Studio o tym mówi. Opóźnienie dotyczy tylko programu, nie odsłuchu.
+- Wynik sprawdza pomiar w kroku K: klaśnięcie przed kamerą i mikrofonem, nagranie z RTMP, przesunięcie klatka po klatce. Cel to |Δ| < 1 klatki.
 
 ### D14. Odporność
 
@@ -447,7 +447,7 @@ Największe odchylenia Bridge od złotych liczb:
 - **C7. Szew efektów miał zły kształt.** `pub trait Effect` z `Box<dyn Effect>` nie niesie typowanego stanu ani zmiany szerokości. Nic poza crate'em z niego nie korzystało, więc zastąpiło go prywatne `enum Unit`, a `pub use effects::Effect` zniknęło.
 - **C8. Limiter przepuszcza pojedyncze szczyty.** Zwolnienie zaczyna się od razu, przed nadejściem opóźnionego szczytu: impuls 2,0 przy ustawieniach domyślnych wychodzi z 0,9584, powyżej sufitu 0,8913. Studio robi to samo, więc Bridge też, a testy nie sprawdzają `wyjście ≤ sufit`.
 - **C9. Tolerancje złotych liczb kompresora są ostrzejsze niż w D9.** Plan z góry dawał ±0,5 dB i ±1,5 dB, bo nie było pewności, że port będzie 1:1. Jest 1:1 tej samej wersji Chromium (`dynamics_compressor.cc` jest identyczny w tagu `159.0.8154.59`), a odchylenie to 3e-5 dB, więc test ma 0,1 dB. Chwilowe pęknięcie tego testu znaczyłoby błąd w porcie, nie powód do poszerzenia tolerancji.
-- **C10. Opóźnienie łańcucha.** Kompresor dodaje 6 ms, a limiter do 20 ms (lookahead), więc dźwięk jest później niż obraz. Krok K musi mierzyć przesunięcie z włączonymi efektami.
+- **C10. Opóźnienie łańcucha.** Kompresor dodaje 6 ms, a limiter do 20 ms (lookahead), więc dźwięk jest później niż obraz. Krok K wyrównuje kanały i obraz do najdłuższego łańcucha (K4), a pomiar z efektami jest w `sync-effects`.
 - **C11. Zmiana kształtu filtra EQ to zmiana łańcucha.** Studio przełącza `type` na żywym węźle, co może kliknąć. W Bridge inny kształt filtra to inny rodzaj efektu, więc łańcuch przenika 20 ms, a zmiana częstotliwości, wzmocnienia i Q nie.
 - **C12. Licencja BSD-3, punkt 2.** Nagłówek `effects/compressor.rs` zawiera pełną notę, co wystarcza dla źródeł. Dla binarnych wydań nota musi trafić też do materiałów, które z nimi idą, a w repozytorium nie ma jeszcze pliku z notami. To zadanie pakowania, do zrobienia przed pierwszym wydaniem.
 - **C13. Test „dodanie kompresora nie robi skoku panoramy” sprawdza pierwsze 280 próbek, nie cały blok.** Nowy kompresor ma pustą linię opóźniającą 6 ms, więc przez 288 próbek jego wyjście to cisza, a potem nagle sygnał. W przenikaniu 20 ms ten skok ma wagę około 0,3 i wynosi mniej więcej 0,15 przy sygnale 0,5. Chrome i Studio robią to samo, a Bridge kopiuje kompresor 1:1, więc zostaje. Skok panoramy, którego dotyczył test, jest sprawdzony na próbkach przed nim.
@@ -458,7 +458,7 @@ Największe odchylenia Bridge od złotych liczb:
 - [x] Wątek miksera: blok 10 ms, liczenie należnych bloków z `MediaClock`, MMCSS na Windows (D3). MMCSS to na razie punkt zaczepienia `pro_audio_thread()`, który nic nie robi. Krok F go wypełnia.
 - [x] `AudioKey`, `AudioLive`, menedżer sesji audio w `bridge-platform` (D1, D5). Atrapa sesji: sinus, cisza, przerwa, dryf.
 - [x] Kompensator dryfu: pierścień, regulator PI, `rubato` asynchroniczny. `just deny` po dodaniu przechodzi bez wyjątków.
-- [x] `PcmBus` z subskrypcją. Nie budzi miksera: mikser działa zawsze (sesje są otwarte, a mierniki i odsłuch potrzebują miksu), a pisarz kroku E czyta magistralę na własnym ticku. Zapas docelowy z D13 (`program_reserve_frames`).
+- [x] `PcmBus` z subskrypcją. Nie budzi miksera: mikser działa zawsze (sesje są otwarte, a mierniki i odsłuch potrzebują miksu), a pisarz kroku E czyta magistralę na własnym ticku. Zapas docelowy to od kroku K stała `PROGRAM_RESERVE_FRAMES` (40 ms).
 - [x] Testy na wirtualnym zegarze, szybciej niż w czasie rzeczywistym:
   - godzina z dryfem +200 i −200 ppm: zapas w granicach ±5 ms, zero przerw;
   - źródło 44,1 kHz;
@@ -481,7 +481,7 @@ Od kroku D dokument z źródłami `audio` daje jeden `source.error` `unsupported
   - pominięte tiki pomijają oba strumienie;
   - ffmpeg nie otwiera wejścia dźwięku: `spawn_failed`;
   - wznowienie po błędzie zwalnia magistralę i otwiera nowe połączenie.
-- [x] Test e2e w WSL (`publishes_program_audio_with_the_picture`, prawdziwy `ffmpeg`, lavapipe): dwa błyski w obrazie i dwa tony w tych samych chwilach `MediaClock`. `ffprobe` widzi AAC, 48 kHz, 2 kanały. Dźwięk jest 22 ms i 12 ms za obrazem. Granice testu to 100 ms i 50 ms. Cel < 1 klatki zostaje przy kroku K.
+- [x] Test e2e w WSL (`publishes_program_audio_with_the_picture`, prawdziwy `ffmpeg`, lavapipe): dwa błyski w obrazie i dwa tony w tych samych chwilach `MediaClock`. `ffprobe` widzi AAC, 48 kHz, 2 kanały. Dźwięk jest 22 ms i 12 ms za obrazem. Granice testu to 100 ms i 50 ms. Od kroku K: średnia do 8 ms, każdy błysk poniżej jednej klatki, 30 i 60 kl./s.
 - [x] **Mini kamień milowy:** ton testowy (`--audio-test-tone`, tylko diagnostyka) z obrazem programu w VLC na Windows. `speed` 1,0. Pięć razy „Na program” bez przerwy w dźwięku.
   - Wynik z 15 grudnia 2026 (RX 9070 XT, strumień nagrany z MediaMTX i sprawdzony w `ffmpeg`, nie na słuch w VLC): AAC 48 kHz stereo, RMS −15,05 dB (oczekiwane −15), pięć razy „Na program” bez ciszy.
   - Pomiar wykrył błąd: spóźniony tik wyrzucał czekający dźwięk jako nadmiar, więc zapas spadał z 37 do około 10 ms i obciążenie dawało przerwy. Próg liczy teraz spóźnienie (`read_late`), a pominięty tik wyrzuca tylko swój dźwięk (`skip`).
@@ -495,7 +495,7 @@ Od kroku D dokument z źródłami `audio` daje jeden `source.error` `unsupported
 - **E4. `Telemetry` ma klatki, nie milisekundy.** `stats.rs` przelicza je przez `SAMPLE_RATE`.
 - **E5. Test 10 000 tików w czasie rzeczywistym odpada** (5,5 min przy 30 kl./s). Suma jest w czystym teście z kroku D. Krok E dodaje czysty test pominięć i dwa przebiegi po 3 s z atrapą.
 - **E6. „Próbek na klatkę” nie da się zaobserwować deterministycznie.** Atrapa raportuje sumy, a test sprawdza `audio_frames ∈ {s(v), s(v+1)}`. Plus jeden to przerwanie między dźwiękiem a klatką ostatniego tiku.
-- **E7. Test e2e „przesunięcie < 1 klatki” jest nierealny w WSL.** Renderer podejmuje zmianę sceny w następnym ticku (0–33 ms), odczyt ma 3 bufory (2 tiki), pisarz ma fazę (0–33 ms), blok ma 10 ms, kompensator dokłada 10 ms po przerwie, a AAC dodaje 1024 próbki (21 ms). Test ma granice 100 ms i 50 ms i drukuje oba przesunięcia jako punkt wyjścia dla kroku K.
+- **E7. Test e2e „przesunięcie < 1 klatki” jest nierealny w WSL.** Renderer podejmuje zmianę sceny w następnym ticku (0–33 ms), odczyt ma 3 bufory (2 tiki), pisarz ma fazę (0–33 ms), blok ma 10 ms, kompensator dokłada 10 ms po przerwie, a AAC dodaje 1024 próbki (21 ms). Test ma granice 100 ms i 50 ms i drukuje oba przesunięcia jako punkt wyjścia dla kroku K. Krok K usunął te przyczyny i test ma już granicę jednej klatki.
 - **E8. `--audio-test-tone` wymagał dodatku do API kroku D:** `MixerConfig.test_tone`. Ton idzie do programu po masterze, w ostatnim slocie, niezależnie od dokumentu, routingu i wyciszeń. Inaczej „Na program” przy kanale nie-`global` ucinałoby ton i nie badało toru. `Control::new` zostaje przy siedmiu argumentach, a ton wchodzi przez `with_test_tone`.
 - **E9. Błąd wejścia PCM wyglądałby jak `connection_refused`** (na Windows komunikat to „Error number -138”). Reguła `error opening input file tcp://` daje `spawn_failed`.
 - **E10. `supervise` przerywał pisarza bez czekania na niego** przy wyjściu procesu i przy limicie czasu. Następny przebieg mógł zastać `PcmBus` jeszcze zajętą. Teraz każda gałąź czeka na pisarza.
@@ -541,7 +541,7 @@ Od kroku D dokument z źródłami `audio` daje jeden `source.error` `unsupported
   - wyjęcie mikrofonu pokazuje notę „odłączony” i −60, a powrót ją czyści, także po przeładowaniu gniazda;
   - zatrzymanie Bridge przełącza mierniki na przeglądarkę w ciągu sekundy, a start wraca;
   - przeciąganie suwaka nie migocze miernikami;
-  - dźwięk nakładki rusza miernikiem nakładek i pokazuje notę, a testy Overlay Lab przechodzą.
+  - dźwięk nakładki rusza miernikiem nakładek (od kroku J bez noty „tylko w tej przeglądarce”), a testy Overlay Lab przechodzą.
 
 #### Zmiany względem planu
 
@@ -620,7 +620,7 @@ Od kroku D dokument z źródłami `audio` daje jeden `source.error` `unsupported
 - [x] `just av-check-win`: test na prawdziwym strumieniu na Windows (`tools/av-check.mjs`). Uruchamia własnego Bridge na porcie 9573 bez odsłuchu i bez urządzeń, nagrywa strumień z MediaMTX i mierzy błyski i dźwięki. Wyniki z 16 grudnia 2026 (24 z 24, dwa pełne przebiegi):
   - plik w pętli przez 10 minut: 119 powtórzeń co 5,000 s, bez odchyłki, `filledMs` i `droppedMs` równe 0;
   - brak pliku: `asset_missing` ze źródłem i assetem, a po wgraniu pliku powrót w 1 s;
-  - dźwięk nakładki wobec zmiany sceny wysłanej razem z nim: od −50 do −10 ms, średnio −26 i −32 ms (dźwięk za wcześnie, limit kroku J to 120 ms, poprawia to krok K);
+  - dźwięk nakładki wobec zmiany sceny wysłanej razem z nim: od −50 do −10 ms, średnio −26 i −32 ms (dźwięk za wcześnie, limit kroku J to 120 ms; po kroku K średnio −6 i −8 ms, limit 50 ms);
   - pętla bez przerw przy 5 zmianach sceny, cisza 47 ms po zerwaniu połączenia ze Studio.
 - [ ] Zostało do sprawdzenia ręcznie:
   - dźwięk nakładki z listy i z wyzwalacza słychać w VLC i w słuchawkach z Bridge, raz, bez drugiego głosu z przeglądarki (kamień milowy 9);
@@ -646,8 +646,44 @@ Od kroku D dokument z źródłami `audio` daje jeden `source.error` `unsupported
 
 ### K. Synchronizacja A/V i `syncOffsetMs` (0,5 dnia, po E i F)
 
-- [ ] Zapas programu `D` z D13, linia opóźniająca kanału dla dodatniego `syncOffsetMs`, ujemny jako 0 z logiem.
-- [ ] Pomiar klaśnięciem na Windows (kamera i mikrofon). Wynik i ewentualna korekta stałej w tym dokumencie.
+- [x] Obraz dobierany do dźwięku zamiast stałego zapasu `D` (K1). Linia opóźniająca kanału dla dodatniego `syncOffsetMs`, ujemny jako 0 z logiem i notą w Studio.
+- [x] Pomiar na Windows bez operatora: `just av-check-win` z syntetyczną kamerą i mikrofonem (`--av-sync-test`), które co 2,005 s dają błysk i ton w tej samej chwili. Strumień idzie przez prawdziwy renderer, mikser, enkoder AMF i MediaMTX. Tabela niżej.
+- [x] Punkty 4 i 12 kamienia milowego bez operatora, też w `just av-check-win`:
+  - `routing`: kanał bez `global` milczy na programie, gra po wejściu swojej sceny (−9,0 dB, jak w pliku) i milknie po wyjściu, do 10 ms od zmiany obrazu;
+  - `ffmpeg-killed`: po zabiciu enkodera w `live` błąd przychodzi po 24 ms, mierniki idą dalej (najdłuższa przerwa 77 ms), a po wznowieniu obraz i dźwięk wracają w 1,1 s.
+- [ ] Pomiar klaśnięciem z prawdziwą kamerą i mikrofonem, razem z operatorem. Wynik mówi, jaki `syncOffsetMs` ustawić dla tego zestawu.
+
+Dźwięk względem obrazu w nagraniu ze strumienia, w milisekundach (plus: dźwięk później). Windows, 16 grudnia 2026, błysk co 2 s przez minutę. Limit średniej to ±8 ms, limit każdego błysku to jedna klatka.
+
+| Przypadek | Przed krokiem K: średnia (zakres) | Po kroku K, przebieg 1 | Po kroku K, przebieg 2 |
+| --- | --- | --- | --- |
+| 30 kl./s | +44,1 (25…78) | −0,9 (−17…15) | −2,1 (−19…13) |
+| 60 kl./s | +41,2 (25…57) | −0,3 (−8…7) | −0,9 (−8…7) |
+| 30 kl./s, kompresor i limiter | średnia +68,8 | +0,4 (−16…16) | +1,2 (−16…16) |
+| `syncOffsetMs` 200 ms | +46,2 (nie działało) | +201,0 | +199,3 |
+| dźwięk nakładki ze zmianą sceny | −26 i −32 | −5,7 (−20…10) | −7,6 (−26…11) |
+
+Zakres około ±16 ms przy 30 kl./s to sama siatka klatek: błysk może się zacząć tylko z klatką, a ton w dowolnej chwili. W żadnym przebiegu nie dopełniono ani nie wyrzucono dźwięku (`filledMs` i `droppedMs` równe 0).
+
+#### Zmiany względem planu
+
+- **K1. Obraz idzie za dźwiękiem, nie odwrotnie.** Stały zapas z D13 trzeba by dobierać do klatkażu, karty i łańcucha efektów. Zamiast tego każda klatka ma czas narysowania (`Frame.drawn_ns`), a `PcmBus` zna czas przechwycenia następnej próbki. Pisarz trzyma klatki z ostatnich 250 ms i wysyła tę, która pasuje do dźwięku (`avsync.rs`). Dźwięk nigdy nie jest rozciągany ani cięty, żeby dogonić obraz.
+- **K2. Jedno przesunięcie przed `live`.** Zanim strumień ruszy, pisarz przesuwa dźwięk o mniej niż jedną klatkę, żeby trafić w siatkę klatek. Po starcie już go nie rusza.
+- **K3. Zapas dźwięku to 40 ms.** Pierwsza wersja miała 20 ms i pod obciążeniem zdarzała się cisza. Strumień jest przez to o około 20 ms bardziej opóźniony.
+- **K4. Kanały czekają na najdłuższy łańcuch.** Kompresor i limiter opóźniają swój kanał, więc pozostałe dostają linię opóźniającą tej samej długości. Wyciszony kanał z limiterem też się liczy, żeby mute nie przesuwał reszty. `syncOffsetMs` dokłada się tylko do programu, nie do odsłuchu.
+- **K5. Dźwięki nakładek startują 30–80 ms po komendzie**, także w słuchawkach. Inaczej wyprzedzałyby obraz, który wywołała ta sama akcja.
+- **K6. Scena czytana w chwili rysowania.** Renderer brał scenę przed snem do następnej klatki, więc zmiana mogła wejść o klatkę później.
+- **K7. Gubione klatki.** Pomiar na Windows pokazał, że ginie około 7 % klatek, także przed krokiem K: gdy dwie wracały z karty naraz, renderer publikował tylko nowszą. Teraz publikuje wszystkie po kolei, a `FrameBus` pamięta 4 ostatnie. Wynik: 0 zgubionych na 2121 klatek (30 kl./s) i na 4295 (60 kl./s).
+- **K8. Dokładny zegar renderera.** `Condvar` na Windows budzi się z zegarem 15,6 ms, więc klatki powstawały do 11 ms obok siatki. Ostatnie 20 ms przed klatką to teraz krótkie `thread::sleep` z zegarem wysokiej rozdzielczości. W granicy ±2 ms mieści się 100 % klatek zamiast 25 %. Ustawienia zegara całego Windows zostają bez zmian.
+- **K9. Poprawki po przeglądzie kroku (16 grudnia 2026).** (a) Kolejka klatek jest liczona w czasie, nie w sztukach. Po zmianie projektu z 30 na 60 kl./s w trakcie strumienia sięgała tylko 117 ms wstecz i przy długim łańcuchu efektów obraz wyprzedzał dźwięk. (b) Zatrzymanie grającego dźwięku nakładki czeka tak samo jak start (K5). Wcześniej ponowne wyzwolenie grającego dżingla dawało 21–47 ms ciszy. (c) `just av-check-win` uznaje każdy przyrost `filledMs` i `droppedMs` za błąd. Wcześniej tylko go wypisywał.
+- **K10. Wgranie pliku, który właśnie gra.** Nowy przypadek `av-check` trafił na błąd Bridge: Windows nie podmienia pliku otwartego przez `ffmpeg`, więc ponowne wgranie tego samego pliku, na przykład z drugiej karty Studio, dawało 500. Teraz Bridge uznaje je za zrobione, bo plik na miejscu ma ten sam skrót.
+- **K11. Znane ograniczenia.**
+  - Opóźnienia samej kamery i mikrofonu Bridge nie zna. Do tego służy `syncOffsetMs`. Dźwięk, który jest już za późno, zostaje za późno (wartość ujemna gra jak 0).
+  - Gdy komputer przytnie się tak, że zabraknie dźwięku, przesunięcie może się potem zmienić o najwyżej pół klatki i zostaje do końca strumienia.
+  - Obraz dogania dźwięk opóźniony przez efekty do około 250 ms. Dłuższy łańcuch zostawia dźwięk za obrazem.
+  - Zmiana lookahead w trakcie `live` przesuwa obraz stopniowo, po klatce.
+  - Pisarz trzyma 8 klatek przy 30 kl./s i 15 przy 60 (przy 1080p około 8 MB każda), najwyżej dwa razy tyle, gdy renderer pracuje szybciej niż strumień.
+  - Zmiana głośności grającej nakładki działa od razu, więc wyprzedza obraz o te same 30–80 ms.
 
 ### M. Kamień milowy i domknięcie (1 dzień)
 
@@ -694,7 +730,7 @@ Bridge na Windows (`just run-win`), MediaMTX w WSL, Studio w przeglądarce na ho
 
 ## Otwarte pytania
 
-Operator przyjął zalecenia do pytania 11 włącznie 14 grudnia 2026. Pytanie 12 doszło później i czeka na odpowiedź. Kolejność pracy: ścieżka minimum A, B, D, E, F, potem biquady i bramka z C, jeśli zostanie czas, potem G, reszta C, H, I, J, K. Poprawka limitera w Studio idzie od razu.
+Operator przyjął zalecenia do pytania 11 włącznie 14 grudnia 2026. Pytanie 12 doszło później i operator rozstrzygnął je w kroku H. Kolejność pracy: ścieżka minimum A, B, D, E, F, potem biquady i bramka z C, jeśli zostanie czas, potem G, reszta C, H, I, J, K. Poprawka limitera w Studio idzie od razu.
 
 1. **Termin.** Kroki A–M to około 13 dni pracy. Do 18 grudnia zostało 5 dni roboczych (14–18 grudnia). Poprzednie etapy trwały dłużej niż plan.
    **Zalecenie:** na 18 grudnia ścieżka minimum A, B, D, E, F (około 5,25 dnia): mikrofon w strumieniu z gainami, panoramą, mute, solo, trasowaniem i ciszą przy braku dźwięku. Z kroku C tylko biquady i bramka (tanie, około 0,5 dnia), jeśli zostanie czas. Efekty spoza minimum są do tego czasu pomijane z logiem, a Studio w trybie połączonym ostrzega, że łańcuch nie gra. Potem G, reszta C, H, I, J, K.
@@ -707,9 +743,9 @@ Operator przyjął zalecenia do pytania 11 włącznie 14 grudnia 2026. Pytanie 1
 5. **Dźwięk wideo i animacji.**
    **Zalecenie:** nie w etapie 9. Studio go nie gra, a dokument nie ma dla niego kanału. Osobne zadanie po zmianie modelu w Studio.
 6. **Ujemny `syncOffsetMs`.**
-   **Zalecenie:** traktować jak 0, z logiem i podpowiedzią w Studio. Alternatywą jest opóźnienie obrazu, czyli kolejka klatek, której ADR-011 celowo nie ma.
+   **Zalecenie:** traktować jak 0, z logiem i podpowiedzią w Studio. Alternatywą jest opóźnienie obrazu, czyli kolejka klatek, której ADR-011 celowo nie miał. Krok K dodał taką kolejkę (do 250 ms), więc ujemną wartość dałoby się dziś obsłużyć. To osobna decyzja.
 7. **Opóźnienie programu w dokumencie** (`programAudioDelayMs`).
-   **Zalecenie:** nie teraz. Stałe `D` (D13) i `syncOffsetMs` kanału wystarczą. Wrócić, jeśli pomiar w K pokaże różnice między komputerami.
+   **Zalecenie:** nie teraz. Dobieranie obrazu do dźwięku (D13) i `syncOffsetMs` kanału wystarczą. Wrócić, jeśli pomiar w K pokaże różnice między komputerami.
 8. **Windows bez loopbacku procesu.**
    **Zalecenie:** pozwolić na zwykły loopback i ostrzec raz w logu i w Studio, gdy odsłuch gra na domyślnym wyjściu. Podpowiedź: słuchawki na innym urządzeniu.
 9. **Transport PCM.**
