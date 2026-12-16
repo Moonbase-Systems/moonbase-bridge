@@ -51,9 +51,23 @@ Różnica między początkiem klatki z błyskiem a początkiem sygnału, w ms.
 
 Wszystkie pary mieszczą się w 40 ms i nic nie rośnie od pierwszej pętli do ostatniej. Przy dłuższym dźwięku okres pętli to dłuższa ścieżka. Progi wejścia sygnału zmieniają średnią dla AAC, bo AAC narasta powoli: przy progu 0,1 średnia to +17 ms, przy 0,03 około 0.
 
+## Pomiar na Windows (16 grudnia 2026, `6c0b5b3`, RX 9070 XT, AMF, MediaMTX)
+
+`just av-check-win`, osobny Bridge z `--no-monitor`: wszystkie przypadki `video-sound*` poza `video-sound-long`, 151 ze 151 punktów.
+
+| Przypadek | Średnia dźwięk minus obraz | Najgorsza para |
+| --- | --- | --- |
+| `video-sound`, 30 kl/s | -2,0 ms | 15,2 ms |
+| `video-sound-fps`, 60 kl/s, aktualizacja projektu w środku | -1,4 ms | 8,2 ms |
+| `video-sound-scene`, cięcie i zanikanie | od -3,5 do 1,0 ms | 15,2 ms |
+| `video-sound-idle`, stream po pracy bez odbiorców | -0,5 ms | 14,2 ms |
+
+- Film bez streamu, nagrywania i podglądu: sygnał w miernikach do -7,9 dB, po ukryciu -60 dB, po pokazaniu znów -7,9 dB, cały czas jeden dekoder.
+- Przed `c52f217` przebieg dał 101 ze 105: pary do 41,2 ms, średnia -20 ms po zanikaniu i odstępy błysków 1967 do 2067 ms. Film trzymał się starego zegara renderera, a Windows budził wątek do 15 ms za późno.
+
 ## Czego nie sprawdzono
 
+- Dwugodzinnego `video-sound-long` i słuchania odsłuchu (`--monitor`).
 - Plików układu od właściciela (dwa prawdziwe projekty) jeszcze nie ma.
 - Testu `flash_and_beep_stay_together_when_the_sound_is_shorter_than_the_picture` nie uruchomiono na `ffmpeg` 8: lokalnie jest 6.1.1 i test się pomija z komunikatem. Na Windows z przypiętym `ffmpeg.exe` powinien się wykonać.
-- Brak sprawdzenia na prawdziwym urządzeniu i na słuch. Wszystko poszło przez `FakeAudioSessions` i sztuczny `ffmpeg`, a jeden test z prawdziwym `ffmpeg` mierzy błysk i sygnał.
-- Studio (kroki 6 i 7) nie jest zrobione. Bridge ogłasza `visual_audio` tylko z miksem, rendererem, otwartym magazynem assetów i `ffmpeg` (testy w `main.rs`), a na Linuksie miks się nie ogłasza, więc cechy nie widać poza Windows.
+- Bridge ogłasza `visual_audio` tylko z miksem, rendererem, otwartym magazynem assetów i `ffmpeg` (testy w `main.rs`), a na Linuksie miks się nie ogłasza, więc cechy nie widać poza Windows.
