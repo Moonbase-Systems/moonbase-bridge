@@ -132,6 +132,11 @@ const LIMITS = {
   frameGapMs: 1.5,
   // `record*`: the plan's table. Frames of a file against fps * seconds: 600 +/-3% in 20 s at 30 fps.
   recordFramesPct: 3,
+  // `record`: request to the first frame in the file. The first recording after Bridge starts took
+  // 0.8 s on Windows with a cold AMF encoder (0.25 s for later ones).
+  recordStartUpMs: 1000,
+  // `record`: the picture of a scene change is late by the render, so the start-up can read a little under 0.
+  recordStartUpSlackMs: 200,
   // `record*`: skipped frames in a file, from its stamps. A hole in them is a frame the recorder lost.
   skippedFrames: 0,
   // `record*`: the flash of the sync camera repeats every 2.005 s of Program time. The span of n of them
@@ -1845,11 +1850,13 @@ function frameFacts(luma, fps, flashes = risingEdges(luma, 126, 126)) {
   const gaps = luma.times.slice(1).map((time, i) => (time - luma.times[i]) * 1000);
   const missing = gaps.reduce((sum, gap) => (gap > period + LIMITS.frameGapMs ? sum + Math.max(1, Math.round(gap / period) - 1) : sum), 0);
   const doubled = gaps.filter((gap) => gap < period - LIMITS.frameGapMs).length;
+  // The first flash is left out: a camera that opens during it shows it late (a measured 105 ms).
   // The flashes in the list may not be all of them (one without a beep is left out), so the number
   // of periods between the first and the last is the nearest whole one.
-  const spanMs = (flashes.at(-1) - flashes[0]) * 1000;
+  const edges = flashes.slice(1);
+  const spanMs = (edges.at(-1) - edges[0]) * 1000;
   const cadenceMs = Math.round(spanMs / FLASH_PERIOD_MS) * FLASH_PERIOD_MS;
-  return { period, gaps: gaps.length, missing, doubled, flashes: flashes.length, offFrames: flashes.length > 1 ? (spanMs - cadenceMs) / period : NaN };
+  return { period, gaps: gaps.length, missing, doubled, flashes: flashes.length, offFrames: edges.length > 1 ? (spanMs - cadenceMs) / period : NaN, used: edges.length };
 }
 
 // A moving picture, no stamp with a hole in it, and the flash cadence of the Program. `flashes`: the
@@ -1862,7 +1869,7 @@ function checkSkipped(label, luma, fps, flashes) {
   check(`${label}: frames missing or doubled in the stamps`, `${facts.missing} missing, ${facts.doubled} doubled in ${facts.gaps} gaps`, `${LIMITS.skippedFrames}`, facts.missing === LIMITS.skippedFrames && facts.doubled === 0);
   // Edges sit on frames: the span of n flashes is right within one frame, plus the rounding of two stamps.
   const ok = Math.abs(facts.offFrames) <= LIMITS.cadenceFrames + LIMITS.frameGapMs / facts.period;
-  check(`${label}: flash cadence in the file`, `${f1(facts.offFrames)} frames off over ${facts.flashes} flashes`, `+/-${LIMITS.cadenceFrames} frame`, ok);
+  check(`${label}: flash cadence in the file`, `${f1(facts.offFrames)} frames off over ${facts.used} flashes`, `+/-${LIMITS.cadenceFrames} frame, at least 2 flashes after the first`, ok);
   return facts;
 }
 
@@ -1925,6 +1932,7 @@ async function caseRecord(env) {
     const before = await loadSample(env, recording.file);
     await sleepUntil(recording.asked + COLOUR_SECONDS * 1000);
     await client.request('program.setScene', { sceneId: SYNC_SCENE });
+    const sceneAt = now(); // the answer to the request: the load sample above may have delayed it
     await sleepUntil(recording.asked + (RECORD_SECONDS - 3) * 1000);
     const after = await loadSample(env, recording.file);
     await sleepUntil(recording.asked + RECORD_SECONDS * 1000);
@@ -1937,11 +1945,25 @@ async function caseRecord(env) {
     const probe = await probeFile(recording.file);
     checkPicture('file', probe, { width, height, fps });
     await checkColour('file', recording.file, 'record', probe, 1);
-    const measured = await measureSync(recording.file, 'record');
-    checkFrameCount('file', measured.luma, fps, RECORD_SECONDS);
-    checkSkipped('file', measured.luma, fps, measured.matched);
-    checkSync('file', measured, { fps, seconds: RECORD_SECONDS - COLOUR_SECONDS });
-    const seconds = measured.luma.times.at(-1) + 1 / fps;
+    const luma = await videoLuma(recording.file, 'record'); // the whole file: frames and holes in the stamps
+    // The colour scene ends where the picture first goes dark. The sync camera opens after that, and
+    // its first flash can be seen late, when the camera opens during it: the sync is measured from
+    // a flash period (and a margin for the opening) later.
+    const dark = luma.values.findIndex((v, i) => i > 0 && v < 126 && luma.values[i - 1] >= 126);
+    if (!check('colour scene first, then the sync camera', dark > 0 ? `${f1(luma.times[dark])} s` : 'no change of scene', 'a change of scene in the file', dark > 0)) return;
+    // (a) The scene was changed (sceneAt) this long after the request, and the file shows the change
+    // luma.times[dark] after its first frame: the difference is the time ffmpeg took to accept the
+    // first frame. (b) From the change to the stop request the file must have every frame.
+    const startUp = (sceneAt - recording.asked) / 1000 - luma.times[dark];
+    check('file: first frame after the request', `${f1(startUp * 1000)} ms`, `0 to ${LIMITS.recordStartUpMs} ms`, startUp * 1000 >= -LIMITS.recordStartUpSlackMs && startUp * 1000 <= LIMITS.recordStartUpMs);
+    const stopAt = ended.at - ended.ms;
+    checkFrameCount('file: change of scene to the stop request', { values: luma.values.slice(dark) }, fps, (stopAt - sceneAt) / 1000);
+    const from = luma.times[dark] + 2.5;
+    const length = Math.floor(luma.times.at(-1) - from - 0.5);
+    const measured = await measureSync(recording.file, 'record', { from, seconds: length });
+    checkSkipped('file', luma, fps, measured.matched);
+    checkSync('file', measured, { fps, seconds: length });
+    const seconds = luma.times.at(-1) + 1 / fps;
     info('timing', `stop answered ${f1(ended.ms)} ms after the request; the file is ${f1(seconds)} s`);
     info('file', `${recording.name}: ${f1(bytes / 1e6)} MB in ${f1(seconds)} s = ${round((bytes / 1e9 / seconds) * 3600, 3)} GB per hour`);
     if (before?.recorder && after?.recorder) {
