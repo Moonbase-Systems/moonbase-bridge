@@ -1,6 +1,7 @@
 //! The mixer on a virtual clock: sessions, control, mixer core and a writer like step E's, all
 //! driven from one loop, so minutes of audio run in milliseconds.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -1419,6 +1420,11 @@ fn voice_capture_and_start(doc: Value) -> (i128, i128) {
     harness.core.tap = None;
     harness.run(1.0);
     let mut subscription = harness.bus.subscribe(0, 0).expect("subscription");
+    next_voice_capture_and_start(&mut harness, &mut subscription)
+}
+
+/// The same for a mix that already plays, which `subscription` reads in step.
+fn next_voice_capture_and_start(harness: &mut Harness, subscription: &mut PcmSubscription) -> (i128, i128) {
     // The block that takes the start ends at `next_due_ns`.
     let started = harness.core.next_due_ns() - crate::block::BLOCK_NS;
     harness.play(&constant_clip(48_000, 0.2), &voice());
@@ -1474,6 +1480,83 @@ fn a_voice_meets_the_picture_through_channel_overlay_and_master_effects() {
     mixer(&mut doc)["overlay"]["effects"] = json!([]);
     let (capture, started) = voice_capture_and_start(doc);
     assert!((capture - started).abs() <= 21_000, "{} ns off", capture - started);
+}
+
+/// A limiter with this lookahead.
+fn limiter(id: u32, lookahead_ms: u64) -> Value {
+    json!({ "id": format!("00000000-0000-4000-8000-{id:012}"), "name": "Limiter", "type": "limiter", "enabled": true,
+        "parameters": { "ceilingDb": -1, "releaseMs": 80, "lookaheadMs": lookahead_ms } })
+}
+
+/// The writer lines the picture up while somebody drags a slider. The graph is swapped every 50 ms
+/// then, the delay lines get a new delay in the middle of a crossfade, and the bus must still say
+/// when each sample was captured.
+#[test]
+fn a_dragged_lookahead_keeps_the_capture_time_true() {
+    let capture_ns = |frames: usize| i128::try_from(frames).expect("frames") * 1_000_000_000 / 48_000;
+    let mut harness = Harness::with_doc(voices_only());
+    harness.core.tap = None;
+    harness.run(1.0);
+    let mut subscription = harness.bus.subscribe(0, 0).expect("subscription");
+    let mut out = vec![0.0; 480 * 2];
+    let mut latencies = HashSet::new();
+    let mut last = None;
+    for step in 0..52_u64 {
+        // The master's limiter delays the whole mix, the host channel's the other channels. Every
+        // fifth step is swapped in, so neither period is a multiple of five.
+        harness.edit(|doc| {
+            mixer(doc)["master"]["effects"] = json!([limiter(1, 1 + step % 19)]);
+            mixer(doc)["channels"][0]["effects"] = json!([limiter(2, 1 + step % 13)]);
+        });
+        harness.run_until(harness.now + 10 * MS);
+        let latency = subscription.latency_frames();
+        let capture = i128::from(subscription.next_capture_ns().expect("capture time"));
+        if let Some((capture_before, latency_before)) = last {
+            let moved = i128::from(10 * MS) - (capture_ns(latency) - capture_ns(latency_before));
+            assert_eq!(capture - capture_before, moved, "step {step}");
+        }
+        last = Some((capture, latency));
+        latencies.insert(latency);
+        let read = subscription.read(&mut out);
+        assert_eq!((read.filled, read.dropped), (0, 0), "step {step}");
+    }
+    assert!(latencies.len() >= 7, "the drag changed the latency: {latencies:?}");
+
+    // The last document: 14 ms on the master and 13 ms on the host channel.
+    for _ in 0..10 {
+        harness.run_until(harness.now + 10 * MS);
+        subscription.read(&mut out);
+    }
+    assert_eq!(subscription.latency_frames(), 1_472 + 624 + 672);
+    let (capture, started) = next_voice_capture_and_start(&mut harness, &mut subscription);
+    assert!((capture - started).abs() <= 21_000, "{} ns off", capture - started);
+}
+
+#[test]
+fn a_chain_of_60_ms_keeps_the_capture_time_true_and_the_bus_full() {
+    let mut doc = voices_only();
+    let channel = &mut mixer(&mut doc)["channels"][0]["effects"];
+    let compressor = channel
+        .as_array()
+        .and_then(|effects| effects.iter().find(|effect| effect["type"] == "compressor"))
+        .cloned()
+        .expect("compressor");
+    *channel = json!([compressor, limiter(1, 20), limiter(2, 20)]);
+    mixer(&mut doc)["master"]["effects"] = json!([limiter(3, 20)]);
+
+    let (capture, started) = voice_capture_and_start(doc.clone());
+    assert!((capture - started).abs() <= 21_000, "{} ns off", capture - started);
+
+    let mut harness = Harness::with_doc(doc);
+    harness.run(1.0);
+    harness.start_writer();
+    harness.run(10.0);
+    let latency = harness
+        .writer
+        .as_ref()
+        .map(|writer| writer.subscription.latency_frames());
+    assert_eq!(latency, Some(1_472 + 288 + 960 + 960 + 960));
+    assert_eq!((harness.filled(), harness.dropped()), (0, 0));
 }
 
 #[test]
