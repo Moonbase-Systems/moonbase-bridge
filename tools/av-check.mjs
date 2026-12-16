@@ -7,15 +7,28 @@
 //   node av-check.mjs --rtmp rtmp://HOST:1935/live [--minutes N] [--fps N] [--size WxH] [case ...]
 //
 //   Without a name these cases run, in about 11 minutes: file, file-missing, overlay,
-//   overlay-policy, routing, ffmpeg-killed, sync, sync-effects, sync-offset, fade. By name only:
-//   sync-long. The sync cases start Bridge with `--av-sync-test`, also for the cases before them:
-//   its devices open only when a document names them. `--minutes` is the length of `file` (1) and
-//   of `sync-long` (3 or more), `--fps` runs one frame rate of the sync cases, `--size` is the
-//   picture of `sync-long` (320x180).
+//   overlay-policy, routing, ffmpeg-killed, sync, sync-effects, sync-offset, fade, and then, in
+//   about 5 more, the recordings of step R10: record, record-stream, record-rtmp-killed,
+//   record-killed, record-bridge-killed, record-profile. By name only: sync-long and record-long.
+//   The sync cases and the record cases start Bridge with `--av-sync-test`, also for the cases
+//   before them: its devices open only when a document names them. `--minutes` is the length of
+//   `file` (1) and of `sync-long` and `record-long` (3 or more), `--fps` runs one frame rate of the
+//   sync cases and the record cases, `--size` is the picture of `sync-long`, `record-long` and the
+//   record cases (320x180).
 //
 //   The soak of the milestone: sync-long --minutes 120 --fps 30 --size 1920x1080. It records one
 //   minute at the start, in the middle and at the end, and reads the memory, handles and CPU of
 //   its own Bridge and ffmpeg once a minute. From 30 minutes on it also checks that they stay flat.
+//   `record-long` is the same soak with a recording of the Program for the whole time as well: the
+//   file is measured for sync in the same three places once it is finished, and its size is
+//   given in GB per hour. Its numbers for 1080p30 and 1080p60 (`--fps 60`) are the ones that
+//   decide whether the quality values of the recording stay; `record --size 1920x1080 --fps 60`
+//   prints the CPU of the recorder, the speed of the file and its GB per hour in 20 s.
+//
+//   The record cases need the feature `recording`; without it they say FAIL and nothing else does.
+//   Bridge writes into `recordings` beside this script (`--recording-dir`), and every file that
+//   a case measures is there. `record` and `record-bridge-killed` start Bridge again: the first
+//   with a folder that cannot be made, the second after ending it by its PID.
 //
 // What it does, in plain words:
 //   1. Starts its OWN Bridge on port 9573 with its own log and asset folders, keeps that PID.
@@ -30,8 +43,10 @@
 //
 // Safety: only processes started here are stopped, by PID, in every exit path (done, failed,
 // exception, Ctrl+C). `ffmpeg-killed` also stops one process that Bridge started: the child of our
-// Bridge that publishes to our stream key. It never uses taskkill by image name and never touches
-// Windows volume.
+// Bridge that publishes to our stream key. `record-rtmp-killed` stops that one, `record-killed` the
+// child that writes our recording file (exactly one match by parent PID and path, or nothing is
+// killed), and `record-bridge-killed` our Bridge itself, by its PID. It never uses taskkill by image
+// name and never touches Windows volume.
 
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -115,6 +130,29 @@ const LIMITS = {
   // ms in RTMP, so a 33.33 ms period shows as 33 or 34 ms. A frame that was dropped or doubled is
   // a whole period away, far outside this.
   frameGapMs: 1.5,
+  // `record*`: the plan's table. Frames of a file against fps * seconds: 600 +/-3% in 20 s at 30 fps.
+  recordFramesPct: 3,
+  // `record*`: skipped frames in a file, from its stamps. A hole in them is a frame the recorder lost.
+  skippedFrames: 0,
+  // `record*`: the flash of the sync camera repeats every 2.005 s of Program time. The span of n of them
+  // in a file is right within one frame: an edge is placed on a frame, so each end is off by up to
+  // one, and two of them cancel to under one in the span (and 1.5 ms for the stamps, as `frameGapMs`).
+  cadenceFrames: 1,
+  // `record`: a known colour decoded with an explicit BT.709 matrix. The e2e of the encoder reads
+  // (33,255,136) as (32,254,135) after the YUV round trip; 3 levels leave room for 4:2:0 and the
+  // encoder, and are far from the 19 to 30 levels that a BT.601 file shows (14,225,133).
+  colourLevels: 3,
+  // `record`: recording.state error when the folder cannot be made. Bridge makes it as the recording
+  // starts, and its own calls to the disk have 5 s (FS_CALL_TIMEOUT in recorder.rs), so it is quicker.
+  recordErrorMs: 5000,
+  // `record-killed`: recording.state error after the kill of the recorder: the plan's table. Bridge
+  // sees the exit at once; the rest is for the process and the report of its last lines.
+  recordKillErrorMs: 3000,
+  // `record-killed`, `record-bridge-killed`: the file decodes to at least the time that passed minus
+  // this: the plan's table. A cluster is 1 s (-cluster_time_limit), so a kill costs about that.
+  killedLossSeconds: 3,
+  // `record-bridge-killed`: none of our processes left after this: the plan's table (child_guard).
+  orphanSeconds: 5,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -170,6 +208,16 @@ function killOwned() {
     }
     owned.delete(pid);
   }
+}
+
+// The PIDs of Bridges this script ended on purpose, so that their exit is not reported as a crash.
+const endedOnPurpose = new Set();
+
+// Ends one PID and nothing else: no `/T`, so on Windows the children of a Bridge are left to
+// Bridge's own guard (`child_guard`). That is what `record-bridge-killed` tests.
+function killOne(pid) {
+  endedOnPurpose.add(pid);
+  process.kill(pid, 'SIGKILL');
 }
 process.on('exit', killOwned);
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) {
@@ -230,15 +278,59 @@ function pidsWithOutput(lines, output) {
     .map((match) => Number(match[1]));
 }
 
-// The ffmpeg that publishes for OUR Bridge: a child of its PID that writes to our stream key.
-async function findEncoder(env) {
-  const lines = await powershell(
+// The `PID command line` lines of the children of OUR Bridge, whatever they run.
+function bridgeChildLines(env) {
+  return powershell(
     `Get-CimInstance Win32_Process -Filter 'ParentProcessId=${env.bridgePid}' | ` +
       `ForEach-Object { [Console]::Out.WriteLine('{0} {1}', $_.ProcessId, $_.CommandLine) }`,
   );
+}
+
+// The ffmpeg that publishes for OUR Bridge: a child of its PID that writes to our stream key.
+async function findEncoder(env) {
+  const lines = await bridgeChildLines(env);
   const pids = pidsWithOutput(lines, STREAM_KEY);
   if (pids.length !== 1) throw new Error(`${pids.length} encoders among the ${lines.length} children of Bridge, expected 1`);
   return pids[0];
+}
+
+// A path as one comparable string: Windows ignores case and writes the long form `\\?\` for some.
+const samePathKey = (p) => {
+  const plain = path.resolve(p.replace(/^\\\\\?\\/, ''));
+  return process.platform === 'win32' ? plain.toLowerCase() : plain;
+};
+
+// The PIDs whose command line ends with `file:` and `file`, as that of a recorder does.
+function pidsWritingFile(lines, file) {
+  const want = samePathKey(file);
+  return lines
+    .map((line) => /^(\d+) (.*)$/.exec(line.trim()))
+    .filter((match) => {
+      if (!match) return false;
+      const command = match[2].trim().replace(/"$/, '');
+      const at = command.lastIndexOf('file:');
+      return at >= 0 && samePathKey(command.slice(at + 5)) === want;
+    })
+    .map((match) => Number(match[1]));
+}
+
+// The ffmpeg that records for OUR Bridge: a child of its PID that writes to this file, in our own
+// recording folder. Exactly one match, or nothing is returned and nothing is killed.
+async function findRecorder(env, file) {
+  const lines = await bridgeChildLines(env);
+  const pids = pidsWritingFile(lines, file);
+  if (pids.length !== 1) throw new Error(`${pids.length} recorders for ${file} among the ${lines.length} children of Bridge, expected 1`);
+  return pids[0];
+}
+
+// The PIDs among `pids` that still run. The command prints a last line of its own, so that an
+// empty answer is an answer and not a failure of PowerShell.
+async function stillRunning(pids) {
+  const lines = await powershell(
+    `Get-Process -Id ${pids.join(',')} -ErrorAction SilentlyContinue | ForEach-Object { [Console]::Out.WriteLine($_.Id) }; ` +
+      `[Console]::Out.WriteLine('end')`,
+  );
+  return lines.map((line) => Number(line.trim())).filter((pid) => pids.includes(pid));
 }
 
 // One row per PID that runs: memory in bytes, handles, CPU time in ms. Whole numbers only, because
@@ -758,19 +850,26 @@ function risingEdges({ times, values }, low, high) {
   return edges;
 }
 
+// The input of an analysis: the whole file, or `window.seconds` of it from `window.from` (a seek
+// before the input, so a file of two hours is not decoded from its start). The file is a full path:
+// the recordings of Bridge are in its own folder, not in the work folder.
+function inputOf(recording, window) {
+  return [...(window ? ['-ss', String(window.from), '-t', String(window.seconds)] : []), '-i', recording];
+}
+
 // Peak level of the sound in 1 ms windows.
-async function audioWindows(recording, tag) {
+async function audioWindows(recording, tag, window = null) {
   const out = `audio-${tag}.txt`;
   const filter = `asetnsamples=n=48:p=0,astats=metadata=1:reset=1,ametadata=mode=print:key=lavfi.astats.Overall.Peak_level:file=${out}`;
-  await ffmpeg(['-i', path.basename(recording), '-vn', '-af', filter, '-f', 'null', '-']);
+  await ffmpeg([...inputOf(recording, window), '-vn', '-af', filter, '-f', 'null', '-']);
   return readPrints(path.join(WORK_DIR, out));
 }
 
 // Mean luma of each picture.
-async function videoLuma(recording, tag) {
+async function videoLuma(recording, tag, window = null) {
   const out = `video-${tag}.txt`;
   const filter = `signalstats,metadata=mode=print:key=lavfi.signalstats.YAVG:file=${out}`;
-  await ffmpeg(['-i', path.basename(recording), '-an', '-vf', filter, '-f', 'null', '-']);
+  await ffmpeg([...inputOf(recording, window), '-an', '-vf', filter, '-f', 'null', '-']);
   return readPrints(path.join(WORK_DIR, out));
 }
 
@@ -808,7 +907,7 @@ async function steadyTone(label, recording, tag, wanted) {
 
 // Loads `doc`, starts the stream, waits until it is live, starts the recorder, and runs `body`.
 // Always stops the recorder and the stream afterwards.
-async function withStream(env, tag, doc, { recordSeconds, record = true, sceneId = BLACK }, body) {
+async function withStream(env, tag, doc, { recordSeconds, record = true, sceneId = BLACK, checkLive = true }, body) {
   const client = await Client.connect(`${tag}-client`);
   let recorder = null;
   let streaming = false;
@@ -830,11 +929,15 @@ async function withStream(env, tag, doc, { recordSeconds, record = true, sceneId
     }
     const result = await body(client, recorder);
     // A publication that broke (for example the RTMP server restarted) shows as an rtmp.state error.
-    const broken = client.broken();
-    check('stream stayed live', broken ?? 'no rtmp error', 'no rtmp.state error', broken === null);
+    // A case that ends Bridge itself has nothing left to say about the stream (`checkLive: false`).
+    if (checkLive) {
+      const broken = client.broken();
+      check('stream stayed live', broken ?? 'no rtmp error', 'no rtmp.state error', broken === null);
+    }
     return result;
   } finally {
     if (recorder) await recorder.stop().catch(() => {});
+    await endRecording(client);
     if (streaming && client.closedAt === null) {
       const stopping = client.mark();
       await client.request('stream.stop', {}).catch(() => {});
@@ -1219,17 +1322,21 @@ async function caseFfmpegKilled(env) {
 // microphone as the only channel, so the path is the real one: managers, renderer, mixer, encoder.
 
 // Sound minus picture, in ms, of every flash that has a beep within half a second.
-async function measureSync(recording, tag) {
-  const luma = await videoLuma(recording, tag);
-  const sound = await audioWindows(recording, tag);
+async function measureSync(recording, tag, window = null) {
+  const luma = await videoLuma(recording, tag, window);
+  const sound = await audioWindows(recording, tag, window);
   const flashes = risingEdges(luma, 126, 126);
   const beeps = risingEdges(sound, -40, -20);
   const offsets = [];
+  const matched = []; // the flashes that have a beep: the picture can show a flash that is none (a scene change)
   for (const flash of flashes) {
     const nearest = beeps.reduce((best, beep) => (Math.abs(beep - flash) < Math.abs(best - flash) ? beep : best), Infinity);
-    if (Math.abs(nearest - flash) < 0.5) offsets.push((nearest - flash) * 1000);
+    if (Math.abs(nearest - flash) < 0.5) {
+      offsets.push((nearest - flash) * 1000);
+      matched.push(flash);
+    }
   }
-  return { flashes: flashes.length, beeps: beeps.length, offsets };
+  return { flashes: flashes.length, beeps: beeps.length, offsets, matched, luma };
 }
 
 // Checks one measurement. `wanted` is the offset the document asks for with `syncOffsetMs`.
@@ -1386,9 +1493,10 @@ function cores(from, to, name) {
 // Samples our Bridge and its encoder once a minute, by PID, and prints a line each time, so a reader
 // of the log sees that the run is alive. A sample that fails is only a line. The two PowerShell calls
 // have 20 s each, so one sample ends before the next one starts.
-function startSampling(env, client) {
+function startSampling(env, client, { recordingFile = null } = {}) {
   const rows = [];
   let encoder = null;
+  let recorder = null;
   const sample = async () => {
     const row = {
       at: now(),
@@ -1398,17 +1506,21 @@ function startSampling(env, client) {
       driftPpm: (client.stats?.audio?.sources ?? []).map((source) => source.driftPpm),
       bridge: null,
       ffmpeg: null,
+      recorder: null,
     };
     let problem = '';
     try {
       // After a sample without it the encoder is looked for again.
       encoder ??= await findEncoder(env).catch((error) => ((problem = `; ${error.message}`), null));
-      const pids = encoder === null ? [env.bridgePid] : [env.bridgePid, encoder];
+      if (recordingFile) recorder ??= await findRecorder(env, recordingFile).catch((error) => ((problem += `; ${error.message}`), null));
+      const pids = [env.bridgePid, ...[encoder, recorder].filter((pid) => pid !== null)];
       row.at = now();
       const found = await readProcesses(pids);
       row.bridge = found.get(env.bridgePid) ?? null;
       row.ffmpeg = found.get(encoder) ?? null;
+      row.recorder = found.get(recorder) ?? null;
       if (!row.ffmpeg) encoder = null;
+      if (!row.recorder) recorder = null;
     } catch (error) {
       problem = `; sample failed: ${error.message}`;
     }
@@ -1419,6 +1531,7 @@ function startSampling(env, client) {
       `${f1(row.minute)} min`,
       `bridge ${row.bridge ? `${mb(row.bridge.privateBytes)} MB, ${row.bridge.handles} handles` : '-'}, ${cores(previous, row, 'bridge')} cores; ` +
         `ffmpeg ${cores(previous, row, 'ffmpeg')} cores; ` +
+        (recordingFile ? `recorder ${cores(previous, row, 'recorder')} cores; ` : '') +
         (c ? `filledMs=${c.filledMs} droppedMs=${c.droppedMs} skipped=${c.encoderSkippedFrames}` : 'no runtime.stats') +
         `${client.broken() ? `; ${client.broken()}` : ''}${problem}`,
     );
@@ -1445,7 +1558,8 @@ function printTable(from, to) {
     return p ? `${mb(p.privateBytes)} MB private, ${mb(p.workingSet)} MB working set, ${p.handles} handles, ${cores(from, to, name)} cores` : 'no sample';
   };
   const drift = to.driftPpm.length ? to.driftPpm.map((ppm) => f1(ppm)).join(', ') : '-';
-  info(`table ${Math.round(to.minute)} min`, `| bridge ${side('bridge')} | ffmpeg ${side('ffmpeg')} | speed ${to.speed ?? '-'} | driftPpm ${drift} |`);
+  const recorder = to.recorder ? ` | recorder ${side('recorder')}` : '';
+  info(`table ${Math.round(to.minute)} min`, `| bridge ${side('bridge')} | ffmpeg ${side('ffmpeg')}${recorder} | speed ${to.speed ?? '-'} | driftPpm ${drift} |`);
 }
 
 // Memory and handles of Bridge: the median of the ten minutes after the warm-up against the last ten.
@@ -1469,29 +1583,36 @@ async function waitWhileLive(client, at) {
   while (now() < at && client.broken() === null) await sleep(Math.min(1000, Math.max(0, at - now())));
 }
 
-// Three recordings of `SYNC_SECONDS`, at the start, in the middle and at the end of `--minutes` (3 or
-// more; no middle under 5), and samples of our own processes all the time. They are measured after the
-// last counters are taken, so decoding them cannot disturb the stream.
-async function caseSyncLong(env) {
+// The same three places for every soak: the start, the middle (no middle under 5 minutes) and the end.
+const soakParts = (minutes) => ['start', ...(minutes >= 5 ? ['middle'] : []), 'end'];
+
+// The soak of `sync-long` and `record-long`: a stream for `--minutes` (3 or more), three recordings of
+// the stream of `SYNC_SECONDS` at the start, in the middle and at the end, and samples of our own
+// processes all the time. `record` also records the Program to a file for the whole time, and the
+// file is measured in the same three places once it is finished. The stream is measured after the
+// last counters are taken, so decoding cannot disturb it.
+async function soak(env, name, { record }) {
   const minutes = env.longMinutes;
-  if (!(minutes >= 3)) throw new Error('sync-long needs --minutes 3 or more');
+  if (!(minutes >= 3)) throw new Error(`${name} needs --minutes 3 or more`);
   const fps = env.fps ?? 30;
   const doc = buildDocument({ rtmpUrl: env.rtmp, frameRate: fps, size: env.size, sync: {} });
-  info('plan', `${minutes} min at ${env.size.width}x${env.size.height}, ${fps} fps`);
-  await withStream(env, 'sync-long', doc, { record: false, sceneId: SYNC_SCENE }, async (client) => {
+  info('plan', `${minutes} min at ${env.size.width}x${env.size.height}, ${fps} fps${record ? ', with a recording of the whole time' : ''}`);
+  await withStream(env, name, doc, { record: false, sceneId: SYNC_SCENE }, async (client) => {
     const from = await startCounters(client);
+    const recording = record ? await startRecording(client) : null; // after `from`: any harm to the stream counts
     const endAt = client.liveAt + minutes * 60000;
-    const parts = [{ label: 'start', at: 0 }];
-    if (minutes >= 5) parts.push({ label: 'middle', at: (client.liveAt + endAt) / 2 - (SYNC_SECONDS / 2) * 1000 });
-    parts.push({ label: 'end', at: endAt - (SYNC_SECONDS + 2) * 1000 });
-    const sampling = startSampling(env, client);
+    const parts = soakParts(minutes).map((label) => ({
+      label,
+      at: label === 'start' ? 0 : label === 'middle' ? (client.liveAt + endAt) / 2 - (SYNC_SECONDS / 2) * 1000 : endAt - (SYNC_SECONDS + 2) * 1000,
+    }));
+    const sampling = startSampling(env, client, { recordingFile: recording?.file ?? null });
     let to = null;
     try {
       for (const part of parts) {
         await waitWhileLive(client, part.at);
         if (client.broken() !== null) break;
         try {
-          const recorder = await startRecorder(env, `sync-long-${part.label}`, SYNC_SECONDS);
+          const recorder = await startRecorder(env, `${name}-${part.label}`, SYNC_SECONDS);
           part.file = recorder.file;
           await recorder.finished();
           info('recording', `${part.label}: done`);
@@ -1503,17 +1624,19 @@ async function caseSyncLong(env) {
     } finally {
       await sampling.stop();
     }
+    const ended = recording ? await stopRecording(client, recording) : null;
     const { rows } = sampling;
 
     for (const part of parts) {
       if (!check(`${part.label}: recording`, part.file ? 'made' : 'none', 'made', Boolean(part.file))) continue;
-      const measured = await measureSync(part.file, `sync-long-${part.label}`);
+      const measured = await measureSync(part.file, `${name}-${part.label}`);
       checkSync(part.label, measured, { fps, seconds: SYNC_SECONDS });
       if (measured.offsets.length) part.mean = summary(measured.offsets).mean;
       if (part.label === 'start' || part.mean === undefined || parts[0].mean === undefined) continue;
       const diff = part.mean - parts[0].mean;
       check(`means at the start and at the ${part.label} of ${minutes} min`, `${f1(diff)} ms`, `under ${LIMITS.syncLongMs} ms`, Math.abs(diff) < LIMITS.syncLongMs);
     }
+    if (recording) await soakFile(name, { fps, minutes, recording, ended });
     checkGrowth('whole run', from, to);
     const warm = rows.find((row) => row.minute >= WARMUP_MINUTES && row.counters);
     if (minutes >= SOAK_MINUTES) {
@@ -1521,12 +1644,510 @@ async function caseSyncLong(env) {
       checkFlat(rows);
     }
     const sampled = rows.filter((row) => row.bridge && row.ffmpeg && row.minute >= (warm?.minute ?? 0));
-    info('CPU cores', `bridge ${cores(sampled[0], sampled.at(-1), 'bridge')}, ffmpeg ${cores(sampled[0], sampled.at(-1), 'ffmpeg')}${warm ? ' after the warm-up' : ''}`);
+    const recorderCores = record ? `, recorder ${cores(sampled[0], sampled.at(-1), 'recorder')}` : '';
+    info('CPU cores', `bridge ${cores(sampled[0], sampled.at(-1), 'bridge')}, ffmpeg ${cores(sampled[0], sampled.at(-1), 'ffmpeg')}${recorderCores}${warm ? ' after the warm-up' : ''}`);
     const speeds = rows.map((row) => row.speed).filter(Number.isFinite);
     if (speeds.length) info('encoder speed', `min=${Math.min(...speeds)} max=${Math.max(...speeds)}`);
     const drifts = rows.flatMap((row) => row.driftPpm).filter(Number.isFinite);
     if (drifts.length) info('driftPpm', `min=${f1(Math.min(...drifts))} max=${f1(Math.max(...drifts))}`);
     reportStats(client);
+  });
+}
+
+// The file of `record-long`, finished: how it ended, GB per hour, and the sync of `SYNC_SECONDS` of it
+// at the start, in the middle and at the end, cut out with a seek (the finished file has an index).
+async function soakFile(name, { fps, minutes, recording, ended }) {
+  check('recording ended', ended.state.state, 'idle, with no error on the way', ended.state.state === 'idle' && !recording.states().includes('error'));
+  const bytes = fs.statSync(recording.file).size;
+  const probe = await probeFile(recording.file);
+  if (!check('length of the file', probe.seconds === null ? 'unknown' : `${f1(probe.seconds)} s`, `at least ${minutes - 1} min`, probe.seconds >= (minutes - 1) * 60)) return;
+  info('size of the file', `${f1(bytes / 1e6)} MB in ${f1(probe.seconds)} s: ${round((bytes / 1e9 / probe.seconds) * 3600, 3)} GB per hour`);
+  const means = {};
+  for (const label of soakParts(minutes)) {
+    const at = label === 'start' ? 3 : label === 'middle' ? probe.seconds / 2 - SYNC_SECONDS / 2 : probe.seconds - SYNC_SECONDS - 3;
+    const measured = await measureSync(recording.file, `${name}-file-${label}`, { from: at, seconds: SYNC_SECONDS });
+    checkSync(`file, ${label}`, measured, { fps, seconds: SYNC_SECONDS });
+    checkSkipped(`file, ${label}`, measured.luma, fps, measured.matched);
+    if (measured.offsets.length) means[label] = summary(measured.offsets).mean;
+    if (label === 'start' || means[label] === undefined || means.start === undefined) continue;
+    const diff = means[label] - means.start;
+    check(`file: means at the start and at the ${label} of ${minutes} min`, `${f1(diff)} ms`, `under ${LIMITS.syncLongMs} ms`, Math.abs(diff) < LIMITS.syncLongMs);
+  }
+}
+
+async function caseSyncLong(env) {
+  await soak(env, 'sync-long', { record: false });
+}
+
+// By name only: a stream and a recording for the whole time (`sync-long`, and the file as well).
+async function caseRecordLong(env) {
+  if (!needRecording(env)) return;
+  await soak(env, 'record-long', { record: true });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stage 10, step R10: recordings of the Program to a file (`recording.start`, `recording.state`).
+// Every file is in the folder of `--recording-dir`, which is `RECORDING_DIR`: `recordingPath` refuses
+// a file anywhere else. There is no ffprobe on Windows, so a file is measured by decoding it, or from
+// the text of `ffmpeg -i`. Counters of the recorder are not in the contract yet (step R11): skipped
+// frames are measured from the file, from its frame stamps and from the flash pattern.
+
+// A green that BT.601 and BT.709 turn into very different YUV (ADR-012: 33,255,136 as 601 is 14,225,133).
+const COLOUR_RGB = { r: 33, g: 255, b: 136 };
+const COLOUR_SCENE = uuid(5);
+const RECORD_SECONDS = 20; // `record`
+const COLOUR_SECONDS = 3; // `record`: the colour scene is on air this long, then the sync camera
+const CYCLES = 3; // `record-stream`: recordings started and stopped while the stream is live
+const CYCLE_SECONDS = 14; // `record-stream`: one of them
+const FLASH_PERIOD_MS = 2005; // crates/bridge-platform/src/sync_test.rs FLASH_PERIOD_NS
+
+function needRecording(env) {
+  const ok = env.features.includes('recording');
+  return check('feature recording', ok ? 'advertised' : 'missing: nothing can be recorded', 'advertised', ok);
+}
+
+// The sync document, plus one scene of the colour above.
+function recordingDocument(env, { frameRate = env.fps ?? FRAME_RATE, size = env.size } = {}) {
+  const doc = buildDocument({ rtmpUrl: env.rtmp, frameRate, size, sync: {} });
+  const hex = (n) => n.toString(16).padStart(2, '0');
+  doc.project.scenes.push(colorScene(COLOUR_SCENE, 'Colour', `#${hex(COLOUR_RGB.r)}${hex(COLOUR_RGB.g)}${hex(COLOUR_RGB.b)}`));
+  return doc;
+}
+
+const sleepUntil = (at) => sleep(Math.max(0, at - now()));
+const isRecordingState = (...names) => (e) => e.type === 'recording.state' && names.includes(e.payload.state);
+const stateNames = (events) => events.filter((e) => e.type === 'recording.state').map((e) => e.payload.state);
+
+// A session without a stream: loads `doc`, puts `sceneId` on air and runs `body`. A recording left
+// running is ended afterwards.
+async function withSession(env, tag, doc, { sceneId = SYNC_SCENE }, body) {
+  const client = await Client.connect(`${tag}-client`);
+  try {
+    const before = client.mark();
+    client.revision = Date.now() * 1000 + (env.revision += 1);
+    await client.request('session.load', { revision: client.revision, project: doc });
+    await client.waitFor((e) => e.type === 'session.state' && e.payload.state === 'ready', 15000, 'session.state ready', before);
+    await client.request('program.setScene', { sceneId });
+    return await body(client);
+  } finally {
+    await endRecording(client);
+    client.close();
+  }
+}
+
+// Stops a recording that is still going, so that the next case can start its own.
+async function endRecording(client) {
+  if (client.closedAt !== null) return;
+  const last = client.events.findLast((e) => e.type === 'recording.state')?.payload.state;
+  if (last !== 'starting' && last !== 'recording') return;
+  const mark = client.mark();
+  await client.request('recording.stop', {}).catch(() => {});
+  await client.waitFor(isRecordingState('idle', 'error'), 25000, 'the recording to end', mark).catch(() => {});
+}
+
+// The path of a file named by `recording.state`: only in our own recording folder.
+function recordingPath(payload) {
+  const ours = Boolean(payload.folder && payload.file) && samePathKey(payload.folder) === samePathKey(RECORDING_DIR);
+  check('recording is in our folder', `${payload.folder}`, RECORDING_DIR, ours);
+  if (!ours) throw new Error(`the file is not in ${RECORDING_DIR}; it is not touched`);
+  return path.join(RECORDING_DIR, payload.file);
+}
+
+// recording.start, and the wait until data is in the file. `at` is when the state said so.
+async function startRecording(client) {
+  const mark = client.mark();
+  const asked = now();
+  await client.request('recording.start', {});
+  const event = await client.waitFor(isRecordingState('recording', 'error'), 20000, 'recording.state recording', mark);
+  if (event.payload.state === 'error') throw new Error(`recording.state error: ${JSON.stringify(event.payload.error)}`);
+  const lag = client.events.slice(mark).filter((e) => e.type === 'recording.state').map((e) => `${e.payload.state} ${f1(e.at - asked)}`).join(', ');
+  info('recording.start', `states after ${lag} ms`);
+  return { mark, asked, at: event.at, file: recordingPath(event.payload), name: event.payload.file, states: () => stateNames(client.events.slice(mark)) };
+}
+
+// recording.stop, and the wait until the file is finished.
+async function stopRecording(client, recording) {
+  const mark = client.mark();
+  const askedAt = now();
+  await client.request('recording.stop', {});
+  const end = await client.waitFor(isRecordingState('idle', 'error'), 25000, 'recording.state idle', mark);
+  return { at: end.at, ms: end.at - askedAt, state: end.payload };
+}
+
+// Runs ffmpeg and returns all of its stderr (`-i` alone prints the streams and ends with an error).
+function ffmpegText(args) {
+  return new Promise((resolve, reject) => {
+    const child = track(spawn(FFMPEG_EXE, ['-hide_banner', ...args], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true, cwd: WORK_DIR }), 'probe');
+    let text = '';
+    child.stderr.on('data', (chunk) => (text += chunk));
+    child.once('error', reject);
+    child.once('exit', () => resolve(text));
+  });
+}
+
+// What `ffmpeg -i file` says of the picture: codec, size, frame rate, the colour tag, and the length
+// of a finished file (null for one without it).
+async function probeFile(file) {
+  const text = await ffmpegText(['-i', file]);
+  const video = /Stream #\d+:\d+[^\n]*: Video: ([^\n]*)/.exec(text)?.[1] ?? '';
+  const size = /, (\d+)x(\d+)/.exec(video);
+  // `yuv420p(tv, bt709, progressive)`: range, then colorspace (or colorspace/primaries/transfer when
+  // they differ), then the field order. A part that is not there is not printed.
+  const tag = (/(?:yuv|nv)\w*\(([^)]*)\)/.exec(video)?.[1] ?? '').split(', ');
+  const time = /Duration: (\d+):(\d+):(\d+(?:\.\d+)?)/.exec(text);
+  return {
+    codec: video.split(/[ ,]/)[0],
+    width: size ? Number(size[1]) : null,
+    height: size ? Number(size[2]) : null,
+    fps: Number.parseFloat(/([\d.]+) fps/.exec(video)?.[1]),
+    range: tag.find((part) => part === 'tv' || part === 'pc') ?? null,
+    matrix: tag.find((part) => /^(bt|smpte|unknown|fcc|ycgco|gbr)/.test(part))?.split('/')[0] ?? null,
+    seconds: time ? Number(time[1]) * 3600 + Number(time[2]) * 60 + Number(time[3]) : null,
+  };
+}
+
+// The RGB of the middle of the picture at `at` seconds, decoded with an explicit matrix, so that the
+// answer does not depend on the tag of the file. 4:2:0 and a flat scene: the middle is flat.
+async function decodedColour(file, tag, { width, height }, at, matrix = 'bt709') {
+  const out = `colour-${tag}.rgb`;
+  await ffmpeg(['-ss', String(at), '-i', file, '-an', '-frames:v', '1', '-vf', `scale=in_color_matrix=${matrix}:in_range=tv,format=rgb24`, '-f', 'rawvideo', out]);
+  const data = fs.readFileSync(path.join(WORK_DIR, out));
+  const offset = ((height >> 1) * width + (width >> 1)) * 3;
+  return { r: data[offset], g: data[offset + 1], b: data[offset + 2] };
+}
+
+// The picture of a file: H.264 at the wanted size and rate, tagged BT.709, limited range.
+function checkPicture(label, probe, { width, height, fps }) {
+  check(`${label}: codec`, `${probe.codec}`, 'h264', probe.codec === 'h264');
+  check(`${label}: size`, `${probe.width}x${probe.height}`, `${width}x${height}`, probe.width === width && probe.height === height);
+  check(`${label}: frame rate in the header`, `${probe.fps}`, `${fps} +/-3%`, Math.abs(probe.fps - fps) <= (fps * LIMITS.recordFramesPct) / 100);
+}
+
+// The tag of the colour, and a known colour of the scene decoded as BT.709 (as in the e2e of the encoder).
+async function checkColour(label, file, tag, probe, at, matrix = 'bt709') {
+  check(`${label}: colour tag`, `range ${probe.range}, matrix ${probe.matrix}`, 'range tv, matrix bt709', probe.range === 'tv' && probe.matrix === 'bt709');
+  const got = await decodedColour(file, tag, probe, at, matrix);
+  const worst = Math.max(Math.abs(got.r - COLOUR_RGB.r), Math.abs(got.g - COLOUR_RGB.g), Math.abs(got.b - COLOUR_RGB.b));
+  check(
+    `${label}: known colour, decoded as BT.709`,
+    `${got.r},${got.g},${got.b}`,
+    `${COLOUR_RGB.r},${COLOUR_RGB.g},${COLOUR_RGB.b} +/-${LIMITS.colourLevels}`,
+    worst <= LIMITS.colourLevels,
+  );
+}
+
+// Skipped frames of a file, from the file alone. The recorder takes frames at `-framerate`, so a frame
+// it did not get may leave no hole in the stamps: the flashes of the sync camera come every 2.005 s of
+// Program time, so their spacing in the file shows frames that are missing (or doubled), as far as
+// the edge of a flash can be placed: to one frame.
+function frameFacts(luma, fps, flashes = risingEdges(luma, 126, 126)) {
+  const period = 1000 / fps;
+  const gaps = luma.times.slice(1).map((time, i) => (time - luma.times[i]) * 1000);
+  const missing = gaps.reduce((sum, gap) => (gap > period + LIMITS.frameGapMs ? sum + Math.max(1, Math.round(gap / period) - 1) : sum), 0);
+  const doubled = gaps.filter((gap) => gap < period - LIMITS.frameGapMs).length;
+  // The flashes in the list may not be all of them (one without a beep is left out), so the number
+  // of periods between the first and the last is the nearest whole one.
+  const spanMs = (flashes.at(-1) - flashes[0]) * 1000;
+  const cadenceMs = Math.round(spanMs / FLASH_PERIOD_MS) * FLASH_PERIOD_MS;
+  return { period, gaps: gaps.length, missing, doubled, flashes: flashes.length, offFrames: flashes.length > 1 ? (spanMs - cadenceMs) / period : NaN };
+}
+
+// A moving picture, no stamp with a hole in it, and the flash cadence of the Program. `flashes`: the
+// times of the flashes to use, when the picture has others (a measurement of sync lists the right ones).
+function checkSkipped(label, luma, fps, flashes) {
+  const facts = frameFacts(luma, fps, flashes);
+  const lo = Math.min(...luma.values);
+  const hi = Math.max(...luma.values);
+  check(`${label}: moving picture`, `${facts.flashes} flashes, luma ${f1(lo)} to ${f1(hi)}`, 'at least 2 flashes, black and white', facts.flashes >= 2 && lo < 126 && hi > 126);
+  check(`${label}: frames missing or doubled in the stamps`, `${facts.missing} missing, ${facts.doubled} doubled in ${facts.gaps} gaps`, `${LIMITS.skippedFrames}`, facts.missing === LIMITS.skippedFrames && facts.doubled === 0);
+  // Edges sit on frames: the span of n flashes is right within one frame, plus the rounding of two stamps.
+  const ok = Math.abs(facts.offFrames) <= LIMITS.cadenceFrames + LIMITS.frameGapMs / facts.period;
+  check(`${label}: flash cadence in the file`, `${f1(facts.offFrames)} frames off over ${facts.flashes} flashes`, `+/-${LIMITS.cadenceFrames} frame`, ok);
+  return facts;
+}
+
+// Frames in a file against what the time asked for.
+function checkFrameCount(label, luma, fps, seconds) {
+  const want = fps * seconds;
+  const n = luma.values.length;
+  check(`${label}: frames`, `${n}`, `${f1(want)} +/-${LIMITS.recordFramesPct}%`, Math.abs(n - want) <= (want * LIMITS.recordFramesPct) / 100);
+}
+
+// Seconds of picture and of sound that a file decodes to, also when it has no index (a killed file).
+async function decodedSeconds(file, tag, fps) {
+  const luma = await videoLuma(file, tag);
+  const sound = await audioWindows(file, tag);
+  return { video: luma.times.length ? luma.times.at(-1) + 1 / fps : 0, audio: sound.times.length ? sound.times.at(-1) + 0.001 : 0, luma };
+}
+
+// A file that was cut short: it decodes to at least `elapsed` minus `LIMITS.killedLossSeconds`.
+async function checkSurvived(label, file, tag, fps, elapsedSeconds) {
+  const bytes = fs.existsSync(file) ? fs.statSync(file).size : 0;
+  if (!check(`${label}: the file is there`, `${bytes} bytes`, 'not empty', bytes > 0)) return;
+  const got = await decodedSeconds(file, tag, fps);
+  const need = elapsedSeconds - LIMITS.killedLossSeconds;
+  check(`${label}: picture decodes to`, `${f1(got.video)} s of ${f1(elapsedSeconds)} s`, `at least ${f1(need)} s`, got.video >= need);
+  check(`${label}: sound decodes to`, `${f1(got.audio)} s of ${f1(elapsedSeconds)} s`, `at least ${f1(need)} s`, got.audio >= need);
+}
+
+// The session states since `mark`: none that is not `state`.
+function checkSession(client, mark, state, label = 'session') {
+  const other = client.events.slice(mark).filter((e) => e.type === 'session.state' && e.payload.state !== state);
+  check(label, other.length ? other.map((e) => e.payload.state).join(', ') : state, `stays ${state}`, other.length === 0);
+}
+
+// CPU of Bridge and of the recorder between two samples: information for the choice of the quality.
+async function loadSample(env, file) {
+  try {
+    const recorder = await findRecorder(env, file);
+    const found = await readProcesses([env.bridgePid, recorder]);
+    return { at: now(), bridge: found.get(env.bridgePid) ?? null, recorder: found.get(recorder) ?? null };
+  } catch (error) {
+    info('load', `no sample: ${error.message}`);
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The cases.
+
+// 20 s with no stream. The picture of the first seconds is a colour scene, then the sync camera.
+async function caseRecord(env) {
+  if (!needRecording(env)) return;
+  const fps = env.fps ?? FRAME_RATE;
+  const { width, height } = env.size;
+  await withSession(env, 'record', recordingDocument(env), { sceneId: COLOUR_SCENE }, async (client) => {
+    const sessionMark = client.mark();
+    const recording = await startRecording(client);
+    // The seconds count from the request: the file takes the frames from then on, and the state
+    // `recording` comes about a second later, when ffmpeg has written the first data.
+    await sleepUntil(recording.asked + 2000);
+    const before = await loadSample(env, recording.file);
+    await sleepUntil(recording.asked + COLOUR_SECONDS * 1000);
+    await client.request('program.setScene', { sceneId: SYNC_SCENE });
+    await sleepUntil(recording.asked + (RECORD_SECONDS - 3) * 1000);
+    const after = await loadSample(env, recording.file);
+    await sleepUntil(recording.asked + RECORD_SECONDS * 1000);
+    const ended = await stopRecording(client, recording);
+
+    check('recording ended', ended.state.state, 'idle', ended.state.state === 'idle');
+    check('recording.state on the way', recording.states().join(', '), 'starting, recording, stopping, idle', /^(starting, )*recording, stopping, idle$/.test(recording.states().join(', ')));
+    checkSession(client, sessionMark, 'ready');
+    const bytes = fs.statSync(recording.file).size;
+    const probe = await probeFile(recording.file);
+    checkPicture('file', probe, { width, height, fps });
+    await checkColour('file', recording.file, 'record', probe, 1);
+    const measured = await measureSync(recording.file, 'record');
+    checkFrameCount('file', measured.luma, fps, RECORD_SECONDS);
+    checkSkipped('file', measured.luma, fps, measured.matched);
+    checkSync('file', measured, { fps, seconds: RECORD_SECONDS - COLOUR_SECONDS });
+    const seconds = measured.luma.times.at(-1) + 1 / fps;
+    info('timing', `stop answered ${f1(ended.ms)} ms after the request; the file is ${f1(seconds)} s`);
+    info('file', `${recording.name}: ${f1(bytes / 1e6)} MB in ${f1(seconds)} s = ${round((bytes / 1e9 / seconds) * 3600, 3)} GB per hour`);
+    if (before?.recorder && after?.recorder) {
+      info('load', `recorder ${cores(before, after, 'recorder')} cores, Bridge ${cores(before, after, 'bridge')} cores; file seconds per second ${f1(seconds / ((ended.at - recording.asked - ended.ms) / 1000))}`);
+    }
+  });
+  await recordFolderError(env);
+}
+
+// The recording folder cannot be made: a file stands where the folder should go. Bridge is started
+// again for this with that folder, and again with the right one afterwards.
+async function recordFolderError(env) {
+  const blocker = path.join(WORK_DIR, 'not-a-folder');
+  const folder = path.join(blocker, 'recordings');
+  fs.writeFileSync(blocker, 'a file where a folder is wanted');
+  await restartBridge(env, folder);
+  try {
+    await withSession(env, 'record-folder', recordingDocument(env), {}, async (client) => {
+      const mark = client.mark();
+      const asked = now();
+      await client.request('recording.start', {}); // ack: accepted; the failure comes as a state
+      const failed = await client.waitFor(isRecordingState('error'), LIMITS.recordErrorMs, 'recording.state error', mark).catch(() => null);
+      check('folder that cannot be made: recording.state error', failed ? `${f1(failed.at - asked)} ms` : 'never', `within ${LIMITS.recordErrorMs} ms`, Boolean(failed));
+      const error = failed?.payload.error;
+      check('what it says', `code=${error?.code} reason=${error?.details?.reason}`, 'recording_failed, folder_unavailable', error?.code === 'recording_failed' && error?.details?.reason === 'folder_unavailable');
+      check('nothing was made', fs.existsSync(folder) ? 'the folder is there' : 'no folder', 'no folder', !fs.existsSync(folder));
+      checkSession(client, mark, 'ready');
+    });
+  } finally {
+    await restartBridge(env);
+    fs.rmSync(blocker, { force: true });
+  }
+}
+
+// Three recordings, started and stopped while the stream is live. The stream goes on as before, and
+// the file of the stream and every recording are in sync.
+async function caseRecordStream(env) {
+  if (!needRecording(env)) return;
+  const fps = env.fps ?? FRAME_RATE;
+  const { width, height } = env.size;
+  const doc = recordingDocument(env);
+  await withStream(env, 'record-stream', doc, { recordSeconds: SYNC_SECONDS, sceneId: SYNC_SCENE }, async (client, recorder) => {
+    const from = await startCounters(client);
+    const sessionMark = client.mark();
+    const files = [];
+    for (let i = 0; i < CYCLES; i++) {
+      const recording = await startRecording(client);
+      files.push(recording);
+      await sleepUntil(recording.asked + CYCLE_SECONDS * 1000);
+      const ended = await stopRecording(client, recording);
+      check(`recording ${i + 1} ended`, ended.state.state, 'idle', ended.state.state === 'idle');
+      await sleep(1000);
+    }
+    const to = counters(client);
+    checkSession(client, sessionMark, 'running', 'session while recording');
+    checkGrowth('stream during three recordings', from, to);
+    reportStats(client);
+    const names = new Set(files.map((recording) => recording.name));
+    check('files', `${files.map((recording) => recording.name).join(', ')}`, `${CYCLES} different names`, names.size === CYCLES);
+    await recorder.finished();
+    checkSync('stream', await measureSync(recorder.file, 'record-stream'), { fps, seconds: SYNC_SECONDS });
+    for (const [i, recording] of files.entries()) {
+      const label = `file ${i + 1}`;
+      const measured = await measureSync(recording.file, `record-stream-${i + 1}`);
+      checkPicture(label, await probeFile(recording.file), { width, height, fps });
+      checkFrameCount(label, measured.luma, fps, CYCLE_SECONDS);
+      checkSkipped(label, measured.luma, fps, measured.matched);
+      checkSync(label, measured, { fps, seconds: CYCLE_SECONDS });
+    }
+  });
+}
+
+// The publishing ffmpeg is killed while a recording runs, and the stream is resumed. The recording
+// does not notice, and its sound and picture stay in sync.
+async function caseRecordRtmpKilled(env) {
+  if (!needRecording(env)) return;
+  const fps = env.fps ?? FRAME_RATE;
+  const doc = recordingDocument(env);
+  await withStream(env, 'record-rtmp-killed', doc, { record: false, sceneId: SYNC_SCENE }, async (client) => {
+    await startCounters(client);
+    const recording = await startRecording(client);
+    await sleepUntil(recording.at + 6000);
+    const encoder = await findEncoder(env); // searched before the kill is timed
+    const killed = client.mark();
+    killOne(encoder);
+    info('killed', `ffmpeg PID ${encoder} of the stream, child of Bridge ${env.bridgePid}`);
+    const failed = await client.waitFor((e) => e.type === 'rtmp.state' && e.payload.state === 'error', 10000, 'rtmp.state error', killed).catch(() => null);
+    check('the stream ended (rtmp.state error)', failed ? 'error' : 'never', 'error: the kill did something', Boolean(failed));
+    await sleep(3000);
+    const resumed = client.mark();
+    await client.request('stream.resume', {});
+    const back = await client.waitFor((e) => e.type === 'rtmp.state' && ['live', 'error'].includes(e.payload.state), (LIMITS.resumeSeconds + 2) * 1000, 'live', resumed).catch(() => null);
+    check('live after stream.resume', back?.payload.state ?? 'never', 'live', back?.payload.state === 'live');
+    client.liveMark = resumed; // the error above was asked for
+    await sleepUntil(recording.asked + 20000);
+    const states = recording.states();
+    const ended = await stopRecording(client, recording);
+    check('recording.state while the stream died and came back', states.join(', '), 'recording, nothing else', states.every((state) => state === 'starting' || state === 'recording'));
+    check('recording ended', ended.state.state, 'idle', ended.state.state === 'idle');
+    const measured = await measureSync(recording.file, 'record-rtmp-killed');
+    checkFrameCount('file', measured.luma, fps, 20);
+    checkSkipped('file', measured.luma, fps, measured.matched);
+    checkSync('file', measured, { fps, seconds: 20 });
+  });
+}
+
+// The recorder's ffmpeg is killed: its state is `error` quickly, the stream does not notice, and the
+// file plays. Then a new recording works.
+async function caseRecordKilled(env) {
+  if (!needRecording(env)) return;
+  const fps = env.fps ?? FRAME_RATE;
+  const doc = recordingDocument(env);
+  await withStream(env, 'record-killed', doc, { record: false, sceneId: SYNC_SCENE }, async (client) => {
+    const from = await startCounters(client);
+    const recording = await startRecording(client);
+    await sleepUntil(recording.at + 8000);
+    const pid = await findRecorder(env, recording.file); // searched before the kill is timed
+    const killed = client.mark();
+    const killedAt = now();
+    killOne(pid);
+    info('killed', `ffmpeg PID ${pid} of the recording, child of Bridge ${env.bridgePid}`);
+    const failed = await client.waitFor(isRecordingState('error'), 10000, 'recording.state error', killed).catch(() => null);
+    const errorMs = failed ? failed.at - killedAt : NaN;
+    check('recording.state error after the kill', failed ? `${f1(errorMs)} ms` : 'never', `within ${LIMITS.recordKillErrorMs} ms`, errorMs <= LIMITS.recordKillErrorMs);
+    const error = failed?.payload.error;
+    info('what it says', `code=${error?.code} reason=${error?.details?.reason} exitCode=${error?.details?.exitCode}`);
+    check('code', `${error?.code}`, 'recording_failed', error?.code === 'recording_failed');
+    await sleep(3000);
+    checkGrowth('stream after the kill of the recorder', from, counters(client));
+    await checkSurvived('killed file', recording.file, 'record-killed', fps, ((failed?.at ?? now()) - recording.at) / 1000);
+
+    // The state `error` is not a dead end: the next recording starts.
+    const again = await startRecording(client);
+    await sleepUntil(again.at + 4000);
+    const ended = await stopRecording(client, again);
+    check('a new recording after the error', `${ended.state.state}, ${again.name}`, 'idle, another file', ended.state.state === 'idle' && again.name !== recording.name);
+  });
+}
+
+// Bridge itself is killed by its PID, with a recording and a stream: no ffmpeg of ours is left after
+// 5 s, and the file plays. Bridge is started again for the cases after this one.
+async function caseRecordBridgeKilled(env) {
+  if (!needRecording(env)) return;
+  const fps = env.fps ?? FRAME_RATE;
+  const doc = recordingDocument(env);
+  await withStream(env, 'record-bridge-killed', doc, { record: false, sceneId: SYNC_SCENE, checkLive: false }, async (client) => {
+    const recording = await startRecording(client);
+    await sleepUntil(recording.at + 8000);
+    const children = (await bridgeChildLines(env)).map((line) => /^(\d+) (.*)$/.exec(line.trim())).filter(Boolean);
+    const pids = children.map((match) => Number(match[1]));
+    // The stream's encoder and the recorder at least, or the check below proves nothing.
+    check('processes of Bridge before the kill', `${pids.length}: ${children.map((match) => match[2].slice(-40)).join(' | ')}`, 'at least 2 (stream and recording)', pids.length >= 2);
+    const killedAt = now();
+    const gone = new Promise((resolve) => env.bridge.once('exit', resolve));
+    killOne(env.bridgePid);
+    info('killed', `Bridge PID ${env.bridgePid}, with ${pids.length} children`);
+    await Promise.race([gone, sleep(5000)]);
+    await sleep(LIMITS.orphanSeconds * 1000);
+    const left = pids.length ? await stillRunning(pids) : [];
+    check('our processes left after the kill', left.length ? left.join(', ') : 'none', `none after ${LIMITS.orphanSeconds} s`, left.length === 0);
+    for (const pid of left) {
+      try {
+        process.kill(pid, 'SIGKILL'); // a child of the Bridge of this script; do not leave it running
+      } catch {
+        // gone already
+      }
+    }
+    await checkSurvived('file of the killed Bridge', recording.file, 'record-bridge-killed', fps, (killedAt - recording.at) / 1000);
+    await restartBridge(env);
+  });
+}
+
+// A change of the output profile in the middle of a recording closes the file and opens another.
+// Both have the size and the rate of their profile, and a moving picture.
+async function caseRecordProfile(env) {
+  if (!needRecording(env)) return;
+  const first = { frameRate: 30, size: { width: 320, height: 180 } };
+  const second = { frameRate: 25, size: { width: 640, height: 360 } };
+  await withSession(env, 'record-profile', recordingDocument(env, first), {}, async (client) => {
+    const sessionMark = client.mark();
+    const one = await startRecording(client);
+    await sleepUntil(one.at + 8000);
+    const changed = client.mark();
+    const changedAt = now();
+    const revision = client.revision + 1;
+    await client.request('project.update', { revision, baseRevision: client.revision, project: recordingDocument(env, second) });
+    client.revision = revision;
+    const opened = await client.waitFor((e) => isRecordingState('recording')(e) && e.payload.file !== one.name, 20000, 'the second file', changed).catch(() => null);
+    if (!check('a second file after the change', opened ? opened.payload.file : 'none', 'another file', Boolean(opened))) return;
+    info('between the files', `${f1(opened.at - changedAt)} ms from project.update to the second file`);
+    const twoFile = recordingPath(opened.payload);
+    await sleepUntil(opened.at + 8000);
+    const ended = await stopRecording(client, { file: twoFile });
+    check('recording ended', ended.state.state, 'idle', ended.state.state === 'idle');
+    const states = stateNames(client.events.slice(changed));
+    check('recording.state through the change', states.join(', '), 'starting, recording, stopping, idle', /^(starting, )+recording, stopping, idle$/.test(states.join(', ')));
+    checkSession(client, sessionMark, 'ready');
+    for (const [label, file, profile] of [['file 1', one.file, first], ['file 2', twoFile, second]]) {
+      const probe = await probeFile(file);
+      checkPicture(label, probe, { ...profile.size, fps: profile.frameRate });
+      const luma = await videoLuma(file, `record-profile-${label.at(-1)}`);
+      checkSkipped(label, luma, profile.frameRate);
+      // The rate of the stamps is the rate of the profile, not only the one the header says.
+      const rate = (luma.times.length - 1) / (luma.times.at(-1) - luma.times[0]);
+      check(`${label}: frame rate of the stamps`, f1(rate), `${profile.frameRate} +/-${LIMITS.recordFramesPct}%`, Math.abs(rate - profile.frameRate) <= (profile.frameRate * LIMITS.recordFramesPct) / 100);
+    }
   });
 }
 
@@ -1543,6 +2164,13 @@ const CASES = {
   'sync-offset': { run: caseSyncOffset, default: true, sync: true },
   fade: { run: caseFade, default: true },
   'sync-long': { run: caseSyncLong, default: false, sync: true },
+  record: { run: caseRecord, default: true, sync: true },
+  'record-stream': { run: caseRecordStream, default: true, sync: true },
+  'record-rtmp-killed': { run: caseRecordRtmpKilled, default: true, sync: true },
+  'record-killed': { run: caseRecordKilled, default: true, sync: true },
+  'record-bridge-killed': { run: caseRecordBridgeKilled, default: true, sync: true },
+  'record-profile': { run: caseRecordProfile, default: true, sync: true },
+  'record-long': { run: caseRecordLong, default: false, sync: true },
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -1603,11 +2231,11 @@ async function preflight(args) {
   if (problems.length) throw new Error(`not starting:\n  ${problems.join('\n  ')}`);
 }
 
-async function startBridge(sync) {
+async function startBridge(sync, recordingDir = RECORDING_DIR) {
   fs.mkdirSync(LOG_DIR, { recursive: true });
   fs.mkdirSync(ASSET_DIR, { recursive: true });
   const child = track(
-    spawn(BRIDGE_EXE, ['--port', String(PORT), '--log-dir', LOG_DIR, '--asset-dir', ASSET_DIR, '--recording-dir', RECORDING_DIR, '--no-monitor', ...(sync ? ['--av-sync-test'] : [])], {
+    spawn(BRIDGE_EXE, ['--port', String(PORT), '--log-dir', LOG_DIR, '--asset-dir', ASSET_DIR, '--recording-dir', recordingDir, '--no-monitor', ...(sync ? ['--av-sync-test'] : [])], {
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
       cwd: DIR,
@@ -1617,10 +2245,31 @@ async function startBridge(sync) {
   let tail = '';
   for (const stream of [child.stdout, child.stderr]) stream.on('data', (c) => (tail = (tail + c).slice(-3000)));
   child.once('exit', (code) => {
-    if (!shuttingDown) console.error(`Bridge (PID ${child.pid}) exited with ${code}. Last output:\n${tail}`);
+    if (!shuttingDown && !endedOnPurpose.has(child.pid)) console.error(`Bridge (PID ${child.pid}) exited with ${code}. Last output:\n${tail}`);
   });
-  console.log(`Bridge started: PID ${child.pid}, port ${PORT}, logs ${LOG_DIR}${sync ? ', --av-sync-test' : ''}`);
+  console.log(`Bridge started: PID ${child.pid}, port ${PORT}, logs ${LOG_DIR}, recordings ${recordingDir}${sync ? ', --av-sync-test' : ''}`);
   return child;
+}
+
+// Ends the Bridge of this script by its PID, waits until it is gone, and starts it again (with
+// another recording folder, if asked) so that the cases after this one find it. `env.bridge` and
+// `env.bridgePid` are the new one. A Bridge that is gone already is only started again.
+async function restartBridge(env, recordingDir = RECORDING_DIR) {
+  const old = env.bridge;
+  if (old.exitCode === null && old.signalCode === null) {
+    const gone = new Promise((resolve) => old.once('exit', resolve));
+    try {
+      killOne(old.pid);
+    } catch {
+      // gone between the check and the kill
+    }
+    await Promise.race([gone, sleep(10000)]);
+  }
+  await sleep(500); // the port is free a moment after the exit
+  env.bridge = await startBridge(env.sync, recordingDir);
+  env.bridgePid = env.bridge.pid;
+  const probe = await Client.connect('restart-probe'); // up when it answers
+  probe.close();
 }
 
 // Stops our Bridge by PID after the last stream has stopped. Windows keeps its files locked until then.
@@ -1638,10 +2287,11 @@ async function main() {
   await preflight(args);
   fs.rmSync(WORK_DIR, { recursive: true, force: true });
   fs.mkdirSync(WORK_DIR, { recursive: true });
-  const env = { rtmp: args.rtmp, minutes: args.minutes ?? 1, longMinutes: args.minutes ?? 3, fps: args.fps, size: args.size, revision: 0, bridgePid: null, features: [] };
+  const env = { rtmp: args.rtmp, minutes: args.minutes ?? 1, longMinutes: args.minutes ?? 3, fps: args.fps, size: args.size, revision: 0, bridge: null, bridgePid: null, features: [], sync: false };
   console.log(`av-check: cases ${args.cases.join(', ')}; stream ${env.rtmp}/${STREAM_KEY}; node ${process.version}`);
-  const bridge = await startBridge(args.cases.some((name) => CASES[name].sync));
-  env.bridgePid = bridge.pid;
+  env.sync = args.cases.some((name) => CASES[name].sync);
+  env.bridge = await startBridge(env.sync);
+  env.bridgePid = env.bridge.pid;
 
   // Capabilities: the features this check needs must be advertised, or nothing else means anything.
   currentCase = 'capabilities';
@@ -1675,13 +2325,14 @@ async function main() {
   console.log('---');
   console.log(failed.length ? `FAILED ${failed.length} of ${results.length}:\n  ${failed.map((r) => r.name).join('\n  ')}` : `ALL ${results.length} PASSED`);
   shuttingDown = true;
-  await stopBridge(bridge);
+  await stopBridge(env.bridge);
   if (!failed.length && !args.keep) {
     // The recordings and the media made here go; the logs stay.
     fs.rmSync(WORK_DIR, { recursive: true, force: true });
+    fs.rmSync(RECORDING_DIR, { recursive: true, force: true });
     for (const file of fs.existsSync(ASSET_DIR) ? fs.readdirSync(ASSET_DIR) : []) if (/^[0-9a-f]{64}$/.test(file)) fs.rmSync(path.join(ASSET_DIR, file), { force: true });
   } else {
-    console.log(`kept: ${WORK_DIR} and ${ASSET_DIR}`);
+    console.log(`kept: ${WORK_DIR}, ${RECORDING_DIR} and ${ASSET_DIR}`);
   }
   return failed.length ? 1 : 0;
 }

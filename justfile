@@ -293,9 +293,16 @@ win-ffmpeg-beside: fetch-ffmpeg-win
 # Arguments: case names (file, file-missing, overlay, overlay-policy, routing, ffmpeg-killed, sync,
 # sync-effects, sync-offset, fade run without names, in about 11 minutes; sync-long only by name; the
 # sync cases start Bridge with `--av-sync-test`; `fade` needs the feature scene_transitions and
-# says FAIL when Bridge does not advertise it), `--minutes N` for `file` and `sync-long` (3 or more),
-# `--fps N` for the sync cases, `--size WxH` for `sync-long`.
+# says FAIL when Bridge does not advertise it), `--minutes N` for `file`, `sync-long` and `record-long`
+# (3 or more), `--fps N` for the sync and record cases, `--size WxH` for `sync-long`, `record-long` and
+# the record cases.
+# The recordings of step R10 (record, record-stream, record-rtmp-killed, record-killed,
+# record-bridge-killed, record-profile) run without names too, in about 5 more minutes, into a
+# `recordings` folder beside the script; each says FAIL when Bridge does not advertise `recording`.
+# `record-long` only by name. CPU, speed and GB per hour of the recorder at 1080p:
+#   just av-check-win record --size 1920x1080 --fps 30   (and --fps 60)
 # The two-hour soak: just av-check-win sync-long --minutes 120 --fps 30 --size 1920x1080
+# With a recording as well: just av-check-win record-long --minutes 120 --fps 30 --size 1920x1080
 [linux]
 av-check-win *args: build-win win-ffmpeg-beside
     #!/usr/bin/env bash
