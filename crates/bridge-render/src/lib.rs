@@ -20,6 +20,7 @@ mod shared_texture;
 mod text;
 mod text_ink;
 pub mod textures;
+pub mod transition;
 mod yuv;
 
 pub use color::Rgba;
@@ -33,3 +34,4 @@ pub use program::{
 };
 pub use recovery::RendererSetup;
 pub use textures::{AssetDir, TextureStatus};
+pub use transition::{MAX_TRANSITION_MS, Mix, fade_progress};
