@@ -13,12 +13,14 @@ mod avsync;
 mod child_guard;
 mod classify;
 mod decode;
+mod disk;
 mod encoders;
 mod locate;
 mod output;
 mod probe;
 mod process;
 mod progress;
+mod recording_file;
 mod target;
 
 pub use args::{EncoderJob, Input, build_args, redacted_args};
@@ -28,6 +30,7 @@ pub use decode::{
     AudioClips, AudioFileSessions, OutputStream, PlayClock, ProbedInput, VideoSessions, align, decode_args,
     parse_input, parse_output_stream,
 };
+pub use disk::{DiskLimits, FreeSpace, free_bytes};
 pub use encoders::{EncoderSpec, LIBX264, Pick, candidates, candidates_for, info, pick, spec};
 pub use locate::{EXE_NAME, locate};
 pub use output::{
@@ -37,4 +40,5 @@ pub use output::{
 pub use probe::{probe_encoders, version};
 pub use process::{AudioTelemetry, Telemetry};
 pub use progress::{EncoderProgress, ProgressParser};
+pub use recording_file::file_name as recording_file_name;
 pub use target::{Destination, MASK, NotUtf8Path, Target};
