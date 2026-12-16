@@ -53,6 +53,9 @@ pub const FEATURE_AUDIO_MONITOR: &str = "audio_monitor";
 pub const FEATURE_SYSTEM_AUDIO: &str = "system_audio";
 /// `capabilities.features` value: `overlay.voice.*` commands play overlay sounds. Added in 1.6.
 pub const FEATURE_OVERLAY_SOUNDS: &str = "overlay_sounds";
+/// `capabilities.features` value: a Program change to a scene whose default transition is a
+/// `fade` fades in. Added in 1.8.
+pub const FEATURE_SCENE_TRANSITIONS: &str = "scene_transitions";
 
 /// A GPU adapter Bridge can render with. Added in 1.5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
