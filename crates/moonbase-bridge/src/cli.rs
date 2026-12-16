@@ -57,6 +57,14 @@ pub(crate) struct Cli {
     #[arg(long, env = "MOONBASE_BRIDGE_AUDIO_TEST_TONE")]
     pub(crate) audio_test_tone: bool,
 
+    /// Replaces the camera and microphone `moonbase:sync-test` with a flash and a beep that start
+    /// together, so a recording of the stream shows how far the sound lags the picture.
+    ///
+    /// Diagnostics: the devices are in no list. Bridge does not check device ids, so a document
+    /// that names them loads. Used by `tools/av-check.mjs`.
+    #[arg(long, env = "MOONBASE_BRIDGE_AV_SYNC_TEST")]
+    pub(crate) av_sync_test: bool,
+
     /// Does not play the headphone monitor, and does not advertise `audio_monitor`: the browser
     /// plays it.
     ///
@@ -109,6 +117,7 @@ mod tests {
         assert_eq!(cli.port, DEFAULT_PORT);
         assert!(!cli.simulate_output);
         assert!(!cli.audio_test_tone);
+        assert!(!cli.av_sync_test);
         assert!(!cli.no_monitor);
         assert_eq!(cli.capture_path, CapturePathChoice::Auto);
         assert_eq!(cli.ffmpeg, None);
@@ -153,6 +162,12 @@ mod tests {
     fn simulate_output_flag() {
         let cli = Cli::try_parse_from(["moonbase-bridge", "--simulate-output"]).unwrap();
         assert!(cli.simulate_output);
+    }
+
+    #[test]
+    fn av_sync_test_flag() {
+        let cli = Cli::try_parse_from(["moonbase-bridge", "--av-sync-test"]).unwrap();
+        assert!(cli.av_sync_test);
     }
 
     #[test]

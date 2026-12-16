@@ -33,7 +33,10 @@ use bridge_encoder::{
     AudioClips, AudioFileSessions, FfmpegConfig, FfmpegOutput, Input, ShutdownTrigger, Telemetry, VideoSessions,
     shutdown_pair,
 };
-use bridge_platform::{AudioManager, DeviceWatcher, GpuShareSlot, SourceManager, TestToneSessions, test_tone_key};
+use bridge_platform::{
+    AudioManager, DeviceWatcher, GpuShareSlot, SourceManager, SyncTestAudio, SyncTestSessions, TestToneSessions,
+    test_tone_key,
+};
 use bridge_render::{
     AssetDir, Compositor, FrameBus, PreviewSubscription, ProgramHooks, ProgramRenderer, RendererSetup, Size,
     SoftwareAdapter, SourceEvent,
@@ -177,6 +180,10 @@ impl AudioSetup {
         if let Some(assets) = &files.assets {
             // A file source plays the file of the asset store, decoded by `ffmpeg`.
             factory = Box::new(AudioFileSessions::new(files.ffmpeg.clone(), assets.clone(), factory));
+        }
+        if cli.av_sync_test {
+            factory = Box::new(SyncTestAudio::new(factory));
+            tracing::warn!("the camera and microphone moonbase:sync-test flash and beep together (--av-sync-test)");
         }
         if test_tone {
             factory = Box::new(TestToneSessions::new(factory));
@@ -451,15 +458,14 @@ fn monitor_config(
 ///
 /// The source manager starts first, reading the renderer's share from a slot: the renderer may
 /// be rebuilt on another device later, and capture follows it (D12).
-fn open_renderer(
-    capture_path: CapturePathChoice,
-    gpu: Option<&str>,
-    assets: Option<AssetDir>,
-    ffmpeg: Option<PathBuf>,
-) -> Option<(Render, RendererInfo)> {
+fn open_renderer(cli: &Cli, assets: Option<AssetDir>, ffmpeg: Option<PathBuf>) -> Option<(Render, RendererInfo)> {
     let slot = GpuShareSlot::resetting();
     let tick_hint = Arc::new(AtomicU64::new(0));
     let mut sessions = bridge_platform::system_sessions_with(slot.clone());
+    if cli.av_sync_test {
+        // The camera `moonbase:sync-test` flashes; the audio side is wired in `AudioSetup`.
+        sessions = Box::new(SyncTestSessions::new(sessions));
+    }
     if let Some(assets) = &assets {
         // Video files are sources like the devices, decoded by `ffmpeg`.
         sessions = Box::new(VideoSessions::new(
@@ -476,7 +482,7 @@ fn open_renderer(
             None
         }
     };
-    let mut setup = RendererSetup::new(gpu.map(ToOwned::to_owned), capture_path == CapturePathChoice::Auto);
+    let mut setup = RendererSetup::new(cli.gpu.clone(), cli.capture_path == CapturePathChoice::Auto);
     setup.assets = assets;
     setup.sources.clone_from(&sources);
     setup.share = Some(slot);
@@ -552,8 +558,7 @@ async fn main() -> Result<()> {
     // Video files need it even when nothing is streamed. `discover_ffmpeg` says when it is missing.
     let decoder = bridge_encoder::locate(cli.ffmpeg.as_deref());
     let audio_files = AudioFiles::new(decoder.clone(), assets.as_deref());
-    let (render, renderer_info) =
-        open_renderer(cli.capture_path, cli.gpu.as_deref(), asset_dir_for_render, decoder).unzip();
+    let (render, renderer_info) = open_renderer(&cli, asset_dir_for_render, decoder).unzip();
 
     let (mut features, preview) = preview_and_features(render.as_ref(), assets.is_some());
     let meter = Arc::default();

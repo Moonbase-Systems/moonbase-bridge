@@ -28,6 +28,7 @@ mod loopback_state;
 mod manager;
 mod preview;
 mod share;
+mod sync_test;
 pub mod tone_check;
 mod video;
 mod window;
@@ -57,6 +58,10 @@ pub use loopback_state::LoopbackState;
 pub use manager::{LINGER, RECOVERY_DELAYS, RETRY, Session, SessionFactory, SessionKey, SourceManager, Subscription};
 pub use preview::{PreviewDemand, PreviewLease, PreviewPace, PreviewPath, PreviewPicture, preview_size};
 pub use share::{GpuShareSlot, is_device_removed};
+pub use sync_test::{
+    BEEP_AMPLITUDE, BEEP_HZ, FLASH_NS, FLASH_PERIOD_NS, SYNC_TEST_DEVICE, SyncTestAudio, SyncTestSessions, flash_on,
+    next_edge, sync_test_key,
+};
 pub use video::VideoKey;
 pub use window::{SystemWindow, WINDOW_ID_PREFIX, WindowId, WindowMatch, match_window, picker_list};
 
