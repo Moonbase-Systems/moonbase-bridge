@@ -74,12 +74,72 @@ struct RingShared {
 
 type ReaderSlot = Arc<Mutex<Option<AudioReader>>>;
 
+/// Where the sound a film decoder writes comes from in the film, for one stretch of sound that is
+/// continuous: no pause, no restart, no skip. All times are on the `MediaClock`, in nanoseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilmRun {
+    /// When the run would have started with no pause or delay: the sound of time `t` is at
+    /// `seek_ns + t - start_ns` in the file.
+    pub start_ns: u64,
+    /// Where in the file the run started.
+    pub seek_ns: u64,
+    /// The time the film takes to come round again when it loops by itself, as measured. `None`
+    /// for a film that plays once, which has no turn to wrap at.
+    pub period_ns: Option<u64>,
+    /// The time of the first sound of this stretch. Nothing before it has this position: before
+    /// it there is silence, or the end of another run.
+    pub from_ns: u64,
+    /// The end of the newest sound written. Nothing after it is known.
+    pub to_ns: u64,
+}
+
+/// The place in the film of the sound a film decoder writes, for the one who reports it. A
+/// decoder sets it with every packet and clears it when its sound ends, so what it holds is
+/// always an anchor and never a position that moves: [`Self::position_ms`] evaluates it at a time.
+///
+/// Only the decoder's thread and the thread that reads the levels touch it. The mix thread never
+/// does, so the mutex cannot hold it up.
+#[derive(Debug, Clone, Default)]
+pub struct FilmClock(Arc<Mutex<Option<FilmRun>>>);
+
+impl FilmClock {
+    /// Where the sound of the newest packet comes from.
+    pub fn set(&self, run: FilmRun) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(run);
+    }
+
+    /// The sound has ended or is not a plain stretch of a film any more.
+    pub fn clear(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// The place in the film, in milliseconds, of the sound that was written for the time
+    /// `at_ns`. `None` when nothing is known: no run, a time before the first sound of the
+    /// stretch or after the newest, or a run that does not fit the clock.
+    pub fn position_ms(&self, at_ns: u64) -> Option<f64> {
+        let run = (*self.0.lock().unwrap_or_else(PoisonError::into_inner))?;
+        if at_ns < run.from_ns || at_ns > run.to_ns {
+            return None;
+        }
+        let mut position = run.seek_ns.checked_add(at_ns.checked_sub(run.start_ns)?)?;
+        if let Some(period) = run.period_ns {
+            position = position.checked_rem(period)?;
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a position below 100 days is exact in f64 nanoseconds"
+        )]
+        Some(position as f64 / 1e6)
+    }
+}
+
 /// The producer end of an audio session. A session opens rings and publishes status here.
 #[derive(Clone)]
 pub struct AudioSink {
     format: watch::Sender<Option<AudioFormat>>,
     status: watch::Sender<LiveStatus>,
     reader: ReaderSlot,
+    film: FilmClock,
 }
 
 impl std::fmt::Debug for AudioSink {
@@ -94,16 +154,19 @@ impl AudioSink {
         let (format, format_rx) = watch::channel(None);
         let (status, status_rx) = watch::channel(LiveStatus::Starting);
         let reader = ReaderSlot::default();
+        let film = FilmClock::default();
         (
             Self {
                 format,
                 status,
                 reader: Arc::clone(&reader),
+                film: film.clone(),
             },
             AudioLive {
                 format: format_rx,
                 status: status_rx,
                 reader,
+                film,
             },
         )
     }
@@ -148,6 +211,11 @@ impl AudioSink {
     pub fn status(&self) -> LiveStatus {
         self.status.borrow().clone()
     }
+
+    /// Where the sound of a film decoder is in its film. Only a film decoder sets it.
+    pub fn film_clock(&self) -> &FilmClock {
+        &self.film
+    }
 }
 
 /// The reading side of a session. Clones see the same session.
@@ -158,9 +226,15 @@ pub struct AudioLive {
     /// Session status.
     pub status: watch::Receiver<LiveStatus>,
     reader: ReaderSlot,
+    film: FilmClock,
 }
 
 impl AudioLive {
+    /// Where the sound is in its film, for a session that plays a film's sound. Empty otherwise.
+    pub fn film_clock(&self) -> &FilmClock {
+        &self.film
+    }
+
     /// The reader of the newest ring, once. Only the mixer's control thread calls it.
     pub fn take_reader(&self) -> Option<AudioReader> {
         self.reader.lock().unwrap_or_else(PoisonError::into_inner).take()
@@ -407,6 +481,74 @@ mod tests {
         // A packet without a time continues from the previous end.
         writer.write_silence(480, None);
         assert_eq!(reader.last_packet_end_ns(), Some(21_000_000));
+    }
+
+    fn run() -> FilmRun {
+        FilmRun {
+            start_ns: 1_000_000_000,
+            seek_ns: 0,
+            period_ns: None,
+            from_ns: 1_000_000_000,
+            to_ns: 1_010_000_000,
+        }
+    }
+
+    #[test]
+    fn a_film_clock_is_one_for_the_sink_and_the_live_source() {
+        let (sink, live) = AudioSink::new();
+        assert_eq!(live.film_clock().position_ms(5), None);
+        sink.film_clock().set(run());
+        assert_eq!(live.clone().film_clock().position_ms(1_005_000_000), Some(5.0));
+        sink.film_clock().clear();
+        assert_eq!(live.film_clock().position_ms(1_005_000_000), None);
+    }
+
+    #[test]
+    fn the_position_is_the_seek_plus_the_time_since_the_start() {
+        let clock = FilmClock::default();
+        clock.set(FilmRun {
+            seek_ns: 250_000_000,
+            to_ns: 2_000_000_000,
+            ..run()
+        });
+        assert_eq!(clock.position_ms(1_000_000_000), Some(250.0));
+        assert_eq!(clock.position_ms(1_500_000_000), Some(750.0));
+    }
+
+    #[test]
+    fn a_loop_wraps_at_its_period() {
+        let clock = FilmClock::default();
+        clock.set(FilmRun {
+            period_ns: Some(1_927_255_000),
+            to_ns: u64::MAX,
+            ..run()
+        });
+        // 1800 turns on: a period that is 19 ms short would be 35 s off.
+        let at = 1_000_000_000 + 1800 * 1_927_255_000 + 500_000_000;
+        let position = clock.position_ms(at).expect("position");
+        assert!((position - 500.0).abs() < 1e-3, "{position}");
+    }
+
+    #[test]
+    fn nothing_is_known_before_the_stretch_or_after_its_newest_sound() {
+        let clock = FilmClock::default();
+        clock.set(FilmRun {
+            start_ns: 900_000_000,
+            ..run()
+        });
+        assert_eq!(clock.position_ms(999_999_999), None, "the old run is still heard");
+        assert_eq!(clock.position_ms(1_000_000_000), Some(100.0));
+        assert_eq!(clock.position_ms(1_010_000_001), None, "no sound written for it");
+    }
+
+    #[test]
+    fn a_zero_period_has_no_position() {
+        let clock = FilmClock::default();
+        clock.set(FilmRun {
+            period_ns: Some(0),
+            ..run()
+        });
+        assert_eq!(clock.position_ms(1_000_000_000), None);
     }
 
     #[test]
