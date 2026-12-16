@@ -78,6 +78,27 @@ build-win:
 build-win-release:
     cargo xwin build --release --locked --target {{ win_target }} -p moonbase-bridge
 
+# Build the Windows x64 package in target/package. Give Studio's origin; without it the package is -dev
+[linux]
+package-win origins="": fetch-ffmpeg-win
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -n "{{ origins }}" ]]; then
+        node tools/package-win.mjs --check-origins "{{ origins }}"
+        export MOONBASE_BRIDGE_DEFAULT_ORIGINS="{{ origins }}"
+    else
+        unset MOONBASE_BRIDGE_DEFAULT_ORIGINS
+    fi
+    # Static CRT: a clean Windows has no VCRUNTIME140.dll. The remap keeps home paths out of the exe.
+    export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-feature=+crt-static --remap-path-prefix=${HOME}=/build"
+    just build-win-release
+    just assemble-win "target/{{ win_target }}/release/moonbase-bridge.exe" "{{ origins }}"
+
+# Pack an already built moonbase-bridge.exe and check the package
+[linux]
+assemble-win exe origins="":
+    node tools/package-win.mjs --exe "{{ exe }}" --ffmpeg-dir "{{ ffmpeg_win_dir }}" --origins "{{ origins }}" --out target/package
+
 # Run Bridge on Windows with debug logs (stops a leftover instance first)
 [linux]
 run-win *args: stop-win build-win win-ffmpeg-beside
@@ -237,8 +258,9 @@ fetch-ffmpeg-win:
     fi
     mkdir -p "${dir}" target/ffmpeg/download
     zip="target/ffmpeg/download/{{ ffmpeg_win_name }}.zip"
+    # FFMPEG_WIN_URL points to a mirror of the pinned zip. The SHA-256 check below still decides.
     curl -fL --retry 3 -o "${zip}" \
-        "https://github.com/BtbN/FFmpeg-Builds/releases/download/{{ ffmpeg_win_tag }}/{{ ffmpeg_win_name }}.zip"
+        "${FFMPEG_WIN_URL:-https://github.com/BtbN/FFmpeg-Builds/releases/download/{{ ffmpeg_win_tag }}/{{ ffmpeg_win_name }}.zip}"
     echo "{{ ffmpeg_win_sha256 }}  ${zip}" | sha256sum -c -
     unzip -o -j "${zip}" "{{ ffmpeg_win_name }}/bin/ffmpeg.exe" "{{ ffmpeg_win_name }}/LICENSE.txt" -d "${dir}"
     rm "${zip}"

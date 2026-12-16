@@ -92,7 +92,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       const [exe, ffmpegDir, origins, out] = ['--exe', '--ffmpeg-dir', '--origins', '--out'].map(opt);
       if (!exe || !ffmpegDir || origins === undefined || !out) fail('usage: --exe <exe> --ffmpeg-dir <dir> --origins <list> --out <dir>');
       mkdirSync(out, { recursive: true });
-      build({ exe, ffmpegDir, origins, out });
+      build({ exe, ffmpegDir, origins, out: path.resolve(out) });
     }
   } catch (e) {
     fail(e.message);
