@@ -299,6 +299,8 @@ win-ffmpeg-beside: fetch-ffmpeg-win
 # The recordings of step R10 (record, record-stream, record-rtmp-killed, record-killed,
 # record-bridge-killed, record-profile) run without names too, in about 5 more minutes, into a
 # `recordings` folder beside the script; each says FAIL when Bridge does not advertise `recording`.
+# The benchmark of the wizard (bench, bench-preempt, bench-refuse) runs without names too, in about a
+# minute with one encoder, and prints its numbers; each says FAIL when Bridge does not advertise `benchmark`.
 # `record-long` only by name. CPU, speed and GB per hour of the recorder at 1080p:
 #   just av-check-win record --size 1920x1080 --fps 30   (and --fps 60)
 # The two-hour soak: just av-check-win sync-long --minutes 120 --fps 30 --size 1920x1080
