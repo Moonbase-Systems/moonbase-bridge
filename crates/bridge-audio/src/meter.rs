@@ -10,9 +10,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use bridge_contract::SourceId;
 use bridge_contract::{AudioLevels, ChannelLevel, LevelReading};
+use bridge_platform::FilmClock;
 use bridge_project::ChannelId;
 
+use crate::block::SAMPLE_RATE;
 use crate::drift::InputStats;
+use crate::effects::latency_frames;
+use crate::pcm::BASE_LATENCY_FRAMES;
 use crate::plan::MixPlan;
 
 /// Samples the RMS is taken over: about 43 ms at 48 kHz.
@@ -125,12 +129,42 @@ fn reading(level: CellReading) -> LevelReading {
     }
 }
 
+/// The film a channel plays, when it plays exactly one: where its sound is in the film, and the
+/// time its sound needs from the decoder to the bus.
+#[derive(Debug)]
+pub(crate) struct ChannelFilm {
+    clock: FilmClock,
+    stats: Arc<InputStats>,
+    /// The input's reserve and resampler, and the channel's effects, in nanoseconds.
+    mix_ns: u64,
+}
+
+/// Nanoseconds of `frames` of the mix, 48 kHz.
+fn frames_ns(frames: usize) -> u64 {
+    u64::try_from(frames as u128 * 1_000_000_000 / u128::from(SAMPLE_RATE)).unwrap_or(u64::MAX)
+}
+
+impl ChannelFilm {
+    /// The place in the film of the sound that leaves the monitor at `clock_ns`, when the monitor
+    /// takes `monitor_ns` from the mixer to the ear. `None` when nothing is known: the input is
+    /// not live, the clock has no run, or the time falls outside it.
+    fn position_ms(&self, now_ns: u64, clock_ns: u64, monitor_ns: u64) -> Option<f64> {
+        if !self.stats.live(now_ns) {
+            return None;
+        }
+        let at = clock_ns.checked_sub(monitor_ns)?.checked_sub(self.mix_ns)?;
+        self.clock.position_ms(at)
+    }
+}
+
 /// The cells of one plan, in plan order.
 #[derive(Debug)]
 pub(crate) struct MeterBoard {
     pub(crate) channels: Vec<(ChannelId, Arc<LevelCell>)>,
     /// The inputs of each channel, in the order of `channels`: what `live` is read from.
     inputs: Vec<Vec<Arc<InputStats>>>,
+    /// The film of each channel that plays exactly one, in the order of `channels`.
+    films: Vec<Option<ChannelFilm>>,
     pub(crate) master: Arc<LevelCell>,
     /// The overlay bus. It reads the floor while no voice plays.
     pub(crate) overlay: Arc<LevelCell>,
@@ -152,13 +186,37 @@ impl MeterBoard {
                 })
                 .collect(),
             inputs: vec![Vec::new(); plan.channels.len()],
+            films: plan.channels.iter().map(|_| None).collect(),
             master: previous.map_or_else(Arc::default, |board| Arc::clone(&board.master)),
             overlay: previous.map_or_else(Arc::default, |board| Arc::clone(&board.overlay)),
         }
     }
 
     /// Says which inputs each channel of `plan` reads, for the `live` flag of its reading.
-    pub(crate) fn connect_inputs(&mut self, plan: &MixPlan, input_of: &HashMap<SourceId, Arc<InputStats>>) {
+    /// `film_of` holds the sources that play a film, with where their sound is in it: a channel
+    /// reports a film position when it has exactly one of them.
+    pub(crate) fn connect_inputs(
+        &mut self,
+        plan: &MixPlan,
+        input_of: &HashMap<SourceId, Arc<InputStats>>,
+        film_of: &HashMap<SourceId, FilmClock>,
+    ) {
+        self.films = plan
+            .channels
+            .iter()
+            .map(|channel| {
+                let mut films = channel
+                    .sources
+                    .iter()
+                    .filter_map(|source| Some((film_of.get(&source.source_id)?, input_of.get(&source.source_id)?)));
+                let (clock, stats) = films.next()?;
+                films.next().is_none().then(|| ChannelFilm {
+                    clock: clock.clone(),
+                    stats: Arc::clone(stats),
+                    mix_ns: frames_ns(BASE_LATENCY_FRAMES + latency_frames(&channel.effects)),
+                })
+            })
+            .collect();
         self.inputs = plan
             .channels
             .iter()
@@ -173,8 +231,10 @@ impl MeterBoard {
     }
 
     /// The readings since the last call, without reductions (the compressors publish those).
-    /// `now_ns` is the end of the newest block, on the media clock.
-    pub(crate) fn take(&self, now_ns: u64) -> AudioLevels {
+    /// `now_ns` is the end of the newest block, on the media clock. `clock_ns` is the media clock
+    /// now, and `monitor_ns` the time the monitor takes from the mixer to the ear: a film channel
+    /// reports where in the film the sound is that leaves the monitor now.
+    pub(crate) fn take(&self, now_ns: u64, clock_ns: u64, monitor_ns: u64) -> AudioLevels {
         AudioLevels {
             channels: self
                 .channels
@@ -190,7 +250,11 @@ impl MeterBoard {
                             .inputs
                             .get(index)
                             .is_some_and(|inputs| inputs.iter().any(|input| input.live(now_ns))),
-                        position_ms: None,
+                        position_ms: self
+                            .films
+                            .get(index)
+                            .and_then(Option::as_ref)
+                            .and_then(|film| film.position_ms(now_ns, clock_ns, monitor_ns)),
                     }
                 })
                 .collect(),
@@ -205,7 +269,7 @@ impl MeterBoard {
 mod tests {
     use super::*;
     use crate::test_alloc::assert_no_alloc;
-    use crate::testing::{fixture, view};
+    use crate::testing::{fixture, fixture_with_effects, view};
 
     const TOLERANCE: f64 = 0.01;
 
@@ -374,5 +438,96 @@ mod tests {
         // A channel that comes back gets a new cell.
         let third = MeterBoard::for_plan(&first, Some(&next));
         assert!(!Arc::ptr_eq(&third.channels[1].1, &board.channels[1].1));
+    }
+
+    // --- Film position ---
+
+    const MS: u64 = 1_000_000;
+
+    fn film_clock(from_ms: u64, to_ms: u64) -> FilmClock {
+        let clock = FilmClock::default();
+        clock.set(bridge_platform::FilmRun {
+            start_ns: 1_000 * MS,
+            seek_ns: 0,
+            period_ns: None,
+            from_ns: from_ms * MS,
+            to_ns: to_ms * MS,
+        });
+        clock
+    }
+
+    /// A live input: it delivered a packet within the window before `now`.
+    fn live_input(now_ns: u64) -> Arc<InputStats> {
+        let stats = Arc::new(InputStats::default());
+        stats.mark_delivered(now_ns);
+        stats
+    }
+
+    fn film(clock: FilmClock, stats: Arc<InputStats>, mix_ns: u64) -> ChannelFilm {
+        ChannelFilm { clock, stats, mix_ns }
+    }
+
+    #[test]
+    fn the_position_is_where_the_sound_was_when_it_entered_the_mix_one_latency_ago() {
+        let now = 5_000 * MS;
+        let one = film(film_clock(1_000, 5_000), live_input(now), 31 * MS);
+        // The monitor takes 50 ms, the input and effects 31: the sound of 81 ms ago is at the ear.
+        let position = one.position_ms(now, 2_000 * MS, 50 * MS).expect("position");
+        assert!((position - (1_000.0 - 81.0)).abs() < 1e-6, "{position}");
+        // Each term moves it: the monitor alone, and the mix alone.
+        let monitor = one.position_ms(now, 2_000 * MS, 70 * MS).expect("position");
+        assert!((monitor - position + 20.0).abs() < 1e-6);
+        let heavier = film(film_clock(1_000, 5_000), live_input(now), 61 * MS);
+        let effects = heavier.position_ms(now, 2_000 * MS, 50 * MS).expect("position");
+        assert!((effects - position + 30.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn no_position_before_the_new_run_is_heard_and_none_without_a_live_input() {
+        let now = 5_000 * MS;
+        // The run's first sound is at 1 900 ms; the sound at the ear is from 1 919 ms.
+        let late = film(film_clock(1_950, 5_000), live_input(now), 31 * MS);
+        assert_eq!(late.position_ms(now, 2_000 * MS, 50 * MS), None);
+        let early = film(film_clock(1_900, 5_000), live_input(now), 31 * MS);
+        assert!(early.position_ms(now, 2_000 * MS, 50 * MS).is_some());
+        let silent = film(film_clock(1_900, 5_000), Arc::new(InputStats::default()), 31 * MS);
+        assert_eq!(silent.position_ms(now, 2_000 * MS, 50 * MS), None);
+        // A clock that is younger than its latency has no time to look at.
+        assert_eq!(early.position_ms(now, 10 * MS, 50 * MS), None);
+    }
+
+    #[test]
+    fn a_channel_with_exactly_one_film_reports_its_position_and_its_effects_count() {
+        let doc = fixture_with_effects();
+        let plan = MixPlan::from_view(&view(&doc, 1)).expect("plan");
+        let (first, second) = (
+            plan.channels[0].sources[0].source_id.clone(),
+            plan.channels[1].sources[0].source_id.clone(),
+        );
+        let effects = latency_frames(&plan.channels[0].effects);
+        assert!(effects > 0, "the fixture's host has effects with a delay");
+        let now = 5_000 * MS;
+        let inputs: HashMap<SourceId, Arc<InputStats>> = [&first, &second]
+            .into_iter()
+            .map(|id| (id.clone(), live_input(now)))
+            .collect();
+        let films: HashMap<SourceId, FilmClock> = [(first.clone(), film_clock(0, 5_000))].into();
+        let mut board = MeterBoard::for_plan(&plan, None);
+        board.connect_inputs(&plan, &inputs, &films);
+        let levels = board.take(now, 2_000 * MS, 50 * MS);
+        let mix_ms = (BASE_LATENCY_FRAMES + effects) as f64 * 1000.0 / 48_000.0;
+        let position = levels.channels[0].position_ms.expect("a film position");
+        assert!((position - (1_000.0 - 50.0 - mix_ms)).abs() < 0.001, "{position}");
+        assert_eq!(levels.channels[1].position_ms, None, "no film on the other channel");
+
+        // Two films in one channel: whose position would it be?
+        let mut two = plan.clone();
+        let extra = two.channels[1].sources[0].clone();
+        two.channels[0].sources.push(extra);
+        let films: HashMap<SourceId, FilmClock> =
+            [(first, film_clock(0, 5_000)), (second, film_clock(0, 5_000))].into();
+        let mut board = MeterBoard::for_plan(&two, None);
+        board.connect_inputs(&two, &inputs, &films);
+        assert_eq!(board.take(now, 2_000 * MS, 50 * MS).channels[0].position_ms, None);
     }
 }

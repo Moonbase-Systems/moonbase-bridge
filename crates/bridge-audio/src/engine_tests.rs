@@ -2306,3 +2306,58 @@ fn forty_video_layers_leave_the_microphone_its_slot() {
         "its level is measured"
     );
 }
+
+#[test]
+fn a_film_channel_reports_the_position_of_the_sound_at_the_ear_and_only_while_the_run_is_set() {
+    let mut doc = fixture();
+    with_video(&mut doc, 0);
+    let mut harness = Harness::with_doc(doc);
+    // The media clock counts from its first reading: it must be older than the latency.
+    let _ = bridge_platform::MediaClock::now_ns();
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    harness.run(2.0);
+    let film_clock = harness
+        .manager
+        .sessions()
+        .into_iter()
+        .find_map(|(key, live)| matches!(key, AudioKey::Video(_)).then(|| live.film_clock().clone()))
+        .expect("the film's session");
+    let _ = harness.stats.take_levels();
+    harness.run(0.1);
+    let levels = harness.stats.take_levels().expect("levels");
+    let host = |levels: &AudioLevels| {
+        levels
+            .channels
+            .iter()
+            .find(|channel| channel.channel_id == HOST_CHANNEL)
+            .expect("channel")
+            .position_ms
+    };
+    assert_eq!(host(&levels), None, "no run: no position");
+    // The run started at time 0 of the media clock, without end. The test's blocks run on virtual
+    // time, and the position reads the real media clock, so only the shape counts here: the
+    // position is the clock now minus a latency of 50 ms or more.
+    film_clock.set(bridge_platform::FilmRun {
+        start_ns: 0,
+        seek_ns: 0,
+        period_ns: None,
+        from_ns: 0,
+        to_ns: u64::MAX,
+    });
+    harness.run(0.1);
+    let before = bridge_platform::MediaClock::now_ns();
+    let levels = harness.stats.take_levels().expect("levels");
+    let after = bridge_platform::MediaClock::now_ns();
+    let position = host(&levels).expect("a film position");
+    // Without a monitor the latency is 50 ms, the mix adds 30.7 ms, and the host has effects only
+    // in the effects fixture.
+    let low = (before as f64 / 1e6) - 50.0 - 31.0;
+    let high = (after as f64 / 1e6) - 50.0 - 30.0;
+    assert!(
+        position >= low - 0.5 && position <= high + 0.5,
+        "{position} not in {low}..{high}"
+    );
+    film_clock.clear();
+    harness.run(0.1);
+    assert_eq!(host(&harness.stats.take_levels().expect("levels")), None);
+}

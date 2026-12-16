@@ -22,7 +22,7 @@ use crate::drift::InputStats;
 use crate::engine::{MixCounters, MixerCore, QUEUE_CAPACITY};
 use crate::graph::ReductionMeter;
 use crate::meter::MeterBoard;
-use crate::monitor::{MonitorConfig, MonitorControl, MonitorStats};
+use crate::monitor::{MonitorConfig, MonitorControl, MonitorStats, UNKNOWN_LATENCY_NS};
 use crate::pcm::{PcmBus, PcmProducer};
 use crate::plan::Chain;
 use crate::voices::VoiceBank;
@@ -172,7 +172,12 @@ impl MixStats {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()?
-            .take(self.counters.now_ns.load(Ordering::Relaxed));
+            .take(
+                self.counters.now_ns.load(Ordering::Relaxed),
+                MediaClock::now_ns(),
+                self.monitor()
+                    .map_or(UNKNOWN_LATENCY_NS, |monitor| monitor.latency_ns()),
+            );
         levels.reductions = self
             .reductions()
             .into_iter()

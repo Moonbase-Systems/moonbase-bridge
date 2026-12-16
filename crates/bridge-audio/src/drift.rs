@@ -116,6 +116,12 @@ impl InputStats {
         delivered != 0 && now_ns.saturating_sub(delivered) <= LIVE_WINDOW_NS
     }
 
+    /// Says that the input delivered packets in the block that ends at `now_ns`.
+    #[cfg(test)]
+    pub(crate) fn mark_delivered(&self, now_ns: u64) {
+        self.delivered_ns.store(now_ns, Ordering::Relaxed);
+    }
+
     /// Blocks rendered as silence, for any reason.
     #[cfg(test)]
     pub(crate) fn silent_blocks(&self) -> u64 {

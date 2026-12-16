@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bridge_contract::{SourceError, SourceId, SourceRecovered, source_error_code};
-use bridge_platform::{AudioKey, AudioManager, AudioSubscription, LiveStatus, LoopbackState, scene_video_key};
+use bridge_platform::{
+    AudioKey, AudioManager, AudioSubscription, FilmClock, LiveStatus, LoopbackState, scene_video_key,
+};
 use bridge_project::{AssetId, ChannelId, Project, Scene};
 use bridge_session::ProgramView;
 use tokio::sync::mpsc;
@@ -301,6 +303,15 @@ impl Control {
                 Some((source.source_id.clone(), Arc::clone(&hold.stats)))
             })
             .collect();
+        let film_of: HashMap<SourceId, FilmClock> = self
+            .sources
+            .iter()
+            .filter_map(|source| {
+                let hold = self.holds.get(source.key.as_ref()?)?;
+                matches!(source.key, Some(AudioKey::Video(_)))
+                    .then(|| (source.source_id.clone(), hold.subscription.live().film_clock().clone()))
+            })
+            .collect();
         let board = plan.as_ref().map(|plan| {
             let previous = self
                 .stats
@@ -308,7 +319,7 @@ impl Control {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut board = MeterBoard::for_plan(plan, previous.as_ref());
-            board.connect_inputs(plan, &input_of);
+            board.connect_inputs(plan, &input_of, &film_of);
             board
         });
         let graph = plan.map(|plan| {

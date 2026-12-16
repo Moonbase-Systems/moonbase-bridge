@@ -35,6 +35,13 @@ const HOLD_NS: u64 = 10_000_000_000;
 /// A failed output is tried again after this long.
 const RETRY_NS: u64 = 2_000_000_000;
 
+/// The reserve of the monitor's ring, 20 ms, and the resampler's 32 frames (0.7 ms at 48 kHz).
+const RESERVE_NS: u64 = 20_700_000;
+/// What the audio engine of the system adds between the buffer and the ear. Not measured here.
+const ENGINE_NS: u64 = 10_000_000;
+/// The latency to the ear assumed while the monitor does not play: about what it is when it does.
+pub(crate) const UNKNOWN_LATENCY_NS: u64 = 50_000_000;
+
 /// What the monitor needs from the rest of Bridge.
 pub struct MonitorConfig {
     /// Opens the output.
@@ -104,6 +111,24 @@ impl MonitorStats {
     /// Milliseconds of audio queued in the output device after its last fill.
     pub fn padding_ms(&self) -> f64 {
         f64::from_bits(self.shared.padding_ms.load(Ordering::Relaxed))
+    }
+
+    /// How long the sound of a block takes from the mixer to the ear, in nanoseconds: the reserve of
+    /// the ring and the resampler, the device buffer as it was after the last fill, and the
+    /// engine of the system (assumed constant). While the monitor does not play, nothing is known
+    /// and [`UNKNOWN_LATENCY_NS`] stands in. A Bluetooth output adds delay that nobody here sees.
+    pub fn latency_ns(&self) -> u64 {
+        if self.state() != MonitorState::Playing {
+            return UNKNOWN_LATENCY_NS;
+        }
+        let padding = self.padding_ms().clamp(0.0, 1000.0);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped, at most 1.03 s"
+        )]
+        let padding_ns = (padding * 1e6) as u64;
+        RESERVE_NS + padding_ns + ENGINE_NS
     }
 
     /// Frames the mixer wrote that did not fit into the ring.
@@ -1122,5 +1147,24 @@ mod tests {
             MonitorState::Playing,
             "a client in between restarts the 10 s"
         );
+    }
+
+    #[test]
+    fn the_latency_to_the_ear_is_the_reserve_the_device_buffer_and_the_engine() {
+        let stats = MonitorStats::new();
+        assert_eq!(stats.latency_ns(), UNKNOWN_LATENCY_NS, "idle: not known");
+        stats
+            .shared
+            .state
+            .store(encode(MonitorState::Playing), Ordering::Relaxed);
+        stats.shared.padding_ms.store(20.0_f64.to_bits(), Ordering::Relaxed);
+        assert_eq!(stats.latency_ns(), 20_700_000 + 20_000_000 + 10_000_000);
+        stats.shared.padding_ms.store(35.5_f64.to_bits(), Ordering::Relaxed);
+        assert_eq!(stats.latency_ns(), 20_700_000 + 35_500_000 + 10_000_000);
+        stats
+            .shared
+            .state
+            .store(encode(MonitorState::Failed), Ordering::Relaxed);
+        assert_eq!(stats.latency_ns(), UNKNOWN_LATENCY_NS);
     }
 }

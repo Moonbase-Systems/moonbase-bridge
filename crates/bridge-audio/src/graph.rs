@@ -999,7 +999,7 @@ mod tests {
         let mut out = Out::with_overlay(0.5);
         out.run(&mut graph, &silence());
         out.run(&mut graph, &silence());
-        let levels = board.take(0);
+        let levels = board.take(0, 0, 0);
         assert!(
             (levels.overlay.peak_db + 6.02).abs() < 0.1,
             "{}",
@@ -1318,7 +1318,7 @@ mod tests {
             all[1] = InputBlock::EMPTY;
             out.run(&mut graph, &all);
         }
-        let levels = board.take(0);
+        let levels = board.take(0, 0, 0);
         assert!(levels.channels[0].peak_db > -12.0, "{:?}", levels.channels[0]);
         assert!(
             out.program.iter().all(|sample| *sample == 0.0),
