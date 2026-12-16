@@ -21,6 +21,12 @@ export const LIMITS = {
   hiddenMs: 200, // `video-sound-hidden`: silence this long after the picture is gone
   sceneMs: 100, // `video-sound-scene`: the same for a change of scene (`routingSwitchMs`)
   minSilentMs: 2000, // a silence is judged on at least this much sound
+  // `media-control` (stage 10, media.control). Starting values: the owner tightens them on Windows.
+  clickRatio: 1.1, // the largest step of a sample, at a pause, a resume or a restart, against the steady tone
+  restartMs: 500, // restart: from the command to the first beep of the film in audio.levels
+  stopPlayMs: 100, // stop, then play: the same
+  heldSlackSec: 1, // a held film shows no flash for the time it was held, less this
+  liveReadings: 5, // `live` is judged on at least this many audio.levels readings
 };
 
 const sum = (values) => values.reduce((a, b) => a + b, 0);
@@ -257,4 +263,97 @@ export function judgeFloorInLevels(label, events, from, to, limits = LIMITS) {
       part.length >= 15 && loudest <= limits.silentDb + 0.5,
     ),
   ];
+}
+
+// ---------------------------------------------------------------------------------------------
+// `media-control`: pause, stop, restart and play of a film, and `media-control-hold`.
+
+// The longest stretch of the recording where the clip does not flash, between two flashes. A film
+// that is held shows its frame, so a held clip is a long gap. Returns `{ start, end }` or null.
+export function longestGap(flashes) {
+  let best = null;
+  for (let i = 1; i < flashes.length; i++) {
+    const gap = { start: flashes[i - 1], end: flashes[i] };
+    if (!best || gap.end - gap.start > best.end - best.start) best = gap;
+  }
+  return best;
+}
+
+// A film held for `holdSeconds`: the picture shows no flash for that long and no beep starts in it
+// (the beep of a flash that came with the pause may last `hiddenMs` into it). A beep that starts
+// without a flash is sound that went on after the pause.
+export function judgeHeld(label, flashes, beeps, holdSeconds, limits = LIMITS) {
+  const gap = longestGap(flashes);
+  const need = holdSeconds - limits.heldSlackSec;
+  const length = gap ? gap.end - gap.start : 0;
+  const out = [item(`${label}: picture frozen`, `${f1(length)} s without a flash`, `at least ${f1(need)} s`, length >= need)];
+  if (!gap) return out;
+  const inside = beeps.filter((beep) => beep > gap.start + limits.hiddenMs / 1000 && beep < gap.end - 0.05);
+  out.push(item(`${label}: silent while held`, `${inside.length} beeps in the gap`, `none from ${limits.hiddenMs} ms after the pause`, inside.length === 0));
+  return out;
+}
+
+// The largest difference between two samples next to each other.
+export function largestStep(samples, from = 0, to = samples.length) {
+  let largest = 0;
+  for (let i = Math.max(1, from); i < Math.min(to, samples.length); i++) {
+    largest = Math.max(largest, Math.abs(samples[i] - samples[i - 1]));
+  }
+  return largest;
+}
+
+// A steady tone has a largest step of its own (amplitude times 2 pi over its samples per cycle). A
+// click is a step beyond it. The tone is steady in `[steadyFrom, steadyTo)` seconds; every step of
+// the recording after `steadyTo` is held to `clickRatio` times the steady one.
+export function judgeClick(label, samples, rate, steadyFrom, steadyTo, limits = LIMITS) {
+  const steady = largestStep(samples, Math.round(steadyFrom * rate), Math.round(steadyTo * rate));
+  if (steady === 0) return [item(`${label}: steady tone`, 'no tone before the first command', 'a tone', false)];
+  const worst = largestStep(samples, Math.round(steadyTo * rate));
+  return [
+    item(
+      `${label}: largest step of a sample`,
+      `${f1(worst / steady)}x the steady tone (${f1(steady)} to ${f1(worst)})`,
+      `at most ${limits.clickRatio}x`,
+      worst <= steady * limits.clickRatio,
+    ),
+  ];
+}
+
+// The time from a command to the first beep of the film in audio.levels. Events are
+// `{ at, db, live }`; `sentAt` is on the same clock. NaN when no beep came after it.
+export function beepLatency(events, sentAt, aboveDb = LIMITS.silentDb + 20) {
+  const first = events.find((event) => event.at >= sentAt && event.db > aboveDb);
+  return first ? first.at - sentAt : NaN;
+}
+
+export function judgeLatency(label, events, sentAt, limitMs) {
+  const latency = beepLatency(events, sentAt);
+  return [item(`${label}: command to the first beep`, Number.isFinite(latency) ? `${f1(latency)} ms` : 'no beep', `under ${limitMs} ms`, latency < limitMs)];
+}
+
+// The channel of a film is live (or not) in every reading between `from` and `to`.
+export function judgeLive(label, events, from, to, wantLive, limits = LIMITS) {
+  const part = events.filter((event) => event.at >= from && event.at < to);
+  const wrong = part.filter((event) => event.live !== wantLive).length;
+  return [
+    item(
+      `${label}: ${wantLive ? 'live' : 'not live'}`,
+      `${wrong} of ${part.length} readings are ${wantLive ? 'not live' : 'live'}`,
+      `none, at least ${limits.liveReadings} readings`,
+      part.length >= limits.liveReadings && wrong === 0,
+    ),
+  ];
+}
+
+// The decoders after a Play are the ones from before the Pause: a held film is not decoded again.
+export function judgePids(label, before, after) {
+  const same = before.length > 0 && before.length === after.length && [...before].sort().join() === [...after].sort().join();
+  return [item(`${label}: same decoder`, `${before.join(',') || 'none'} then ${after.join(',') || 'none'}`, 'the same, at least one', same)];
+}
+
+// What the last media.state says of a source: `state` is paused, stopped or ended, or null when
+// the film plays and is not listed.
+export function judgeMediaState(label, films, sourceId, state) {
+  const listed = films.find((film) => film.sourceId === sourceId)?.state ?? null;
+  return [item(`${label}: media.state`, listed ?? 'not listed (plays)', state ?? 'not listed (plays)', listed === state)];
 }

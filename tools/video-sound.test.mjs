@@ -4,6 +4,15 @@ import test from 'node:test';
 
 import {
   LIMITS,
+  beepLatency,
+  judgeClick,
+  judgeHeld,
+  judgeLatency,
+  judgeLive,
+  judgeMediaState,
+  judgePids,
+  largestStep,
+  longestGap,
   beepPeaks,
   beepsInLevels,
   judgeBeepsInLevels,
@@ -263,4 +272,102 @@ test('a hidden film is on the floor with enough readings', () => {
   // No readings at all is no proof.
   assert.deepEqual(failed(judgeFloorInLevels('h', [], 0, 6_000)), ['h: meters on the floor']);
   assert.deepEqual(failed(judgeFloorInLevels('h', meters(0, 500, { silent: true }), 0, 500)), ['h: meters on the floor']);
+});
+
+// ---------------------------------------------------------------------------------------------
+// media-control
+
+test('a held film is a long gap without a flash and without a new beep', () => {
+  const flashes = [0, 2, 4, 16, 18];
+  const good = judgeHeld('pause', flashes, [0, 2, 4, 16, 18], 10);
+  assert.deepEqual(failed(good), []);
+  assert.deepEqual(longestGap(flashes), { start: 4, end: 16 });
+  // The pause came after 8 s of it only: the gap is too short.
+  assert.deepEqual(failed(judgeHeld('pause', [0, 2, 4, 8, 10], [0, 2, 4, 8, 10], 10)), ['pause: picture frozen']);
+  // Sound that goes on in the gap is a beep without a flash.
+  assert.deepEqual(failed(judgeHeld('pause', flashes, [0, 2, 4, 9, 16, 18], 10)), ['pause: silent while held']);
+  // The beep of the last flash may reach into the gap by `hiddenMs`.
+  assert.deepEqual(failed(judgeHeld('pause', flashes, [0, 2, 4.1, 16, 18], 10)), []);
+  assert.deepEqual(failed(judgeHeld('pause', [3], [], 10)), ['pause: picture frozen']);
+});
+
+test('the held time may be one second short and not more', () => {
+  const at = (gap) => judgeHeld('x', [0, gap], [0, gap], 10);
+  assert.deepEqual(failed(at(9)), []);
+  assert.deepEqual(failed(at(8.9)), ['x: picture frozen']);
+});
+
+// A tone of 1 kHz at 48 kHz, amplitude 1000: the steady step is about 131.
+const tone = (seconds, from = 0) => Array.from({ length: seconds * 48000 }, (_, i) => 1000 * Math.sin((2 * Math.PI * 1000 * (i + from)) / 48000));
+
+test('the largest step is the one between two neighbours', () => {
+  assert.equal(largestStep([0, 3, 4, -10, -9]), 14);
+  assert.equal(largestStep([5]), 0);
+});
+
+test('a steady tone has no click, a jump of the sound has one', () => {
+  const steady = tone(6);
+  assert.deepEqual(failed(judgeClick('x', steady, 48000, 0.5, 2)), []);
+  // A pause that fades to zero and a resume at the phase where it stopped: no step beyond the tone's.
+  // It stops at the crest of a cycle, where the cut is largest.
+  const cut = 3 * 48000 + 13;
+  const faded = steady.slice(0, cut).concat(new Array(48000).fill(0), steady.slice(4 * 48000));
+  const ramp = steady.slice(0, cut).map((v, i, all) => (i >= all.length - 48 ? (v * (all.length - 1 - i)) / 47 : v));
+  const withTail = ramp.concat(new Array(48000).fill(0), steady.slice(4 * 48000));
+  assert.deepEqual(failed(judgeClick('x', withTail, 48000, 0.5, 2)), []);
+  // The same pause without the fade ends the tone at a full value: a click.
+  assert.ok(Math.abs(steady[cut - 1]) > 900);
+  assert.deepEqual(failed(judgeClick('x', faded, 48000, 0.5, 2)), ['x: largest step of a sample']);
+  assert.deepEqual(failed(judgeClick('x', new Array(96000).fill(0), 48000, 0.5, 1)), ['x: steady tone']);
+});
+
+test('the click limit is a ratio of the steady step', () => {
+  const samples = tone(3);
+  const steady = largestStep(samples, 24000, 96000);
+  const bump = (ratio) => {
+    const copy = [...samples];
+    // A step of `ratio` times the steady one, above the tone's own.
+    copy[2 * 48000 + 1] = copy[2 * 48000] + steady * ratio;
+    return copy;
+  };
+  assert.deepEqual(failed(judgeClick('x', bump(1.05), 48000, 0.5, 1)), []);
+  assert.deepEqual(failed(judgeClick('x', bump(1.3), 48000, 0.5, 1)), ['x: largest step of a sample']);
+});
+
+test('latency is the time from the command to the first beep after it', () => {
+  const events = [
+    { at: 900, db: -10, live: true }, // a beep before the command: not the answer
+    { at: 1000, db: -80, live: true },
+    { at: 1280, db: -20, live: true },
+  ];
+  assert.equal(beepLatency(events, 1000), 280);
+  assert.deepEqual(failed(judgeLatency('restart', events, 1000, LIMITS.restartMs)), []);
+  assert.deepEqual(failed(judgeLatency('stop and play', events, 1000, LIMITS.stopPlayMs)), ['stop and play: command to the first beep']);
+  assert.deepEqual(failed(judgeLatency('restart', events.slice(0, 2), 1000, LIMITS.restartMs)), ['restart: command to the first beep']);
+});
+
+test('the channel is live while the film plays and not while it is held', () => {
+  const readings = (live, n = 10) => Array.from({ length: n }, (_, i) => ({ at: i * 67, db: -80, live }));
+  assert.deepEqual(failed(judgeLive('playing', readings(true), 0, 1000, true)), []);
+  assert.deepEqual(failed(judgeLive('paused', readings(false), 0, 1000, false)), []);
+  assert.deepEqual(failed(judgeLive('paused', readings(true), 0, 1000, false)), ['paused: not live']);
+  const one = readings(false);
+  one[4].live = true;
+  assert.deepEqual(failed(judgeLive('paused', one, 0, 1000, false)), ['paused: not live']);
+  assert.deepEqual(failed(judgeLive('paused', readings(false, 3), 0, 1000, false)), ['paused: not live']);
+});
+
+test('the decoder after a Play is the one from before the Pause', () => {
+  assert.deepEqual(failed(judgePids('play', [10], [10])), []);
+  assert.deepEqual(failed(judgePids('play', [10], [11])), ['play: same decoder']);
+  assert.deepEqual(failed(judgePids('play', [], [])), ['play: same decoder']);
+  assert.deepEqual(failed(judgePids('play', [10, 12], [12, 10])), []);
+});
+
+test('media.state lists a film that does not play', () => {
+  const films = [{ sourceId: 'a', state: 'paused' }];
+  assert.deepEqual(failed(judgeMediaState('x', films, 'a', 'paused')), []);
+  assert.deepEqual(failed(judgeMediaState('x', films, 'a', null)), ['x: media.state']);
+  assert.deepEqual(failed(judgeMediaState('x', films, 'b', null)), []);
+  assert.deepEqual(failed(judgeMediaState('x', films, 'a', 'ended')), ['x: media.state']);
 });

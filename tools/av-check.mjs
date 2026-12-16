@@ -46,6 +46,15 @@
 //   video-sound.mjs (beside this file), which has tests that run without Windows. Each says FAIL when
 //   Bridge does not advertise `visual_audio`.
 //
+//   `media.control` (stage 10) has three cases that run without names, in about 4 minutes:
+//   media-control (pause, play, restart, stop and play of a film: the picture and the sound stop and go on
+//   together, the same decoder, `live` in audio.levels, the latency of restart and of stop then play),
+//   media-control-click (a steady tone: no step of a sample beyond the tone's own, in raw samples) and
+//   media-control-hold (a paused film stays paused through a fader change, the sound off and on, and 15 s
+//   in another scene). Each says FAIL when Bridge does not advertise `media_control`. Their limits are
+//   starting values (video-sound.mjs). `video-sound-twice` is not changed: two sources with one file
+//   still share one decoder, and are controlled together.
+//
 //   The record cases need the feature `recording`; without it they say FAIL and nothing else does.
 //   Bridge writes into `recordings` beside this script (`--recording-dir`), and every file that
 //   a case measures is there. `record` and `record-bridge-killed` start Bridge again: the first
@@ -87,8 +96,15 @@ import {
   judgeLoops,
   judgeMuted,
   judgeRhythm,
+  judgeClick,
+  judgeHeld,
+  judgeLatency,
+  judgeLive,
+  judgeMediaState,
+  judgePids,
   judgeSilence,
   judgeSteps,
+  longestGap,
   median as videoMedian,
   pairOffsets,
   whiteRuns,
@@ -2546,10 +2562,13 @@ function needVisualAudio(env) {
 }
 
 // A video of `seconds` with a sound track of `soundSeconds`. It is an asset with an id and a digest.
-async function makeVideoClip(name, assetId, { seconds = 2, soundSeconds = seconds, fps = FRAME_RATE } = {}) {
+async function makeVideoClip(name, assetId, { seconds = 2, soundSeconds = seconds, fps = FRAME_RATE, steady = false } = {}) {
   const file = path.join(WORK_DIR, `${name}.mp4`);
   const picture = `color=c=black:s=${FRAME_SIZE.width}x${FRAME_SIZE.height}:r=${fps}:d=${seconds},drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill:enable='lt(t,0.2)'`;
-  const sound = `sine=frequency=1000:sample_rate=48000:duration=${soundSeconds},volume=4,volume=0:enable='gte(t,0.2)'`;
+  // `steady`: a tone that lasts as long as the sound, for the click test of `media-control`.
+  const sound = steady
+    ? `sine=frequency=1000:sample_rate=48000:duration=${soundSeconds},volume=2`
+    : `sine=frequency=1000:sample_rate=48000:duration=${soundSeconds},volume=4,volume=0:enable='gte(t,0.2)'`;
   await ffmpeg(['-f', 'lavfi', '-i', picture, '-f', 'lavfi', '-i', sound, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', String(Math.round(fps / 2)), '-c:a', 'aac', '-b:a', '128k', '-f', 'mp4', `${name}.mp4`]);
   const data = fs.readFileSync(file);
   return { name, file, bytes: data.length, sha256: createHash('sha256').update(data).digest('hex'), data, durationMs: seconds * 1000, assetId };
@@ -2924,6 +2943,157 @@ async function caseVideoSoundLong(env) {
   await soak(env, 'video-sound-long', { record: false, video: clip });
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// `media.control` (stage 10): the operator's pause, stop, restart and play of a film. The limits are
+// starting values, in video-sound.mjs.
+
+const MEDIA_SOURCE = uuid(100);
+const MEDIA_CHANNEL = uuid(20);
+
+function needMediaControl(env) {
+  const ok = env.features.includes('media_control');
+  return check('feature media_control', ok ? 'advertised' : 'missing: no film can be controlled', 'advertised', ok);
+}
+
+// The films that the last media.state lists. Bridge sends one when the list changes, so no event
+// since the document loaded means that every film plays.
+function lastFilms(client) {
+  return client.events.filter((e) => e.type === 'media.state').at(-1)?.payload.films ?? [];
+}
+
+// The meters of the film's channel, as `{ at, db, live }`.
+function filmLevels(client) {
+  return (client.levels ?? []).map((l) => {
+    const channel = l.channels?.find((c) => c.channelId === MEDIA_CHANNEL);
+    return { at: l.at, db: channel?.peakDb ?? -Infinity, live: channel?.live === true };
+  });
+}
+
+const control = (client, action) => client.request('media.control', { sourceId: MEDIA_SOURCE, action });
+
+// The recording as raw samples: mono, 48 kHz, 16 bits. The click test needs every sample, not the
+// peak of 1 ms.
+async function rawSamples(recording, tag) {
+  const out = `raw-${tag}.pcm`;
+  await ffmpeg(['-i', recording, '-vn', '-ac', '1', '-ar', '48000', '-f', 's16le', out]);
+  const data = fs.readFileSync(path.join(WORK_DIR, out));
+  return new Int16Array(data.buffer, data.byteOffset, data.length >> 1);
+}
+
+// A film that plays 8 s, is paused for 10 s, plays, restarts, is stopped and plays again. The sound
+// and picture of the clip must stop, wait and go on together, with the same decoder.
+async function caseMediaControl(env) {
+  if (!needVisualAudio(env) || !needMediaControl(env)) return;
+  const clip = await makeVideoClip('media-control', uuid(212));
+  await uploadAsset(clip);
+  const doc = buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0 }], channels: [{ sources: [0] }] });
+  await videoStream(env, 'media-control', doc, 75, async (client, recorder) => {
+    client.levels = [];
+    await sleep(8000);
+    const pids = decoderPids(await bridgeChildren(env));
+    await control(client, 'pause');
+    const pausedAt = now();
+    await sleep(10000);
+    report(judgeMediaState('paused', lastFilms(client), MEDIA_SOURCE, 'paused'));
+    report(judgeLive('paused', filmLevels(client), pausedAt + VIDEO_LIMITS.hiddenMs + 300, now(), false));
+    report(judgePids('while paused', pids, decoderPids(await bridgeChildren(env))));
+    await control(client, 'play');
+    const playedAt = now();
+    await sleep(8000);
+    report(judgeMediaState('playing', lastFilms(client), MEDIA_SOURCE, null));
+    report(judgeLive('playing', filmLevels(client), playedAt + 1500, now(), true));
+    report(judgePids('after play', pids, decoderPids(await bridgeChildren(env))));
+    const restartedAt = now();
+    await control(client, 'restart');
+    await sleep(6000);
+    report(judgeLatency('restart', filmLevels(client), restartedAt, VIDEO_LIMITS.restartMs));
+    // A restart may start a new decoder; a stop and a play after it must not.
+    const restarted = decoderPids(await bridgeChildren(env));
+    await control(client, 'stop');
+    const stoppedAt = now();
+    await sleep(4000);
+    report(judgeMediaState('stopped', lastFilms(client), MEDIA_SOURCE, 'stopped'));
+    report(judgeLive('stopped', filmLevels(client), stoppedAt + VIDEO_LIMITS.hiddenMs + 300, now(), false));
+    const startedAt = now();
+    await control(client, 'play');
+    await sleep(6000);
+    report(judgeLatency('stop then play', filmLevels(client), startedAt, VIDEO_LIMITS.stopPlayMs));
+    report(judgePids('after stop and play', restarted, decoderPids(await bridgeChildren(env))));
+    client.levels = null;
+    await recorder.stop();
+    checkNoSourceError(client, 'media-control');
+    const measured = await measureVideoSound(recorder.file, 'media-control');
+    report(judgeHeld('pause', measured.flashes, measured.beeps, 10));
+    // After the first Play the flashes and the beeps come together again, also after the restart.
+    const gap = longestGap(measured.flashes);
+    const after = within(measured.flashes, (gap?.end ?? 0) + 2, Infinity);
+    const beeps = within(measured.beeps, (gap?.end ?? 0) + 2 - 0.5, Infinity);
+    report(judgeLoops('after play and restart', after, beeps, pairOffsets(after, beeps).offsets, { minPairs: 4, thirds: false }));
+  });
+}
+
+// A steady tone, paused, resumed, restarted and stopped: no step of a sample beyond the tone's own.
+async function caseMediaControlClick(env) {
+  if (!needVisualAudio(env) || !needMediaControl(env)) return;
+  const clip = await makeVideoClip('media-control-click', uuid(213), { seconds: 4, steady: true });
+  await uploadAsset(clip);
+  const doc = buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0 }], channels: [{ sources: [0] }] });
+  await videoStream(env, 'media-control-click', doc, 40, async (client, recorder) => {
+    await sleep(7000);
+    for (const action of ['pause', 'play', 'restart', 'stop', 'play']) {
+      await control(client, action);
+      await sleep(3000);
+    }
+    await recorder.stop();
+    checkNoSourceError(client, 'media-control-click');
+    const samples = await rawSamples(recorder.file, 'media-control-click');
+    // The recording starts 1 s after the stream is live; the first command is about 6 s into it.
+    report(judgeClick('pause, play, restart, stop', samples, 48000, 1, 4));
+  });
+}
+
+// A paused film stays paused through a change of the fader, the sound off and on, and 15 s in
+// another scene. The recording shows no flash for the whole hold, and media.state still lists it.
+async function caseMediaControlHold(env) {
+  if (!needVisualAudio(env) || !needMediaControl(env)) return;
+  const clip = await makeVideoClip('media-control-hold', uuid(214));
+  await uploadAsset(clip);
+  const make = ({ faderDb = 0, channels = true } = {}) =>
+    buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0 }], channels: channels ? [{ sources: [0], faderDb }] : [] });
+  await videoStream(env, 'media-control-hold', make(), 100, async (client, recorder) => {
+    client.levels = [];
+    await sleep(6000);
+    await control(client, 'pause');
+    const pausedAt = now();
+    const held = (label) => report(judgeMediaState(label, lastFilms(client), MEDIA_SOURCE, 'paused'));
+    await sleep(4000);
+    await updateProject(client, make({ faderDb: -6 }));
+    await sleep(4000);
+    held('after a fader change');
+    await updateProject(client, make({ channels: false }));
+    await sleep(4000);
+    held('with the sound off');
+    await updateProject(client, make());
+    await sleep(4000);
+    held('with the sound on again');
+    await client.request('program.setScene', { sceneId: BLACK });
+    await sleep(15000);
+    await client.request('program.setScene', { sceneId: VIDEO_SCENE });
+    await sleep(6000);
+    held('after 15 s in another scene');
+    report(judgeLive('held', filmLevels(client), pausedAt + VIDEO_LIMITS.hiddenMs + 300, now(), false));
+    await control(client, 'play');
+    await sleep(8000);
+    client.levels = null;
+    await recorder.stop();
+    checkNoSourceError(client, 'media-control-hold');
+    const measured = await measureVideoSound(recorder.file, 'media-control-hold');
+    // 4 + 4 + 4 + 4 + 15 + 6 s of hold.
+    report(judgeHeld('hold', measured.flashes, measured.beeps, 37));
+  });
+}
+
 // `default`: runs without being named. `sync`: needs `--av-sync-test`.
 const CASES = {
   file: { run: caseFile, default: true },
@@ -2954,6 +3124,9 @@ const CASES = {
   'video-sound-mixer': { run: caseVideoSoundMixer, default: true },
   'video-sound-off': { run: caseVideoSoundOff, default: true },
   'video-sound-long': { run: caseVideoSoundLong, default: false },
+  'media-control': { run: caseMediaControl, default: true },
+  'media-control-click': { run: caseMediaControlClick, default: true },
+  'media-control-hold': { run: caseMediaControlHold, default: true },
   bench: { run: caseBench, default: true },
   'bench-preempt': { run: caseBenchPreempt, default: true, sync: true },
   'bench-refuse': { run: caseBenchRefuse, default: true, sync: true },
