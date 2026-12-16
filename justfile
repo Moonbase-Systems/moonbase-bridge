@@ -9,6 +9,8 @@ lint:
     cargo clippy --workspace --all-targets --locked -- -D warnings
     taplo fmt --check
     typos
+    node tools/notices.mjs --check
+    node --test tools/notices.test.mjs
 
 # Fix what the linters can fix
 lint-fix:
@@ -25,6 +27,11 @@ test:
 # Check licenses, advisories, bans and sources
 deny:
     cargo deny --locked check
+
+# Write THIRD-PARTY-NOTICES.txt (needs cargo-about 0.9.3: cargo install --locked cargo-about --version 0.9.3 --features cli)
+notices:
+    cargo fetch --locked
+    node tools/notices.mjs
 
 # Write schema/*.json from the bridge-contract types
 schema:
@@ -208,10 +215,14 @@ recovery-win:
     cargo xwin test --target {{ win_target }} -p bridge-encoder --test recovery -- --include-ignored --nocapture --test-threads 1
 
 # FFmpeg for Windows: a pinned BtbN GPL build (ADR-003), checked by SHA-256.
-# Autobuild tags are pruned upstream after a while; bump all three values together.
+# Autobuild tags are pruned upstream after a while; bump all values together.
 ffmpeg_win_tag := "autobuild-2026-12-03-12-48"
 ffmpeg_win_name := "ffmpeg-n8.1.4-win64-gpl-8.1"
 ffmpeg_win_sha256 := "c20a76695d3f14e1a2fb5923782522d58ebda1937ec97c077ae39a5b388aa517"
+ffmpeg_win_exe_sha256 := "3bd364dd830beeeb8e3f296ef67103af0caa47f4769d432ad518280095216d4e"
+ffmpeg_win_license_sha256 := "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"
+ffmpeg_win_build_commit := "451e14d68f79cb7aa7916ff7f50961fc306ffb1f"
+ffmpeg_win_source_commit := "b591b1fc0f69af869a2462963b96ef8aeeb456b6"
 ffmpeg_win_dir := "target/ffmpeg/win64"
 
 # Download the pinned ffmpeg.exe into target/ffmpeg/win64
