@@ -163,6 +163,14 @@ pub struct ChannelLevel {
     /// Absent from a Bridge before 1.12, which reads as `false`.
     #[serde(default)]
     pub live: bool,
+    /// Where in its film the sound is that the operator hears now, in milliseconds. Added in 1.12.
+    ///
+    /// For the channel of one film that is live. The position already accounts for the delay from
+    /// the decoder to the monitor's output, so a muted copy of the film shown at this position is
+    /// in lip sync with the monitor. Absent when the channel has no film, when the film is not
+    /// live, and when Bridge does not know the position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_ms: Option<f64>,
 }
 
 /// Gain reduction of one compressor, in dB (≤ 0, as `DynamicsCompressorNode.reduction`). Added in 1.6.

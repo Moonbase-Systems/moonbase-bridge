@@ -1211,6 +1211,7 @@ fn levels_frame(channels: usize) -> ServerFrame {
                     peak_db: -12.345_678_9,
                     rms_db: -18.765_432_1,
                     live: false,
+                    position_ms: None,
                 })
                 .collect(),
             master: LevelReading {

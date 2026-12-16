@@ -190,6 +190,7 @@ impl MeterBoard {
                             .inputs
                             .get(index)
                             .is_some_and(|inputs| inputs.iter().any(|input| input.live(now_ns))),
+                        position_ms: None,
                     }
                 })
                 .collect(),
