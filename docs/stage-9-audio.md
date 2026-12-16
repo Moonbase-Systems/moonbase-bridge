@@ -613,9 +613,36 @@ Od kroku D dokument z źródłami `audio` daje jeden `source.error` `unsupported
 
 ### J. Pliki audio i dźwięki nakładek (1,5 dnia, po E)
 
-- [ ] `bridge-encoder`: dekoder plików audio jako sesja `AudioKey::File` (D7), pętla, błędy jak przy wideo.
-- [ ] Głosy nakładek: cache w pamięci, rampy 20 ms, `playbackRate`, pętla między `startTimeSec` i `endTimeSec`, szyna nakładek. Komendy i `overlay.voice.ended` (D15).
-- [ ] Studio: adapter `OverlayAudioPort` przy `overlay_sounds`. Testy adaptera i komend.
+- [x] `bridge-encoder`: dekoder plików audio jako sesja `AudioKey::File` (`decode/audio.rs`, `AudioFileSessions`), pętla, błędy `asset_missing`, `decode_failed` i `unsupported` jak przy wideo.
+- [x] Głosy nakładek: cache w pamięci (`overlay.rs`), rampy, `playbackRate`, pętla między `startTimeSec` i `endTimeSec`, szyna nakładek z własnym łańcuchem i miernikiem (`voices.rs`, `graph.rs`). Komendy `overlay.voice.*` i `overlay.voice.ended` (D15).
+- [x] Cecha `overlay_sounds` ogłaszana, gdy działa miks, otwarty jest katalog assetów i jest `ffmpeg`. Oznacza też, że Bridge gra źródła z plików (J2).
+- [x] Studio: adapter portu nakładek (`bridge-overlay-port`), odsłuch plików i nakładek po stronie Bridge, noty w interfejsie. Testy adaptera i komend.
+- [x] `just av-check-win`: test na prawdziwym strumieniu na Windows (`tools/av-check.mjs`). Uruchamia własnego Bridge na porcie 9573 bez odsłuchu i bez urządzeń, nagrywa strumień z MediaMTX i mierzy błyski i dźwięki. Wyniki z 16 grudnia 2026 (24 z 24, dwa pełne przebiegi):
+  - plik w pętli przez 10 minut: 119 powtórzeń co 5,000 s, bez odchyłki, `filledMs` i `droppedMs` równe 0;
+  - brak pliku: `asset_missing` ze źródłem i assetem, a po wgraniu pliku powrót w 1 s;
+  - dźwięk nakładki wobec zmiany sceny wysłanej razem z nim: od −50 do −10 ms, średnio −26 i −32 ms (dźwięk za wcześnie, limit kroku J to 120 ms, poprawia to krok K);
+  - pętla bez przerw przy 5 zmianach sceny, cisza 47 ms po zerwaniu połączenia ze Studio.
+- [ ] Zostało do sprawdzenia ręcznie:
+  - dźwięk nakładki z listy i z wyzwalacza słychać w VLC i w słuchawkach z Bridge, raz, bez drugiego głosu z przeglądarki (kamień milowy 9);
+  - plik audio jako źródło kanału: to samo, a fader i mute w Studio działają na niego w VLC.
+
+#### Zmiany względem planu
+
+- **J1. Sesja bez odbiorcy otwiera się od nowa.** `AudioManager` trzyma sesję 10 s po zwolnieniu. Źródło wzięte ponownie w tym czasie nie dostawało pierścienia z próbkami i milczało. Teraz taka sesja zamyka się i otwiera jeszcze raz. Dotyczy to też mikrofonów.
+- **J2. Jedna cecha na dwie rzeczy.** Pliki audio i dźwięki nakładek potrzebują tego samego (`ffmpeg` i katalog assetów), więc `overlay_sounds` mówi Studio o obu. Opis w `contract.md`.
+- **J3. Limity.** 64 głosy naraz, 128 MiB próbek na jeden dźwięk (około 5,8 minuty stereo), 256 MiB cache (LRU). Dźwięk, który właśnie gra, nie wypada z cache. Przekroczenie zgłasza `overlay.voice.ended` z `failed` i kodem. Pliki źródeł kanałów grają strumieniem i nie mają limitu długości.
+- **J4. Rampa głosu ma 10 ms, nie 20 ms.** To długość bloku miksera i wszystkich innych ramp w Bridge. Różnicy względem Studio nie słychać jako trzasku.
+- **J5. Pętle kończą się, gdy żadne Studio nie jest połączone.** Po przeładowaniu karty nikt nie zna identyfikatorów tych głosów, więc nie dałoby się ich zatrzymać. Dźwięki jednorazowe grają do końca. Zmiana dokumentu na inny kończy wszystkie głosy, zmiana sceny żadnego.
+- **J6. Poprawka w Studio przy okazji.** Zapętlony dźwięk nakładki z ustawionym `endTimeSec` grał w przeglądarce tylko raz, a bez niego wracał do początku pliku zamiast do `startTimeSec`. Teraz Studio i Bridge grają tę samą pętlę.
+- **J7. Znane ograniczenia.**
+  - Pozycja pliku w Bridge i w lokalnym nagraniu z przeglądarki jest różna, bo to dwa osobne odtwarzacze.
+  - Dźwięki z adresu `https` (alerty `playUrl`, `remoteUrl`) nie wchodzą na Program ani do odsłuchu z Bridge. Trafiają tylko do lokalnego nagrania. Wcześniej było je słychać w słuchawkach z przeglądarki. Studio pokazuje o tym notę.
+  - Gdy Bridge nie zagra dźwięku (brak pliku, zły plik), w słuchawkach jest cisza, a Studio pokazuje powód.
+  - Przy dwóch kartach Studio pętla włączona w jednej zostaje po jej zamknięciu, dopóki druga jest połączona.
+  - Źródło, które ma naraz urządzenie i plik, zostaje w przeglądarce.
+  - Podpięcie portu w komponentach Vue nie ma testu komponentu (jak I9).
+- **J8. Test, który mylił raporty.** `program_audio_reaches_ffmpeg_in_step_with_the_frames` i `program_audio_at_29_97_follows_the_frame_count` padły razem raz na kilkanaście przebiegów na Windows. Przyczyna była w teście: dwa testy obudzone tym samym tyknięciem zegara dostawały tę samą nazwę pliku raportu i jeden czytał liczby drugiego (94 klatki i 150 550 próbek to dokładnie 29,97 kl./s). Nazwa ma teraz licznik. Po poprawce 35 z 35 pełnych przebiegów na Windows. Tolerancje bez zmian.
+- **J9. `just e2e-rtmp` nie restartuje już MediaMTX.** Recepta tworzyła kontener od nowa przy każdym teście i przerywała każdy działający strumień (tak padł jeden przebieg 10-minutowy). Teraz używa serwera, który już odpowiada na porcie 1935.
 
 ### K. Synchronizacja A/V i `syncOffsetMs` (0,5 dnia, po E i F)
 
