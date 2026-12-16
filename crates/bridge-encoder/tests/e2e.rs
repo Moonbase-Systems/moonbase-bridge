@@ -9,12 +9,17 @@ use std::time::Duration;
 
 use bridge_audio::{Mixer, MixerConfig, PcmBus};
 use bridge_contract::{ProjectBlob, SceneId};
-use bridge_encoder::{FfmpegConfig, FfmpegOutput, Telemetry, candidates, locate, probe_encoders};
+use bridge_encoder::{
+    FfmpegConfig, FfmpegOutput, FfmpegRecorder, RecorderConfig, Telemetry, candidates, locate, probe_encoders,
+};
 use bridge_platform::{
     AudioManager, FakeAudioSessions, FakeScript, FakeSignal, MediaClock, test_tone_key, test_tone_script,
 };
 use bridge_render::{Compositor, Frame, FrameBus, Gpu, ProgramRenderer, Size};
-use bridge_session::{LoadedProject, Output, OutputCommand, OutputEvent, ProgramView, Reporter, StreamSettings};
+use bridge_session::{
+    LoadedProject, Output, OutputCommand, OutputEvent, ProgramView, Recorder, RecorderCommand, RecorderEvent,
+    RecorderReporter, RecordingSettings, Reporter, StreamSettings,
+};
 use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio::sync::watch;
@@ -489,6 +494,15 @@ async fn ffmpeg_in(ffmpeg: &std::path::Path, dir: &std::path::Path, args: &[&str
 /// keeps sending packets there, as a microphone does; a gap would make the tone late (the mixer
 /// primes its ring again).
 fn tone_mixer(view: watch::Receiver<ProgramView>, mutes: &[(u64, u64)]) -> (Mixer, PcmBus) {
+    tone_mixer_with(view, mutes, None)
+}
+
+/// [`tone_mixer`] that also feeds the recorder's bus.
+fn tone_mixer_with(
+    view: watch::Receiver<ProgramView>,
+    mutes: &[(u64, u64)],
+    record: Option<PcmBus>,
+) -> (Mixer, PcmBus) {
     let fake = FakeAudioSessions::real_time();
     let key = test_tone_key();
     fake.script(
@@ -507,7 +521,7 @@ fn tone_mixer(view: watch::Receiver<ProgramView>, mutes: &[(u64, u64)]) -> (Mixe
         view,
         sessions: Arc::new(sessions),
         pcm: pcm.clone(),
-        record: None,
+        record,
         events: None,
         test_tone: Some(key.clone()),
         monitor: None,
@@ -799,4 +813,331 @@ async fn publishes_a_fade_from_black_to_white() {
         .await
         .expect("stop in time");
     assert_eq!(stopped, Some(OutputEvent::Stopped));
+}
+
+// Recording to a file with the real `ffmpeg`. These need no RTMP server, except the one that
+// streams as well.
+
+fn recording_settings(width: u32, height: u32, frame_rate: f64) -> RecordingSettings {
+    RecordingSettings {
+        project_name: "e2e".to_owned(),
+        width,
+        height,
+        frame_rate,
+        encoder: std::env::var("MOONBASE_E2E_ENCODER").unwrap_or_else(|_| "auto".to_owned()),
+    }
+}
+
+struct Recording {
+    recorder: FfmpegRecorder,
+    reports: tokio::sync::mpsc::UnboundedReceiver<RecorderEvent>,
+    telemetry: watch::Receiver<Telemetry>,
+    _dir: tempfile::TempDir,
+}
+
+impl Recording {
+    async fn new(frames: FrameBus, audio: PcmBus) -> Self {
+        let ffmpeg = locate(None).expect("ffmpeg on PATH");
+        let encoders = probe_encoders(&ffmpeg, candidates(), Duration::from_secs(5)).await;
+        assert!(!encoders.is_empty(), "no working encoder");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let config = RecorderConfig::new(
+            ffmpeg,
+            encoders,
+            frames,
+            audio,
+            dir.path().join("recordings"),
+            Arc::new(|| "20260101-120000".to_owned()),
+        );
+        let (reporter, reports) = RecorderReporter::channel();
+        let (telemetry_tx, telemetry) = watch::channel(Telemetry::default());
+        Self {
+            recorder: FfmpegRecorder::new(config, reporter, telemetry_tx, None),
+            reports,
+            telemetry,
+            _dir: dir,
+        }
+    }
+
+    async fn next(&mut self) -> RecorderEvent {
+        timeout(Duration::from_secs(20), self.reports.recv())
+            .await
+            .expect("a report in time")
+            .expect("reporter alive")
+    }
+
+    /// Starts and waits for `Started`. Returns the file.
+    async fn start(&mut self, settings: RecordingSettings) -> std::path::PathBuf {
+        self.recorder.command(RecorderCommand::Start(settings));
+        let RecorderEvent::Opening { folder, file } = self.next().await else {
+            panic!("expected Opening");
+        };
+        assert_eq!(self.next().await, RecorderEvent::Started);
+        std::path::Path::new(&folder).join(file)
+    }
+
+    async fn stop(&mut self) {
+        self.recorder.command(RecorderCommand::Stop);
+        assert_eq!(self.next().await, RecorderEvent::Stopped);
+    }
+}
+
+/// Draws a solid `color` on `bus` at about 30 fps until the task is aborted.
+fn draw_solid(bus: FrameBus, width: u32, height: u32, color: [u8; 3]) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut data = Vec::with_capacity((width * height * 4) as usize);
+        for _ in 0..width * height {
+            data.extend([color[0], color[1], color[2], 255]);
+        }
+        for seq in 0..=u64::MAX {
+            bus.publish(Some(Arc::new(Frame {
+                seq,
+                width,
+                height,
+                drawn_ns: 0,
+                data: data.clone(),
+            })));
+            tokio::time::sleep(Duration::from_millis(33)).await;
+        }
+    })
+}
+
+async fn ffprobe_file(file: &std::path::Path) -> Vec<Value> {
+    let output = Command::new("ffprobe")
+        .args(["-v", "error", "-show_streams", "-of", "json"])
+        .arg(file)
+        .output();
+    let output = timeout(Duration::from_secs(20), output)
+        .await
+        .expect("ffprobe in time")
+        .expect("ffprobe");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let streams: Value = serde_json::from_slice(&output.stdout).expect("json");
+    streams["streams"].as_array().expect("streams").clone()
+}
+
+/// The pixel in the middle of the first picture of `file`, read as BT.709 limited range.
+async fn file_center(ffmpeg: &std::path::Path, file: &std::path::Path, width: u32, height: u32) -> [u8; 3] {
+    let output = Command::new(ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(file)
+        .args(["-frames:v", "1", "-vf", "scale=in_color_matrix=bt709:in_range=tv"])
+        .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+        .output();
+    let output = timeout(Duration::from_secs(20), output)
+        .await
+        .expect("ffmpeg in time")
+        .expect("ffmpeg");
+    assert_eq!(output.stdout.len(), (width * height * 3) as usize);
+    let index = ((height / 2 * width + width / 2) * 3) as usize;
+    [output.stdout[index], output.stdout[index + 1], output.stdout[index + 2]]
+}
+
+/// What the file is: H.264 and AAC in the size and at the rate of the profile, with the colours
+/// of a BT.709 picture, and a Matroska file that ends properly.
+#[tokio::test]
+#[ignore = "needs ffmpeg and ffprobe; run with `just e2e-rtmp`"]
+async fn records_a_valid_file_with_bt709_colors() {
+    const WIDTH: u32 = 1280;
+    const HEIGHT: u32 = 720;
+    const GREEN: [u8; 3] = [33, 255, 136];
+    let ffmpeg = locate(None).expect("ffmpeg on PATH");
+    let bus = FrameBus::new();
+    let drawing = draw_solid(bus.clone(), WIDTH, HEIGHT, GREEN);
+    let mut recording = Recording::new(bus, PcmBus::new()).await;
+    let file = recording.start(recording_settings(WIDTH, HEIGHT, 30.0)).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    recording.stop().await;
+    drawing.abort();
+
+    let streams = ffprobe_file(&file).await;
+    let video = streams.iter().find(|s| s["codec_type"] == "video").expect("video");
+    assert_eq!(video["codec_name"], "h264");
+    assert_eq!(video["width"], WIDTH);
+    assert_eq!(video["height"], HEIGHT);
+    assert_eq!(video["r_frame_rate"], "30/1");
+    assert_eq!(video["color_space"], "bt709");
+    assert_eq!(video["pix_fmt"], "yuv420p");
+    let audio = streams.iter().find(|s| s["codec_type"] == "audio").expect("audio");
+    assert_eq!(audio["codec_name"], "aac");
+    assert_eq!(audio["sample_rate"], "48000");
+    assert_eq!(audio["channels"], 2);
+
+    let pixel = file_center(&ffmpeg, &file, WIDTH, HEIGHT).await;
+    eprintln!("BT.709 decode of {GREEN:?} from the file: {pixel:?}");
+    for (channel, (got, want)) in pixel.into_iter().zip(GREEN).enumerate() {
+        assert!(
+            got.abs_diff(want) <= 4,
+            "channel {channel} is {got}, want {want} ± 4 ({pixel:?})"
+        );
+    }
+}
+
+/// The `time=` of the last progress line of a decode, in seconds.
+fn decoded_seconds(stderr: &str) -> f64 {
+    let time = stderr
+        .rsplit("time=")
+        .next()
+        .expect("a time")
+        .split_whitespace()
+        .next()
+        .expect("a value");
+    let mut parts = time.split(':').map(|part| part.parse::<f64>().expect("number"));
+    let (hours, minutes, seconds) = (
+        parts.next().unwrap_or(0.0),
+        parts.next().unwrap_or(0.0),
+        parts.next().unwrap_or(0.0),
+    );
+    hours * 3600.0 + minutes * 60.0 + seconds
+}
+
+/// `ffmpeg` is killed without a chance to write its trailer: Bridge's end can look like this. The
+/// file has no index but plays, and loses only the last second or two.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs ffmpeg; run with `just e2e-rtmp`"]
+async fn a_killed_ffmpeg_leaves_a_file_that_plays() {
+    let ffmpeg = locate(None).expect("ffmpeg on PATH");
+    let bus = FrameBus::new();
+    let drawing = draw_solid(bus.clone(), 640, 360, [200, 40, 40]);
+    let mut recording = Recording::new(bus, PcmBus::new()).await;
+    let file = recording.start(recording_settings(640, 360, 30.0)).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let pid = recording.telemetry.borrow().pid.expect("ffmpeg pid");
+    Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status()
+        .await
+        .expect("kill");
+    let RecorderEvent::Failed(error) = recording.next().await else {
+        panic!("a killed ffmpeg is a failure");
+    };
+    assert_eq!(error.code, bridge_contract::ErrorCode::RecordingFailed);
+    drawing.abort();
+
+    let output = Command::new(&ffmpeg)
+        .args(["-v", "error", "-stats", "-i"])
+        .arg(&file)
+        .args(["-f", "null", "-"])
+        .output()
+        .await
+        .expect("decode");
+    let seconds = decoded_seconds(&String::from_utf8_lossy(&output.stderr));
+    eprintln!("killed after 10 s: {seconds:.2} s decode");
+    assert!(seconds >= 7.0, "only {seconds} s are left");
+}
+
+/// The picture and the sound of a recording stay together, as they do on the stream (step K): the
+/// flash and the tone burst are made at the same media-clock moment, and the file is measured
+/// with the same filters.
+#[tokio::test]
+#[ignore = "needs a GPU, ffmpeg and ffprobe; run with `just e2e-rtmp`"]
+#[expect(clippy::cast_precision_loss, reason = "small counts")]
+async fn records_program_audio_with_the_picture() {
+    const SECOND: u64 = 1_000_000_000;
+    const FLASH: u64 = SECOND / 2;
+    const FLASHES: u64 = 14;
+    const SPACING: u64 = 2_005_000_000;
+    const FPS: f64 = 30.0;
+
+    let ffmpeg = locate(None).expect("ffmpeg on PATH");
+    let project = flash_project(FPS);
+    let view = |scene: &str| ProgramView {
+        project: Some(Arc::clone(&project)),
+        scene_id: Some(SceneId::from(scene)),
+    };
+    let (view_tx, view_rx) = watch::channel(view(BLACK_SCENE));
+    let first_flash = MediaClock::now_ns() + 9 * SECOND;
+    let times: Vec<u64> = (0..FLASHES).map(|i| first_flash + i * SPACING).collect();
+    let mut mutes = vec![(0, first_flash)];
+    mutes.extend(times.windows(2).map(|pair| (pair[0] + FLASH, pair[1])));
+    mutes.push((times[times.len() - 1] + FLASH, u64::MAX));
+    let record_pcm = PcmBus::new();
+    let (mixer, _stream_pcm) = tone_mixer_with(view_tx.subscribe(), &mutes, Some(record_pcm.clone()));
+
+    let gpu = Gpu::new().expect("GPU adapter");
+    let bus = FrameBus::new();
+    let renderer = ProgramRenderer::spawn(Compositor::new(gpu, Size::new(320.0, 180.0)), view_rx, bus.clone())
+        .expect("render thread");
+    let mut recording = Recording::new(bus, record_pcm).await;
+    let file = recording.start(recording_settings(320, 180, FPS)).await;
+
+    for (at, scene) in times.iter().flat_map(|&t| [(t, WHITE_SCENE), (t + FLASH, BLACK_SCENE)]) {
+        tokio::time::sleep(Duration::from_nanos(at.saturating_sub(MediaClock::now_ns()))).await;
+        view_tx.send_replace(view(scene));
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    recording.stop().await;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::copy(&file, dir.path().join("av.mkv")).expect("copy");
+    let (video_edges, audio_edges) = flash_edges(&ffmpeg, dir.path()).await;
+    assert!(video_edges.len() >= 12, "picture flashes at {video_edges:?}");
+    assert_eq!(audio_edges.len(), video_edges.len(), "tone bursts at {audio_edges:?}");
+    let offsets: Vec<f64> = audio_edges.iter().zip(&video_edges).map(|(a, v)| a - v).collect();
+    let mean = offsets.iter().sum::<f64>() / offsets.len() as f64;
+    eprintln!("recording, {FPS} fps: audio minus picture: mean {mean:+.4} s ({offsets:.4?})");
+    assert!(mean.abs() <= 0.008, "mean {mean} s: {offsets:?}");
+    assert!(offsets.iter().all(|offset| offset.abs() <= 0.033), "{offsets:?}");
+    drop((renderer, mixer));
+}
+
+/// Record and stream the same Program. Both have the right colours, the stream is not disturbed
+/// by three start and stop cycles of the recorder, and its counters do not move.
+#[tokio::test]
+#[ignore = "needs ffmpeg, ffprobe and an RTMP server; run with `just e2e-rtmp`"]
+async fn records_while_streaming_without_disturbing_the_stream() {
+    const KEY: &str = "e2e-record-stream";
+    const WIDTH: u32 = 1280;
+    const HEIGHT: u32 = 720;
+    let ffmpeg = locate(None).expect("ffmpeg on PATH");
+    let encoders = probe_encoders(&ffmpeg, candidates(), Duration::from_secs(5)).await;
+    assert!(!encoders.is_empty(), "no working encoder");
+    let url = std::env::var("MOONBASE_E2E_RTMP").unwrap_or_else(|_| "rtmp://127.0.0.1:1935/live".to_owned());
+
+    let bus = FrameBus::new();
+    let drawing = draw_solid(bus.clone(), WIDTH, HEIGHT, [33, 255, 136]);
+    let (reporter, mut reports) = Reporter::channel();
+    let (telemetry_tx, telemetry) = watch::channel(Telemetry::default());
+    let config = FfmpegConfig::new(Some(ffmpeg.clone()), encoders).with_program(bus.clone());
+    let mut output = FfmpegOutput::new(config, reporter, telemetry_tx, None);
+    output.command(OutputCommand::Start(settings_key(&url, WIDTH, HEIGHT, 30.0, KEY)));
+    let first = timeout(Duration::from_secs(15), reports.recv())
+        .await
+        .expect("report in time");
+    assert_eq!(first, Some(OutputEvent::Live));
+
+    let mut recording = Recording::new(bus, PcmBus::new()).await;
+    for cycle in 0..3 {
+        let file = recording.start(recording_settings(WIDTH, HEIGHT, 30.0)).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        recording.stop().await;
+        let pixel = file_center(&ffmpeg, &file, WIDTH, HEIGHT).await;
+        assert!(
+            pixel[1] > 240 && pixel[0] < 50,
+            "cycle {cycle}: the file shows {pixel:?}"
+        );
+        let skipped = telemetry.borrow().skipped_frames;
+        assert_eq!(skipped, Some(0), "cycle {cycle}: the stream skipped frames");
+        assert!(
+            reports.try_recv().is_err(),
+            "cycle {cycle}: the stream noticed the recorder"
+        );
+    }
+    let pixel = grab_center_with(
+        &ffmpeg,
+        &url,
+        KEY,
+        WIDTH,
+        HEIGHT,
+        &["-vf", "scale=in_color_matrix=bt709:in_range=tv"],
+    )
+    .await;
+    assert!(pixel[1] > 240 && pixel[0] < 50, "the stream shows {pixel:?}");
+    output.command(OutputCommand::Stop);
+    let stopped = timeout(Duration::from_secs(10), reports.recv())
+        .await
+        .expect("stop in time");
+    assert_eq!(stopped, Some(OutputEvent::Stopped));
+    drawing.abort();
 }

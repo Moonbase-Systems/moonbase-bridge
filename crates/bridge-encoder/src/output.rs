@@ -95,7 +95,7 @@ pub struct ShutdownTrigger(watch::Sender<bool>);
 
 /// The output's end of [`ShutdownTrigger`].
 #[derive(Debug, Clone)]
-pub struct ShutdownSignal(watch::Receiver<bool>);
+pub struct ShutdownSignal(pub(crate) watch::Receiver<bool>);
 
 /// A connected trigger and signal.
 pub fn shutdown_pair() -> (ShutdownTrigger, ShutdownSignal) {
@@ -362,7 +362,7 @@ impl Actor {
     }
 }
 
-async fn wait_for_shutdown(signal: Option<&mut watch::Receiver<bool>>) {
+pub(crate) async fn wait_for_shutdown(signal: Option<&mut watch::Receiver<bool>>) {
     match signal {
         Some(signal) => {
             if signal.wait_for(|stop| *stop).await.is_err() {

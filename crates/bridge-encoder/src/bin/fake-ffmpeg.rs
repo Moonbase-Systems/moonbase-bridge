@@ -17,6 +17,20 @@
 //! | `slowaudio` | with `-i tcp://ADDR`: reads the audio at about half its speed |
 //! | `noaudio` | with `-i tcp://ADDR`: never opens the audio input |
 //!
+//! ## Recording
+//!
+//! A last argument `file:PATH` is a recording. Segments of `PATH` split on `/` and `\` pick the
+//! scenario as above, so the folder's name decides. The file is made when the process starts and
+//! grows with `total_size`; `q` or EOF ends it with a short trailer. Like `ffmpeg -n`, it prints
+//! "already exists" and exits with status 0 when the file is there. More scenarios:
+//!
+//! | Segment | Behaviour |
+//! | --- | --- |
+//! | `nospace` | live for 300 ms, then “No space left on device” and exit 1 |
+//! | `stuck` | live, ignores `q` and EOF |
+//! | `nofile` | reports progress but never makes the file; ends cleanly |
+//! | `lostfile` | live, but deletes the file when it ends, and exits 0 |
+//!
 //! `report` writes `fake-ffmpeg-{last segment}.report` into the temporary directory: the frames
 //! read, the longest gap between two frames in milliseconds, and the black frames after the first
 //! picture. With a PCM input it adds `audio_connected`, `audio_frames` (8-byte f32 stereo
@@ -64,7 +78,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const SCENARIOS: [&str; 11] = [
+const SCENARIOS: [&str; 15] = [
     "live",
     "slow",
     "refuse",
@@ -76,6 +90,10 @@ const SCENARIOS: [&str; 11] = [
     "slowreport",
     "slowaudio",
     "noaudio",
+    "nospace",
+    "stuck",
+    "nofile",
+    "lostfile",
 ];
 
 /// What the audio thread saw of the PCM input.
@@ -122,7 +140,7 @@ fn main() -> ExitCode {
 
     let target = args.last().cloned().unwrap_or_default();
     let scenario = target
-        .split('/')
+        .split(['/', '\\'])
         .find(|segment| SCENARIOS.contains(segment))
         .unwrap_or("live");
     let raw = args
@@ -135,7 +153,15 @@ fn main() -> ExitCode {
         .filter(|pair| pair[0] == "-i")
         .find_map(|pair| pair[1].strip_prefix("tcp://"))
         .map(str::to_owned);
-    publish(scenario, &target, raw, audio_addr)
+    let file = target.strip_prefix("file:").map(str::to_owned);
+    let no_overwrite = args.iter().any(|arg| arg == "-n");
+    publish(
+        scenario,
+        &target,
+        raw,
+        audio_addr,
+        file.map(|path| (path, no_overwrite)).as_ref(),
+    )
 }
 
 /// The file of a probe (`-i FILE` last) or of a decode (`pipe:1` last).
@@ -389,22 +415,86 @@ fn read_audio(scenario: &str, addr: &str, first: &mpsc::Receiver<()>, audio: &Au
     audio.eof.store(true, Ordering::SeqCst);
 }
 
-fn publish(scenario: &str, target: &str, raw: Option<usize>, audio_addr: Option<String>) -> ExitCode {
+/// The recording file of a run: its path, and whether an existing file is refused (`-n`).
+type Recording = (String, bool);
+
+/// Makes the recording file. `Err` is the exit code of a process that could not.
+fn open_recording(scenario: &str, (path, no_overwrite): &Recording) -> Result<Option<std::fs::File>, ExitCode> {
+    if scenario == "nofile" {
+        return Ok(None);
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    if *no_overwrite {
+        options.create_new(true);
+    } else {
+        options.create(true).truncate(true);
+    }
+    match options.open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            // `ffmpeg` 6 exits with status 0 here.
+            eprintln!("File '{path}' already exists. Exiting.");
+            Err(ExitCode::SUCCESS)
+        }
+        Err(error) => {
+            eprintln!("[out#0/matroska @ 0x1] Error opening output {path}: {error}");
+            Err(ExitCode::FAILURE)
+        }
+    }
+}
+
+/// The scenarios that fail before anything is published.
+fn refused(scenario: &str, target: &str) -> Option<ExitCode> {
     match scenario {
         "refuse" => {
             thread::sleep(Duration::from_millis(50));
             eprintln!("[tcp @ 0x1] Connection to tcp://fake:1935 failed: Connection refused");
             eprintln!("[out#0/flv @ 0x1] Error opening output {target}: Connection refused");
-            return ExitCode::FAILURE;
+            Some(ExitCode::FAILURE)
         }
         "auth" => {
             thread::sleep(Duration::from_millis(50));
             eprintln!("[rtmp @ 0x1] Server error: Authentication failed");
-            return ExitCode::FAILURE;
+            Some(ExitCode::FAILURE)
         }
-        _ => {}
+        _ => None,
+    }
+}
+
+/// What the muxer does at the end: writes the trailer, or (`lostfile`) loses the file.
+fn end_recording(scenario: &str, file: &mut std::fs::File, path: &str) {
+    if scenario == "lostfile" {
+        let _ = std::fs::remove_file(path);
+    } else {
+        let _ = file.write_all(b"TRAILER");
+    }
+}
+
+/// The muxer writes `bytes` more.
+fn grow_recording(file: &mut std::fs::File, bytes: u64) {
+    let _ = file.write_all(&vec![0x1a; usize::try_from(bytes).unwrap_or(0)]);
+}
+
+fn publish(
+    scenario: &str,
+    target: &str,
+    raw: Option<usize>,
+    audio_addr: Option<String>,
+    recording: Option<&Recording>,
+) -> ExitCode {
+    if let Some(code) = refused(scenario, target) {
+        return code;
     }
 
+    let mut file = None;
+    if let Some(recording) = recording {
+        match open_recording(scenario, recording) {
+            Ok(opened) => file = opened,
+            Err(code) => return code,
+        }
+    }
+    let mut written: u64 = 0;
     let quit = Arc::new(AtomicBool::new(false));
     let read = Arc::new(AtomicU64::new(0));
     if let Some(frame_bytes) = raw {
@@ -451,12 +541,19 @@ fn publish(scenario: &str, target: &str, raw: Option<usize>, audio_addr: Option<
     let mut frame: u64 = 0;
     let mut stdout = std::io::stdout();
     loop {
-        if quit.load(Ordering::SeqCst) {
+        if quit.load(Ordering::SeqCst) && scenario != "stuck" {
+            if let (Some(file), Some((path, _))) = (file.as_mut(), recording) {
+                end_recording(scenario, file, path);
+            }
             let _ = writeln!(stdout, "frame={frame}\nprogress=end");
             return ExitCode::SUCCESS;
         }
         if scenario == "drop" && started.elapsed() > Duration::from_millis(300) {
             eprintln!("[flv @ 0x1] Failed to write packet: Broken pipe");
+            return ExitCode::FAILURE;
+        }
+        if scenario == "nospace" && started.elapsed() > Duration::from_millis(300) {
+            eprintln!("[out#0/matroska @ 0x1] Error submitting a packet to the muxer: No space left on device");
             return ExitCode::FAILURE;
         }
         frame = if raw.is_some() {
@@ -465,6 +562,12 @@ fn publish(scenario: &str, target: &str, raw: Option<usize>, audio_addr: Option<
             frame + 3
         };
         let size = if scenario == "slow" { 0 } else { frame * 18_000 };
+        if let Some(file) = file.as_mut()
+            && size > written
+        {
+            grow_recording(file, size - written);
+            written = size;
+        }
         let _ = write!(
             stdout,
             "frame={frame}\nfps=30.00\nbitrate=4480.0kbits/s\ntotal_size={size}\ndrop_frames=0\nspeed=1.00x\nprogress=continue\n"
