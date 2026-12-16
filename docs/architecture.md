@@ -39,9 +39,9 @@ Program state, RTMP state and recording state are separate:
 | `bridge-server` | any | Axum HTTP and WebSocket on `127.0.0.1`. No command logic |
 | `bridge-platform` | per OS | Device list per operating system, polled every 2 s (`DeviceWatcher`). Screen, window, and camera capture and the `SourceManager` follow in stage 8. Audio: `AudioManager` shares one capture session per `AudioKey`, a session writes an SPSC ring (`AudioLive`), and `FakeAudioSessions` plays a sine, silence, gaps, and drift for tests. Windows uses WASAPI (microphones, system audio, the headphone output) |
 | `bridge-audio` | any | Program mix: the mix plan (channels, gains, routing, effect chains from the document and the Program scene), the mixer thread with ramps and Web Audio panning, drift compensation per source, and `PcmBus` for the encoder. Effects (biquad filters, noise gate, compressor and limiter, ported from Chrome's Web Audio and checked against numbers recorded from it) run in the channel and master chains. Meters (`meter.rs`: a 2048-sample RMS window and a peak per channel and for the master, read by `MixStats::take_levels`) report to `audio.levels`. The headphone monitor (`monitor.rs`: `audio-monitor` thread, output feed) plays the monitor sum on a WASAPI render output. Overlay sounds are the `VoiceBank` on the mixer thread, fed by the overlay desk (`overlay.rs`). Audio files play as capture sessions (`AudioFileSessions` in `bridge-encoder`) |
-| `bridge-render` | any (GPU) | `wgpu` compositor that produces the Program Output: layout from the project, off-screen render, frame readback, `FrameBus`, MJPEG preview |
-| `bridge-encoder` | any | `ffmpeg` child process behind the `Output` port: command line, `-progress` parser, failure reasons, encoder probe. `FfmpegRecorder` behind the `Recorder` port writes Program to a file, with the file name, the free-space check and the recorder's own error mapping |
-| `moonbase-bridge` | any | Executable: CLI, logging, signal handling, wiring, `runtime.stats` sampler. Picks the output: `ffmpeg`, or simulated with `--simulate-output` |
+| `bridge-render` | any (GPU) | `wgpu` compositor that produces the Program Output: layout from the project, off-screen render, frame readback, `FrameBus`, MJPEG preview. `bench` measures the renderer's speed on a fixed scene for the benchmark |
+| `bridge-encoder` | any | `ffmpeg` child process behind the `Output` port: command line, `-progress` parser, failure reasons, encoder probe. `FfmpegRecorder` behind the `Recorder` port writes Program to a file, with the file name, the free-space check and the recorder's own error mapping. `bench` feeds an encoder generated frames for the benchmark (`Destination::Discard`, `-f null -`) |
+| `moonbase-bridge` | any | Executable: CLI, logging, signal handling, wiring, `runtime.stats` sampler. Picks the output: `ffmpeg`, or simulated with `--simulate-output`. `benchmark.rs` runs the wizard's measurement |
 
 ## Platform boundary
 
@@ -113,6 +113,10 @@ The recorder is one task with generations, like `FfmpegOutput`. Commands reach i
 
 A change of the output size or rate while recording is a `Restart`: the recorder finishes the first file and opens a second. Another `project.id` is refused while a recording is active, because the recorder and the session must agree on one project. When a recording ends, `session.state` is sent again unchanged, so a tab that waited for it can retry.
 
+## Benchmark
+
+`benchmark.start` measures how fast the renderer and each working encoder are on this machine, for Studio's setup wizard (`docs/stage-10-benchmark.md`). It lives in `moonbase-bridge` (`benchmark.rs`), outside the session machines: the session does not know it exists. `Benchmark` runs one measurement at a time in a task of its own. What is measured sits behind the `Speeds` trait: the renderer on a blocking thread, and each encoder as an `ffmpeg -f null -` child fed from a ring of generated frames. It never gets in the way. `stream.start`, `stream.resume` and `recording.start` go through `Benchmark::handle`, which ends a running measurement and waits (at most 1 s) for its child to exit before the command is passed on. `benchmark.start` is refused while a stream or a recording holds an encoder. Without `benchmark.start` the extra cost is one mutex lock per stream or recording command. A watchdog ends the run after 60 s, or when no Studio tab has been connected for 1 s.
+
 ## Program mix
 
 From stage 9 Bridge mixes the program sound itself, in the order of Studio's WebAudio graph: sources, trim, effects, fader, pan, mute, then the program and monitor sends. `bridge-audio` plans the mix from the loaded project and the Program scene (not the editor scene), and a mixer thread computes it in 10 ms blocks on the media clock.
@@ -153,6 +157,7 @@ Commands and output reports change the session under one mutex and publish their
 | Microphone lost | The channel is silent, `source.error` is reported, and the session reopens. Picture and RTMP continue |
 | Monitor output lost | Retried every 2 s. The program is not affected |
 | `ffmpeg` of the stream exits | RTMP state becomes `error`. Bridge, the program and a recording stay up |
+| Benchmark child hangs or fails | The step ends at its own limit (8 s) and that encoder gets an `error`. The run goes on. A stream or recording start never waits more than 1 s |
 | `ffmpeg` of the recorder exits | Recording state becomes `error`; the file plays up to the last second. The stream stays live |
 | Recording disk full or folder gone | The recorder finishes the file when it can and reports `recording.state` `error` (`disk_low`, `disk_full`, `folder_unavailable`). The stream is not touched |
 | Bridge is killed | The child guard ends both `ffmpeg` processes. The Matroska file plays and loses about a second |

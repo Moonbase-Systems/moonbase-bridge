@@ -5,6 +5,7 @@
 // Release builds on Windows start without a console window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod benchmark;
 mod cli;
 mod levels;
 mod logging;
@@ -15,8 +16,8 @@ mod source_events;
 mod stats;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -25,9 +26,10 @@ use bridge_audio::{
 };
 use bridge_contract::{
     CONTRACT_VERSION, Capabilities, Device, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_AUDIO_MIX,
-    FEATURE_AUDIO_MONITOR, FEATURE_CAMERA_CAPTURE, FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING,
-    FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO,
-    FEATURE_WINDOW_CAPTURE, MonitorStatePayload, OverlayVoiceEnded, RendererInfo, ServerFrame,
+    FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_CAMERA_CAPTURE, FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW,
+    FEATURE_RECORDING, FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO,
+    FEATURE_WINDOW_CAPTURE, MonitorStatePayload, OverlayVoiceEnded, RecordingState, RendererInfo, ServerFrame,
+    SessionState,
 };
 use bridge_encoder::{
     AudioClips, AudioFileSessions, FfmpegConfig, FfmpegOutput, FfmpegRecorder, Input, RecorderConfig, ShutdownTrigger,
@@ -42,7 +44,8 @@ use bridge_render::{
     SoftwareAdapter, SourceEvent,
 };
 use bridge_server::{
-    AssetStore, Config, PreviewMeter, PreviewPixels, PreviewSource, PreviewWatch, ProgramPreview, Publisher, Server,
+    Application as _, AssetStore, Config, PreviewMeter, PreviewPixels, PreviewSource, PreviewWatch, ProgramPreview,
+    Publisher, Server,
 };
 use bridge_session::{Clock, Output, ProgramView, SessionApp, SimulatedOutput};
 use clap::Parser;
@@ -50,6 +53,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::sync::{mpsc, watch};
 
+use crate::benchmark::{Benchmark, FfmpegSpeeds, Speeds};
 use crate::cli::{CapturePathChoice, Cli};
 use crate::monitor_events::LastMonitor;
 use crate::previews::Hub;
@@ -86,7 +90,17 @@ enum OutputChoice {
         shutdown: bridge_encoder::ShutdownSignal,
         /// `None` when Bridge cannot record (see [`recording_announced`]).
         recorder: Option<Box<RecorderSetup>>,
+        /// `None` when Bridge cannot measure (see [`benchmark::announced`]).
+        benchmark: Option<Box<BenchmarkSetup>>,
     },
+}
+
+/// What the benchmark needs, ready before the session exists.
+struct BenchmarkSetup {
+    speeds: Arc<dyn Speeds>,
+    encoders: Vec<EncoderInfo>,
+    /// Filled when the benchmark is built, so `main` can stop it at exit.
+    slot: Arc<OnceLock<Benchmark>>,
 }
 
 /// What the recorder needs, ready before the session exists.
@@ -334,12 +348,39 @@ struct App {
     /// The newest `monitor.state`, repeated after every snapshot.
     last_monitor: LastMonitor,
     program: watch::Receiver<ProgramView>,
+    /// The benchmark of the wizard. `None` when Bridge does not advertise it.
+    benchmark: Option<Benchmark>,
+    /// What decides whether the benchmark may start. `None` without an `ffmpeg` output.
+    encoder_use: Option<EncoderUse>,
     /// Dropping it stops the render thread.
     _renderer: Option<ProgramRenderer>,
     /// Dropping it stops the mixer threads.
     _mixer: Option<Mixer>,
     /// Dropping it stops the device polling thread.
     _devices: Option<DeviceWatcher>,
+}
+
+/// The benchmark, and the slot `main` stops it through at exit.
+fn build_benchmark(setup: BenchmarkSetup, publisher: &Publisher, clock: &Clock) -> Benchmark {
+    let BenchmarkSetup { speeds, encoders, slot } = setup;
+    let benchmark = Benchmark::new(Arc::new(publisher.clone()), speeds, encoders, Arc::clone(clock));
+    let _ = slot.set(benchmark.clone());
+    benchmark
+}
+
+/// The session and the recording, as far as they hold an encoder.
+struct EncoderUse {
+    session: watch::Receiver<SessionState>,
+    recording: watch::Receiver<RecordingState>,
+}
+
+impl EncoderUse {
+    fn of(app: &SessionApp<FfmpegOutput>) -> Self {
+        Self {
+            session: app.session_state(),
+            recording: app.recording_state(),
+        }
+    }
 }
 
 enum Session {
@@ -360,7 +401,7 @@ impl App {
         let clock: Clock = Arc::new(rfc3339_now);
         let device_list = devices.as_ref().map(DeviceWatcher::devices);
         let monitor_devices = device_list.clone();
-        let (session, program, telemetry) = match choice {
+        let (session, program, telemetry, benchmark, encoder_use) = match choice {
             OutputChoice::Simulated => {
                 let app = SessionApp::new(publisher.clone(), Arc::clone(&clock), |reporter| {
                     SimulatedOutput::new(reporter, SIMULATED_CONNECT)
@@ -368,13 +409,14 @@ impl App {
                 let app = wire(app, device_list);
                 let program = app.program();
                 let (_, telemetry) = watch::channel(Telemetry::default());
-                (Session::Simulated(app), program, telemetry)
+                (Session::Simulated(app), program, telemetry, None, None)
             }
             OutputChoice::Ffmpeg {
                 config,
                 telemetry,
                 shutdown,
                 recorder,
+                benchmark,
             } => {
                 let receiver = telemetry.subscribe();
                 let app = SessionApp::new(publisher.clone(), Arc::clone(&clock), |reporter| {
@@ -383,9 +425,11 @@ impl App {
                 if let Some(setup) = recorder {
                     set_recorder(&app, *setup);
                 }
+                let encoder_use = EncoderUse::of(&app);
+                let benchmark = benchmark.map(|setup| build_benchmark(*setup, &publisher, &clock));
                 let app = wire(app, device_list);
                 let program = app.program();
-                (Session::Ffmpeg(app), program, receiver)
+                (Session::Ffmpeg(app), program, receiver, benchmark, Some(encoder_use))
             }
         };
         if let Some(hub) = previews {
@@ -449,10 +493,29 @@ impl App {
             open_errors,
             last_monitor,
             program,
+            benchmark,
+            encoder_use,
             _renderer: renderer,
             _mixer: mixer,
             _devices: devices,
         }
+    }
+}
+
+impl App {
+    /// The command, as the session runs it.
+    async fn pass_on(&self, command: bridge_contract::ClientFrame) -> Result<(), bridge_contract::ErrorPayload> {
+        match &self.session {
+            Session::Simulated(app) => app.handle(command).await,
+            Session::Ffmpeg(app) => app.handle(command).await,
+        }
+    }
+
+    /// Why a benchmark may not start now, if a stream or a recording holds the encoder.
+    fn encoder_busy(&self) -> Option<&'static str> {
+        let held = self.encoder_use.as_ref()?;
+        let (session, recording) = (*held.session.borrow(), *held.recording.borrow());
+        benchmark::busy(session, recording)
     }
 }
 
@@ -467,14 +530,21 @@ impl bridge_server::Application for App {
         let view = self.program.borrow().clone();
         self.open_errors.repeat(&self.publisher, &view);
         self.last_monitor.repeat(&self.publisher);
+        if let Some(benchmark) = &self.benchmark {
+            benchmark.repeat();
+        }
         snapshot
     }
 
     async fn handle(&self, command: bridge_contract::ClientFrame) -> Result<(), bridge_contract::ErrorPayload> {
-        match &self.session {
-            Session::Simulated(app) => app.handle(command).await,
-            Session::Ffmpeg(app) => app.handle(command).await,
-        }
+        // Without a benchmark the command goes straight to the session, which answers
+        // `benchmark.*` with `not_supported`.
+        let Some(benchmark) = &self.benchmark else {
+            return self.pass_on(command).await;
+        };
+        benchmark
+            .handle(command, || self.encoder_busy(), |command| self.pass_on(command))
+            .await
     }
 }
 
@@ -664,6 +734,8 @@ struct Chosen {
     encoders: Vec<EncoderInfo>,
     stream_trigger: Option<ShutdownTrigger>,
     recorder_trigger: Option<ShutdownTrigger>,
+    /// The benchmark, once the session exists. Stopped before the `ffmpeg` processes at exit.
+    benchmark: Option<Arc<OnceLock<Benchmark>>>,
 }
 
 /// Picks the simulated output, or finds `ffmpeg` and builds the stream's output and the recorder.
@@ -681,6 +753,7 @@ async fn choose_output(
             encoders: Vec::new(),
             stream_trigger: None,
             recorder_trigger: None,
+            benchmark: None,
         };
     }
     let (ffmpeg, working) = discover_ffmpeg(cli.ffmpeg.as_ref()).await;
@@ -699,6 +772,21 @@ async fn choose_output(
     )
     .unzip();
     let encoders = working.clone();
+    let slot = Arc::new(OnceLock::new());
+    let program = render.is_some() && !cli.test_pattern;
+    let benchmark = benchmark::announced(cli.simulate_output, program, ffmpeg.is_some(), working.len())
+        .then(|| {
+            features.push(FEATURE_BENCHMARK.to_owned());
+            ffmpeg.clone().map(|ffmpeg| {
+                Box::new(BenchmarkSetup {
+                    speeds: Arc::new(FfmpegSpeeds::new(ffmpeg, cli.gpu.clone())),
+                    encoders: working.clone(),
+                    slot: Arc::clone(&slot),
+                })
+            })
+        })
+        .flatten();
+    let announced = benchmark.is_some();
     let mut config = FfmpegConfig::new(ffmpeg, working);
     if !cli.test_pattern {
         // Without a renderer the input stays Program Output, so `stream.start` explains why it
@@ -714,10 +802,12 @@ async fn choose_output(
             telemetry,
             shutdown,
             recorder: recorder.map(Box::new),
+            benchmark,
         },
         encoders,
         stream_trigger: Some(stream_trigger),
         recorder_trigger,
+        benchmark: announced.then_some(slot),
     }
 }
 
@@ -746,6 +836,7 @@ async fn main() -> Result<()> {
         encoders,
         stream_trigger: trigger,
         recorder_trigger,
+        benchmark,
     } = choose_output(&cli, render.as_ref(), &audio, &recording_dir, &mut features).await;
 
     let devices = DeviceWatcher::spawn(bridge_platform::system_backend(), bridge_platform::POLL_INTERVAL)
@@ -798,6 +889,11 @@ async fn main() -> Result<()> {
         })
         .await
         .context("http server failed")?;
+    // The benchmark's encoder goes first, so it cannot hold a hardware session while the others
+    // finish.
+    if let Some(benchmark) = benchmark.as_ref().and_then(|slot| slot.get()) {
+        benchmark.stop("no_clients").await;
+    }
     // Both finish at once: a recording that needs its grace period does not delay the stream's.
     tokio::join!(
         async {

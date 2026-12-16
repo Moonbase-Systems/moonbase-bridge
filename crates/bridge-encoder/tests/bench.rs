@@ -104,6 +104,7 @@ async fn cancel_ends_the_child_within_a_second() {
 }
 
 /// The bitrate that marks the runs of the last test, so tests that run beside it do not count.
+#[cfg(target_os = "linux")]
 const MARK: u32 = 6007;
 
 /// Processes of this test whose command line carries `MARK`, found in `/proc`. A zombie counts.
