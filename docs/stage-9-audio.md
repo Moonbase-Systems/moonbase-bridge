@@ -57,7 +57,7 @@ Stan `moonbase-studio-web` na `feature/program-audio` z 14 grudnia 2026. Bridge 
   - program: `monitoring !== 'monitor'`;
   - odsłuch: jeśli jest solo kanału albo solo szyny, to `bus.solo`, w przeciwnym razie `monitoring !== 'off'`.
 - Głos (`infrastructure/audio/overlay-voice.ts`): gain `dbToGain(volumeDb)` (−24…12) albo 0 przy `muted`. Zmiana gainu to rampa liniowa 20 ms. Do tego `playbackRate` 0,25–4, `loop`, a także `startTimeSec` i `endTimeSec` (pętla między nimi).
-- Wyzwalacze, limity instancji, cooldown, kolejka i polityka zmiany sceny są w Studio (`application/overlay-playback-session.ts`). Port do silnika to `OverlayAudioPort` (`overlay-playback-session.ts:36-42`): `loadBuffer`, `start`, `stop`, `setGain`, `retain`.
+- Kiedy dźwięk gra, decyduje Studio (`application/overlay-playback-session.ts`): operator ręcznie, bo system alertów usunięto. Wyzwalaczy, limitów instancji, cooldownu, kolejki i polityki zmiany sceny już nie ma. Port do silnika to `OverlayAudioPort` (`overlay-playback-session.ts:36-42`): `loadBuffer`, `start`, `stop`, `setGain`, `retain`.
 
 **Efekty** (`models/audio-effect.domain.ts`, `infrastructure/audio/effects/`):
 
@@ -225,12 +225,12 @@ Kandydaci:
 - **Dźwięk wideo i animacji nie wchodzi do miksu w etapie 9.** Studio go nie gra (wideo jest wyciszone), a dokument nie ma kanału na dźwięk wideo: tylko źródła `audio` wchodzą do kanałów. Bridge zostawia `-an`.
   - **Zmiana (etap 10, kontrakt 1.11, cecha `visual_audio`).** Kanał może listować źródło `video` albo `animation` z plikiem wideo, a Bridge gra dźwięk razem z obrazem, jednym dekoderem `ffmpeg` (AVI na rurze). Opis, limity i to, co niesprawdzone: [stage-10-visual-audio.md](./stage-10-visual-audio.md). Stare zdanie o `-an` dotyczy już tylko Bridge bez tej cechy, klucza bez `sound` i pliku bez ścieżki dźwięku.
 - **Dźwięki nakładek.**
-  - Wyzwalacze, kolejki, limity i cooldown zostają w Studio (`OverlayPlaybackController`). Bridge gra głosy na komendy z D15.
+  - Kiedy dźwięk gra, decyduje Studio (`OverlayPlaybackController`), ręcznie. Wyzwalaczy, kolejki, limitów i cooldownu już nie ma. Bridge gra głosy na komendy z D15.
   - W trybie połączonym Studio dostaje adapter portu `OverlayAudioPort`, który wysyła komendy zamiast grać w WebAudio. Bridge zgłasza koniec głosu zdarzeniem.
   - Pliki nakładek już są w cache Bridge, bo Studio wysyła wszystkie assety z `sha256` (`application/bridge-asset-upload.ts:30-45`).
   - Bridge dekoduje plik raz do pamięci (f32 48 kHz) i trzyma go w cache w pamięci do 256 MB (LRU).
   - Głos: gain `dbToGain(volumeDb)` z rampą 10 ms przy zmianie (J4), `playbackRate` przez interpolację, `loop`, `startTimeSec` i `endTimeSec` jak w `overlay-voice.ts`. Wchodzi na szynę nakładek (D8).
-  - Alerty z adresu `https` (`playUrl`) w etapie 9 nie grają w Bridge.
+  - Dźwięki z adresu `https` w etapie 9 nie grają w Bridge (alerty z `playUrl` usunięto ze Studio).
 
 ### D8. Graf miksu jak w Studio
 
@@ -637,7 +637,7 @@ Od kroku D dokument z źródłami `audio` daje jeden `source.error` `unsupported
 - **J6. Poprawka w Studio przy okazji.** Zapętlony dźwięk nakładki z ustawionym `endTimeSec` grał w przeglądarce tylko raz, a bez niego wracał do początku pliku zamiast do `startTimeSec`. Teraz Studio i Bridge grają tę samą pętlę.
 - **J7. Znane ograniczenia.**
   - Pozycja pliku w Bridge i w lokalnym nagraniu z przeglądarki jest różna, bo to dwa osobne odtwarzacze.
-  - Dźwięki z adresu `https` (alerty `playUrl`, `remoteUrl`) nie wchodzą na Program ani do odsłuchu z Bridge. Trafiają tylko do lokalnego nagrania. Wcześniej było je słychać w słuchawkach z przeglądarki. Studio pokazuje o tym notę.
+  - Dźwięki z adresu `https` (`remoteUrl`; `playUrl` usunięto razem z alertami) nie wchodzą na Program ani do odsłuchu z Bridge. Trafiają tylko do lokalnego nagrania. Wcześniej było je słychać w słuchawkach z przeglądarki. Studio pokazuje o tym notę.
   - Gdy Bridge nie zagra dźwięku (brak pliku, zły plik), w słuchawkach jest cisza, a Studio pokazuje powód.
   - Przy dwóch kartach Studio pętla włączona w jednej zostaje po jej zamknięciu, dopóki druga jest połączona.
   - Źródło, które ma naraz urządzenie i plik, zostaje w przeglądarce.
@@ -703,7 +703,7 @@ Bridge na Windows (`just run-win`), MediaMTX w WSL, Studio w przeglądarce na ho
 6. Mikrofon zajęty w trybie wyłącznym przez inny program: `device_busy`. Mikrofon wyłączony w ustawieniach prywatności: `permission_denied`.
 7. Film w przeglądarce jako dźwięk systemu, odsłuch na tym samym wyjściu: w VLC nie ma echa odsłuchu.
 8. Odsłuch na słuchawkach USB, zmiana na głośniki w trakcie `live`: przełącza się bez przerwy w RTMP. Wyjęcie słuchawek nie rusza programu.
-9. Dźwięk nakładki z listy i z wyzwalacza: słychać w VLC i w odsłuchu według `monitoring` szyny. Limit instancji działa jak w Standalone.
+9. Dźwięk nakładki z listy: słychać w VLC i w odsłuchu według `monitoring` szyny.
 10. Klaśnięcie przed kamerą z mikrofonem na początku i po 2 godzinach: przesunięcie obrazu i dźwięku poniżej 1 klatki i bez zmiany w czasie.
 11. 2 godziny `live` 1080p30 z dwoma mikrofonami, dźwiękiem systemu, odsłuchem i otwartym Studio:
     - `speed` około 1,0;
@@ -720,7 +720,7 @@ Bridge na Windows (`just run-win`), MediaMTX w WSL, Studio w przeglądarce na ho
 - Dźwięk wideo i animacji był tu poza etapem. Wszedł w etapie 10 jako `visual_audio` ([stage-10-visual-audio.md](./stage-10-visual-audio.md)).
 - Dźwięk pojedynczej aplikacji (loopback procesu w trybie włączenia) (D6).
 - Źródło `browser` i jego dźwięk karty (`moonbase:browser-tab`), razem z silnikiem stron (plan.md, punkt 10).
-- Alerty nakładek z adresu `https` (`playUrl`) w Bridge.
+- Dźwięki nakładek z adresu `https` w Bridge (alerty `playUrl` usunięto ze Studio).
 - Mikrofon kamery (`CameraSource.settings.audioInputDeviceId`): Studio nie ma do niego interfejsu.
 - Element `audioVisual` (widmo) rysowany na Program Output. Dane miksu będą w `bridge-audio`, ale rysowanie to praca w `bridge-render`.
 - Wspólny menedżer sesji dla obrazu i dźwięku (D1).
@@ -776,3 +776,5 @@ Operator przyjął zalecenia do pytania 11 włącznie 14 grudnia 2026. Pytanie 1
 | Kamień milowy | Bridge, Studio | M | A–K |
 
 C idzie równolegle z D. G, H, I i J idą równolegle po F i E. Łącznie około 13 dni pracy jednej osoby. Ścieżka minimum na 18 grudnia jest w pytaniu 1.
+
+16 grudnia 2026: System alertów usunięty ze Studio. Dźwięki globalne gra operator ręcznie. Studio nie zapisuje już `triggers`, `enabled`, `maxInstances`, `cooldownMs` ani `zoom`; stare projekty z tymi polami parsują się tak samo, a Bridge nie czytał żadnego z nich (poza zapamiętaniem `enabled`).

@@ -245,7 +245,7 @@ Bridge reads `ProjectFile` and never writes it. The model is `bridge-project`.
 - Unknown fields are ignored at every level. Studio adds fields faster than Bridge.
 - An unknown `type` of an element, source, effect, or transition, or an unknown background `kind`, is kept as an unknown entry. Bridge skips it when drawing and logs it once. The document is accepted.
 - A known `type` with a bad field rejects the whole document with `invalid_project`, in every session state. Studio validates with Zod before sending, so this is a Studio bug.
-- Bridge reads `settings.audio.monitorDeviceId` and `audioMixer.overlay` (fader, mute, solo, monitoring, effects, sounds). Triggers, limits, and policies of overlay sounds stay in Studio.
+- Bridge reads `settings.audio.monitorDeviceId` and `audioMixer.overlay` (fader, mute, solo, monitoring, effects, sounds). Studio decides when a sound plays: it no longer writes triggers, instance limits, a cooldown or a scene policy, and Bridge ignores them in an old document.
 - Bridge also rejects a duplicate scene, source, asset, or element id. A project without scenes is valid: a new Studio project has none. A reference to a missing source, asset, or channel is a warning in the log. The element is drawn as a missing source.
 
 A rejected document is a rejected command. The session and the loaded project stay as they were. When Bridge accepts a document and later fails to open what it needs (an asset, a device), the answer is `ack`, the session stays as it is, and the failure arrives as `source.error` for that source.
