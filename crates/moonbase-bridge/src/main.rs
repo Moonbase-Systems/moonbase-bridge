@@ -15,6 +15,7 @@ mod shutdown;
 mod source_events;
 mod stats;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -28,7 +29,7 @@ use bridge_contract::{
     FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_CAMERA_CAPTURE, FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW,
     FEATURE_RECORDING, FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO,
     FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE, MonitorStatePayload, OverlayVoiceEnded, RecordingState, RendererInfo,
-    ServerFrame, SessionState,
+    ServerFrame, SessionState, SourceId,
 };
 use bridge_encoder::{
     AudioClips, AudioFileSessions, FfmpegConfig, FfmpegOutput, FfmpegRecorder, Input, RecorderConfig, ShutdownTrigger,
@@ -200,6 +201,40 @@ struct Render {
     setup: RendererSetup,
 }
 
+/// Who sent a source report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reporter {
+    Renderer,
+    Mix,
+}
+
+/// Keeps a failed film from being reported twice, once by the renderer and once by the mix, which
+/// both watch its decoder. An error that the other reporter already sent for the same source and
+/// code, and has not recovered, is dropped, and so is the second recovery. Each reporter still
+/// says its own errors again for a new document revision.
+#[derive(Debug, Default)]
+struct OneReport {
+    open: HashMap<SourceId, (String, Reporter)>,
+}
+
+impl OneReport {
+    /// Whether to send an error from `by`.
+    fn error(&mut self, source: &SourceId, code: &str, by: Reporter) -> bool {
+        match self.open.get(source) {
+            Some((open_code, first)) if open_code == code && *first != by => false,
+            _ => {
+                self.open.insert(source.clone(), (code.to_owned(), by));
+                true
+            }
+        }
+    }
+
+    /// Whether to send a recovery.
+    fn recovered(&mut self, source: &SourceId) -> bool {
+        self.open.remove(source).is_some()
+    }
+}
+
 /// Sends the source reports of the renderer and of the audio mixer to every Studio connection, and
 /// keeps the open ones for the snapshot of the next.
 fn forward_source_events(
@@ -212,18 +247,27 @@ fn forward_source_events(
     let (events, mut receiver) = mpsc::unbounded_channel();
     let (audio_events, mut audio_receiver) = mpsc::unbounded_channel();
     tokio::spawn(async move {
+        let mut once = OneReport::default();
         loop {
-            let frame = tokio::select! {
-                Some(event) = receiver.recv() => match event {
+            let (frame, by) = tokio::select! {
+                Some(event) = receiver.recv() => (match event {
                     SourceEvent::Error(payload) => ServerFrame::SourceError { payload },
                     SourceEvent::Recovered(payload) => ServerFrame::SourceRecovered { payload },
-                },
-                Some(event) = audio_receiver.recv() => match event {
+                }, Reporter::Renderer),
+                Some(event) = audio_receiver.recv() => (match event {
                     AudioSourceEvent::Error(payload) => ServerFrame::SourceError { payload },
                     AudioSourceEvent::Recovered(payload) => ServerFrame::SourceRecovered { payload },
-                },
+                }, Reporter::Mix),
                 else => break,
             };
+            let send = match &frame {
+                ServerFrame::SourceError { payload } => once.error(&payload.source_id, &payload.code, by),
+                ServerFrame::SourceRecovered { payload } => once.recovered(&payload.source_id),
+                _ => true,
+            };
+            if !send {
+                continue;
+            }
             open_errors.publish(&publisher, &frame);
         }
     });
@@ -645,7 +689,7 @@ fn open_renderer(
     cli: &Cli,
     assets: Option<AssetDir>,
     ffmpeg: Option<PathBuf>,
-    sounds: VideoSounds,
+    sounds: &VideoSounds,
 ) -> Option<(Render, RendererInfo)> {
     let slot = GpuShareSlot::resetting();
     let tick_hint = Arc::new(TickHint::new());
@@ -657,7 +701,8 @@ fn open_renderer(
     if let Some(assets) = &assets {
         // Video files are sources like the devices, decoded by `ffmpeg`.
         sessions = Box::new(
-            VideoSessions::new(ffmpeg, assets.dir.clone(), sessions, Arc::clone(&tick_hint)).with_sounds(sounds),
+            VideoSessions::new(ffmpeg, assets.dir.clone(), sessions, Arc::clone(&tick_hint))
+                .with_sounds(sounds.clone()),
         );
     }
     let sources = match SourceManager::spawn(sessions) {
@@ -667,6 +712,10 @@ fn open_renderer(
             None
         }
     };
+    if let Some(sources) = &sources {
+        // The mix subscribes to the film it plays, so it decodes while the renderer sleeps.
+        sounds.set_pictures(sources);
+    }
     let mut setup = RendererSetup::new(cli.gpu.clone(), cli.capture_path == CapturePathChoice::Auto);
     setup.assets = assets;
     setup.sources.clone_from(&sources);
@@ -837,8 +886,7 @@ async fn main() -> Result<()> {
     // Video files need it even when nothing is streamed. `discover_ffmpeg` says when it is missing.
     let decoder = bridge_encoder::locate(cli.ffmpeg.as_deref());
     let audio_files = AudioFiles::new(decoder.clone(), assets.as_deref());
-    let (render, renderer_info) =
-        open_renderer(&cli, asset_dir_for_render, decoder, audio_files.sounds.clone()).unzip();
+    let (render, renderer_info) = open_renderer(&cli, asset_dir_for_render, decoder, &audio_files.sounds).unzip();
 
     let (mut features, preview) = preview_and_features(render.as_ref(), assets.is_some());
     let meter = Arc::default();
@@ -1011,6 +1059,32 @@ mod tests {
             &mut features,
         );
         (features, setup.is_some())
+    }
+
+    #[test]
+    fn a_film_that_fails_is_reported_once_whoever_sees_it_first() {
+        let film = SourceId::from("film");
+        let other = SourceId::from("other");
+        let mut once = OneReport::default();
+        // The renderer first: the mix says the same and is not heard.
+        assert!(once.error(&film, "asset_missing", Reporter::Renderer));
+        assert!(!once.error(&film, "asset_missing", Reporter::Mix));
+        // The renderer says it again for a new revision.
+        assert!(once.error(&film, "asset_missing", Reporter::Renderer));
+        // Another cause, or another source, is a report of its own.
+        assert!(once.error(&film, "decode_failed", Reporter::Mix));
+        assert!(once.error(&other, "decode_failed", Reporter::Mix));
+        // One recovery, not two.
+        assert!(once.recovered(&film));
+        assert!(!once.recovered(&film));
+        // The mix first, while the renderer sleeps, and the renderer wakes to the same failure.
+        let mut once = OneReport::default();
+        assert!(once.error(&film, "asset_missing", Reporter::Mix));
+        assert!(!once.error(&film, "asset_missing", Reporter::Renderer));
+        assert!(once.recovered(&film));
+        assert!(!once.recovered(&film));
+        // A recovery nobody reported is nothing.
+        assert!(!OneReport::default().recovered(&film));
     }
 
     #[test]

@@ -123,7 +123,8 @@ struct SourceRef {
     /// session of its key may fail too.
     asset_id: Option<String>,
     key: Option<AudioKey>,
-    /// A video source: its status is the picture's, and the renderer reports that.
+    /// A video source: the renderer reports its picture, and the mix reports a failed decoder too,
+    /// for a renderer that sleeps.
     visual: bool,
 }
 
@@ -488,12 +489,12 @@ impl Control {
         }
         for (key, hold) in &self.holds {
             let status = hold.subscription.live().status.borrow().clone();
-            for source in self
-                .sources
-                .iter()
-                .filter(|source| !source.visual && source.key.as_ref() == Some(key))
-            {
+            for source in self.sources.iter().filter(|source| source.key.as_ref() == Some(key)) {
                 match &status {
+                    // The picture of a film fails in its decoder, which says so on the sound's sink
+                    // too. The mix reports that, so Studio hears of a missing file while the
+                    // renderer sleeps. Other failures of a video's sound are not source errors.
+                    LiveStatus::Failed(error) if source.visual && !is_picture_failure(error.code) => {}
                     LiveStatus::Failed(error) => self.reports.failed(
                         SourceError {
                             source_id: source.source_id.clone(),
@@ -535,6 +536,11 @@ impl Control {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = sources;
     }
+}
+
+/// The codes with which a video decoder fails: the file is not there, or it does not decode.
+fn is_picture_failure(code: &str) -> bool {
+    code == source_error_code::ASSET_MISSING || code == source_error_code::DECODE_FAILED
 }
 
 /// Plain loopback captures everything the output plays, the monitor included. Sending that back

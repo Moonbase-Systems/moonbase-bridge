@@ -7,15 +7,22 @@
 //! The decoder looks the sink up and writes the sound into it. Dropping the audio session removes
 //! the sink. With no sink the decoder still plays the picture and drops the sound.
 //!
+//! The mix also holds the picture of its film: while the mix reads the sound, the audio session
+//! subscribes to the same video session as the renderer (`SessionKey::Video` with the same
+//! [`VideoKey`]), so the decoder runs when the renderer sleeps. It is one session: the renderer
+//! joins and leaves it without a restart. The share ends as soon as the mix lets go of the key
+//! (not after the linger time), so a film nobody shows still pauses.
+//!
 //! The registry never blocks the decoder or the mixer on each other.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use crate::audio_live::{AudioKey, AudioSink};
 use crate::audio_manager::{AudioSession, AudioSessionFactory};
 use crate::live::{LiveError, LiveStatus};
+use crate::manager::{SessionKey, SourceManager, Subscription};
 use crate::video::VideoKey;
 
 #[derive(Debug)]
@@ -29,6 +36,8 @@ struct Inner {
     sinks: Mutex<HashMap<VideoKey, Attached>>,
     /// The last number handed out. A sink that is registered again gets a larger one.
     generation: AtomicU64,
+    /// The source manager that opens the pictures. Weak: its sessions hold this registry.
+    pictures: Mutex<Weak<SourceManager>>,
 }
 
 impl Inner {
@@ -63,6 +72,12 @@ pub struct SoundTarget {
 }
 
 impl VideoSounds {
+    /// Says which source manager opens the pictures of videos. The mix subscribes there to the
+    /// film whose sound it reads, so the decoder runs without a consumer of the renderer.
+    pub fn set_pictures(&self, manager: &Arc<SourceManager>) {
+        *self.inner.pictures.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(manager);
+    }
+
     /// Registers `sink` for `key`. A sink that was there before is replaced. The registration ends
     /// when the returned guard is dropped.
     pub fn attach(&self, key: VideoKey, sink: AudioSink) -> Attachment {
@@ -72,6 +87,7 @@ impl VideoSounds {
             inner: Arc::clone(&self.inner),
             key,
             generation,
+            share: Mutex::new(None),
         }
     }
 
@@ -100,6 +116,8 @@ pub struct Attachment {
     inner: Arc<Inner>,
     key: VideoKey,
     generation: u64,
+    /// The picture of the film, held while the mix reads the sound.
+    share: Mutex<Option<Subscription>>,
 }
 
 impl Drop for Attachment {
@@ -114,7 +132,23 @@ impl Drop for Attachment {
     }
 }
 
-impl AudioSession for Attachment {}
+impl AudioSession for Attachment {
+    fn consumers_changed(&self, count: usize) {
+        let mut share = self.share.lock().unwrap_or_else(PoisonError::into_inner);
+        if count == 0 {
+            *share = None;
+        } else if share.is_none() {
+            let manager = self
+                .inner
+                .pictures
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .upgrade();
+            // Never blocks: the manager thread opens the session.
+            *share = manager.map(|manager| manager.acquire(SessionKey::Video(self.key.clone())));
+        }
+    }
+}
 
 /// Opens the audio sessions of video decoders, and every other key with `inner`.
 pub struct VideoSoundSessions {
@@ -155,6 +189,7 @@ mod tests {
     use super::*;
     use crate::audio_live::AudioFormat;
     use crate::audio_manager::{AudioManager, NoAudioSessions};
+    use crate::manager::{SessionKey, SourceManager};
 
     fn key(sha: &str) -> VideoKey {
         VideoKey {
@@ -242,6 +277,109 @@ mod tests {
         let second = sounds.target(&key("a")).expect("registered again");
         assert_ne!(first.generation, second.generation);
         drop(subscription);
+    }
+
+    /// A picture session that counts what the manager tells it.
+    #[derive(Default)]
+    struct Counted {
+        opened: std::sync::atomic::AtomicUsize,
+        consumers: std::sync::atomic::AtomicUsize,
+        changes: std::sync::atomic::AtomicUsize,
+    }
+
+    struct CountedSession(Arc<Counted>);
+
+    impl crate::manager::Session for CountedSession {
+        fn consumers_changed(&self, count: usize) {
+            self.0.consumers.store(count, Ordering::SeqCst);
+            self.0.changes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct CountedFactory(Arc<Counted>);
+
+    impl crate::manager::SessionFactory for CountedFactory {
+        fn open(
+            &self,
+            _: &SessionKey,
+            _: crate::live::LiveSink,
+        ) -> Result<Box<dyn crate::manager::Session>, LiveError> {
+            self.0.opened.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(CountedSession(Arc::clone(&self.0))))
+        }
+    }
+
+    struct Rig {
+        pictures: Arc<SourceManager>,
+        counted: Arc<Counted>,
+        audio: AudioManager,
+    }
+
+    fn rig() -> Rig {
+        let counted = Arc::new(Counted::default());
+        let pictures = Arc::new(SourceManager::manual(
+            Box::new(CountedFactory(Arc::clone(&counted))),
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(2),
+        ));
+        let sounds = VideoSounds::default();
+        sounds.set_pictures(&pictures);
+        let audio = AudioManager::manual(
+            Box::new(VideoSoundSessions::new(sounds, Box::new(NoAudioSessions))),
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(2),
+        );
+        Rig {
+            pictures,
+            counted,
+            audio,
+        }
+    }
+
+    fn consumers(rig: &Rig) -> usize {
+        rig.counted.consumers.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn the_mix_holds_the_picture_of_its_film_while_it_reads_the_sound() {
+        let rig = rig();
+        let sound = rig.audio.acquire(AudioKey::Video(key("a")));
+        rig.audio.sweep(std::time::Instant::now());
+        // The mix alone: the picture session is open with one consumer, and no renderer asked.
+        rig.pictures.sweep(std::time::Instant::now());
+        assert_eq!(rig.counted.opened.load(Ordering::SeqCst), 1);
+        assert_eq!(consumers(&rig), 1);
+        // The renderer joins and leaves: the same session, and it never reaches zero.
+        let renderer = rig.pictures.acquire(SessionKey::Video(key("a")));
+        rig.pictures.sweep(std::time::Instant::now());
+        assert_eq!(consumers(&rig), 2);
+        drop(renderer);
+        assert_eq!(consumers(&rig), 1);
+        assert_eq!(rig.counted.opened.load(Ordering::SeqCst), 1, "a second decoder");
+        // The mix lets go: the picture is paused at once, not after the linger time of the sound.
+        drop(sound);
+        assert_eq!(consumers(&rig), 0);
+        // And it comes back to the same session.
+        let again = rig.audio.acquire(AudioKey::Video(key("a")));
+        rig.audio.sweep(std::time::Instant::now());
+        assert_eq!(consumers(&rig), 1);
+        assert_eq!(rig.counted.opened.load(Ordering::SeqCst), 1);
+        drop(again);
+        assert_eq!(consumers(&rig), 0);
+    }
+
+    #[test]
+    fn a_film_with_no_pictures_to_hold_still_registers_its_sound() {
+        let sounds = VideoSounds::default();
+        let audio = AudioManager::manual(
+            Box::new(VideoSoundSessions::new(sounds.clone(), Box::new(NoAudioSessions))),
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(2),
+        );
+        let sound = audio.acquire(AudioKey::Video(key("a")));
+        audio.sweep(std::time::Instant::now());
+        assert!(sounds.target(&key("a")).is_some());
+        drop(sound);
     }
 
     #[test]

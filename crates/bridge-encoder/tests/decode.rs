@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 use bridge_encoder::{Rate, VideoSessions};
 use bridge_platform::{
-    Attachment, AudioLive, AudioReader, AudioSink, CapturePath, CpuReason, FramePixels, LiveError, LiveSink,
-    LiveSource, LiveStatus, MediaClock, PixelFormat, Session, SessionFactory, SessionKey, SourceManager, Subscription,
-    TickHint, VideoFrame, VideoKey, VideoSounds,
+    Attachment, AudioKey, AudioLive, AudioManager, AudioReader, AudioSink, CapturePath, CpuReason, FramePixels,
+    LiveError, LiveSink, LiveSource, LiveStatus, MediaClock, NoAudioSessions, PixelFormat, Session, SessionFactory,
+    SessionKey, SourceManager, Subscription, TickHint, VideoFrame, VideoKey, VideoSoundSessions, VideoSounds,
 };
 use pretty_assertions::assert_eq;
 
@@ -29,7 +29,7 @@ const PERIOD_NS: u64 = 40_000_000;
 
 struct Bench {
     dir: tempfile::TempDir,
-    manager: SourceManager,
+    manager: Arc<SourceManager>,
     /// Where the sound of videos goes. Only a bench made with [`bench_with_sound`] gives it to the
     /// sessions.
     sounds: VideoSounds,
@@ -56,7 +56,11 @@ fn bench_with(ffmpeg: Option<PathBuf>, sound: bool) -> Bench {
     }
     Bench {
         dir,
-        manager: SourceManager::manual(Box::new(sessions), Duration::from_secs(10), Duration::from_secs(2)),
+        manager: Arc::new(SourceManager::manual(
+            Box::new(sessions),
+            Duration::from_secs(10),
+            Duration::from_secs(2),
+        )),
         sounds,
         ticks,
     }
@@ -918,4 +922,141 @@ fn a_paused_run_is_aligned_again_when_it_goes_on() {
         assert!(off.abs() <= 1_000_000, "picture {number} is {off} ns off its phase");
     }
     let _ = ring.reader().discontinuities();
+}
+
+// --- The mix alone ---------------------------------------------------------------------------
+
+impl Bench {
+    /// The mix as the audio session of a film sees it: it registers its sink and holds the picture.
+    fn mix(&self) -> AudioManager {
+        self.sounds.set_pictures(&self.manager);
+        AudioManager::manual(
+            Box::new(VideoSoundSessions::new(self.sounds.clone(), Box::new(NoAudioSessions))),
+            Duration::from_secs(10),
+            Duration::from_secs(2),
+        )
+    }
+}
+
+/// Opens what the mix asked for, on both managers, as their threads would.
+fn sweep_both(bench: &Bench, mix: &AudioManager) {
+    mix.sweep(Instant::now());
+    bench.manager.sweep(Instant::now());
+}
+
+/// The ring of the mix's session, once the decoder opened it.
+fn ring_of(sound: &bridge_platform::AudioSubscription) -> AudioReader {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(reader) = sound.live().take_reader() {
+            return reader;
+        }
+        assert!(Instant::now() < until, "the decoder never opened the ring");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn the_mix_alone_decodes_and_plays_a_film_the_renderer_does_not_show() {
+    let bench = bench_with_sound();
+    bench.store('a', "fake-video 16x16 frames=1000 sound");
+    let mix = bench.mix();
+    let sound = mix.acquire(AudioKey::Video(sound_key('a')));
+    sweep_both(&bench, &mix);
+    let reader = ring_of(&sound);
+    wait_until("no sound without a renderer", || reader.written_frames() >= 9600);
+    assert_eq!(bench.decodes('a').len(), 1);
+
+    // The renderer joins: the same decoder, no restart, and no jump in the sound.
+    let renderer = bench.play(sound_key('a'));
+    next_frame(renderer.source(), 0);
+    let written = reader.written_frames();
+    wait_until("the sound stopped when the renderer joined", || {
+        reader.written_frames() >= written + 4800
+    });
+    assert_eq!(bench.decodes('a').len(), 1, "a second decoder");
+    assert_eq!(reader.discontinuities(), 0);
+    // It leaves, and the film plays on for the mix.
+    drop(renderer);
+    bench.manager.sweep(Instant::now());
+    let written = reader.written_frames();
+    wait_until("the sound stopped when the renderer left", || {
+        reader.written_frames() >= written + 4800
+    });
+    assert_eq!(bench.decodes('a').len(), 1);
+    assert_eq!(reader.discontinuities(), 0);
+}
+
+#[test]
+fn a_film_the_mix_lets_go_of_pauses_at_once_and_one_the_renderer_still_shows_does_not() {
+    let bench = bench_with_sound();
+    bench.store('a', "fake-video 16x16 frames=1000 sound");
+    let mix = bench.mix();
+    let sound = mix.acquire(AudioKey::Video(sound_key('a')));
+    sweep_both(&bench, &mix);
+    let reader = ring_of(&sound);
+    wait_until("no sound", || reader.written_frames() >= 4800);
+
+    // Hidden: the mix lets go and nobody else holds it. Silent and paused, not after a linger time.
+    drop(sound);
+    std::thread::sleep(Duration::from_millis(150));
+    let held = reader.written_frames();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(reader.written_frames(), held, "a film nobody shows went on");
+
+    // Shown again: the same decoder goes on, into the new ring the mix gets for the key.
+    let again = mix.acquire(AudioKey::Video(sound_key('a')));
+    sweep_both(&bench, &mix);
+    let reader = ring_of(&again);
+    wait_until("the film did not go on", || reader.written_frames() >= 4800);
+    assert_eq!(bench.decodes('a').len(), 1);
+    drop(again);
+
+    // The renderer shows it while the mix lets go: it goes on.
+    let renderer = bench.play(sound_key('a'));
+    let seq = next_frame(renderer.source(), 0).seq;
+    next_frame(renderer.source(), seq + 5);
+}
+
+#[test]
+fn a_film_without_its_file_tells_the_mix_and_is_not_started_before_the_file_comes() {
+    let bench = bench_with_sound();
+    let mix = bench.mix();
+    let sound = mix.acquire(AudioKey::Video(sound_key('a')));
+    sweep_both(&bench, &mix);
+    // The decoder could not start: the sink of the film's sound says so, for the mix to report.
+    wait_until(
+        "the sound's sink never heard of the missing file",
+        || matches!(&*sound.live().status.borrow(), LiveStatus::Failed(error) if error.code == "asset_missing"),
+    );
+    assert!(bench.decodes('a').is_empty());
+
+    // The file arrives (Studio uploads it after the report): the film starts from its beginning.
+    bench.store('a', "fake-video 16x16 frames=1000 sound");
+    let later = Instant::now() + Duration::from_secs(5);
+    // The mix closes the failed session and opens it again after its retry time.
+    mix.sweep(later);
+    mix.sweep(later + Duration::from_secs(3));
+    bench.manager.sweep(later + Duration::from_secs(4));
+    let reader = ring_of(&sound);
+    wait_until("no sound after the file came", || reader.written_frames() >= 4800);
+    let decodes = bench.decodes('a');
+    assert_eq!(decodes.len(), 1);
+    assert!(
+        !decodes[0].contains("-ss"),
+        "the once-run was used up before the file: {decodes:?}"
+    );
+}
+
+#[test]
+fn a_film_that_does_not_decode_tells_the_mix_too() {
+    let bench = bench_with_sound();
+    bench.store('a', "just text");
+    let mix = bench.mix();
+    let sound = mix.acquire(AudioKey::Video(sound_key('a')));
+    sweep_both(&bench, &mix);
+    wait_until(
+        "the sound's sink never heard of the failure",
+        || matches!(&*sound.live().status.borrow(), LiveStatus::Failed(error) if error.code == "decode_failed"),
+    );
 }
