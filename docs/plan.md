@@ -115,7 +115,8 @@ Zamknięty na Windows 14 grudnia 2026: kamień milowy sprawdzony (RX 9070 XT), 2
 
 - [x] Kanały z dokumentu: głośność, mute, balans.
 - [x] DSP: EQ, kompresor, limiter, bramka. Testy na buforach, bez urządzeń.
-- [ ] PCM do `ffmpeg` razem z obrazem. Utrata mikrofonu nie zatrzymuje obrazu.
+- [x] PCM do `ffmpeg` razem z obrazem.
+- [ ] Utrata mikrofonu nie zatrzymuje obrazu: kod i testy są, zostało wyjęcie prawdziwego mikrofonu w `live`. Lista do sprawdzenia z operatorem: [stage-9-audio.md](./stage-9-audio.md), krok M.
 
 ## 10. Później w tym samym terminie
 
