@@ -99,6 +99,21 @@ package-win origins="": fetch-ffmpeg-win
 assemble-win exe origins="":
     node tools/package-win.mjs --exe "{{ exe }}" --ffmpeg-dir "{{ ffmpeg_win_dir }}" --origins "{{ origins }}" --out target/package
 
+# Start the newest package in target/package on Windows and check that it answers. Give the origins it was built with
+[linux]
+smoke-win origins="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    zip="$(ls -t target/package/*.zip | head -1)"
+    local_app_data="$(cd /mnt/c && cmd.exe /c 'echo %LOCALAPPDATA%' | tr -d '\r')"
+    dir="$(wslpath "${local_app_data}")/MoonBase/Bridge/package-check"
+    rm -rf "${dir}"
+    mkdir -p "${dir}"
+    unzip -q "${zip}" -d "${dir}"
+    cp tools/smoke-win.mjs "${dir}/"
+    folder="$(basename "${zip}" .zip)"
+    cd "${dir}" && node.exe smoke-win.mjs "${folder}" --origins "{{ origins }}"
+
 # Run Bridge on Windows with debug logs (stops a leftover instance first)
 [linux]
 run-win *args: stop-win build-win win-ffmpeg-beside
