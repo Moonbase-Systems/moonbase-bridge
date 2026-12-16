@@ -47,8 +47,7 @@ pub use mixer::{AudioSourceEvent, CompressorReduction, MixStats, Mixer, MixerCon
 pub use monitor::{MonitorConfig, MonitorStats};
 pub use overlay::{ClipLoader, OverlayConfig, OverlayDesk};
 pub use pcm::{
-    AUDIO_PATH_DELAY_FRAMES, IDLE_KEEP_FRAMES, PCM_CAPACITY_FRAMES, PcmBus, PcmRead, PcmSubscription,
-    program_reserve_frames, samples_for_tick,
+    IDLE_KEEP_FRAMES, PCM_CAPACITY_FRAMES, PROGRAM_RESERVE_FRAMES, PcmBus, PcmRead, PcmSubscription, samples_for_tick,
 };
 pub use plan::{
     BROWSER_TAB_DEVICE_ID, Chain, ChannelPlan, EffectParams, EffectPlan, MasterPlan, MixPlan, OverlayBusPlan,

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use bridge_audio::{Mixer, MixerConfig, PcmBus, samples_for_tick};
+use bridge_audio::{Mixer, MixerConfig, PROGRAM_RESERVE_FRAMES, PcmBus, samples_for_tick};
 use bridge_contract::ErrorCode;
 use bridge_encoder::{
     FfmpegConfig, FfmpegOutput, Input, LIBX264, RENDER_UNAVAILABLE, Telemetry, info, probe_encoders, shutdown_pair,
@@ -435,7 +435,9 @@ async fn audio_keeps_in_step(fps: f64, rate: Rate) {
     );
     assert!(audio.filled_frames <= 3200, "{audio:?}");
     assert!(audio.dropped_frames <= 3200, "{audio:?}");
-    assert!((960..=4000).contains(&audio.queued_frames), "{audio:?}");
+    // The reserve is 960 frames (step K), and the mixer writes blocks of 480: the bus holds that
+    // much less when a tick comes just before the next block.
+    assert!((480..=4000).contains(&audio.queued_frames), "{audio:?}");
 }
 
 #[tokio::test]
@@ -526,7 +528,10 @@ async fn ffmpeg_that_never_opens_the_audio_input_fails_as_spawn_failed() {
             }
         }
     }
-    assert!(pcm.subscribe(1760, 1600).is_some(), "the failed run let the bus go");
+    assert!(
+        pcm.subscribe(PROGRAM_RESERVE_FRAMES, 1600).is_some(),
+        "the failed run let the bus go"
+    );
 }
 
 #[tokio::test]
@@ -536,11 +541,17 @@ async fn a_failed_run_resumes_with_a_new_audio_connection() {
     h.output.command(OutputCommand::Start(raw_settings("drop")));
     assert_eq!(h.report().await, OutputEvent::Live);
     assert_eq!(Harness::failure_reason(&h.report().await), "exited");
-    drop(pcm.subscribe(1760, 1600).expect("the dead run let the bus go"));
+    drop(
+        pcm.subscribe(PROGRAM_RESERVE_FRAMES, 1600)
+            .expect("the dead run let the bus go"),
+    );
 
     h.output.command(OutputCommand::Resume);
     assert_eq!(h.report().await, OutputEvent::Live);
-    assert!(pcm.subscribe(1760, 1600).is_none(), "the second run holds the bus");
+    assert!(
+        pcm.subscribe(PROGRAM_RESERVE_FRAMES, 1600).is_none(),
+        "the second run holds the bus"
+    );
     h.output.command(OutputCommand::Stop);
     loop {
         match h.report().await {
@@ -549,5 +560,5 @@ async fn a_failed_run_resumes_with_a_new_audio_connection() {
             other => panic!("unexpected {other:?}"),
         }
     }
-    assert!(pcm.subscribe(1760, 1600).is_some());
+    assert!(pcm.subscribe(PROGRAM_RESERVE_FRAMES, 1600).is_some());
 }

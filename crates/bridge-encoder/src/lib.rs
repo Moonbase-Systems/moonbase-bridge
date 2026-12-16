@@ -9,6 +9,7 @@
 //! the source manager's sessions, and [`AudioFileSessions`] decodes audio files for the mixer.
 
 mod args;
+mod avsync;
 mod child_guard;
 mod classify;
 mod decode;

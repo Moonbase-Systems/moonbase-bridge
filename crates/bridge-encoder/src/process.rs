@@ -15,12 +15,13 @@ use tokio::net::{TcpListener, TcpSocket};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use bridge_audio::{PcmBus, PcmRead, PcmSubscription, SAMPLE_RATE, program_reserve_frames, samples_for_tick};
+use bridge_audio::{PROGRAM_RESERVE_FRAMES, PcmBus, PcmRead, PcmSubscription, SAMPLE_RATE, samples_for_tick};
 use bridge_project::Rate;
 use bridge_render::{Frame, FrameSubscription};
 use tokio::task::JoinHandle;
 
 use crate::args::{EncoderJob, Input, build_args, redacted_args};
+use crate::avsync::{PictureQueue, align_shift};
 use crate::child_guard;
 use crate::classify::{FailureReason, classify};
 use crate::progress::{EncoderProgress, ProgressParser};
@@ -254,7 +255,7 @@ fn start_audio(
     };
     let (queue, queue_rx) = mpsc::channel::<Vec<u8>>(PCM_QUEUE_TICKS);
     let pump = tokio::spawn(pump(listener, queue_rx, accept));
-    let subscription = bus.subscribe(program_reserve_frames(job.rate), samples_for_tick(job.rate, 0));
+    let subscription = bus.subscribe(PROGRAM_RESERVE_FRAMES, samples_for_tick(job.rate, 0));
     if subscription.is_none() {
         tracing::warn!("another stream still holds the program mix; this run sends silence");
     }
@@ -264,6 +265,8 @@ fn start_audio(
         scratch: Vec::new(),
         rate: job.rate,
         counts: AudioTelemetry::default(),
+        trimmed: 0,
+        stalled: 0,
     };
     (Some(out), Some(pump))
 }
@@ -515,7 +518,14 @@ struct AudioOut {
     scratch: Vec<f32>,
     rate: Rate,
     counts: AudioTelemetry,
+    /// Frames `prepare` threw away since the last send.
+    trimmed: usize,
+    /// Ticks in a row that sent silence because the bus was short.
+    stalled: u32,
 }
+
+/// After this many ticks of silence in a row the sound has no time the picture can follow.
+const MAX_STALLED_TICKS: u32 = 6;
 
 impl AudioOut {
     /// Queues the audio of frame number `written`: `samples_for_tick(rate, written)` frames, so the
@@ -538,9 +548,15 @@ impl AudioOut {
                 dropped: 0,
             }
         };
+        self.stalled = if read.filled > 0 {
+            self.stalled.saturating_add(1)
+        } else {
+            0
+        };
+        let trimmed = std::mem::take(&mut self.trimmed);
         if count {
             self.counts.filled_frames += read.filled as u64;
-            self.counts.dropped_frames += read.dropped as u64;
+            self.counts.dropped_frames += (read.dropped + trimmed) as u64;
         }
         self.counts.queued_frames = self
             .pcm
@@ -550,13 +566,43 @@ impl AudioOut {
         self.queue.send(bytes).await.map_err(drop)
     }
 
+    /// The first step of a tick: throws away the surplus of the bus, so that the time is that of
+    /// the audio this tick sends. Returns the media clock time at which the next sample was
+    /// captured. `None` when the picture cannot follow the sound: no audio, no mixer running, no
+    /// block yet, or the bus has been short for [`MAX_STALLED_TICKS`] ticks.
+    fn prepare(&mut self, written: u64, late: Duration) -> Option<u64> {
+        let frames = samples_for_tick(self.rate, written);
+        let pcm = self.pcm.as_mut()?;
+        self.trimmed += pcm.trim(frames, audio_frames(late));
+        if !pcm.mixer_running() || (!pcm.can_fill(frames) && self.stalled >= MAX_STALLED_TICKS) {
+            return None;
+        }
+        pcm.next_capture_ns()
+    }
+
+    /// Before the stream is live: shifts the sound by less than a frame so that a frame lands on
+    /// its time, and returns the new time. Only while the bus can fill the tick: a short bus is
+    /// silence, and nothing is shifted for it.
+    fn align(&mut self, written: u64, drawn_ns: u64, audio_ns: u64, period_ns: u64) -> u64 {
+        let frames = samples_for_tick(self.rate, written);
+        let Some(pcm) = self.pcm.as_mut().filter(|pcm| pcm.can_fill(frames)) else {
+            return audio_ns;
+        };
+        let slack = pcm.reserve_frames().saturating_sub(PROGRAM_RESERVE_FRAMES);
+        let shift = align_shift(drawn_ns, audio_ns, slack, period_ns);
+        if shift == 0 {
+            return audio_ns;
+        }
+        pcm.shift(shift);
+        pcm.next_capture_ns().unwrap_or(audio_ns)
+    }
+
     /// How much later than the picture the sound is, for the tick that sends `frame` with the
-    /// audio of frame number `written`. Positive: the sound is late. The picture is taken to
-    /// show its time at the middle of its period, so a frame sampled at `drawn_ns` and a sample
+    /// sample captured at `audio_ns`. Positive: the sound is late. The picture is taken to show
+    /// its time at the middle of its period, so a frame sampled at `drawn_ns` and a sample
     /// captured half a period earlier belong together. `None` without audio or a stamp.
-    fn av_offset(&self, written: u64, frame: &Frame) -> Option<AvOffset> {
+    fn av_offset(&self, written: u64, frame: &Frame, audio_ns: u64) -> Option<AvOffset> {
         let pcm = self.pcm.as_ref()?;
-        let audio_ns = pcm.next_capture_ns()?;
         if frame.drawn_ns == 0 {
             return None;
         }
@@ -629,7 +675,10 @@ fn pcm_bytes(samples: &[f32]) -> Vec<u8> {
 impl FrameWriter {
     async fn run(mut self) {
         let black = black_frame(self.width, self.height);
-        let mut last: Option<Arc<Frame>> = None;
+        let period_ns = u64::try_from(self.rate.frame_time(1).as_nanos()).unwrap_or(u64::MAX);
+        // Every frame the renderer makes goes into the queue as it comes, not once per tick, so
+        // none is missed or sent twice when the renderer's phase sits on the tick.
+        let mut queue = PictureQueue::new(period_ns);
         let mut start = tokio::time::Instant::now();
         let mut tick: u64 = 0;
         let mut skipped: u64 = 0;
@@ -637,36 +686,47 @@ impl FrameWriter {
         let mut written: u64 = 0;
         let mut mismatch_logged = false;
         let mut next_av_log: Option<tokio::time::Instant> = None;
+        let mut watching = true;
+        self.take_frame(&mut queue, &mut mismatch_logged);
         loop {
-            tokio::time::sleep_until(start + self.rate.frame_time(tick)).await;
-            if let Some(frame) = self.frames.latest() {
-                if frame.width == self.width && frame.height == self.height {
-                    last = Some(frame);
-                } else if !mismatch_logged {
-                    // The profile changed after `stream.start`; the stream keeps its size.
-                    tracing::warn!(
-                        frame = ?(frame.width, frame.height),
-                        stream = ?(self.width, self.height),
-                        "Program frame size differs from the stream, repeating the last frame"
-                    );
-                    mismatch_logged = true;
+            let deadline = start + self.rate.frame_time(tick);
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep_until(deadline) => break,
+                    open = self.frames.changed(), if watching => watching = open,
                 }
+                self.take_frame(&mut queue, &mut mismatch_logged);
             }
-            let bytes = last.as_ref().map_or(black.as_slice(), |frame| frame.data.as_slice());
+            self.take_frame(&mut queue, &mut mismatch_logged);
             // The audio of a frame goes first. It only reaches the queue here, so `ffmpeg`
             // opening its audio input late cannot hold the first frame back.
             let live = self.live();
-            let late = tokio::time::Instant::now().saturating_duration_since(start + self.rate.frame_time(tick));
+            let late = tokio::time::Instant::now().saturating_duration_since(deadline);
+            // Cut the surplus of the sound, then ask when it was captured, then choose the frame.
+            let mut audio_ns = None;
+            if let Some(audio) = self.audio.as_mut() {
+                audio_ns = audio.prepare(written, late);
+                if !live
+                    && let (Some(ns), Some(newest)) = (audio_ns, queue.newest())
+                    && newest.drawn_ns != 0
+                {
+                    audio_ns = Some(audio.align(written, newest.drawn_ns, ns, period_ns));
+                }
+            }
+            let chosen = queue.choose(audio_ns);
+            let bytes = chosen.as_ref().map_or(black.as_slice(), |frame| frame.data.as_slice());
             if let Some(audio) = self.audio.as_mut() {
                 let now = tokio::time::Instant::now();
                 if live
                     && next_av_log.is_none_or(|at| now >= at)
-                    && let Some(offset) = last.as_ref().and_then(|frame| audio.av_offset(written, frame))
+                    && let (Some(frame), Some(ns)) = (chosen.as_ref(), audio_ns)
+                    && let Some(offset) = audio.av_offset(written, frame, ns)
                 {
                     tracing::info!(
                         offset_ms = tenths_of_ms(offset.offset_ns),
                         reserve_ms = frames_ms(offset.reserve_frames),
                         path_ms = frames_ms(offset.path_frames),
+                        held = queue.len(),
                         "av offset: positive means the sound is late"
                     );
                     next_av_log = Some(now + AV_LOG_EVERY);
@@ -701,6 +761,24 @@ impl FrameWriter {
                 tick += 1;
                 start = now.checked_sub(self.rate.frame_time(tick)).unwrap_or(now);
             }
+        }
+    }
+
+    /// Puts the newest frame of the renderer into the queue, if it fits the stream.
+    fn take_frame(&mut self, queue: &mut PictureQueue, mismatch_logged: &mut bool) {
+        let Some(frame) = self.frames.latest() else {
+            return;
+        };
+        if frame.width == self.width && frame.height == self.height {
+            queue.push(frame);
+        } else if !*mismatch_logged {
+            // The profile changed after `stream.start`; the stream keeps its size.
+            tracing::warn!(
+                frame = ?(frame.width, frame.height),
+                stream = ?(self.width, self.height),
+                "Program frame size differs from the stream, repeating the last frame"
+            );
+            *mismatch_logged = true;
         }
     }
 

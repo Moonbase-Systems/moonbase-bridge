@@ -295,8 +295,8 @@ async fn grab_center(ffmpeg: &std::path::Path, url: &str, key: &str, width: u32,
 const BLACK_SCENE: &str = "00000000-0000-4000-8000-000000000002";
 const WHITE_SCENE: &str = "00000000-0000-4000-8000-000000000003";
 
-/// A 320x180, 30 fps document with a black and a white scene and nothing in them.
-fn flash_project() -> Arc<LoadedProject> {
+/// A 320x180 document at `fps` with a black and a white scene and nothing in them.
+fn flash_project(fps: f64) -> Arc<LoadedProject> {
     let mut document: Value = serde_json::from_str(include_str!(
         "../../bridge-project/tests/fixtures/studio/elements-all.json"
     ))
@@ -304,7 +304,7 @@ fn flash_project() -> Arc<LoadedProject> {
     let project = &mut document["project"];
     project["settings"]["outputProfile"]["width"] = json!(320);
     project["settings"]["outputProfile"]["height"] = json!(180);
-    project["settings"]["outputProfile"]["frameRate"] = json!(30);
+    project["settings"]["outputProfile"]["frameRate"] = json!(fps);
     let scene = |id: &str, color: &str| {
         json!({
             "id": id,
@@ -370,7 +370,7 @@ async fn ffmpeg_in(ffmpeg: &std::path::Path, dir: &std::path::Path, args: &[&str
 /// A mixer that plays only a 1 kHz tone from a fake session, silent in the `mutes`. The device
 /// keeps sending packets there, as a microphone does; a gap would make the tone late (the mixer
 /// primes its ring again).
-fn tone_mixer(view: watch::Receiver<ProgramView>, mutes: [(u64, u64); 3]) -> (Mixer, PcmBus) {
+fn tone_mixer(view: watch::Receiver<ProgramView>, mutes: &[(u64, u64)]) -> (Mixer, PcmBus) {
     let fake = FakeAudioSessions::real_time();
     let key = test_tone_key();
     fake.script(
@@ -396,7 +396,7 @@ fn tone_mixer(view: watch::Receiver<ProgramView>, mutes: [(u64, u64); 3]) -> (Mi
         voices: None,
     })
     .expect("mixer");
-    for (from, to) in mutes {
+    for &(from, to) in mutes {
         fake.mute(&key, from, to);
     }
     (mixer, pcm)
@@ -425,24 +425,27 @@ async fn flash_edges(ffmpeg: &std::path::Path, dir: &std::path::Path) -> (Vec<f6
     )
 }
 
-/// The picture and the sound of one stream stay together (D12). A white flash and a tone burst
-/// are made at the same media-clock moment, twice. The test records the stream, finds both
-/// edges, and prints how far the sound is from the picture. The bounds are loose on purpose:
-/// the renderer, the readback and the AAC priming add up to more than a frame, and step K tunes
-/// them. Exact lockstep of the sample count is proven by `tests/output.rs`.
-#[tokio::test]
-#[ignore = "needs a GPU, ffmpeg and an RTMP server; run with `just e2e-rtmp`"]
-async fn publishes_program_audio_with_the_picture() {
-    const KEY: &str = "e2e-av";
+/// The picture and the sound of one stream stay together (D12 and step K). A white flash and a
+/// tone burst are made at the same media-clock moment, 14 times, 2.005 s apart so that the flashes
+/// meet every phase of the frame grid. The test records the stream, finds both edges, and checks
+/// how far the sound is from the picture: positive means the sound is late.
+#[expect(
+    clippy::print_stderr,
+    clippy::cast_precision_loss,
+    reason = "the measurement is the point of this test; small counts"
+)]
+async fn picture_and_sound_together(fps: f64, key: &str) {
     const SECOND: u64 = 1_000_000_000;
     const FLASH: u64 = SECOND / 2;
+    const FLASHES: u64 = 14;
+    const SPACING: u64 = 2_005_000_000;
 
     let ffmpeg = locate(None).expect("ffmpeg on PATH");
     let encoders = probe_encoders(&ffmpeg, candidates(), Duration::from_secs(5)).await;
     assert!(!encoders.is_empty(), "no working encoder");
     let url = std::env::var("MOONBASE_E2E_RTMP").unwrap_or_else(|_| "rtmp://127.0.0.1:1935/live".to_owned());
 
-    let project = flash_project();
+    let project = flash_project(fps);
     let view = |scene: &str| ProgramView {
         project: Some(Arc::clone(&project)),
         scene_id: Some(SceneId::from(scene)),
@@ -451,9 +454,12 @@ async fn publishes_program_audio_with_the_picture() {
 
     // The tone sounds in two windows only: the mutes cover everything else. They are set before
     // the stream starts, so the times are fixed up front.
-    let t1 = MediaClock::now_ns() + 9 * SECOND;
-    let t2 = t1 + 4 * SECOND;
-    let (mixer, pcm) = tone_mixer(view_tx.subscribe(), [(0, t1), (t1 + FLASH, t2), (t2 + FLASH, u64::MAX)]);
+    let first_flash = MediaClock::now_ns() + 9 * SECOND;
+    let times: Vec<u64> = (0..FLASHES).map(|i| first_flash + i * SPACING).collect();
+    let mut mutes = vec![(0, first_flash)];
+    mutes.extend(times.windows(2).map(|pair| (pair[0] + FLASH, pair[1])));
+    mutes.push((times[times.len() - 1] + FLASH, u64::MAX));
+    let (mixer, pcm) = tone_mixer(view_tx.subscribe(), &mutes);
 
     let gpu = Gpu::new().expect("GPU adapter");
     let bus = FrameBus::new();
@@ -465,7 +471,7 @@ async fn publishes_program_audio_with_the_picture() {
         .with_program(bus)
         .with_audio(pcm);
     let mut output = FfmpegOutput::new(config, reporter, telemetry_tx, None);
-    let mut stream = settings_key(&url, 320, 180, 30.0, KEY);
+    let mut stream = settings_key(&url, 320, 180, fps, key);
     stream.keyframe_interval_sec = 1.0;
     output.command(OutputCommand::Start(stream));
     let first = timeout(Duration::from_secs(15), reports.recv())
@@ -474,7 +480,7 @@ async fn publishes_program_audio_with_the_picture() {
     assert_eq!(first, Some(OutputEvent::Live));
 
     if std::env::var("MOONBASE_E2E_PROBE").as_deref() != Ok("0") {
-        let streams = probe_streams(&url, KEY).await;
+        let streams = probe_streams(&url, key).await;
         let audio = streams.iter().find(|s| s["codec_type"] == "audio").expect("audio");
         assert_eq!(audio["codec_name"], "aac");
         assert_eq!(audio["sample_rate"], "48000");
@@ -482,20 +488,15 @@ async fn publishes_program_audio_with_the_picture() {
     }
 
     let dir = tempfile::tempdir().expect("temp dir");
-    let seconds = (t2 + 3 * SECOND).saturating_sub(MediaClock::now_ns()) / SECOND + 1;
+    let seconds = (times[times.len() - 1] + 3 * SECOND).saturating_sub(MediaClock::now_ns()) / SECOND + 1;
     let record = Command::new(&ffmpeg)
         .current_dir(dir.path())
         .args(["-v", "error", "-rw_timeout", "5000000", "-i"])
-        .arg(format!("{url}/{KEY}"))
+        .arg(format!("{url}/{key}"))
         .args(["-t", &seconds.to_string(), "-c", "copy", "-f", "matroska", "av.mkv"])
         .output();
     let recording = tokio::spawn(record);
-    for (at, scene) in [
-        (t1, WHITE_SCENE),
-        (t1 + FLASH, BLACK_SCENE),
-        (t2, WHITE_SCENE),
-        (t2 + FLASH, BLACK_SCENE),
-    ] {
+    for (at, scene) in times.iter().flat_map(|&t| [(t, WHITE_SCENE), (t + FLASH, BLACK_SCENE)]) {
         tokio::time::sleep(Duration::from_nanos(at.saturating_sub(MediaClock::now_ns()))).await;
         view_tx.send_replace(view(scene));
     }
@@ -511,16 +512,18 @@ async fn publishes_program_audio_with_the_picture() {
     );
 
     let (video_edges, audio_edges) = flash_edges(&ffmpeg, dir.path()).await;
-    assert_eq!(video_edges.len(), 2, "picture flashes at {video_edges:?}");
-    assert_eq!(audio_edges.len(), 2, "tone bursts at {audio_edges:?}");
+    assert!(video_edges.len() >= 12, "picture flashes at {video_edges:?}");
+    assert_eq!(audio_edges.len(), video_edges.len(), "tone bursts at {audio_edges:?}");
     let offsets: Vec<f64> = audio_edges.iter().zip(&video_edges).map(|(a, v)| a - v).collect();
-    // Baseline for step K: positive means the sound is late.
+    let mean = offsets.iter().sum::<f64>() / offsets.len() as f64;
+    let min = offsets.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = offsets.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     eprintln!(
-        "audio minus picture: {:+.3} s and {:+.3} s (flashes at {video_edges:?}, bursts at {audio_edges:?})",
-        offsets[0], offsets[1]
+        "{fps} fps: audio minus picture over {} flashes: mean {mean:+.4} s, min {min:+.4} s, max {max:+.4} s ({offsets:.4?})",
+        offsets.len()
     );
-    assert!(offsets.iter().all(|offset| offset.abs() <= 0.100), "{offsets:?}");
-    assert!((offsets[1] - offsets[0]).abs() <= 0.050, "{offsets:?}");
+    assert!(mean.abs() <= 0.008, "mean {mean} s: {offsets:?}");
+    assert!(offsets.iter().all(|offset| offset.abs() <= 0.033), "{offsets:?}");
 
     output.command(OutputCommand::Stop);
     let stopped = timeout(Duration::from_secs(10), reports.recv())
@@ -528,4 +531,16 @@ async fn publishes_program_audio_with_the_picture() {
         .expect("stop in time");
     assert_eq!(stopped, Some(OutputEvent::Stopped));
     drop((renderer, mixer));
+}
+
+#[tokio::test]
+#[ignore = "needs a GPU, ffmpeg and an RTMP server; run with `just e2e-rtmp`"]
+async fn publishes_program_audio_with_the_picture() {
+    picture_and_sound_together(30.0, "e2e-av").await;
+}
+
+#[tokio::test]
+#[ignore = "needs a GPU, ffmpeg and an RTMP server; run with `just e2e-rtmp`"]
+async fn publishes_program_audio_with_the_picture_at_60_fps() {
+    picture_and_sound_together(60.0, "e2e-av-60").await;
 }

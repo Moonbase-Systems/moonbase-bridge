@@ -17,14 +17,13 @@ use crate::drift::RESAMPLER_DELAY_FRAMES;
 pub const PCM_CAPACITY_FRAMES: usize = 48_000;
 /// What the bus keeps while nobody reads: 100 ms.
 pub const IDLE_KEEP_FRAMES: usize = 4_800;
-/// Time from a source's device to the bus, in frames: 30 ms, the ring's target reserve. Step K
-/// measures it.
-pub const AUDIO_PATH_DELAY_FRAMES: usize = 1_440;
-/// Frames from a sample's capture to the bus without effects: the capture ring at its target and
-/// the resampler.
-pub(crate) const BASE_LATENCY_FRAMES: usize = AUDIO_PATH_DELAY_FRAMES + RESAMPLER_DELAY_FRAMES;
-/// The smallest reserve: two blocks.
-const MIN_RESERVE_FRAMES: usize = 960;
+/// Frames from a sample's capture to the bus without effects: the capture ring at its target
+/// reserve (30 ms) and the resampler.
+pub(crate) const BASE_LATENCY_FRAMES: usize = 1_440 + RESAMPLER_DELAY_FRAMES;
+/// The reserve the frame writer starts with and never goes below: two blocks. The writer lines
+/// the picture up with the sound, so the reserve no longer makes up for the audio path (step K).
+pub const PROGRAM_RESERVE_FRAMES: usize = 960;
+const MIN_RESERVE_FRAMES: usize = PROGRAM_RESERVE_FRAMES;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -101,6 +100,7 @@ impl PcmBus {
             consumer: Some(consumer),
             shared: Arc::clone(&self.shared),
             reserve: reserve_frames,
+            owed: 0,
             filled: 0,
             dropped: 0,
         })
@@ -204,6 +204,9 @@ pub struct PcmSubscription {
     consumer: Option<rtrb::Consumer<f32>>,
     shared: Arc<PcmShared>,
     reserve: usize,
+    /// Frames of silence the next reads deliver before they read the bus: a delay of the sound
+    /// that [`shift`](Self::shift) asked for.
+    owed: usize,
     filled: u64,
     dropped: u64,
 }
@@ -222,30 +225,72 @@ impl PcmSubscription {
     /// going meanwhile, so that much more waits here. It is not excess: the writer catches up and
     /// takes it, and dropping it would leave the stream without its reserve.
     pub fn read_late(&mut self, out: &mut [f32], late: usize) -> PcmRead {
+        let frames = out.len() / CHANNELS;
+        let dropped = self.trim(frames, late);
         let Some(consumer) = self.consumer.as_mut() else {
             out.fill(0.0);
             return PcmRead::default();
         };
-        let frames = out.len() / CHANNELS;
+        let owed = self.owed.min(frames);
         let available = consumer.slots() / CHANNELS;
-        if available < frames {
+        if available < frames - owed {
             out.fill(0.0);
             self.filled += frames as u64;
             return PcmRead {
                 filled: frames,
-                dropped: 0,
+                dropped,
             };
         }
-        let mut dropped = 0;
-        let expected = frames.saturating_add(self.reserve).saturating_add(late);
-        if available > expected.saturating_add(MIN_RESERVE_FRAMES) {
-            dropped = skip_down_to(consumer, &self.shared, expected);
-            self.dropped += dropped as u64;
-        }
-        let (first, second) = consumer.pop_partial_slice(&mut out[..frames * CHANNELS]);
-        debug_assert_eq!(first.len() + second.len(), frames * CHANNELS);
-        self.shared.consumed.fetch_add(frames as u64, Ordering::Relaxed);
+        self.owed -= owed;
+        out[..owed * CHANNELS].fill(0.0);
+        let (first, second) = consumer.pop_partial_slice(&mut out[owed * CHANNELS..frames * CHANNELS]);
+        debug_assert_eq!(first.len() + second.len(), (frames - owed) * CHANNELS);
+        self.shared
+            .consumed
+            .fetch_add((frames - owed) as u64, Ordering::Relaxed);
         PcmRead { filled: 0, dropped }
+    }
+
+    /// Throws away what `read_late` would drop before a tick of `frames` that runs `late` frames
+    /// late: the oldest frames above the tick, the reserve and two blocks. Returns how many went.
+    /// The writer calls it first, then asks [`next_capture_ns`](Self::next_capture_ns), so that
+    /// the time is that of the audio the tick sends.
+    pub fn trim(&mut self, frames: usize, late: usize) -> usize {
+        let Some(consumer) = self.consumer.as_mut() else {
+            return 0;
+        };
+        let available = consumer.slots() / CHANNELS;
+        let expected = frames.saturating_add(self.reserve).saturating_add(late);
+        if available <= expected.saturating_add(MIN_RESERVE_FRAMES) {
+            return 0;
+        }
+        let dropped = skip_down_to(consumer, &self.shared, expected);
+        self.dropped += dropped as u64;
+        dropped
+    }
+
+    /// Whether a read of `frames` finds enough in the bus, or would be silence.
+    pub fn can_fill(&self, frames: usize) -> bool {
+        self.consumer
+            .as_ref()
+            .is_some_and(|consumer| consumer.slots() / CHANNELS + self.owed.min(frames) >= frames)
+    }
+
+    /// Moves the sound against the clock by `frames`, before the stream is live. Positive skips
+    /// that much of the bus, so the sound is earlier; the reserve shrinks by it, not below
+    /// [`PROGRAM_RESERVE_FRAMES`]. Negative owes that much silence, which the next reads deliver
+    /// first, so the sound is later; the reserve grows by it. Counts nothing as filled or dropped.
+    pub fn shift(&mut self, frames: i64) {
+        let by = usize::try_from(frames.unsigned_abs()).unwrap_or(usize::MAX);
+        if frames > 0 {
+            let before = self.available_frames();
+            self.skip(by);
+            let skipped = before - self.available_frames();
+            self.reserve = self.reserve.saturating_sub(skipped).max(MIN_RESERVE_FRAMES);
+        } else {
+            self.owed = self.owed.saturating_add(by);
+            self.reserve = self.reserve.saturating_add(by);
+        }
     }
 
     /// Throws away the oldest `frames`, or all there are. Counts nothing: this is the audio of
@@ -266,7 +311,13 @@ impl PcmSubscription {
         }
         let consumed = self.shared.consumed.load(Ordering::Relaxed);
         let latency = self.shared.latency_frames.load(Ordering::Relaxed);
-        Some((anchor + frames_ns(consumed)).saturating_sub(frames_ns(latency)))
+        let behind = frames_ns(latency) + frames_ns(self.owed as u64);
+        Some((anchor + frames_ns(consumed)).saturating_sub(behind))
+    }
+
+    /// Whether a mixer is writing to the bus this subscription reads.
+    pub fn mixer_running(&self) -> bool {
+        self.shared.mixer_running.load(Ordering::Relaxed)
     }
 
     /// Frames between a sample's capture and its entering the bus.
@@ -309,17 +360,6 @@ pub fn samples_for_tick(rate: Rate, tick: u64) -> usize {
     usize::try_from(at(tick + 1) - at(tick)).unwrap_or(usize::MAX)
 }
 
-/// The reserve the writer keeps (D13): two frame periods less the delay of the audio path, at
-/// least two blocks.
-pub fn program_reserve_frames(rate: Rate) -> usize {
-    let two_periods = 2 * u128::from(SAMPLE_RATE) * u128::from(rate.den);
-    let num = u128::from(rate.num);
-    // Rounded to the nearest frame.
-    let frames = (two_periods + num / 2) / num;
-    let frames = usize::try_from(frames).unwrap_or(usize::MAX);
-    frames.saturating_sub(AUDIO_PATH_DELAY_FRAMES).max(MIN_RESERVE_FRAMES)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,11 +384,8 @@ mod tests {
     }
 
     #[test]
-    fn program_reserve_follows_d13() {
-        assert_eq!(program_reserve_frames(rate(30, 1)), 1760);
-        assert_eq!(program_reserve_frames(rate(30_000, 1001)), 1763);
-        assert_eq!(program_reserve_frames(rate(60, 1)), 960);
-        assert_eq!(program_reserve_frames(rate(24, 1)), 2560);
+    fn the_program_reserve_is_two_blocks() {
+        assert_eq!(PROGRAM_RESERVE_FRAMES, 960);
     }
 
     /// A bus with its mixer end, filled with `frames` frames whose left sample is the frame index.
@@ -487,6 +524,63 @@ mod tests {
             assert_eq!(subscription.read(&mut out), PcmRead::default());
             push_blocks(&mut producer, &mut next, 1440, 0);
         }
+    }
+
+    #[test]
+    fn trim_cuts_the_surplus_so_the_time_after_it_is_that_of_the_read() {
+        let bus = PcmBus::new();
+        let mut producer = bus.take_producer().expect("producer");
+        let mut subscription = bus.subscribe(960, 1440).expect("subscription");
+        let mut next = 0;
+        push_blocks(&mut producer, &mut next, 9600, 0);
+        let before = subscription.next_capture_ns().expect("capture time");
+        let dropped = subscription.trim(1440, 0);
+        assert!(dropped > 0);
+        assert_eq!(subscription.available_frames(), 1440 + 960);
+        assert_eq!(subscription.next_capture_ns(), Some(before + frames_ns(dropped as u64)));
+        let mut out = vec![0.0; 1440 * 2];
+        let at = subscription.next_capture_ns();
+        // The read has nothing left to drop and takes the audio the time was asked for.
+        assert_eq!(subscription.read(&mut out), PcmRead::default());
+        assert_eq!(subscription.available_frames(), 960);
+        assert_eq!(at, Some(before + frames_ns(dropped as u64)));
+        assert_eq!(subscription.dropped_frames(), dropped as u64);
+    }
+
+    #[test]
+    fn a_positive_shift_skips_and_shrinks_the_reserve_not_below_the_smallest() {
+        let (bus, _producer) = filled_bus(4800);
+        let mut subscription = bus.subscribe(1500, 0).expect("subscription");
+        let at = subscription.next_capture_ns().expect("capture time");
+        subscription.shift(400);
+        assert_eq!(subscription.reserve_frames(), 1100);
+        assert_eq!(subscription.next_capture_ns(), Some(at + frames_ns(400)));
+        subscription.shift(400);
+        assert_eq!(subscription.reserve_frames(), PROGRAM_RESERVE_FRAMES);
+        assert_eq!(subscription.filled_frames(), 0);
+        assert_eq!(subscription.dropped_frames(), 0, "a shift is not a drop");
+    }
+
+    #[test]
+    fn a_negative_shift_owes_silence_and_grows_the_reserve() {
+        let (bus, _producer) = filled_bus(4800);
+        let mut subscription = bus.subscribe(960, 0).expect("subscription");
+        let at = subscription.next_capture_ns().expect("capture time");
+        subscription.shift(-600);
+        assert_eq!(subscription.reserve_frames(), 1560);
+        assert_eq!(subscription.next_capture_ns(), Some(at - frames_ns(600)));
+        let mut out = vec![1.0; 480 * 2];
+        assert_eq!(subscription.read(&mut out), PcmRead::default());
+        assert!(out.iter().all(|sample| *sample == 0.0), "the first 480 are the delay");
+        let mut out = vec![1.0; 480 * 2];
+        assert_eq!(subscription.read(&mut out), PcmRead::default());
+        assert!(
+            out[..240].iter().all(|sample| *sample == 0.0),
+            "120 frames of delay left"
+        );
+        assert_eq!(out[240].to_bits(), (4800.0_f32 - 960.0).to_bits(), "then the bus");
+        assert_eq!(subscription.filled_frames(), 0, "owed silence is not counted");
+        assert_eq!(subscription.next_capture_ns(), Some(at + frames_ns(360)));
     }
 
     #[test]
