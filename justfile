@@ -301,6 +301,10 @@ win-ffmpeg-beside: fetch-ffmpeg-win
 # `recordings` folder beside the script; each says FAIL when Bridge does not advertise `recording`.
 # The benchmark of the wizard (bench, bench-preempt, bench-refuse) runs without names too, in about a
 # minute with one encoder, and prints its numbers; each says FAIL when Bridge does not advertise `benchmark`.
+# The sound of video layers (video-sound, video-sound-uneven, video-sound-hidden, video-sound-scene,
+# video-sound-twice, video-sound-mixer, video-sound-off) runs without names too, in about 9 minutes; each
+# says FAIL when Bridge does not advertise `visual_audio`. `video-sound-long` only by name:
+#   just av-check-win video-sound-long --minutes 120 --fps 30 --size 1920x1080
 # `record-long` only by name. CPU, speed and GB per hour of the recorder at 1080p:
 #   just av-check-win record --size 1920x1080 --fps 30   (and --fps 60)
 # The two-hour soak: just av-check-win sync-long --minutes 120 --fps 30 --size 1920x1080
@@ -312,7 +316,7 @@ av-check-win *args: build-win win-ffmpeg-beside
     local_app_data="$(cd /mnt/c && cmd.exe /c 'echo %LOCALAPPDATA%' | tr -d '\r')"
     dir="$(wslpath "$local_app_data")/MoonBase/Bridge/av-check"
     mkdir -p "$dir"
-    cp {{ win_exe }} target/{{ win_target }}/debug/ffmpeg.exe tools/av-check.mjs \
+    cp {{ win_exe }} target/{{ win_target }}/debug/ffmpeg.exe tools/av-check.mjs tools/video-sound.mjs \
         crates/bridge-project/tests/fixtures/studio/elements-all.json "$dir/"
     wsl_ip="$(ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1)"
     cd "$dir" && node.exe av-check.mjs --rtmp "rtmp://${wsl_ip}:1935/live" {{ args }}

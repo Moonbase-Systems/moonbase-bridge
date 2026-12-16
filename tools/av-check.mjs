@@ -33,6 +33,14 @@
 //   They print the measured numbers as INFO. `bench-preempt` and `bench-refuse` need `recording` as well;
 //   every one says FAIL when Bridge does not advertise `benchmark`.
 //
+//   The sound of video layers (stage 10, step 8) has seven cases that run without names, in about 9
+//   minutes: video-sound (a 2 s clip with sound in a loop for a minute), video-sound-uneven (sound of
+//   1.5 s and of 2.5 s with 2 s of picture; it needs ffmpeg 8 or later in Bridge), video-sound-hidden,
+//   video-sound-scene (by a cut and by a fade), video-sound-twice, video-sound-mixer and video-sound-off.
+//   `video-sound-long` is the soak of `sync-long` with such a clip, by name only. Their judging is in
+//   video-sound.mjs (beside this file), which has tests that run without Windows. Each says FAIL when
+//   Bridge does not advertise `visual_audio`.
+//
 //   The record cases need the feature `recording`; without it they say FAIL and nothing else does.
 //   Bridge writes into `recordings` beside this script (`--recording-dir`), and every file that
 //   a case measures is there. `record` and `record-bridge-killed` start Bridge again: the first
@@ -62,6 +70,24 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  LIMITS as VIDEO_LIMITS,
+  beepPeaks,
+  decoderLines,
+  decoderPids,
+  judgeDecoders,
+  judgeLevel,
+  judgeLoops,
+  judgeMuted,
+  judgeRhythm,
+  judgeSilence,
+  judgeSteps,
+  median as videoMedian,
+  pairOffsets,
+  whiteRuns,
+  withoutRunStarts,
+  within,
+} from './video-sound.mjs';
 
 // ---------------------------------------------------------------------------------------------
 // Settings
@@ -759,7 +785,8 @@ function assertNoDevices(doc) {
   walk(doc, 'doc');
   for (const source of doc.project.sources) {
     if (source.deviceId === SYNC_DEVICE) continue;
-    if (source.type !== 'audio' || !source.assetId) throw new Error(`source ${source.name} is not an audio file source`);
+    const file = (source.type === 'audio' || source.type === 'video') && source.assetId;
+    if (!file) throw new Error(`source ${source.name} is not an audio or video file source`);
   }
 }
 
@@ -1608,13 +1635,16 @@ const soakParts = (minutes) => ['start', ...(minutes >= 5 ? ['middle'] : []), 'e
 // processes all the time. `record` also records the Program to a file for the whole time, and the
 // file is measured in the same three places once it is finished. The stream is measured after the
 // last counters are taken, so decoding cannot disturb it.
-async function soak(env, name, { record }) {
+async function soak(env, name, { record, video = null }) {
   const minutes = env.longMinutes;
   if (!(minutes >= 3)) throw new Error(`${name} needs --minutes 3 or more`);
   const fps = env.fps ?? 30;
-  const doc = buildDocument({ rtmpUrl: env.rtmp, frameRate: fps, size: env.size, sync: {} });
+  // `video`: a clip that loops with its sound (`video-sound-long`) instead of the synthetic camera.
+  const doc = video
+    ? buildVideoDocument(env, { clips: [video], sources: [0], layers: [{ source: 0 }], channels: [{ sources: [0] }], frameRate: fps, size: env.size })
+    : buildDocument({ rtmpUrl: env.rtmp, frameRate: fps, size: env.size, sync: {} });
   info('plan', `${minutes} min at ${env.size.width}x${env.size.height}, ${fps} fps${record ? ', with a recording of the whole time' : ''}`);
-  await withStream(env, name, doc, { record: false, sceneId: SYNC_SCENE }, async (client) => {
+  await withStream(env, name, doc, { record: false, sceneId: video ? VIDEO_SCENE : SYNC_SCENE }, async (client) => {
     const from = await startCounters(client);
     const recording = record ? await startRecording(client) : null; // after `from`: any harm to the stream counts
     const endAt = client.liveAt + minutes * 60000;
@@ -1646,12 +1676,19 @@ async function soak(env, name, { record }) {
 
     for (const part of parts) {
       if (!check(`${part.label}: recording`, part.file ? 'made' : 'none', 'made', Boolean(part.file))) continue;
-      const measured = await measureSync(part.file, `${name}-${part.label}`);
-      checkSync(part.label, measured, { fps, seconds: SYNC_SECONDS });
+      const measured = video ? await measureVideoSound(part.file, `${name}-${part.label}`) : await measureSync(part.file, `${name}-${part.label}`);
+      if (video) {
+        // The limits of section 3.6 of the plan, for one minute at each place.
+        report(judgeLoops(part.label, measured.flashes, measured.beeps, measured.offsets));
+        report(judgeRhythm(part.label, measured.flashes, fps));
+      } else {
+        checkSync(part.label, measured, { fps, seconds: SYNC_SECONDS });
+      }
       if (measured.offsets.length) part.mean = summary(measured.offsets).mean;
       if (part.label === 'start' || part.mean === undefined || parts[0].mean === undefined) continue;
       const diff = part.mean - parts[0].mean;
-      check(`means at the start and at the ${part.label} of ${minutes} min`, `${f1(diff)} ms`, `under ${LIMITS.syncLongMs} ms`, Math.abs(diff) < LIMITS.syncLongMs);
+      const limit = video ? VIDEO_LIMITS.thirdsMs : LIMITS.syncLongMs;
+      check(`means at the start and at the ${part.label} of ${minutes} min`, `${f1(diff)} ms`, `under ${limit} ms`, Math.abs(diff) < limit);
     }
     if (recording) await soakFile(name, { fps, minutes, recording, ended });
     checkGrowth('whole run', from, to);
@@ -2478,6 +2515,298 @@ async function caseBenchRefuse(env) {
   });
 }
 
+// ---------------------------------------------------------------------------------------------
+// Stage 10, step 8: the sound of video layers (`visual_audio`). One clip of 320x180 at 30 fps is
+// white and beeps (1 kHz, -6 dBFS) in its first 0.2 s and black and silent after, and a layer plays
+// it in a loop. The picture says when the layer is shown: the scene around the layer is white, so
+// a hidden layer, or another scene, is a long stretch of white. All judging is in video-sound.mjs,
+// which has its own tests; this part only runs the streams and reads the recordings.
+
+const VIDEO_SCENE = uuid(7);
+const VIDEO_PART_SECONDS = 8; // `video-sound-hidden`, `-scene`, `-mixer`: one step of the sequence
+
+// The results of the pure judging, as `check` lines. Returns whether all of them passed.
+function report(items) {
+  return items.map((entry) => check(entry.what, entry.measured, entry.limit, entry.ok)).every(Boolean);
+}
+
+function needVisualAudio(env) {
+  const ok = env.features.includes('visual_audio');
+  return check('feature visual_audio', ok ? 'advertised' : 'missing: no video sound can be tested', 'advertised', ok);
+}
+
+// A video of `seconds` with a sound track of `soundSeconds`. It is an asset with an id and a digest.
+async function makeVideoClip(name, assetId, { seconds = 2, soundSeconds = seconds } = {}) {
+  const file = path.join(WORK_DIR, `${name}.mp4`);
+  const picture = `color=c=black:s=${FRAME_SIZE.width}x${FRAME_SIZE.height}:r=${FRAME_RATE}:d=${seconds},drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill:enable='lt(t,0.2)'`;
+  const sound = `sine=frequency=1000:sample_rate=48000:duration=${soundSeconds},volume=4,volume=0:enable='gte(t,0.2)'`;
+  await ffmpeg(['-f', 'lavfi', '-i', picture, '-f', 'lavfi', '-i', sound, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '15', '-c:a', 'aac', '-b:a', '128k', '-f', 'mp4', `${name}.mp4`]);
+  const data = fs.readFileSync(file);
+  return { name, file, bytes: data.length, sha256: createHash('sha256').update(data).digest('hex'), data, durationMs: seconds * 1000, assetId };
+}
+
+// The base document with a `Video` scene: a white background and one full-screen layer for each of
+// `layers` (`{ source, visible }`), over `sources` (the clip of each source, by index in `clips`).
+// `channels` (`{ sources, faderDb, muted }`) list sources by index. `fadeMs`: the Video scene is
+// entered with a fade.
+function buildVideoDocument(env, { clips, sources, layers, channels, fadeMs = null, frameRate = FRAME_RATE, size = FRAME_SIZE }) {
+  const doc = buildDocument({ rtmpUrl: env.rtmp, fadeMs, frameRate, size });
+  const project = doc.project;
+  const settings = loadFixture().project.scenes[0].elements.find((element) => element.type === 'video').settings;
+  project.assets.push(
+    ...clips.map((clip) => ({
+      id: clip.assetId,
+      name: `${clip.name}.mp4`,
+      type: 'video',
+      location: { kind: 'storageKey', key: `assets/${clip.name}.mp4` },
+      availability: 'available',
+      metadata: { mimeType: 'video/mp4', width: FRAME_SIZE.width, height: FRAME_SIZE.height, durationMs: clip.durationMs, byteSize: clip.bytes, sha256: clip.sha256 },
+    })),
+  );
+  project.sources = sources.map((clip, i) => ({ id: uuid(100 + i), name: `Video ${i}`, type: 'video', assetId: clips[clip].assetId, loop: true }));
+  const scene = colorScene(VIDEO_SCENE, 'Video', '#ffffff');
+  scene.elements = layers.map(({ source, visible = true }, k) => ({
+    ...fullScreenElement(uuid(120 + k), `Layer ${k}`, size, {
+      type: 'video',
+      sourceId: uuid(100 + source),
+      settings: { ...settings, loop: true, autoplay: true, muted: false, volume: 1 },
+    }),
+    visibility: visible,
+  }));
+  project.scenes.push(scene);
+  if (fadeMs !== null) {
+    scene.settings.defaultTransitionId = FADE; // the white scene has it already: both ways fade
+  }
+  project.audioMixer.channels = channels.map(({ sources: listed, faderDb = 0, muted = false }, j) => ({
+    id: uuid(20 + j),
+    name: `Video channel ${j}`,
+    sourceIds: listed.map((i) => uuid(100 + i)),
+    trimDb: 0,
+    faderDb,
+    pan: 0,
+    muted,
+    solo: false,
+    monitoring: 'off',
+    syncOffsetMs: 0,
+    global: false, // plays while a visible layer of its sources is on Program
+    filters: [],
+    effects: [],
+  }));
+  assertNoDevices(doc);
+  return doc;
+}
+
+// `project.update` with a new document, as Studio sends an edit while the stream runs.
+async function updateProject(client, doc) {
+  const revision = client.revision + 1;
+  await client.request('project.update', { revision, baseRevision: client.revision, project: doc });
+  client.revision = revision;
+}
+
+// A stream of `doc` on the Video scene, recorded for `seconds` (or until `body` stops it).
+const videoStream = (env, tag, doc, seconds, body) => withStream(env, tag, doc, { recordSeconds: seconds, sceneId: VIDEO_SCENE }, body);
+
+// The flashes, the beeps and what they say about each other. `flashes` are the rising edges of the picture,
+// and the start of a white stretch is none.
+async function measureVideoSound(recording, tag, window = null) {
+  const luma = await videoLuma(recording, tag, window);
+  const sound = await audioWindows(recording, tag, window);
+  const runs = whiteRuns(luma);
+  const flashes = withoutRunStarts(risingEdges(luma, 126, 126), runs);
+  const beeps = risingEdges(sound, -40, -20);
+  return { luma, sound, runs, flashes, beeps, ...pairOffsets(flashes, beeps) };
+}
+
+// No source.error: the picture and its file are fine.
+function checkNoSourceError(client, label) {
+  const errors = client.events.filter((e) => e.type === 'source.error');
+  check(`${label}: no source.error`, errors.length ? errors.map((e) => `${e.payload.code} ${e.payload.sourceId}`).join(', ') : 'none', 'none', errors.length === 0);
+}
+
+// A clip that plays in a loop for `seconds`: the limits of section 3.6 and the counters.
+async function loopStream(env, tag, clip, seconds) {
+  const doc = buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0 }], channels: [{ sources: [0] }] });
+  await videoStream(env, tag, doc, seconds, async (client, recorder) => {
+    const from = await startCounters(client);
+    await recorder.finished();
+    const to = counters(client);
+    const measured = await measureVideoSound(recorder.file, tag);
+    report(judgeLoops(`${FRAME_RATE} fps`, measured.flashes, measured.beeps, measured.offsets));
+    report(judgeRhythm(`${FRAME_RATE} fps`, measured.flashes, FRAME_RATE));
+    checkGrowth(tag, from, to);
+    checkNoSourceError(client, tag);
+    reportStats(client);
+  });
+}
+
+// A 2 s clip with sound, in a loop for a minute.
+async function caseVideoSound(env) {
+  if (!needVisualAudio(env)) return;
+  const clip = await makeVideoClip('video-sound', uuid(200));
+  await uploadAsset(clip);
+  await loopStream(env, 'video-sound', clip, SYNC_SECONDS);
+}
+
+// Sound shorter than the picture, and longer: the loop keeps both together (ffmpeg 8 or later).
+async function caseVideoSoundUneven(env) {
+  if (!needVisualAudio(env)) return;
+  for (const [i, soundSeconds] of [1.5, 2.5].entries()) {
+    const clip = await makeVideoClip(`video-sound-${soundSeconds}`, uuid(201 + i), { seconds: 2, soundSeconds });
+    await uploadAsset(clip);
+    await loopStream(env, `video-sound-${soundSeconds}`, clip, 30);
+  }
+}
+
+// The layer is hidden for `VIDEO_PART_SECONDS`: the picture is the white background and the sound is silent.
+// Then it is shown again and flash and beep are together.
+async function caseVideoSoundHidden(env) {
+  if (!needVisualAudio(env)) return;
+  const clip = await makeVideoClip('video-sound-hidden', uuid(204));
+  await uploadAsset(clip);
+  const shown = buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0 }], channels: [{ sources: [0] }] });
+  const hidden = buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0, visible: false }], channels: [{ sources: [0] }] });
+  await videoStream(env, 'video-sound-hidden', shown, 120, async (client, recorder) => {
+    await sleep(VIDEO_PART_SECONDS * 1000);
+    await updateProject(client, hidden);
+    await sleep(VIDEO_PART_SECONDS * 1000);
+    await updateProject(client, shown);
+    await sleep(VIDEO_PART_SECONDS * 1000);
+    checkNoSourceError(client, 'video-sound-hidden');
+    await recorder.stop();
+    const measured = await measureVideoSound(recorder.file, 'video-sound-hidden');
+    if (!check('the hidden layer is a white picture', `${measured.runs.length} white stretches`, '1', measured.runs.length === 1)) return;
+    const [run] = measured.runs;
+    report(judgeSilence('hidden: silence', measured.sound, run, { withinMs: VIDEO_LIMITS.hiddenMs }));
+    judgeParts(measured, [
+      ['before', 0, run.start - 0.5],
+      ['after', run.end + 0.5, Infinity],
+    ]);
+  });
+}
+
+// The pairs of the parts of a recording that are between the white stretches. `parts`: `[label, from, to]`.
+function judgeParts(measured, parts) {
+  for (const [label, from, to] of parts) {
+    const flashes = within(measured.flashes, from, to);
+    const beeps = within(measured.beeps, from, to);
+    const { offsets } = pairOffsets(flashes, beeps);
+    report(judgeLoops(label, flashes, beeps, offsets, { minPairs: 2, thirds: false }));
+  }
+}
+
+// Another scene without the layer, by a cut and by a fade (the Video scene is entered with a fade of 500 ms):
+// silence while it is away, and together again when it comes back.
+async function caseVideoSoundScene(env) {
+  if (!needVisualAudio(env)) return;
+  const clip = await makeVideoClip('video-sound-scene', uuid(205));
+  await uploadAsset(clip);
+  for (const how of ['cut', 'fade']) {
+    if (how === 'fade' && !check('feature scene_transitions', env.features.includes('scene_transitions') ? 'advertised' : 'missing: no fade can be tested', 'advertised', env.features.includes('scene_transitions'))) continue;
+    const doc = buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0 }], channels: [{ sources: [0] }], fadeMs: how === 'fade' ? FADE_MS : null });
+    const tag = `video-sound-scene-${how}`;
+    await videoStream(env, tag, doc, 120, async (client, recorder) => {
+      await sleep(VIDEO_PART_SECONDS * 1000);
+      await client.request('program.setScene', { sceneId: WHITE });
+      await sleep(VIDEO_PART_SECONDS * 1000);
+      await client.request('program.setScene', { sceneId: VIDEO_SCENE });
+      await sleep(VIDEO_PART_SECONDS * 1000);
+      checkNoSourceError(client, tag);
+      await recorder.stop();
+      const measured = await measureVideoSound(recorder.file, tag);
+      if (!check(`${how}: the other scene is a white picture`, `${measured.runs.length} white stretches`, '1', measured.runs.length === 1)) return;
+      const [run] = measured.runs;
+      // A fade into the Video scene mixes the white scene out over FADE_MS, and the sound starts with it.
+      report(judgeSilence(`${how}: silence in the other scene`, measured.sound, run, { withinMs: VIDEO_LIMITS.sceneMs, tailMs: how === 'fade' ? FADE_MS + 100 : 0 }));
+      judgeParts(measured, [
+        [`${how}: before`, 0, run.start - 0.5],
+        [`${how}: after`, run.end + (how === 'fade' ? FADE_MS / 1000 + 0.3 : 0.5), Infinity],
+      ]);
+    });
+  }
+}
+
+// One source on two layers is one sound, and two sources with one file in two channels are two (+6 dB).
+async function caseVideoSoundTwice(env) {
+  if (!needVisualAudio(env)) return;
+  const clip = await makeVideoClip('video-sound-twice', uuid(206));
+  await uploadAsset(clip);
+  const peaksOf = async (tag, doc, label, expectDecoders = null) => {
+    let peaks = [];
+    await videoStream(env, tag, doc, 24, async (client, recorder) => {
+      await sleep(5000);
+      if (expectDecoders !== null) {
+        const lines = await bridgeChildren(env);
+        const n = decoderLines(lines).length;
+        check(`${label}: decoders`, `${n}`, `${expectDecoders}`, n === expectDecoders);
+      }
+      await recorder.finished();
+      const measured = await measureVideoSound(recorder.file, tag);
+      peaks = beepPeaks(measured.sound, measured.flashes.slice(1, -1));
+      check(`${label}: beeps`, `${peaks.length}`, 'at least 6', peaks.length >= 6);
+      checkNoSourceError(client, tag);
+    });
+    return peaks;
+  };
+  const one = buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0 }], channels: [{ sources: [0] }] });
+  const twoLayers = buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0 }, { source: 0 }], channels: [{ sources: [0] }] });
+  const twoSources = buildVideoDocument(env, { clips: [clip], sources: [0, 0], layers: [{ source: 0 }, { source: 1 }], channels: [{ sources: [0] }, { sources: [1] }] });
+  const base = videoMedian(await peaksOf('video-sound-twice-one', one, 'one layer'));
+  report(judgeLevel('two layers of one source', await peaksOf('video-sound-twice-layers', twoLayers, 'two layers', 1), base));
+  report(judgeLevel('two sources with one file', await peaksOf('video-sound-twice-sources', twoSources, 'two sources'), base + VIDEO_LIMITS.twiceDb));
+}
+
+// -12 dB, mute and back on the channel, while the stream runs: the level follows and the clip is not
+// started again (the rhythm of the flashes holds, and the decoder is the same process).
+async function caseVideoSoundMixer(env) {
+  if (!needVisualAudio(env)) return;
+  const clip = await makeVideoClip('video-sound-mixer', uuid(207));
+  await uploadAsset(clip);
+  const doc = (channel) => buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0 }], channels: [{ sources: [0], ...channel }] });
+  await videoStream(env, 'video-sound-mixer', doc({}), 120, async (client, recorder) => {
+    const decoders = async () => decoderPids(await bridgeChildren(env));
+    await sleep(VIDEO_PART_SECONDS * 1000);
+    const before = await decoders();
+    for (const channel of [{ faderDb: -12 }, { muted: true }, {}]) {
+      await updateProject(client, doc(channel));
+      await sleep(VIDEO_PART_SECONDS * 1000);
+    }
+    const after = await decoders();
+    check('the decoder is the same process', `${before.join(',')} then ${after.join(',')}`, 'the same, and one', before.length === 1 && before.join() === after.join());
+    checkNoSourceError(client, 'video-sound-mixer');
+    await recorder.stop();
+    const measured = await measureVideoSound(recorder.file, 'video-sound-mixer');
+    const peaks = beepPeaks(measured.sound, measured.flashes);
+    report(judgeSteps('mixer', peaks));
+    report(judgeRhythm('mixer', measured.flashes, FRAME_RATE));
+  });
+}
+
+// A clip that no channel lists: no sound, and the decoder has `-an`.
+async function caseVideoSoundOff(env) {
+  if (!needVisualAudio(env)) return;
+  const clip = await makeVideoClip('video-sound-off', uuid(208));
+  await uploadAsset(clip);
+  const doc = buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0 }], channels: [] });
+  await videoStream(env, 'video-sound-off', doc, 20, async (client, recorder) => {
+    await sleep(4000);
+    report(judgeDecoders('the decoder of a clip without a channel', await bridgeChildren(env), false));
+    await recorder.finished();
+    checkNoSourceError(client, 'video-sound-off');
+    const measured = await measureVideoSound(recorder.file, 'video-sound-off');
+    check('the picture plays', `${measured.flashes.length} flashes`, 'at least 5', measured.flashes.length >= 5);
+    report(judgeMuted('no sound', measured.sound, 1, (measured.sound.times.at(-1) ?? 0) - 1));
+  });
+}
+
+// By name only: a clip in a loop for `--minutes`, measured at the start, the middle and the end, with the
+// memory and handles of `sync-long`.
+async function caseVideoSoundLong(env) {
+  if (!needVisualAudio(env)) return;
+  const clip = await makeVideoClip('video-sound-long', uuid(209));
+  await uploadAsset(clip);
+  await soak(env, 'video-sound-long', { record: false, video: clip });
+}
+
 // `default`: runs without being named. `sync`: needs `--av-sync-test`.
 const CASES = {
   file: { run: caseFile, default: true },
@@ -2498,6 +2827,14 @@ const CASES = {
   'record-bridge-killed': { run: caseRecordBridgeKilled, default: true, sync: true },
   'record-profile': { run: caseRecordProfile, default: true, sync: true },
   'record-long': { run: caseRecordLong, default: false, sync: true },
+  'video-sound': { run: caseVideoSound, default: true },
+  'video-sound-uneven': { run: caseVideoSoundUneven, default: true },
+  'video-sound-hidden': { run: caseVideoSoundHidden, default: true },
+  'video-sound-scene': { run: caseVideoSoundScene, default: true },
+  'video-sound-twice': { run: caseVideoSoundTwice, default: true },
+  'video-sound-mixer': { run: caseVideoSoundMixer, default: true },
+  'video-sound-off': { run: caseVideoSoundOff, default: true },
+  'video-sound-long': { run: caseVideoSoundLong, default: false },
   bench: { run: caseBench, default: true },
   'bench-preempt': { run: caseBenchPreempt, default: true, sync: true },
   'bench-refuse': { run: caseBenchRefuse, default: true, sync: true },

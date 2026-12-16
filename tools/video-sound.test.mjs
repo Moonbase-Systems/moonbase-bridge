@@ -1,0 +1,224 @@
+// Tests of the judging in video-sound.mjs: each limit passes inside it and fails just outside.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import {
+  LIMITS,
+  beepPeaks,
+  decoderLines,
+  decoderPids,
+  judgeSteps,
+  within,
+  withoutRunStarts,
+  isSilentDecoder,
+  judgeDecoders,
+  judgeLevel,
+  judgeLoops,
+  judgeMuted,
+  judgeRhythm,
+  judgeSilence,
+  pairOffsets,
+  usesSound,
+  whiteRuns,
+} from './video-sound.mjs';
+
+const failed = (items) => items.filter((entry) => !entry.ok).map((entry) => entry.what);
+const everyOk = (items) => items.every((entry) => entry.ok);
+// `n` loops of 2.02 s: a flash at the start of each, and a beep `lag` ms after it.
+const loops = (n, lag = (i) => 0) => {
+  const flashes = Array.from({ length: n }, (_, i) => i * 2.02);
+  const beeps = flashes.map((flash, i) => flash + lag(i) / 1000);
+  return { flashes, beeps, ...pairOffsets(flashes, beeps) };
+};
+const judge = (made) => judgeLoops('x', made.flashes, made.beeps, made.offsets);
+
+test('equal loops with the beep on the flash pass', () => {
+  assert.deepEqual(failed(judge(loops(30))), []);
+});
+
+test('the mean is limited to 16 ms and the sign does not matter', () => {
+  assert.deepEqual(failed(judge(loops(30, () => 15.5))), []);
+  assert.deepEqual(failed(judge(loops(30, () => -15.5))), []);
+  assert.deepEqual(failed(judge(loops(30, () => 16.5))), ['x: mean sound minus picture']);
+  assert.deepEqual(failed(judge(loops(30, () => -16.5))), ['x: mean sound minus picture']);
+});
+
+test('one pair over 40 ms fails, 39 ms does not', () => {
+  assert.deepEqual(failed(judge(loops(30, (i) => (i === 7 ? 39.5 : 0)))), []);
+  assert.deepEqual(failed(judge(loops(30, (i) => (i === 7 ? 40.5 : 0)))), ['x: every pair']);
+  assert.deepEqual(failed(judge(loops(30, (i) => (i === 7 ? -40.5 : 0)))), ['x: every pair']);
+});
+
+test('a beep that slides by 12 ms over the run fails the thirds, 8 ms does not', () => {
+  // Slide over the run: the means of the thirds are 2/3 of the total apart.
+  const slide = (total) => (i) => (total * i) / 29 - total / 2;
+  assert.deepEqual(failed(judge(loops(30, slide(14)))), []);
+  assert.deepEqual(failed(judge(loops(30, slide(16)))), ['x: last third against the first']);
+  // The middle of the run is late and the thirds at both ends are not: no drift. A comparison of
+  // the halves would see one.
+  assert.deepEqual(failed(judge(loops(30, (i) => (i >= 10 && i < 15 ? 39 : 0)))), []);
+});
+
+test('a run with fewer pairs than flashes fails whatever else is right', () => {
+  const made = loops(30);
+  assert.deepEqual(failed(judgeLoops('x', made.flashes, made.beeps, made.offsets.slice(0, 10))), ['x: flashes matched with a beep']);
+  assert.deepEqual(failed(judge(loops(5))).includes('x: last third against the first'), true);
+});
+
+test('flashes and beeps differ by one at most', () => {
+  const made = loops(30);
+  assert.deepEqual(failed(judgeLoops('x', made.flashes, made.beeps.slice(1), made.offsets)), []);
+  assert.deepEqual(failed(judgeLoops('x', made.flashes, made.beeps.slice(2), made.offsets)), ['x: flashes and beeps']);
+  assert.deepEqual(failed(judgeLoops('x', made.flashes.slice(2), made.beeps, made.offsets)), ['x: flashes and beeps']);
+});
+
+test('a clip whose flashes find no beep fails instead of passing on nothing', () => {
+  const flashes = Array.from({ length: 30 }, (_, i) => i * 2.02);
+  const made = pairOffsets(flashes, []);
+  assert.equal(made.offsets.length, 0);
+  assert.equal(everyOk(judgeLoops('x', flashes, [], made.offsets)), false);
+  assert.equal(everyOk(judgeLoops('x', [], [], [])), false);
+});
+
+test('too few pairs fail the thirds', () => {
+  assert.equal(everyOk(judge(loops(4))), false);
+});
+
+test('pairs are made within half a second only', () => {
+  assert.deepEqual(pairOffsets([1], [1.49]).offsets.map(Math.round), [490]);
+  assert.deepEqual(pairOffsets([1], [1.51]).offsets, []);
+  assert.deepEqual(pairOffsets([1], [0.6]).offsets.map(Math.round), [-400]);
+});
+
+test('the rhythm of the flashes allows two frames and fails on a restart', () => {
+  const flashes = (gap) => Array.from({ length: 10 }, (_, i) => i * gap);
+  assert.deepEqual(failed(judgeRhythm('x', flashes(2.02), 30)), []);
+  const jitter = flashes(2.02);
+  jitter[5] += 0.03;
+  assert.deepEqual(failed(judgeRhythm('x', jitter, 30)), []);
+  jitter[5] += 0.01;
+  assert.deepEqual(failed(judgeRhythm('x', jitter, 30)), ['x: rhythm of the flashes']);
+  const restart = flashes(2.02);
+  restart.splice(5, 0, restart[4] + 0.7);
+  assert.deepEqual(failed(judgeRhythm('x', restart, 30)), ['x: rhythm of the flashes']);
+  assert.equal(everyOk(judgeRhythm('x', [0, 2], 30)), false);
+});
+
+const series = (fn, from, to, step) => {
+  const times = [];
+  const values = [];
+  for (let t = from; t < to; t += step) {
+    times.push(t);
+    values.push(fn(t));
+  }
+  return { times, values };
+};
+
+test('only a long stretch of white is a run, not the flash of the clip', () => {
+  const luma = series((t) => ((t >= 10 && t < 16) || (t >= 20 && t < 20.2) || (t >= 30 && t < 30.9) ? 235 : 16), 0, 40, 1 / 30);
+  assert.deepEqual(
+    whiteRuns(luma).map((run) => [Math.round(run.start), Math.round(run.end)]),
+    [[10, 16]],
+  );
+  assert.equal(whiteRuns(series(() => 235, 0, 5, 0.1)).length, 1, 'white to the end of the recording');
+  assert.equal(whiteRuns(series(() => 16, 0, 5, 0.1)).length, 0);
+});
+
+// A sound with a beep of -6 dB every 2 s from 0, silent (-100 dB) between.
+const sound = (silentFrom, silentTo) => series((t) => (t >= silentFrom && t < silentTo ? -100 : t % 2 < 0.2 ? -6 : -100), 0, 40, 0.001);
+
+test('silence inside a hidden stretch is judged from 200 ms after it starts', () => {
+  const run = { start: 10, end: 20 };
+  // A beep at 10 and one at 12: the one at 10.0 to 10.2 is the last of the old sound and is allowed.
+  const quiet = sound(10.2, 20);
+  assert.deepEqual(failed(judgeSilence('s', quiet, run, { withinMs: 200 })), []);
+  // A leak at -55 dB is heard as well: the floor is -60.
+  assert.equal(failed(judgeSilence('s', series(() => -55, 0, 40, 0.001), run, { withinMs: 200 })).length, 1);
+  assert.deepEqual(failed(judgeSilence('s', series(() => -65, 0, 40, 0.001), run, { withinMs: 200 })), []);
+  // A layer that goes on playing is heard at 12.
+  assert.equal(failed(judgeSilence('s', sound(0, 0), run, { withinMs: 200 })).length, 1);
+  // A beep that ends at 10.3 breaks the 100 ms limit and not the 200 ms one.
+  const late = series((t) => (t < 10.3 ? -6 : -100), 0, 40, 0.001);
+  assert.deepEqual(failed(judgeSilence('s', late, run, { withinMs: 400 })), []);
+  assert.equal(failed(judgeSilence('s', late, run, { withinMs: 200 })).length, 1);
+  assert.equal(failed(judgeSilence('s', late, run, { withinMs: 100 })).length, 1);
+  // The tail is left out, for a fade that comes in before the picture shows the layer.
+  const early = series((t) => (t >= 19.6 ? -6 : -100), 0, 40, 0.001);
+  assert.equal(failed(judgeSilence('s', early, run, { withinMs: 200 })).length, 1);
+  assert.deepEqual(failed(judgeSilence('s', early, run, { withinMs: 200, tailMs: 600 })), []);
+});
+
+test('a silence on too little sound fails', () => {
+  assert.equal(everyOk(judgeSilence('s', series(() => -100, 0, 1, 0.001), { start: 0, end: 1 }, { withinMs: 0 })), false);
+  assert.equal(everyOk(judgeMuted('m', series(() => -100, 0, 1, 0.001), 0, 1)), false);
+  assert.equal(everyOk(judgeMuted('m', series(() => -100, 0, 5, 0.001), 0, 5)), true);
+  assert.equal(everyOk(judgeMuted('m', series((t) => (t > 2 ? -50 : -100), 0, 5, 0.001), 0, 5)), false);
+});
+
+test('the level of the beeps follows the wanted one within 1 dB', () => {
+  const at = (db) => series((t) => (t % 2 < 0.2 ? db : -100), 0, 20, 0.001);
+  const beeps = Array.from({ length: 10 }, (_, i) => i * 2);
+  assert.deepEqual(failed(judgeLevel('l', beepPeaks(at(-18), beeps), -18)), []);
+  assert.deepEqual(failed(judgeLevel('l', beepPeaks(at(-17.1), beeps), -18)), []);
+  assert.deepEqual(failed(judgeLevel('l', beepPeaks(at(-16.8), beeps), -18)), ['l: level of the beeps']);
+  assert.deepEqual(failed(judgeLevel('l', beepPeaks(at(-19.2), beeps), -18)), ['l: level of the beeps']);
+  assert.equal(everyOk(judgeLevel('l', beepPeaks(at(-100), beeps), -18)), false);
+  assert.equal(everyOk(judgeLevel('l', [], -18)), false);
+  // Two channels of one file: 6.02 dB more.
+  assert.deepEqual(failed(judgeLevel('l', beepPeaks(at(-6 + LIMITS.twiceDb), beeps), -6 + LIMITS.twiceDb)), []);
+  assert.equal(everyOk(judgeLevel('l', beepPeaks(at(-6), beeps), -6 + LIMITS.twiceDb)), false);
+});
+
+test('a decoder with sound writes an AVI and one without has -an', () => {
+  const withSound = '123 ffmpeg -hide_banner -nostdin -i C:\\a\\b -filter_complex [0:V:0]fps=30[v] -map [v] -c:v rawvideo -pix_fmt nv12 -c:a pcm_f32le -f avi pipe:1';
+  const silent = '124 ffmpeg -hide_banner -nostdin -an -i C:\\a\\b -vf fps=30 -pix_fmt nv12 -f rawvideo pipe:1';
+  const encoder = '125 ffmpeg -f rawvideo -i - -c:v libx264 -f flv rtmp://h/live/key';
+  assert.deepEqual(decoderLines([withSound, silent, encoder]), [withSound, silent]);
+  assert.equal(usesSound(withSound), true);
+  assert.equal(usesSound(silent), false);
+  assert.equal(usesSound(`${withSound.replace(' -c:v', ' -an -c:v')}`), false, 'with -an there is no sound');
+  assert.equal(isSilentDecoder(silent), true);
+  assert.equal(isSilentDecoder(withSound), false);
+  assert.deepEqual(failed(judgeDecoders('d', [withSound, encoder], true)), []);
+  assert.deepEqual(failed(judgeDecoders('d', [silent, encoder], false)), []);
+  assert.deepEqual(failed(judgeDecoders('d', [withSound, silent], true)), ['d']);
+  assert.deepEqual(failed(judgeDecoders('d', [withSound], false)), ['d']);
+  assert.deepEqual(failed(judgeDecoders('d', [encoder], false)), ['d'], 'no decoder at all is not a pass');
+  assert.deepEqual(failed(judgeDecoders('d', [`${withSound}"`], true)), []);
+});
+
+test('the thirds are left out of a short part, and its pairs are counted', () => {
+  const made = loops(4);
+  assert.deepEqual(failed(judgeLoops('x', made.flashes, made.beeps, made.offsets, { minPairs: 3, thirds: false })), []);
+  assert.deepEqual(failed(judgeLoops('x', made.flashes, made.beeps, made.offsets, { minPairs: 5, thirds: false })), ['x: flashes matched with a beep']);
+  const late = loops(4, () => 17);
+  assert.deepEqual(failed(judgeLoops('x', late.flashes, late.beeps, late.offsets, { minPairs: 3, thirds: false })), ['x: mean sound minus picture']);
+});
+
+test('the start of a white run is not a flash of the clip', () => {
+  const runs = [{ start: 10, end: 16 }];
+  assert.deepEqual(withoutRunStarts([2, 4, 10.03, 12.5], runs), [2, 4, 12.5]);
+  assert.deepEqual(withoutRunStarts([2, 4, 10.2], runs), [2, 4, 10.2]);
+  assert.deepEqual(within([1, 2, 3, 4], 2, 4), [2, 3]);
+});
+
+test('decoders are found by pid', () => {
+  assert.deepEqual(decoderPids(['12 ffmpeg -an -f rawvideo pipe:1', '13 ffmpeg -f flv rtmp://x/y', '14 ffmpeg -f avi pipe:1']), [12, 14]);
+});
+
+test('the steps of a fader, a mute and the way back', () => {
+  const steps = (...groups) => groups.flatMap(([db, n]) => Array(n).fill(db));
+  const good = steps([-6, 4], [-18, 4], [-100, 4], [-6, 4]);
+  assert.deepEqual(failed(judgeSteps('m', good)), []);
+  // A beep on a change, at -12 dB under the full level, sits anywhere.
+  assert.deepEqual(failed(judgeSteps('m', steps([-6, 4], [-12, 1], [-18, 4], [-100, 1], [-100, 4], [-6, 4]))), []);
+  assert.deepEqual(failed(judgeSteps('m', steps([-6, 4], [-18, 4], [-100, 4]))), ['m: steps of the level']);
+  assert.deepEqual(failed(judgeSteps('m', steps([-6, 4], [-18, 1], [-100, 4], [-6, 4]))), ['m: steps of the level']);
+  assert.deepEqual(failed(judgeSteps('m', steps([-6, 8], [-100, 4], [-6, 4]))), ['m: steps of the level']);
+  // 10 dB instead of 12 is a wrong fader; 11 is within the dB of the limit.
+  assert.deepEqual(failed(judgeSteps('m', steps([-6, 4], [-17, 4], [-100, 4], [-6, 4]))), []);
+  assert.deepEqual(failed(judgeSteps('m', steps([-6, 4], [-16, 4], [-100, 4], [-6, 4]))), ['m: fader -12 dB']);
+  assert.deepEqual(failed(judgeSteps('m', steps([-6, 4], [-18, 4], [-100, 4], [-4.5, 4]))), ['m: back at full']);
+  assert.deepEqual(failed(judgeSteps('m', steps([-6, 4], [-18, 4], [-100, 4], [-5, 4]))), []);
+  assert.equal(everyOk(judgeSteps('m', steps([-100, 12]))), false);
+});
