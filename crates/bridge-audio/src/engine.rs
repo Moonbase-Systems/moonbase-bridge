@@ -13,7 +13,7 @@ use bridge_platform::AudioWriter;
 use crate::block::{BLOCK_FRAMES, BLOCK_NS, CHANNELS, InputBlock, MAX_CATCH_UP, MAX_INPUTS};
 use crate::drift::DriftCompensator;
 use crate::graph::MixGraph;
-use crate::pcm::PcmProducer;
+use crate::pcm::{BASE_LATENCY_FRAMES, PcmProducer};
 use crate::voices::VoiceBank;
 
 /// Capacity of both queues.
@@ -77,6 +77,8 @@ pub(crate) struct MixerCore {
     monitor_port: Option<MonitorPort>,
     /// The overlay voices. They keep time in every block, also while no graph plays them.
     voices: Option<VoiceBank>,
+    /// Frames a voice waits after its start, from the graph that plays.
+    voice_wait: usize,
     /// What the overlay bus gets while there are no voices.
     silence: Vec<f32>,
     /// The ring of the monitor mix. Full means frames are dropped, never waited for.
@@ -121,6 +123,7 @@ impl MixerCore {
             tone_slot,
             monitor_port: None,
             voices: None,
+            voice_wait: BASE_LATENCY_FRAMES,
             silence: vec![0.0; BLOCK_FRAMES * CHANNELS],
             monitor_writer: None,
             #[cfg(test)]
@@ -190,7 +193,7 @@ impl MixerCore {
         // The voices play on whether or not there is a graph: without one they are not heard, but
         // they keep their time.
         let overlay = match self.voices.as_mut() {
-            Some(bank) => bank.render(),
+            Some(bank) => bank.render(self.voice_wait),
             None => &self.silence,
         };
         if let Some(graph) = self.graph.as_mut() {
@@ -273,11 +276,16 @@ impl MixerCore {
                     if let Some(old) = self.graph.as_mut() {
                         new.adopt(old);
                     }
+                    // What the reader of the bus needs to know the capture time of a frame.
+                    self.pcm.set_latency_frames(BASE_LATENCY_FRAMES + new.latency_frames());
+                    self.voice_wait = new.voice_wait_frames();
                     if let Some(old) = self.graph.replace(new) {
                         let _ = self.garbage.push(Garbage::Graph(old));
                     }
                 }
                 Command::Graph(None) => {
+                    self.pcm.set_latency_frames(BASE_LATENCY_FRAMES);
+                    self.voice_wait = BASE_LATENCY_FRAMES;
                     if let Some(old) = self.graph.take() {
                         let _ = self.garbage.push(Garbage::Graph(old));
                     }
@@ -303,6 +311,8 @@ impl MixerCore {
         if let Some(bank) = self.voices.as_mut() {
             bank.abort_all();
         }
+        self.pcm.set_latency_frames(BASE_LATENCY_FRAMES);
+        self.voice_wait = BASE_LATENCY_FRAMES;
         if let Some(old) = self.graph.take() {
             // Dropped here when the queue is full. This path is rare, and not real-time.
             let _ = self.garbage.push(Garbage::Graph(old));

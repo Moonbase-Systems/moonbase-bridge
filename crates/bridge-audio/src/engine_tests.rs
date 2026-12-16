@@ -759,6 +759,8 @@ fn the_mix_does_not_allocate() {
             .as_array_mut()
             .expect("effects")
             .remove(1);
+        // Step K: the host channel is delayed by 120 ms. The other has 40 ms in the fixture.
+        mixer(doc)["channels"][0]["syncOffsetMs"] = json!(120);
     });
     let mut time = harness.now;
     let mut queued = false;
@@ -778,7 +780,19 @@ fn the_mix_does_not_allocate() {
         assert!(time <= START_NS + 20 * SECOND, "the session did not reopen");
     }
     harness.control.tick(&harness.view, false);
-    assert!(harness.core.queued_commands() >= 2, "a graph and an input wait");
+    // A second graph in the same wake-up: the compressor goes, so the longest chain is shorter
+    // and every channel's delay changes, and the offsets change again while the first
+    // crossfade runs.
+    harness.edit(|doc| {
+        mixer(doc)["channels"][0]["effects"]
+            .as_array_mut()
+            .expect("effects")
+            .remove(2);
+        mixer(doc)["channels"][0]["syncOffsetMs"] = json!(300);
+        mixer(doc)["channels"][1]["syncOffsetMs"] = json!(-50);
+    });
+    harness.control.tick(&harness.view, true);
+    assert!(harness.core.queued_commands() >= 3, "two graphs and an input wait");
     let first = harness.core.next_due_ns();
     let mut time = first.max(time);
     for block in 0..1000 {
@@ -1394,6 +1408,93 @@ fn the_mix_does_not_allocate_with_a_monitor() {
     assert!(harness.ended_voices().is_empty(), "the loop plays on");
     assert!(second_reader.dropped_frames() > 0, "the second ring was full");
     assert_eq!(harness.stats.panics(), 0);
+}
+
+// --- Step K: a voice meets the picture of its moment -----------------------------------------
+
+/// Starts a voice and returns the capture time the bus gives its first sound, and the start of
+/// the block that took the start, which is the moment the voice was started at.
+fn voice_capture_and_start(doc: Value) -> (i128, i128) {
+    let mut harness = Harness::with_doc(doc);
+    harness.core.tap = None;
+    harness.run(1.0);
+    let mut subscription = harness.bus.subscribe(0, 0).expect("subscription");
+    // The block that takes the start ends at `next_due_ns`.
+    let started = harness.core.next_due_ns() - crate::block::BLOCK_NS;
+    harness.play(&constant_clip(48_000, 0.2), &voice());
+    let mut out = vec![0.0; 480 * 2];
+    let mut at = harness.now;
+    for _ in 0..200 {
+        at += 10 * MS;
+        harness.run_until(at);
+        let capture = subscription.next_capture_ns().expect("capture time");
+        let read = subscription.read(&mut out);
+        assert_eq!((read.filled, read.dropped), (0, 0), "the bus ran in step");
+        if let Some(frame) = left(&out).position(|sample| sample != 0.0) {
+            let ns = i128::from(capture) + i128::try_from(frame).expect("frame") * 1_000_000_000 / 48_000;
+            return (ns, i128::from(started));
+        }
+    }
+    panic!("the voice never sounded");
+}
+
+#[test]
+fn a_voice_comes_out_of_the_bus_where_the_bus_says_it_was_started() {
+    // Without effects: the wait is the 1472 frames of a captured sound's way.
+    let (capture, started) = voice_capture_and_start({
+        let mut doc = fixture();
+        for channel in mixer(&mut doc)["channels"].as_array_mut().expect("channels") {
+            channel["muted"] = json!(true);
+        }
+        mixer(&mut doc)["overlay"]["faderDb"] = json!(0);
+        doc
+    });
+    assert!((capture - started).abs() <= 21_000, "{} ns off", capture - started);
+}
+
+#[test]
+fn a_voice_meets_the_picture_through_channel_overlay_and_master_effects() {
+    // The fixture's host channel has a compressor and a limiter (528 frames), the overlay bus a
+    // compressor (288) and the master a limiter (240).
+    let (capture, started) = voice_capture_and_start(voices_only());
+    assert!((capture - started).abs() <= 21_000, "{} ns off", capture - started);
+    // A longer overlay chain: the voice waits less, the sound arrives at the same time.
+    let mut doc = voices_only();
+    mixer(&mut doc)["overlay"]["effects"] = json!([
+        { "id": "00000000-0000-4000-8000-0000000000a1", "name": "Limiter", "type": "limiter", "enabled": true,
+          "parameters": { "ceilingDb": -1, "releaseMs": 80, "lookaheadMs": 20 } }
+    ]);
+    let (capture, started) = voice_capture_and_start(doc);
+    assert!((capture - started).abs() <= 21_000, "{} ns off", capture - started);
+    // No effect on any channel, only a master limiter.
+    let mut doc = voices_only();
+    for channel in mixer(&mut doc)["channels"].as_array_mut().expect("channels") {
+        channel["effects"] = json!([]);
+    }
+    mixer(&mut doc)["overlay"]["effects"] = json!([]);
+    let (capture, started) = voice_capture_and_start(doc);
+    assert!((capture - started).abs() <= 21_000, "{} ns off", capture - started);
+}
+
+#[test]
+fn the_bus_knows_the_latency_of_the_graph_that_plays() {
+    let mut harness = Harness::with_doc(fixture());
+    harness.run(1.0);
+    let subscription = harness.bus.subscribe(0, 0).expect("subscription");
+    assert_eq!(subscription.latency_frames(), 1_472, "no effects");
+    drop(subscription);
+    // The host channel has a compressor and a 5 ms limiter, the master a 5 ms limiter.
+    harness.edit(|doc| *doc = fixture_with_effects());
+    harness.run(0.5);
+    let subscription = harness.bus.subscribe(0, 0).expect("subscription");
+    assert_eq!(subscription.latency_frames(), 1_472 + 288 + 240 + 240);
+    drop(subscription);
+    // Without a document nothing delays the sound.
+    harness.view = ProgramView::default();
+    harness.view_changed = true;
+    harness.run(0.5);
+    let subscription = harness.bus.subscribe(0, 0).expect("subscription");
+    assert_eq!(subscription.latency_frames(), 1_472);
 }
 
 // --- System audio (stage 9, I) ---------------------------------------------------------------

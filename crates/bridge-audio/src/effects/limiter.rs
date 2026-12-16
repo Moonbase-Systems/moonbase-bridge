@@ -38,6 +38,13 @@ pub(super) struct Limiter {
     width: usize,
 }
 
+/// The lookahead of `params` in whole frames: 1 to 20 ms.
+pub(super) fn lookahead_frames(params: &LimiterParams) -> usize {
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "48 to 960")]
+    let frames = (within(params.lookahead_ms, 1.0, 20.0) * (RATE / 1000.0)).round() as usize;
+    frames
+}
+
 impl Limiter {
     pub(super) fn new(params: &LimiterParams) -> Self {
         let mut limiter = Self {

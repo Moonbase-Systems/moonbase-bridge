@@ -53,7 +53,7 @@ use bridge_project::Compressor as CompressorParams;
 use super::smooth::{KEEP_1, KEEP_128, RATE, Smooth, flush, narrow, within};
 
 /// Frames of the pre-delay: 6 ms.
-const PRE_DELAY: usize = 288;
+pub(super) const PRE_DELAY: usize = 288;
 /// Frames of the delay line.
 const RING: usize = 1024;
 const MASK: usize = RING - 1;

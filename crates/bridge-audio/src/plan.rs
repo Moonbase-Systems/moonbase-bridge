@@ -53,7 +53,7 @@ pub struct ChannelPlan {
     pub program_send: f64,
     /// 1.0 or 0.0 from `route_channel`.
     pub monitor_send: f64,
-    /// As in the document. Step K applies positive values to the program only.
+    /// As in the document. Positive values delay the program only; a negative one plays as 0.
     pub sync_offset_ms: f64,
     /// `global`, or a visible `audioVisual` of the channel is in the Program scene.
     pub enabled_in_scene: bool,
@@ -177,6 +177,9 @@ pub enum PlanIssue {
         /// The source.
         source_id: SourceId,
     },
+    /// A channel with a negative `syncOffsetMs`. Bridge cannot play a channel earlier, so it plays
+    /// as 0: another channel can be delayed instead.
+    NegativeSyncOffset(ChannelId),
 }
 
 const fn send(on: bool) -> f64 {
@@ -232,6 +235,9 @@ impl MixPlan {
                 ..input
             });
             let sources = channel_sources(project, channel, &mut claimed, &mut issues);
+            if channel.sync_offset_ms < 0.0 {
+                issues.push(PlanIssue::NegativeSyncOffset(channel.id.clone()));
+            }
             channels.push(ChannelPlan {
                 id: channel.id.clone(),
                 sources,

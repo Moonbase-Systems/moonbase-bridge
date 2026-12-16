@@ -85,6 +85,10 @@ pub(crate) struct Voice {
     done: bool,
     /// Tells this voice from the one that had its slot before.
     generation: u64,
+    /// Frames of silence before the first frame plays. Set when the mixer takes the start, so that
+    /// the sound meets the picture of that moment: both the sound of a live source and a voice
+    /// come out of the mix later than the picture is drawn. The clip does not advance meanwhile.
+    wait: usize,
 }
 
 impl Voice {
@@ -114,6 +118,7 @@ impl Voice {
             // A start at or past the end of the clip has nothing to play.
             done: from >= to,
             generation,
+            wait: 0,
             clip,
         }
     }
@@ -142,7 +147,9 @@ impl Voice {
         if finished {
             return true;
         }
-        for frame in out.as_chunks_mut::<CHANNELS>().0 {
+        let silent = self.wait.min(BLOCK_FRAMES);
+        self.wait -= silent;
+        for frame in out.as_chunks_mut::<CHANNELS>().0.iter_mut().skip(silent) {
             if self.position >= self.end {
                 if self.looping {
                     self.position = self.start + (self.position - self.end) % (self.end - self.start);
@@ -243,9 +250,9 @@ pub(crate) fn voice_bank() -> (VoiceBank, VoiceLink) {
 
 impl VoiceBank {
     /// Applies the queued commands and renders one block of every voice, mixed. The block is
-    /// silent without voices. Real time.
-    pub(crate) fn render(&mut self) -> &[f32] {
-        self.drain_commands();
+    /// silent without voices. A voice started now waits `wait_frames` before it sounds. Real time.
+    pub(crate) fn render(&mut self, wait_frames: usize) -> &[f32] {
+        self.drain_commands(wait_frames);
         self.block.fill(0.0);
         for (slot, place) in self.slots.iter_mut().enumerate() {
             let Some(voice) = place else {
@@ -271,14 +278,15 @@ impl VoiceBank {
     }
 
     /// Takes commands as long as the finished queue has room for what one may send back.
-    fn drain_commands(&mut self) {
+    fn drain_commands(&mut self, wait_frames: usize) {
         while self.finished.slots() > 0 {
             let Ok(command) = self.commands.pop() else {
                 return;
             };
             match command {
-                VoiceCommand::Start { slot, voice } => {
+                VoiceCommand::Start { slot, mut voice } => {
                     if let Some(place) = self.slots.get_mut(slot).filter(|place| place.is_none()) {
+                        voice.wait = wait_frames;
                         *place = Some(voice);
                     } else {
                         // A slot that is not free or does not exist: the desk's rules make this
@@ -297,14 +305,24 @@ impl VoiceBank {
                         && !voice.stopping
                     {
                         voice.stopping = true;
-                        voice.gain.set(0.0);
+                        if voice.wait > 0 {
+                            // It has not sounded yet: there is nothing to fade out.
+                            voice.done = true;
+                        } else {
+                            voice.gain.set(0.0);
+                        }
                     }
                 }
                 VoiceCommand::Gain { slot, generation, gain } => {
                     if let Some(voice) = self.voice(slot, generation)
                         && !voice.stopping
                     {
-                        voice.gain.set(gain);
+                        if voice.wait > 0 {
+                            // Not heard yet: it starts at the new gain instead of fading to it.
+                            voice.gain = Ramp::new(gain);
+                        } else {
+                            voice.gain.set(gain);
+                        }
                     }
                 }
             }
@@ -425,7 +443,7 @@ mod tests {
         fn left(&mut self, blocks: usize) -> Vec<f32> {
             let mut left = Vec::new();
             for _ in 0..blocks {
-                left.extend(self.bank.render().iter().step_by(2));
+                left.extend(self.bank.render(0).iter().step_by(2));
             }
             left
         }
@@ -458,7 +476,7 @@ mod tests {
     fn a_mono_clip_goes_to_both_sides_at_unity() {
         let mut bench = Bench::new();
         bench.start(0, &constant_clip(480, 1, 0.5), &settings());
-        let block = bench.bank.render();
+        let block = bench.bank.render(0);
         assert!(block.iter().all(|sample| same(*sample, 0.5)));
     }
 
@@ -471,7 +489,7 @@ mod tests {
             samples: samples.into(),
         });
         bench.start(0, &clip, &settings());
-        let block = bench.bank.render();
+        let block = bench.bank.render(0);
         assert!(
             block
                 .as_chunks::<2>()
@@ -521,7 +539,7 @@ mod tests {
                 ..settings()
             },
         );
-        let block = bench.bank.render().to_vec();
+        let block = bench.bank.render(0).to_vec();
         // Voice 0 steps by 4, voice 1 by 0.25: frame 1 is 4.0 + 0.25.
         assert_eq!(block[2].to_bits(), 4.25_f32.to_bits());
     }
@@ -713,7 +731,7 @@ mod tests {
             bench.start(slot, &clip, &settings());
         }
         bench.start(MAX_VOICES, &clip, &settings());
-        let block = bench.bank.render().to_vec();
+        let block = bench.bank.render(0).to_vec();
         assert!((block[0] - 0.64).abs() < 1e-5, "64 voices add: {}", block[0]);
         assert_eq!(bench.finished(), vec![(MAX_VOICES, 65, true)]);
     }
@@ -724,7 +742,7 @@ mod tests {
         let clip = constant_clip(48_000, 1, 0.5);
         bench.start(3, &clip, &settings());
         bench.start(3, &clip, &settings());
-        let block = bench.bank.render().to_vec();
+        let block = bench.bank.render(0).to_vec();
         assert!(same(block[0], 0.5), "the first keeps playing");
         assert_eq!(bench.finished(), vec![(3, 2, true)]);
     }
@@ -812,7 +830,7 @@ mod tests {
                         link.commands.push(command).expect("room");
                     }
                 }
-                std::hint::black_box(bank.render());
+                std::hint::black_box(bank.render(0));
             }
         });
         let mut ended = 0;
@@ -820,5 +838,123 @@ mod tests {
             ended += 1;
         }
         assert!(ended > 20, "voices ended inside the window: {ended}");
+    }
+
+    // --- Step K: a start waits for the picture of its moment -------------------------------
+
+    impl Bench {
+        /// The left side of the next `blocks` blocks. The first one takes the commands with
+        /// `wait` frames of wait.
+        fn left_after_wait(&mut self, blocks: usize, wait: usize) -> Vec<f32> {
+            let mut left = Vec::new();
+            for block in 0..blocks {
+                let wait = if block == 0 { wait } else { 0 };
+                left.extend(self.bank.render(wait).iter().step_by(2));
+            }
+            left
+        }
+    }
+
+    #[test]
+    fn a_voice_sounds_after_its_wait_and_plays_its_whole_length() {
+        for wait in [0, 1, 479, 480, 481, 1_472, 2_000] {
+            let mut bench = Bench::new();
+            bench.start(0, &constant_clip(1_000, 1, 0.5), &settings());
+            let left = bench.left_after_wait(8, wait);
+            assert!(silent(&left[..wait]), "wait {wait}");
+            assert!(
+                left[wait..wait + 1_000].iter().all(|sample| same(*sample, 0.5)),
+                "wait {wait}"
+            );
+            assert!(silent(&left[wait + 1_000..]), "wait {wait}");
+            assert_eq!(bench.finished(), vec![(0, 1, false)], "reported once, wait {wait}");
+        }
+    }
+
+    #[test]
+    fn a_loop_keeps_its_length_across_the_wait() {
+        let mut bench = Bench::new();
+        let clip = Arc::new(AudioClip {
+            channels: 1,
+            samples: (1..=100).map(frame_number).collect(),
+        });
+        bench.start(
+            0,
+            &clip,
+            &VoiceSettings {
+                looping: true,
+                ..settings()
+            },
+        );
+        let left = bench.left_after_wait(6, 1_472);
+        assert!(silent(&left[..1_472]));
+        for (index, sample) in left[1_472..].iter().enumerate() {
+            assert!(same(*sample, frame_number(index % 100 + 1)), "frame {index}");
+        }
+        assert!(bench.finished().is_empty(), "a loop goes on");
+    }
+
+    #[test]
+    fn a_stop_during_the_wait_ends_the_voice_at_once_and_once() {
+        let mut bench = Bench::new();
+        let generation = bench.start(0, &constant_clip(10_000, 1, 0.5), &settings());
+        // The first block takes the start and waits on.
+        let mut left = bench.left_after_wait(1, 5_000);
+        assert!(bench.finished().is_empty());
+        bench.stop(0, generation);
+        left.extend(bench.left(1));
+        assert_eq!(bench.finished(), vec![(0, generation, false)]);
+        left.extend(bench.left(20));
+        assert!(silent(&left), "it never sounded");
+        assert!(bench.finished().is_empty(), "reported once");
+        // A stop in the same block as the start does the same.
+        let generation = bench.start(1, &constant_clip(10_000, 1, 0.5), &settings());
+        bench.stop(1, generation);
+        assert!(silent(&bench.left_after_wait(20, 5_000)));
+        assert_eq!(bench.finished(), vec![(1, generation, false)]);
+    }
+
+    #[test]
+    fn a_stop_after_the_wait_still_fades_out() {
+        let mut bench = Bench::new();
+        let generation = bench.start(0, &constant_clip(10_000, 1, 0.5), &settings());
+        bench.left_after_wait(3, 500);
+        bench.stop(0, generation);
+        let left = bench.left(2);
+        assert!(
+            left[0] > 0.4 && left[479] < 0.01,
+            "a ramp, not a cut: {} {}",
+            left[0],
+            left[479]
+        );
+        assert_eq!(bench.finished(), vec![(0, generation, false)]);
+    }
+
+    #[test]
+    fn a_gain_change_during_the_wait_applies_from_the_first_frame() {
+        let mut bench = Bench::new();
+        let generation = bench.start(0, &constant_clip(2_000, 1, 1.0), &settings());
+        let mut left = bench.left_after_wait(1, 1_472);
+        bench.gain(0, generation, 0.25);
+        left.extend(bench.left(10));
+        assert!(silent(&left[..1_472]));
+        assert!(left[1_472..1_472 + 2_000].iter().all(|sample| same(*sample, 0.25)));
+    }
+
+    #[test]
+    fn waiting_and_ending_allocate_nothing() {
+        let mut bench = Bench::new();
+        for slot in 0..8 {
+            bench.start(slot, &constant_clip(3_000, 2, 0.1), &settings());
+        }
+        let generation = bench.start(8, &constant_clip(3_000, 2, 0.1), &settings());
+        bench.gain(8, generation, 0.5);
+        bench.stop(8, generation);
+        assert_no_alloc(|| {
+            for block in 0..20 {
+                std::hint::black_box(bench.bank.render(if block == 0 { 1_472 } else { 0 }));
+            }
+        });
+        assert_eq!(bench.finished().len(), 9);
     }
 }

@@ -391,3 +391,15 @@ fn an_unknown_monitoring_routes_as_off() {
     close(plan.channels[0].program_send, 1.0);
     close(plan.channels[0].monitor_send, 0.0);
 }
+
+#[test]
+fn a_negative_sync_offset_is_an_issue_and_a_positive_one_is_not() {
+    let mut doc = fixture();
+    mixer(&mut doc)["channels"][0]["syncOffsetMs"] = json!(-100);
+    mixer(&mut doc)["channels"][1]["syncOffsetMs"] = json!(250);
+    let host = ChannelId::from(channel_id(&doc, 0).as_str());
+    let plan = plan(&doc, Some(&first_scene(&doc)));
+    assert_eq!(plan.issues, [PlanIssue::NegativeSyncOffset(host)]);
+    close(plan.channels[0].sync_offset_ms, -100.0);
+    close(plan.channels[1].sync_offset_ms, 250.0);
+}

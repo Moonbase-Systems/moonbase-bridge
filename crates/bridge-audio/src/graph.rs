@@ -10,9 +10,11 @@ use bridge_contract::SourceId;
 use bridge_project::{ChannelId, EffectId};
 
 use crate::block::{BLOCK_FRAMES, CHANNELS, InputBlock};
-use crate::effects::{EffectChain, ReductionCell, build_chain};
+use crate::delay::DelayLine;
+use crate::effects::{EffectChain, ReductionCell, build_chain, latency_frames};
 use crate::meter::{Meter, MeterBoard};
 use crate::pan::{PanGains, pan_mono, pan_stereo};
+use crate::pcm::BASE_LATENCY_FRAMES;
 use crate::plan::{Chain, ChannelPlan, MixPlan, OverlayBusPlan};
 use crate::ramp::Ramp;
 
@@ -40,6 +42,13 @@ pub(crate) struct ChannelStrip {
     carried: bool,
     trim: Ramp,
     effects: EffectChain,
+    /// Frames the effects delay the sound by.
+    latency: usize,
+    /// Frames the program send is delayed by: what the channel lacks against the one with the most
+    /// latency, and `syncOffsetMs`. Set by `build_graph`.
+    program_delay: usize,
+    /// Delays the program send only. The meter and the monitor send come before it.
+    delay: DelayLine,
     fader: Ramp,
     pan: Ramp,
     pan_gains: PanGains,
@@ -71,6 +80,11 @@ impl ChannelStrip {
             carried,
             trim: Ramp::new(gain(plan.trim)),
             effects: build_chain(&plan.effects),
+            latency: latency_frames(&plan.effects),
+            program_delay: 0,
+            // A carried channel takes the line of the old strip at the swap. A new one gets its
+            // own in `align`.
+            delay: DelayLine::empty(),
             fader: Ramp::new(gain(plan.fader)),
             pan: Ramp::new(gain(plan.pan)),
             pan_gains: PanGains::new(gain(plan.pan)),
@@ -96,6 +110,12 @@ impl ChannelStrip {
         // The window and the cell move; nothing is allocated.
         std::mem::swap(&mut self.meter, &mut old.meter);
         self.width = old.width;
+        // The old strip's ring and its history come here, and the old strip keeps the empty line,
+        // which leaves with the old graph. The delay glides to the new value.
+        if old.delay.can_delay() {
+            std::mem::swap(&mut self.delay, &mut old.delay);
+        }
+        self.delay.set(self.program_delay);
     }
 
     fn process(&mut self, inputs: &[InputBlock], program: &mut [f32], monitor: &mut [f32]) {
@@ -108,8 +128,9 @@ impl ChannelStrip {
         self.mute.apply(&mut self.out, CHANNELS);
         // The meter tap: post-mute, pre-send (D10).
         self.meter.push(&self.out);
-        // Step K: program delay line for syncOffsetMs > 0 here.
-        self.program_send.add_scaled(&self.out, program, CHANNELS);
+        // `sum` is free now: it takes the delayed copy for the program.
+        self.delay.process(&self.out, &mut self.sum);
+        self.program_send.add_scaled(&self.sum, program, CHANNELS);
         self.monitor_send.add_scaled(&self.out, monitor, CHANNELS);
     }
 
@@ -216,6 +237,8 @@ impl ChannelStrip {
 #[derive(Debug)]
 struct MasterStrip {
     effects: EffectChain,
+    /// Frames the effects delay the sound by.
+    latency: usize,
     volume: Ramp,
     mute: Ramp,
     /// Reads the program after the mute, before the clamp, as Studio's analyser does.
@@ -226,6 +249,8 @@ struct MasterStrip {
 #[derive(Debug)]
 struct OverlayStrip {
     effects: EffectChain,
+    /// Frames the effects delay the sound by.
+    latency: usize,
     fader: Ramp,
     mute: Ramp,
     program_send: Ramp,
@@ -240,6 +265,7 @@ impl OverlayStrip {
     fn new(plan: &OverlayBusPlan) -> Self {
         Self {
             effects: build_chain(&plan.effects),
+            latency: latency_frames(&plan.effects),
             fader: Ramp::new(gain(plan.fader)),
             mute: Ramp::new(gain(plan.mute)),
             program_send: Ramp::new(gain(plan.program_send)),
@@ -284,7 +310,7 @@ pub(crate) struct MixGraph {
 /// Builds the graph for `plan`. Off the mixer thread: this allocates. Ramps start at their
 /// targets, except that a channel not in `previous` fades in over 10 ms.
 pub(crate) fn build_graph(plan: &MixPlan, slot_of: &HashMap<SourceId, usize>, previous: &[ChannelId]) -> MixGraph {
-    MixGraph {
+    let mut graph = MixGraph {
         channels: plan
             .channels
             .iter()
@@ -293,14 +319,66 @@ pub(crate) fn build_graph(plan: &MixPlan, slot_of: &HashMap<SourceId, usize>, pr
         overlay: OverlayStrip::new(&plan.overlay),
         master: MasterStrip {
             effects: build_chain(&plan.master.effects),
+            latency: latency_frames(&plan.master.effects),
             volume: Ramp::new(gain(plan.master.volume)),
             mute: Ramp::new(gain(plan.master.mute)),
             meter: Meter::new(),
         },
-    }
+    };
+    graph.align(plan);
+    graph
+}
+
+/// Frames of `syncOffsetMs`: negative plays as 0, and the offset is at most one second.
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "0 to 48000")]
+fn sync_frames(sync_offset_ms: f64) -> usize {
+    let ms = if sync_offset_ms.is_nan() {
+        0.0
+    } else {
+        sync_offset_ms.clamp(0.0, 1000.0)
+    };
+    (ms * 48.0).round() as usize
 }
 
 impl MixGraph {
+    /// Sets the delay of every channel's program send, so that all of them come out of the chain
+    /// when the slowest does, plus their own `syncOffsetMs`. The offset never counts in the
+    /// latency of the mix. The overlay bus counts like a channel but needs no delay line: its
+    /// voices start later instead (see [`Self::voice_wait_frames`]).
+    fn align(&mut self, plan: &MixPlan) {
+        let longest = self.longest_chain();
+        for (strip, channel) in self.channels.iter_mut().zip(&plan.channels) {
+            strip.program_delay = longest - strip.latency + sync_frames(channel.sync_offset_ms);
+            if !strip.carried {
+                strip.delay = DelayLine::new(strip.program_delay);
+            }
+        }
+    }
+
+    /// The longest chain among the channels and the overlay bus, in frames.
+    fn longest_chain(&self) -> usize {
+        self.channels
+            .iter()
+            .map(|channel| channel.latency)
+            .chain([self.overlay.latency])
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Frames from a sample's capture to the bus when it plays through this graph, without
+    /// `syncOffsetMs`: the longest chain and the master's.
+    pub(crate) fn latency_frames(&self) -> usize {
+        self.longest_chain() + self.master.latency
+    }
+
+    /// Frames a voice waits after the mixer takes its start, so that it meets the picture drawn
+    /// at that moment: the sound of a picture's moment enters the bus `BASE_LATENCY_FRAMES` plus
+    /// the longest chain later, and the overlay bus's own chain makes up part of that. The wait
+    /// delays an overlay sound in the headphones by the same 30 to 80 ms, which is accepted.
+    pub(crate) fn voice_wait_frames(&self) -> usize {
+        BASE_LATENCY_FRAMES + self.longest_chain() - self.overlay.latency
+    }
+
     /// The channels, for the control thread to keep for the next build.
     pub(crate) fn channel_ids(&self) -> Vec<ChannelId> {
         self.channels.iter().map(|channel| channel.id.clone()).collect()
@@ -949,6 +1027,302 @@ mod tests {
                 .zip(&before)
                 .all(|(after, before)| (after - before).abs() < 1e-4),
             "the compressor goes on where it was"
+        );
+    }
+
+    // --- Step K: delays for effects and syncOffsetMs -----------------------------------------
+
+    fn limiter_plan(lookahead_ms: f64) -> EffectPlan {
+        EffectPlan {
+            id: EffectId::from("limiter"),
+            params: EffectParams::Limiter(bridge_project::Limiter {
+                ceiling_db: -1.0,
+                release_ms: 80.0,
+                lookahead_ms,
+            }),
+        }
+    }
+
+    /// Both channels of the fixture with plain gains, both on the program and the monitor. The
+    /// host has no effects. The guest has a compressor that does nothing and a 5 ms limiter, which
+    /// delay it by 288 + 240 frames.
+    fn two_plan() -> MixPlan {
+        let mut plan = MixPlan::from_view(&view(&fixture(), 1)).expect("plan");
+        plan.master.effects.clear();
+        plan.overlay.effects.clear();
+        plan.master.volume = 1.0;
+        plan.master.mute = 1.0;
+        for channel in &mut plan.channels {
+            channel.effects.clear();
+            channel.trim = 1.0;
+            channel.fader = 1.0;
+            channel.pan = 0.0;
+            channel.mute = 1.0;
+            channel.program_send = 1.0;
+            channel.monitor_send = 1.0;
+            channel.sync_offset_ms = 0.0;
+        }
+        plan.channels[1].effects = vec![compressor_plan(0.0, 1.0), limiter_plan(5.0)];
+        plan
+    }
+
+    /// Input blocks: a mono impulse of 0.5 at `host` and `guest` frames, or silence.
+    fn impulses(host: Option<usize>, guest: Option<usize>) -> Vec<InputBlock> {
+        let one = |at: Option<usize>| {
+            let mut block = input(1, 0.0, 0.0);
+            if let Some(at) = at {
+                block.samples[at] = 0.5;
+            }
+            block
+        };
+        inputs(one(host), one(guest))
+    }
+
+    /// Runs `blocks` blocks, with the impulses in block `at`. Returns the frames with sound in
+    /// the program and in the monitor.
+    fn heard(
+        graph: &mut MixGraph,
+        blocks: usize,
+        at: usize,
+        host: Option<usize>,
+        guest: Option<usize>,
+    ) -> (Vec<usize>, Vec<usize>) {
+        let mut out = Out::new();
+        let (mut program, mut monitor) = (Vec::new(), Vec::new());
+        for block in 0..blocks {
+            let all = if block == at {
+                impulses(host, guest)
+            } else {
+                impulses(None, None)
+            };
+            out.run(graph, &all);
+            for (frame, (pair, mon)) in out
+                .program
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(out.monitor.as_chunks::<2>().0)
+                .enumerate()
+            {
+                if pair[0] != 0.0 || pair[1] != 0.0 {
+                    program.push(block * BLOCK_FRAMES + frame);
+                }
+                if mon[0] != 0.0 || mon[1] != 0.0 {
+                    monitor.push(block * BLOCK_FRAMES + frame);
+                }
+            }
+        }
+        (program, monitor)
+    }
+
+    #[test]
+    fn channels_with_other_effects_come_out_at_the_same_sample() {
+        let plan = two_plan();
+        let mut graph = build_graph(&plan, &slots(), &[]);
+        assert_eq!(graph.latency_frames(), 528);
+        // Fed at the same sample, both leave 528 frames later: one frame has sound, not two.
+        let (program, monitor) = heard(&mut graph, 8, 3, Some(100), Some(100));
+        assert_eq!(program, [3 * BLOCK_FRAMES + 100 + 528]);
+        // The monitor is not delayed: the host (no effects) is heard at once, the guest through
+        // its own effects as it always was.
+        assert_eq!(monitor, [3 * BLOCK_FRAMES + 100, 3 * BLOCK_FRAMES + 100 + 528]);
+    }
+
+    #[test]
+    fn sync_offset_moves_the_program_exactly_and_not_the_monitor() {
+        let mut plan = two_plan();
+        plan.channels[1].effects.clear();
+        let base = {
+            let mut graph = build_graph(&plan, &slots(), &[]);
+            assert_eq!(graph.latency_frames(), 0);
+            heard(&mut graph, 40, 3, Some(100), None)
+        };
+        plan.channels[0].sync_offset_ms = 200.0;
+        let mut graph = build_graph(&plan, &slots(), &[]);
+        assert_eq!(graph.latency_frames(), 0, "the offset is not latency");
+        let moved = heard(&mut graph, 40, 3, Some(100), None);
+        assert_eq!(base.0, [3 * BLOCK_FRAMES + 100]);
+        assert_eq!(moved.0, [3 * BLOCK_FRAMES + 100 + 9_600]);
+        assert_eq!(moved.1, base.1, "the monitor is the same");
+        // 1000 ms is the most; more is cut to it.
+        plan.channels[0].sync_offset_ms = 5_000.0;
+        let mut graph = build_graph(&plan, &slots(), &[]);
+        let (program, _) = heard(&mut graph, 140, 3, Some(100), None);
+        assert_eq!(program, [3 * BLOCK_FRAMES + 100 + 48_000]);
+    }
+
+    #[test]
+    fn a_negative_offset_plays_as_zero() {
+        let mut plan = two_plan();
+        let all = impulses(Some(100), Some(7));
+        let mut zero = build_graph(&plan, &slots(), &[]);
+        let mut negative = {
+            plan.channels[0].sync_offset_ms = -100.0;
+            plan.channels[1].sync_offset_ms = f64::NAN;
+            build_graph(&plan, &slots(), &[])
+        };
+        let (mut a, mut b) = (Out::new(), Out::new());
+        for block in 0..6 {
+            let silent = impulses(None, None);
+            let inputs = if block == 2 { &all } else { &silent };
+            a.run(&mut zero, inputs);
+            b.run(&mut negative, inputs);
+            assert_eq!(a.program, b.program);
+            assert_eq!(a.monitor, b.monitor);
+        }
+    }
+
+    #[test]
+    fn the_overlay_chain_counts_as_a_channel_in_the_alignment() {
+        let mut plan = two_plan();
+        plan.channels[1].effects.clear();
+        plan.overlay.effects = vec![limiter_plan(10.0)];
+        plan.master.effects = vec![limiter_plan(2.0)];
+        let mut graph = build_graph(&plan, &slots(), &[]);
+        // The overlay's 480 frames count with the channels', the master's 96 come after them.
+        assert_eq!(graph.latency_frames(), 480 + 96);
+        // A voice waits the 1472 frames of a captured sound's way to the bus, plus what the
+        // chains of the channels add, less what the overlay's own chain adds.
+        assert_eq!(graph.voice_wait_frames(), 1_472);
+        plan.channels[0].effects = vec![compressor_plan(0.0, 1.0)];
+        graph = build_graph(&plan, &slots(), &[]);
+        assert_eq!(graph.latency_frames(), 480 + 96);
+        assert_eq!(graph.voice_wait_frames(), 1_472);
+        plan.overlay.effects.clear();
+        graph = build_graph(&plan, &slots(), &[]);
+        assert_eq!(graph.latency_frames(), 288 + 96);
+        assert_eq!(graph.voice_wait_frames(), 1_472 + 288);
+        // The channel without effects is delayed by the 288 the host chain has.
+        let (program, _) = heard(&mut graph, 8, 3, None, Some(100));
+        assert_eq!(program, [3 * BLOCK_FRAMES + 100 + 288 + 96]);
+    }
+
+    /// A 100 Hz sine into both channels, `blocks` blocks from block `from`.
+    fn sine_inputs(block: usize) -> Vec<InputBlock> {
+        let mut one = input(1, 0.0, 0.0);
+        for (frame, sample) in one.samples[..BLOCK_FRAMES].iter_mut().enumerate() {
+            #[expect(clippy::cast_precision_loss, reason = "small")]
+            let n = (block * BLOCK_FRAMES + frame) as f64;
+            #[expect(clippy::cast_possible_truncation, reason = "a sample is f32")]
+            let value = (0.5 * (2.0 * std::f64::consts::PI * 100.0 * n / 48_000.0).sin()) as f32;
+            *sample = value;
+        }
+        inputs(one, InputBlock::EMPTY)
+    }
+
+    fn largest_step(samples: &[f32]) -> f32 {
+        samples
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn changing_the_offset_makes_no_step() {
+        for offset_ms in [200.0, 203.0, 207.5] {
+            let mut plan = two_plan();
+            plan.channels[1].effects.clear();
+            let mut old = build_graph(&plan, &slots(), &[]);
+            let mut out = Out::new();
+            let mut left = Vec::new();
+            let mut block = 0;
+            for _ in 0..30 {
+                out.run(&mut old, &sine_inputs(block));
+                left.extend(out.program.iter().step_by(2));
+                block += 1;
+            }
+            let steady = largest_step(&left);
+            plan.channels[0].sync_offset_ms = offset_ms;
+            let mut graph = build_graph(&plan, &slots(), &old.channel_ids());
+            graph.adopt(&mut old);
+            left.clear();
+            for _ in 0..80 {
+                out.run(&mut graph, &sine_inputs(block));
+                left.extend(out.program.iter().step_by(2));
+                block += 1;
+            }
+            // The first 200 ms are the delay line reading its own silence: the signal goes to
+            // zero over the crossfade. The step stays within twice the sine's own.
+            assert!(
+                largest_step(&left) <= steady * 2.0,
+                "{offset_ms} ms: largest step {} against {steady}",
+                largest_step(&left)
+            );
+        }
+    }
+
+    #[test]
+    fn a_swap_every_block_changes_nothing() {
+        let mut plan = two_plan();
+        plan.channels[0].sync_offset_ms = 37.0;
+        plan.overlay.effects = vec![limiter_plan(5.0)];
+        let mut straight = build_graph(&plan, &slots(), &[]);
+        let mut swapped = build_graph(&plan, &slots(), &[]);
+        let (mut a, mut b) = (Out::new(), Out::new());
+        for block in 0..120 {
+            let mut all = sine_inputs(block);
+            all[1] = all[0].clone();
+            a.run(&mut straight, &all);
+            let mut next = build_graph(&plan, &slots(), &swapped.channel_ids());
+            next.adopt(&mut swapped);
+            swapped = next;
+            b.run(&mut swapped, &all);
+            let same = |x: &[f32], y: &[f32]| x.iter().zip(y).all(|(x, y)| x.to_bits() == y.to_bits());
+            assert!(same(&a.program, &b.program), "program, block {block}");
+            assert!(same(&a.monitor, &b.monitor), "monitor, block {block}");
+        }
+    }
+
+    #[test]
+    fn a_swap_with_a_new_offset_and_a_new_latency_allocates_nothing() {
+        use crate::test_alloc::assert_no_alloc;
+        let mut plan = two_plan();
+        let mut old = build_graph(&plan, &slots(), &[]);
+        let mut out = Out::new();
+        for block in 0..30 {
+            out.run(&mut old, &sine_inputs(block));
+        }
+        // The guest loses its effects (so the host is delayed less), the host gets an offset.
+        plan.channels[1].effects.clear();
+        plan.channels[0].sync_offset_ms = 120.0;
+        let mut next = build_graph(&plan, &slots(), &old.channel_ids());
+        let blocks: Vec<Vec<InputBlock>> = (30..90)
+            .map(|block| {
+                let mut all = sine_inputs(block);
+                all[1] = all[0].clone();
+                all
+            })
+            .collect();
+        assert_no_alloc(|| {
+            next.adopt(&mut old);
+            for all in &blocks {
+                out.run(&mut next, all);
+            }
+        });
+        // The ring went to the new graph; the old one holds the empty line.
+        assert!(next.channels.iter().all(|channel| channel.delay.can_delay()));
+        assert!(old.channels.iter().all(|channel| !channel.delay.can_delay()));
+    }
+
+    #[test]
+    fn the_meter_reads_before_the_delay() {
+        use crate::meter::MeterBoard;
+        let mut plan = two_plan();
+        plan.channels[0].sync_offset_ms = 500.0;
+        let board = MeterBoard::for_plan(&plan, None);
+        let mut graph = build_graph(&plan, &slots(), &[]);
+        graph.connect_meters(&board);
+        let mut out = Out::new();
+        for block in 0..3 {
+            let mut all = sine_inputs(block);
+            all[1] = InputBlock::EMPTY;
+            out.run(&mut graph, &all);
+        }
+        let levels = board.take();
+        assert!(levels.channels[0].peak_db > -12.0, "{:?}", levels.channels[0]);
+        assert!(
+            out.program.iter().all(|sample| *sample == 0.0),
+            "the program is still silent"
         );
     }
 }

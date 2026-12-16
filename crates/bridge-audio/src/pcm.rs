@@ -20,6 +20,9 @@ pub const IDLE_KEEP_FRAMES: usize = 4_800;
 /// Time from a source's device to the bus, in frames: 30 ms, the ring's target reserve. Step K
 /// measures it.
 pub const AUDIO_PATH_DELAY_FRAMES: usize = 1_440;
+/// Frames from a sample's capture to the bus without effects: the capture ring at its target and
+/// the resampler.
+pub(crate) const BASE_LATENCY_FRAMES: usize = AUDIO_PATH_DELAY_FRAMES + RESAMPLER_DELAY_FRAMES;
 /// The smallest reserve: two blocks.
 const MIN_RESERVE_FRAMES: usize = 960;
 
@@ -84,7 +87,7 @@ impl PcmBus {
                 written: AtomicU64::new(0),
                 consumed: AtomicU64::new(0),
                 anchor_ns: AtomicU64::new(0),
-                latency_frames: AtomicU64::new((AUDIO_PATH_DELAY_FRAMES + RESAMPLER_DELAY_FRAMES) as u64),
+                latency_frames: AtomicU64::new(BASE_LATENCY_FRAMES as u64),
             }),
         }
     }
@@ -168,6 +171,14 @@ impl PcmProducer {
             self.shared.anchor_ns.store(anchor, Ordering::Release);
         }
         frames - fits
+    }
+}
+
+impl PcmProducer {
+    /// Says how many frames a sample takes from its capture to the bus, for the frames pushed from
+    /// now on. The mixer calls it when a graph is swapped in.
+    pub(crate) fn set_latency_frames(&self, frames: usize) {
+        self.shared.latency_frames.store(frames as u64, Ordering::Relaxed);
     }
 }
 

@@ -28,6 +28,22 @@ use crate::plan::{EffectParams, EffectPlan};
 
 pub(crate) use self::compressor::ReductionCell;
 
+/// Frames that `effects` delay the signal by: what a sound needs to come out of the chain, so
+/// that a channel without such effects can be delayed to match. Only the compressor's pre-delay
+/// and the limiter's lookahead are delays. A filter has a phase but no delay, and the gate
+/// acts on the signal as it is. The plan holds enabled effects only, so a disabled one adds
+/// nothing. A test measures each with an impulse.
+pub(crate) fn latency_frames(effects: &[EffectPlan]) -> usize {
+    effects
+        .iter()
+        .map(|effect| match &effect.params {
+            EffectParams::Compressor(_) => compressor::PRE_DELAY,
+            EffectParams::Limiter(params) => limiter::lookahead_frames(params),
+            EffectParams::EqBand(_) | EffectParams::HighPass(_) | EffectParams::NoiseGate(_) => 0,
+        })
+        .sum()
+}
+
 /// Frames of the crossfade when the list of effects changes: 20 ms, Studio's `EFFECT_CROSSFADE_MS`.
 const FADE_FRAMES: usize = 960;
 /// A sample beyond this is not audio. It is clamped, so one wild sample cannot poison a filter.
@@ -705,5 +721,92 @@ mod tests {
         let chain = build_chain(&five());
         let names: Vec<&str> = chain.reductions().map(|(id, _)| id.as_ref()).collect();
         assert_eq!(names, ["comp"]);
+    }
+
+    /// Frames from an impulse at frame 100 to the largest sample that comes out of `plans`.
+    fn measured_latency(plans: &[EffectPlan]) -> usize {
+        let mut chain = build_chain(plans);
+        let mut peak = (0.0_f32, 0);
+        for block in 0..8 {
+            let mut buffer = vec![0.0_f32; BLOCK_FRAMES * 2];
+            if block == 0 {
+                buffer[100 * 2] = 0.5;
+                buffer[100 * 2 + 1] = 0.5;
+            }
+            chain.process(&mut buffer, 2);
+            for (frame, pair) in buffer.as_chunks::<2>().0.iter().enumerate() {
+                if pair[0].abs() > peak.0 {
+                    peak = (pair[0].abs(), block * BLOCK_FRAMES + frame);
+                }
+            }
+        }
+        assert!(peak.0 > 0.01, "nothing came out of {plans:?}");
+        peak.1 - 100
+    }
+
+    fn limiter_with(lookahead_ms: f64) -> EffectPlan {
+        plan(
+            "lim",
+            EffectParams::Limiter(LimiterParams {
+                ceiling_db: -1.0,
+                release_ms: 80.0,
+                lookahead_ms,
+            }),
+        )
+    }
+
+    /// Every effect with its measured delay: only the compressor and the limiter delay the sound.
+    #[test]
+    fn the_latency_of_each_effect_is_what_an_impulse_measures() {
+        let compressor = compressor("comp", 0.0, 1.0);
+        assert_eq!(measured_latency(std::slice::from_ref(&compressor)), 288);
+        assert_eq!(latency_frames(&[compressor]), 288);
+        for (lookahead_ms, frames) in [
+            (5.0, 240),
+            (1.0, 48),
+            (0.2, 48),
+            (20.0, 960),
+            (50.0, 960),
+            (f64::NAN, 48),
+        ] {
+            let limiter = limiter_with(lookahead_ms);
+            assert_eq!(
+                measured_latency(std::slice::from_ref(&limiter)),
+                frames,
+                "{lookahead_ms} ms"
+            );
+            assert_eq!(latency_frames(&[limiter]), frames, "{lookahead_ms} ms");
+        }
+        let (hp, eq, gate) = (
+            &five()[0],
+            band("eq", EqFilter::Peaking, 1000.0, 6.0, 1.0),
+            gate("gate"),
+        );
+        for effect in [hp.clone(), eq, gate] {
+            assert_eq!(
+                measured_latency(std::slice::from_ref(&effect)),
+                0,
+                "{:?}",
+                effect.params
+            );
+            assert_eq!(latency_frames(&[effect]), 0);
+        }
+        for filter in [EqFilter::Lowshelf, EqFilter::Highshelf, EqFilter::Notch] {
+            let effect = band("eq", filter, 1000.0, 6.0, 1.0);
+            assert_eq!(measured_latency(std::slice::from_ref(&effect)), 0, "{filter:?}");
+            assert_eq!(latency_frames(&[effect]), 0);
+        }
+    }
+
+    #[test]
+    fn a_chain_delays_by_the_sum_of_its_effects() {
+        let chain = [
+            compressor("comp", 0.0, 1.0),
+            limiter_with(5.0),
+            band("eq", EqFilter::Peaking, 1000.0, 3.0, 1.0),
+        ];
+        assert_eq!(latency_frames(&chain), 288 + 240);
+        assert_eq!(measured_latency(&chain), 288 + 240);
+        assert_eq!(latency_frames(&[]), 0);
     }
 }

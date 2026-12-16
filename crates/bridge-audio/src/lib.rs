@@ -14,6 +14,7 @@
 
 mod block;
 mod control;
+mod delay;
 mod drift;
 mod effects;
 mod engine;

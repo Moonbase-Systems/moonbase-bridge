@@ -752,7 +752,7 @@ mod tests {
         fn pump_until(&mut self, what: &str, mut done: impl FnMut(&mut Self, &[f32]) -> bool) {
             let until = Instant::now() + Duration::from_secs(5);
             loop {
-                let block = self.bank.render().to_vec();
+                let block = self.bank.render(0).to_vec();
                 if done(self, &block) {
                     return;
                 }
@@ -764,7 +764,7 @@ mod tests {
         /// The sound of the next block.
         fn peak(&mut self) -> f32 {
             self.bank
-                .render()
+                .render(0)
                 .iter()
                 .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
         }
@@ -780,7 +780,7 @@ mod tests {
         fn event(&mut self) -> OverlayVoiceEnded {
             let until = Instant::now() + Duration::from_secs(5);
             loop {
-                self.bank.render();
+                self.bank.render(0);
                 if let Ok(event) = self.events.try_recv() {
                     return event;
                 }
@@ -792,7 +792,7 @@ mod tests {
         fn no_event_for(&mut self, millis: u64) {
             let until = Instant::now() + Duration::from_millis(millis);
             while Instant::now() < until {
-                self.bank.render();
+                self.bank.render(0);
                 if let Ok(event) = self.events.try_recv() {
                     panic!("an event nobody expected: {event:?}");
                 }
