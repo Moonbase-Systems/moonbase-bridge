@@ -87,9 +87,10 @@ pub struct VideoSettings {
     pub restart_on_scene_activate: bool,
     /// 1 is normal speed.
     pub playback_rate: f64,
-    /// Mute the file's audio.
+    /// Mute the file's audio. Bridge does not read it: the sound of a video layer has its own mixer
+    /// channel, and its volume and mute are the channel's.
     pub muted: bool,
-    /// 0 to 1.
+    /// 0 to 1. Not read either, for the same reason.
     pub volume: f64,
     /// Start position in seconds.
     pub start_time: f64,

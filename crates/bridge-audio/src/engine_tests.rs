@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use bridge_contract::{AudioLevels, SourceId, source_error_code};
 use bridge_platform::{
     AudioFormat, AudioKey, AudioManager, AudioReader, AudioSink, AudioWriter, FakeAudioSessions, FakeScript,
-    FakeSignal, LiveError, LoopbackState, test_tone_key, test_tone_script,
+    FakeSignal, LiveError, LoopbackState, VideoKey, scene_video_key, test_tone_key, test_tone_script,
 };
 use bridge_project::Rate;
 use bridge_session::ProgramView;
@@ -24,7 +24,10 @@ use crate::mixer::{AudioSourceEvent, MixStats, run_guarded};
 use crate::pcm::{IDLE_KEEP_FRAMES, PROGRAM_RESERVE_FRAMES, PcmBus, PcmSubscription, samples_for_tick};
 use crate::plan::Chain;
 use crate::test_alloc::assert_no_alloc;
-use crate::testing::{HOST_SOURCE, empty, fixture, fixture_with_effects, mixer, view};
+use crate::testing::{
+    HOST_SOURCE, VIDEO_ELEMENT, VIDEO_ELEMENT_2, VIDEO_SOURCE, empty, fixture, fixture_with_effects, mixer,
+    set_visible, show_video_again, view, with_many_videos, with_video,
+};
 use crate::voices::{AudioClip, Voice, VoiceCommand, VoiceLink, VoiceSettings, voice_bank};
 
 /// The media clock when the harness starts.
@@ -2072,4 +2075,154 @@ fn a_stopped_voice_fades_out_on_the_program() {
     assert_eq!(harness.ended_voices(), vec![(voice.0, voice.1, false)]);
     let program = harness.program(0.9, 1.0);
     assert!(silent(program));
+}
+
+// --- Video layers ----------------------------------------------------------------------------
+
+/// The keys of the video sessions that are open.
+fn video_keys(harness: &Harness) -> Vec<VideoKey> {
+    harness
+        .manager
+        .sessions()
+        .into_iter()
+        .filter_map(|(key, _)| match key {
+            AudioKey::Video(key) => Some(key),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What the renderer plays for `source` in the Program scene of the harness.
+fn picture_key(harness: &Harness, source: &str) -> Option<VideoKey> {
+    let loaded = harness.view.project.as_ref()?;
+    let scene = harness.view.scene()?;
+    scene_video_key(&loaded.project, scene, &SourceId::from(source))?.ok()
+}
+
+#[test]
+fn the_sound_of_a_video_layer_is_the_sound_of_its_picture() {
+    let mut doc = fixture();
+    with_video(&mut doc, 0);
+    let mut harness = Harness::with_doc(doc);
+    harness.run(1.0);
+    let wanted = picture_key(&harness, VIDEO_SOURCE).expect("a picture");
+    assert!(wanted.sound, "the channel asks for the sound");
+    assert_eq!(
+        video_keys(&harness),
+        [wanted],
+        "the same key as the picture, with its sound on"
+    );
+    assert_eq!(harness.fake.opens(), 3, "two microphones and the video");
+    // The video has no meter of its own: it is a source of the channel.
+    assert_eq!(harness.events(), vec![]);
+}
+
+#[test]
+fn two_elements_of_one_source_open_one_session_and_play_the_first() {
+    let mut doc = fixture();
+    with_video(&mut doc, 0);
+    show_video_again(&mut doc);
+    let mut harness = Harness::with_doc(doc);
+    harness.run(1.0);
+    let wanted = picture_key(&harness, VIDEO_SOURCE).expect("a picture");
+    assert_eq!(video_keys(&harness), [wanted]);
+    // The first element: the other one starts the file at 3 s.
+    harness.edit(|doc| set_visible(doc, VIDEO_ELEMENT, false));
+    harness.run(1.0);
+    let second = picture_key(&harness, VIDEO_SOURCE).expect("a picture");
+    assert_eq!(second.start_ms, 3000, "the visible element is the second");
+    harness.edit(|doc| set_visible(doc, VIDEO_ELEMENT_2, false));
+    // The session of the key that went lingers 10 s, then closes.
+    harness.run(13.0);
+    assert_eq!(video_keys(&harness), []);
+}
+
+#[test]
+fn a_hidden_video_layer_has_no_session_and_a_shown_one_gets_it() {
+    let mut doc = fixture();
+    with_video(&mut doc, 0);
+    set_visible(&mut doc, VIDEO_ELEMENT, false);
+    let mut harness = Harness::with_doc(doc);
+    harness.run(1.0);
+    assert_eq!(video_keys(&harness), []);
+    assert_eq!(harness.fake.opens(), 2, "only the microphones");
+    assert_eq!(harness.events(), vec![], "nothing to report");
+    harness.edit(|doc| set_visible(doc, VIDEO_ELEMENT, true));
+    harness.run(1.0);
+    assert_eq!(video_keys(&harness).len(), 1);
+}
+
+#[test]
+fn a_video_layer_on_another_scene_is_silent() {
+    let mut doc = fixture();
+    with_video(&mut doc, 0);
+    // Program shows a second scene that has no video.
+    let mut second = doc["project"]["scenes"][0].clone();
+    second["id"] = json!("scene-without-video");
+    second["elements"] = json!([]);
+    doc["project"]["scenes"].as_array_mut().expect("scenes").push(second);
+    let mut harness = Harness::with_doc(doc);
+    harness.view.scene_id = Some(bridge_contract::SceneId::from("scene-without-video"));
+    harness.run(1.0);
+    assert_eq!(video_keys(&harness), []);
+}
+
+#[test]
+fn a_video_without_a_file_is_silent_and_the_picture_reports_it() {
+    let mut doc = fixture();
+    with_video(&mut doc, 0);
+    doc["project"]["assets"]
+        .as_array_mut()
+        .expect("assets")
+        .last_mut()
+        .expect("asset")["metadata"]
+        .as_object_mut()
+        .expect("metadata")
+        .remove("sha256");
+    let mut harness = Harness::with_doc(doc);
+    harness.run(3.0);
+    assert_eq!(video_keys(&harness), []);
+    assert_eq!(
+        harness.events(),
+        vec![],
+        "the renderer reports the picture, not the mix"
+    );
+}
+
+#[test]
+fn an_error_of_the_picture_is_neither_reported_nor_cleared_by_the_mix() {
+    let mut doc = fixture();
+    with_video(&mut doc, 0);
+    let mut harness = Harness::with_doc(doc);
+    let key = AudioKey::Video(picture_key(&harness, VIDEO_SOURCE).expect("a picture"));
+    harness.fake.set_open_error(&key, Some(device_lost()));
+    harness.run(3.0);
+    assert_eq!(harness.events(), vec![], "a failed video sound is not a source error");
+    harness.fake.set_open_error(&key, None);
+    harness.run(4.0);
+    assert_eq!(harness.events(), vec![], "and its recovery is not one either");
+    assert_eq!(video_keys(&harness).len(), 1, "it plays again");
+}
+
+#[test]
+fn forty_video_layers_leave_the_microphone_its_slot() {
+    let mut doc = fixture();
+    with_many_videos(&mut doc, 40);
+    let mut harness = Harness::with_doc(doc);
+    harness.run(1.0);
+    let opened: Vec<AudioKey> = harness.manager.sessions().into_iter().map(|(key, _)| key).collect();
+    assert!(opened.contains(&mic("mic-1")), "the host microphone has a session");
+    assert!(opened.contains(&mic("mic-2")), "the guest microphone has a session");
+    // Every slot is taken: the microphones and the videos that fit.
+    assert_eq!(opened.len(), MAX_INPUTS, "{opened:?}");
+    assert_eq!(video_keys(&harness).len(), MAX_INPUTS - 2);
+    assert!(harness.control.slots_full_logged());
+    assert!(
+        harness
+            .stats
+            .sources()
+            .iter()
+            .any(|source| source.source_id == SourceId::from(HOST_SOURCE)),
+        "its level is measured"
+    );
 }

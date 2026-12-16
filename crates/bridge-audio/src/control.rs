@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bridge_contract::{SourceError, SourceId, SourceRecovered, source_error_code};
-use bridge_platform::{AudioKey, AudioManager, AudioSubscription, LiveStatus, LoopbackState};
-use bridge_project::{AssetId, ChannelId, Project};
+use bridge_platform::{AudioKey, AudioManager, AudioSubscription, LiveStatus, LoopbackState, scene_video_key};
+use bridge_project::{AssetId, ChannelId, Project, Scene};
 use bridge_session::ProgramView;
 use tokio::sync::mpsc;
 
@@ -30,11 +30,21 @@ pub(crate) enum KeyProblem {
     Unsupported(&'static str),
     /// The file of the asset is not in the document or not in the cache.
     AssetMissing(AssetId),
+    /// A video source that nothing plays now: no visible element shows it in the Program scene, or
+    /// its picture has no file. Not reported here, because the renderer reports the picture.
+    NoPicture,
 }
 
 /// The session key of a source.
-pub(crate) fn audio_key(input: &SourceInput, project: &Project) -> Result<AudioKey, KeyProblem> {
+///
+/// `scene` is the Program scene. The key of a video source is the key its picture plays there.
+pub(crate) fn audio_key(input: &SourceInput, project: &Project, scene: Option<&Scene>) -> Result<AudioKey, KeyProblem> {
     match input {
+        SourceInput::Video(source_id) => scene
+            .and_then(|scene| scene_video_key(project, scene, source_id))
+            .and_then(Result::ok)
+            .map(AudioKey::Video)
+            .ok_or(KeyProblem::NoPicture),
         SourceInput::Device(id) => Ok(AudioKey::Input { endpoint: id.0.clone() }),
         SourceInput::System => Ok(AudioKey::System),
         SourceInput::File(asset) => project
@@ -113,6 +123,8 @@ struct SourceRef {
     /// session of its key may fail too.
     asset_id: Option<String>,
     key: Option<AudioKey>,
+    /// A video source: its status is the picture's, and the renderer reports that.
+    visual: bool,
 }
 
 pub(crate) struct Control {
@@ -353,8 +365,15 @@ impl Control {
         let (Some(plan), Some(loaded)) = (plan, view.project.as_ref()) else {
             return wanted;
         };
-        for source in plan.channels.iter().flat_map(|channel| &channel.sources) {
-            match audio_key(&source.input, &loaded.project) {
+        // Ordinary sources take their slots first: a microphone never loses its slot to a video.
+        let (visual, ordinary): (Vec<_>, Vec<_>) = plan
+            .channels
+            .iter()
+            .flat_map(|channel| &channel.sources)
+            .partition(|source| matches!(source.input, SourceInput::Video(_)));
+        for source in ordinary.into_iter().chain(visual) {
+            let is_visual = matches!(source.input, SourceInput::Video(_));
+            match audio_key(&source.input, &loaded.project, view.scene()) {
                 Ok(key) => {
                     if !wanted.contains(&key) {
                         wanted.push(key.clone());
@@ -368,10 +387,14 @@ impl Control {
                         source_id: source.source_id.clone(),
                         asset_id,
                         key: Some(key),
+                        visual: is_visual,
                     });
                 }
+                // Silent: nothing plays this source now, or the renderer reports its picture.
+                Err(KeyProblem::NoPicture) => {}
                 Err(problem) => {
                     let (code, message, asset_id) = match problem {
+                        KeyProblem::NoPicture => continue,
                         KeyProblem::Unsupported(message) => (source_error_code::UNSUPPORTED, message.to_owned(), None),
                         KeyProblem::AssetMissing(asset) => (
                             source_error_code::ASSET_MISSING,
@@ -393,6 +416,7 @@ impl Control {
                         source_id: source.source_id.clone(),
                         asset_id,
                         key: None,
+                        visual: false,
                     });
                 }
             }
@@ -464,7 +488,11 @@ impl Control {
         }
         for (key, hold) in &self.holds {
             let status = hold.subscription.live().status.borrow().clone();
-            for source in self.sources.iter().filter(|source| source.key.as_ref() == Some(key)) {
+            for source in self
+                .sources
+                .iter()
+                .filter(|source| !source.visual && source.key.as_ref() == Some(key))
+            {
                 match &status {
                     LiveStatus::Failed(error) => self.reports.failed(
                         SourceError {

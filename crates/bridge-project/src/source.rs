@@ -265,7 +265,8 @@ pub struct AnimationSource {
     /// What the last frame does.
     #[serde(default)]
     pub end_behavior: EndBehavior,
-    /// 0 to 1.
+    /// 0 to 1. Bridge does not read it: the sound of an animation has its own mixer channel, and
+    /// its volume is the channel's.
     #[serde(default = "one")]
     pub volume: f64,
 }

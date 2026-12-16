@@ -403,3 +403,164 @@ fn a_negative_sync_offset_is_an_issue_and_a_positive_one_is_not() {
     close(plan.channels[0].sync_offset_ms, -100.0);
     close(plan.channels[1].sync_offset_ms, 250.0);
 }
+
+// --- Video and animation layers ---------------------------------------------------------------
+
+const VIDEO_SOURCE: &str = "00000000-0000-4000-8000-000000000011";
+const VIDEO_ELEMENT: &str = "00000000-0000-4000-8000-000000000012";
+const IMAGE_SOURCE: &str = "00000000-0000-4000-8000-000000000009";
+const ANIMATION_SOURCE: &str = "00000000-0000-4000-8000-000000000022";
+
+/// Studio's all-elements document with one channel, not `global`, that lists `sources` and has
+/// no `audioVisual` element: only a visual source can turn it on.
+fn layers(sources: &[&str]) -> Value {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../bridge-project/tests/fixtures/studio/elements-all.json");
+    let mut doc: Value = serde_json::from_str(&fs::read_to_string(path).expect("fixture")).expect("json");
+    let project = &mut doc["project"];
+    let channel = &mut project["audioMixer"]["channels"][0];
+    channel["sourceIds"] = json!(sources);
+    channel["global"] = json!(false);
+    project["scenes"][0]["elements"]
+        .as_array_mut()
+        .expect("elements")
+        .retain(|element| element["type"] != "audioVisual");
+    doc
+}
+
+fn set_visibility(doc: &mut Value, element: &str, visible: bool) {
+    for candidate in doc["project"]["scenes"][0]["elements"]
+        .as_array_mut()
+        .expect("elements")
+    {
+        if candidate["id"] == element {
+            candidate["visibility"] = json!(visible);
+        }
+    }
+}
+
+fn first_channel(plan: &MixPlan) -> &bridge_audio::ChannelPlan {
+    &plan.channels[0]
+}
+
+#[test]
+fn a_video_in_a_channel_is_an_input_and_a_visible_layer_turns_the_channel_on() {
+    let doc = layers(&[VIDEO_SOURCE]);
+    let plan = plan(&doc, Some(&first_scene(&doc)));
+    assert_eq!(
+        first_channel(&plan)
+            .sources
+            .iter()
+            .map(|source| &source.input)
+            .collect::<Vec<_>>(),
+        [&SourceInput::Video(SourceId::from(VIDEO_SOURCE))]
+    );
+    assert!(first_channel(&plan).enabled_in_scene);
+    close(first_channel(&plan).program_send, 1.0);
+    assert_eq!(plan.issues, []);
+}
+
+#[test]
+fn a_hidden_video_layer_does_not_turn_its_channel_on() {
+    let mut doc = layers(&[VIDEO_SOURCE]);
+    set_visibility(&mut doc, VIDEO_ELEMENT, false);
+    let plan = plan(&doc, Some(&first_scene(&doc)));
+    assert!(!first_channel(&plan).enabled_in_scene);
+    close(first_channel(&plan).program_send, 0.0);
+    close(first_channel(&plan).monitor_send, 0.0);
+    // It is still an input: all sources are opened when their channel plays (D5).
+    assert_eq!(first_channel(&plan).sources.len(), 1);
+}
+
+#[test]
+fn a_video_layer_on_another_scene_does_not_turn_the_channel_on_in_this_one() {
+    let mut doc = layers(&[VIDEO_SOURCE]);
+    let mut other = doc["project"]["scenes"][0].clone();
+    other["id"] = json!("scene-without-video");
+    other["elements"] = json!([]);
+    doc["project"]["scenes"].as_array_mut().expect("scenes").push(other);
+    let plan = plan(&doc, Some("scene-without-video"));
+    assert!(!first_channel(&plan).enabled_in_scene);
+    // And the first scene still does.
+    let first = self::plan(&doc, Some(&first_scene(&doc)));
+    assert!(first_channel(&first).enabled_in_scene);
+}
+
+#[test]
+fn two_elements_of_one_source_are_one_input() {
+    let mut doc = layers(&[VIDEO_SOURCE]);
+    let mut again = doc["project"]["scenes"][0]["elements"]
+        .as_array()
+        .expect("elements")
+        .iter()
+        .find(|element| element["id"] == VIDEO_ELEMENT)
+        .expect("element")
+        .clone();
+    again["id"] = json!("second-element");
+    doc["project"]["scenes"][0]["elements"]
+        .as_array_mut()
+        .expect("elements")
+        .push(again);
+    let plan = plan(&doc, Some(&first_scene(&doc)));
+    assert_eq!(plan.inputs().count(), 1);
+}
+
+#[test]
+fn an_image_and_a_picture_sequence_are_still_not_audio() {
+    // The image source, and the animation that is a GIF.
+    for source in [IMAGE_SOURCE, ANIMATION_SOURCE] {
+        let doc = layers(&[source]);
+        let plan = plan(&doc, Some(&first_scene(&doc)));
+        assert_eq!(plan.inputs().count(), 0, "{source}");
+        assert_eq!(
+            plan.issues,
+            [PlanIssue::NotAudio {
+                channel_id: ChannelId::from(channel_id(&doc, 0).as_str()),
+                source_id: SourceId::from(source),
+            }]
+        );
+        assert!(!first_channel(&plan).enabled_in_scene, "{source}");
+    }
+}
+
+#[test]
+fn an_animation_that_is_a_video_file_is_an_input() {
+    let mut doc = layers(&[ANIMATION_SOURCE]);
+    for source in doc["project"]["sources"].as_array_mut().expect("sources") {
+        if source["id"] == ANIMATION_SOURCE {
+            source["mediaKind"] = json!("video");
+        }
+    }
+    let plan = plan(&doc, Some(&first_scene(&doc)));
+    assert_eq!(
+        first_channel(&plan)
+            .sources
+            .iter()
+            .map(|source| &source.input)
+            .collect::<Vec<_>>(),
+        [&SourceInput::Video(SourceId::from(ANIMATION_SOURCE))]
+    );
+    assert!(first_channel(&plan).enabled_in_scene);
+    assert_eq!(plan.issues, []);
+}
+
+#[test]
+fn a_video_in_two_channels_stays_in_the_first() {
+    let mut doc = layers(&[VIDEO_SOURCE]);
+    let mut second = doc["project"]["audioMixer"]["channels"][0].clone();
+    second["id"] = json!("second-channel");
+    doc["project"]["audioMixer"]["channels"]
+        .as_array_mut()
+        .expect("channels")
+        .push(second);
+    let plan = plan(&doc, Some(&first_scene(&doc)));
+    assert_eq!(plan.channels[0].sources.len(), 1);
+    assert_eq!(plan.channels[1].sources.len(), 0);
+    assert_eq!(
+        plan.issues,
+        [PlanIssue::SourceInTwoChannels {
+            channel_id: ChannelId::from("second-channel"),
+            source_id: SourceId::from(VIDEO_SOURCE),
+        }]
+    );
+}

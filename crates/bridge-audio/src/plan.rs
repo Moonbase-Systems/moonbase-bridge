@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 
 use bridge_contract::{DeviceId, SourceId};
+use bridge_platform::is_visual_source;
 use bridge_project::{
     AssetId, AudioChannel, AudioEffect, AudioEffectKind, ChannelId, Compressor, EffectId, ElementKind, EqBand,
     EqFilter, HighPass, Limiter, NoiseGate, Project, Scene, SourceKind,
@@ -55,7 +56,8 @@ pub struct ChannelPlan {
     pub monitor_send: f64,
     /// As in the document. Positive values delay the program only; a negative one plays as 0.
     pub sync_offset_ms: f64,
-    /// `global`, or a visible `audioVisual` of the channel is in the Program scene.
+    /// `global`, or a visible `audioVisual` of the channel is in the Program scene, or a visible
+    /// element of the Program scene shows a video source of the channel.
     pub enabled_in_scene: bool,
 }
 
@@ -79,6 +81,9 @@ pub enum SourceInput {
     BrowserTab,
     /// A file in the asset cache.
     File(AssetId),
+    /// The sound of a video, or of an animation that is a video file. It plays while a visible
+    /// element of the Program scene shows the source: the sound of the picture on the screen.
+    Video(SourceId),
 }
 
 /// One enabled effect of a chain.
@@ -209,10 +214,23 @@ impl MixPlan {
             })
             .collect();
 
+        // The video sources a visible element of the scene shows. Their sound plays with them.
+        let shown_sources: HashSet<&SourceId> = program
+            .into_iter()
+            .flat_map(|scene| &scene.elements)
+            .filter(|element| element.visibility)
+            .filter_map(|element| element.source_id())
+            .filter(|id| project.source(id).is_some_and(is_visual_source))
+            .collect();
+
         let enabled: Vec<bool> = mixer
             .channels
             .iter()
-            .map(|channel| channel.global || shown.contains(&channel.id))
+            .map(|channel| {
+                channel.global
+                    || shown.contains(&channel.id)
+                    || channel.source_ids.iter().any(|id| shown_sources.contains(id))
+            })
             .collect();
         let route_inputs: Vec<ChannelRouteInput> = mixer
             .channels
@@ -300,6 +318,22 @@ fn channel_sources(
         let Some(source) = project.source(source_id) else {
             continue;
         };
+        if is_visual_source(source) {
+            // One input for the source, whatever number of elements show it: the key is taken from
+            // the first visible element when the mixer opens it.
+            if claimed.insert(source_id.clone()) {
+                sources.push(SourcePlan {
+                    source_id: source_id.clone(),
+                    input: SourceInput::Video(source_id.clone()),
+                });
+            } else {
+                issues.push(PlanIssue::SourceInTwoChannels {
+                    channel_id: channel.id.clone(),
+                    source_id: source_id.clone(),
+                });
+            }
+            continue;
+        }
         let SourceKind::Audio(audio) = &source.kind else {
             issues.push(PlanIssue::NotAudio {
                 channel_id: channel.id.clone(),
