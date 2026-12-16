@@ -312,6 +312,203 @@ fn a_size_change_during_the_sleep_restarts_the_clock() {
     assert_eq!(running.renderer.stats().late_frames(), 0);
 }
 
+/// Frame period at 30 fps, and the 300 ms fade of [`fading`] in periods.
+const PERIOD_NS: u64 = 33_333_333;
+const FADE_NS: u64 = 300_000_000;
+
+/// The two scenes, both entered with a 300 ms linear fade, in the project `id`.
+fn fading(id: &str) -> Arc<LoadedProject> {
+    const FADE: &str = "00000000-0000-4000-8000-000000000020";
+    let plain = |number, color: &str| {
+        let mut scene = scene(number, json!({ "kind": "color", "color": color }), vec![], &[]);
+        scene["settings"]["defaultTransitionId"] = json!(FADE);
+        scene
+    };
+    let mut document = common::document_with(vec![plain(RED, "#ff0000"), plain(BLUE, "#0000ff")]);
+    document["project"]["id"] = json!(id);
+    document["project"]["transitions"] = json!([{ "id": FADE, "durationMs": 300, "easing": "linear", "type": "fade", "settings": { "curve": "linear" } }]);
+    Arc::new(LoadedProject {
+        revision: 1,
+        project: common::parse(document),
+        issues: Vec::new(),
+    })
+}
+
+/// The `[r, g, b]` of the middle of a frame.
+fn centre(frame: &Frame) -> [u8; 3] {
+    let [r, g, b, _] = frame.pixel(100, 50);
+    [r, g, b]
+}
+
+const PURE_RED: [u8; 3] = [255, 0, 0];
+const PURE_BLUE: [u8; 3] = [0, 0, 255];
+
+#[test]
+fn a_scene_with_a_fade_enters_through_rising_blue_and_ends_pure() {
+    let project = fading("00000000-0000-4000-8000-0000000000a1");
+    let Some(running) = start(view(&project, RED)) else {
+        return;
+    };
+    let _subscription = running.bus.subscribe();
+    wait_for(&running.bus, Duration::from_secs(5), |frame| centre(frame) == PURE_RED).expect("red frame");
+
+    let before = MediaClock::now_ns();
+    running.view.send_replace(view(&project, BLUE));
+    let mut seen = Vec::new();
+    collect_until(&running.bus, before + FADE_NS + 600_000_000, &mut seen);
+    let after: Vec<_> = seen.iter().filter(|frame| frame.drawn_ns >= before).collect();
+
+    let blues: Vec<u8> = after.iter().map(|frame| centre(frame)[2]).collect();
+    assert!(
+        blues.windows(2).all(|pair| pair[0] <= pair[1]),
+        "blue is not rising: {blues:?}"
+    );
+    let mut steps = blues.clone();
+    steps.dedup();
+    let between = steps.iter().filter(|blue| (1..=254).contains(*blue)).count();
+    assert!(between >= 6, "only {between} mixed values: {steps:?}");
+    let done = after
+        .iter()
+        .find(|frame| centre(frame) == PURE_BLUE)
+        .expect("a pure blue frame");
+    assert!(
+        done.drawn_ns <= before + FADE_NS + 3 * PERIOD_NS,
+        "pure blue {} ms after the change",
+        (done.drawn_ns - before) / 1_000_000
+    );
+    assert!(
+        after
+            .iter()
+            .filter(|frame| frame.drawn_ns > done.drawn_ns)
+            .all(|frame| centre(frame) == PURE_BLUE)
+    );
+    assert_eq!(running.renderer.stats().transitions(), 1);
+}
+
+#[test]
+fn a_scene_without_a_transition_changes_at_once_with_nothing_between() {
+    let project = two_scenes();
+    let Some(running) = start(view(&project, RED)) else {
+        return;
+    };
+    let _subscription = running.bus.subscribe();
+    wait_for(&running.bus, Duration::from_secs(5), |frame| centre(frame) == PURE_RED).expect("red frame");
+
+    let before = MediaClock::now_ns();
+    running.view.send_replace(view(&project, BLUE));
+    let mut seen = Vec::new();
+    collect_until(&running.bus, before + 500_000_000, &mut seen);
+    assert!(
+        seen.iter().all(|frame| [PURE_RED, PURE_BLUE].contains(&centre(frame))),
+        "a mixed frame: {:?}",
+        seen.iter().map(|frame| centre(frame)).collect::<Vec<_>>()
+    );
+    let blue = seen
+        .iter()
+        .find(|frame| centre(frame) == PURE_BLUE)
+        .expect("blue frame");
+    assert!(
+        blue.drawn_ns <= before + 2 * PERIOD_NS,
+        "blue {} ms after the change",
+        (blue.drawn_ns - before) / 1_000_000
+    );
+    assert_eq!(running.renderer.stats().transitions(), 0);
+}
+
+/// A change in the middle of a fade starts from the mixed picture: no frame jumps by more than
+/// one step of the fade from the one before it.
+#[test]
+fn a_change_in_the_middle_of_a_fade_does_not_jump() {
+    let project = fading("00000000-0000-4000-8000-0000000000a1");
+    let Some(running) = start(view(&project, RED)) else {
+        return;
+    };
+    let _subscription = running.bus.subscribe();
+    wait_for(&running.bus, Duration::from_secs(5), |frame| centre(frame) == PURE_RED).expect("red frame");
+
+    let before = MediaClock::now_ns();
+    running.view.send_replace(view(&project, BLUE));
+    let mut seen = Vec::new();
+    collect_until(&running.bus, before + 100_000_000, &mut seen);
+    running.view.send_replace(view(&project, RED));
+    collect_until(&running.bus, before + FADE_NS + 700_000_000, &mut seen);
+
+    // One step of the fade: 255 levels in a share of 33.3 / 300 of it.
+    let step = 255.0 * 33.4 / 300.0;
+    let mut compared = 0;
+    let mut turned = false;
+    for pair in seen.windows(2) {
+        let [a, b] = [centre(&pair[0]), centre(&pair[1])];
+        turned |= b[2] < a[2];
+        // A frame that was not seen leaves a gap of more steps.
+        let gap = pair[1].seq.saturating_sub(pair[0].seq);
+        if gap == 0 {
+            continue;
+        }
+        let allowed = (step * f64::from(u32::try_from(gap).unwrap_or(u32::MAX))).ceil() + 2.0;
+        for channel in 0..3 {
+            let jump = f64::from(a[channel].abs_diff(b[channel]));
+            assert!(
+                jump <= allowed,
+                "frame {} jumped by {jump} in channel {channel}: {a:?} then {b:?}",
+                pair[1].seq
+            );
+        }
+        compared += 1;
+    }
+    assert!(compared >= 20, "only {compared} frames compared");
+    assert!(turned, "the fade never turned back");
+    assert_eq!(centre(seen.last().expect("frames")), PURE_RED);
+    assert_eq!(running.renderer.stats().transitions(), 2);
+}
+
+#[test]
+fn another_project_cuts() {
+    let first = fading("00000000-0000-4000-8000-0000000000a1");
+    let second = fading("00000000-0000-4000-8000-0000000000a2");
+    let Some(running) = start(view(&first, RED)) else {
+        return;
+    };
+    let _subscription = running.bus.subscribe();
+    wait_for(&running.bus, Duration::from_secs(5), |frame| centre(frame) == PURE_RED).expect("red frame");
+
+    running.view.send_replace(view(&second, BLUE));
+    let mut seen = Vec::new();
+    collect_until(&running.bus, MediaClock::now_ns() + 500_000_000, &mut seen);
+    assert!(
+        seen.iter().all(|frame| [PURE_RED, PURE_BLUE].contains(&centre(frame))),
+        "a mixed frame: {:?}",
+        seen.iter().map(|frame| centre(frame)).collect::<Vec<_>>()
+    );
+    assert_eq!(centre(seen.last().expect("frames")), PURE_BLUE);
+    assert_eq!(running.renderer.stats().transitions(), 0);
+}
+
+#[test]
+fn a_change_made_while_nobody_watches_shows_at_once() {
+    let project = fading("00000000-0000-4000-8000-0000000000a1");
+    let Some(running) = start(view(&project, RED)) else {
+        return;
+    };
+    let subscription = running.bus.subscribe();
+    wait_for(&running.bus, Duration::from_secs(5), |frame| centre(frame) == PURE_RED).expect("red frame");
+    drop(subscription);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(running.bus.latest().is_none(), "the loop did not sleep");
+
+    running.view.send_replace(view(&project, BLUE));
+    let _subscription = running.bus.subscribe();
+    let mut seen = Vec::new();
+    collect_until(&running.bus, MediaClock::now_ns() + 600_000_000, &mut seen);
+    assert!(!seen.is_empty(), "no frame");
+    assert!(
+        seen.iter().all(|frame| centre(frame) == PURE_BLUE),
+        "a frame was not blue: {:?}",
+        seen.iter().map(|frame| centre(frame)).collect::<Vec<_>>()
+    );
+    assert_eq!(running.renderer.stats().transitions(), 0);
+}
+
 #[test]
 fn waits_for_a_document() {
     let project = two_scenes();

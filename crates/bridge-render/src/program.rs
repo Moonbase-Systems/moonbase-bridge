@@ -24,6 +24,7 @@ use crate::gpu::{Compositor, Frame, RenderError};
 use crate::layout::{Background, DrawList, layout};
 use crate::live::LiveReport;
 use crate::textures::TextureStatus;
+use crate::transition::TransitionTracker;
 
 /// How long the loop waits before looking again when no document is loaded.
 const IDLE_POLL: Duration = Duration::from_millis(50);
@@ -264,6 +265,7 @@ struct Counters {
     frames: AtomicU64,
     late: AtomicU64,
     resets: AtomicU64,
+    transitions: AtomicU64,
     lost: AtomicBool,
 }
 
@@ -282,6 +284,11 @@ impl ProgramStats {
     /// Program spends without a GPU device counts too.
     pub fn late_frames(&self) -> u64 {
         self.counters.late.load(Ordering::Relaxed)
+    }
+
+    /// Fades started since the renderer began.
+    pub fn transitions(&self) -> u64 {
+        self.counters.transitions.load(Ordering::Relaxed)
     }
 
     /// Times the renderer was rebuilt on a new GPU device (D12).
@@ -448,6 +455,7 @@ impl ProgramRenderer {
             bus,
             stats: stats.clone(),
             failing: false,
+            transitions: TransitionTracker::default(),
             reports: SourceReports {
                 events: hooks.events,
                 reported: HashMap::new(),
@@ -516,6 +524,8 @@ struct Loop {
     stats: ProgramStats,
     /// A draw failed and was logged; the next failures stay quiet until one succeeds.
     failing: bool,
+    /// Decides when a scene change fades.
+    transitions: TransitionTracker,
     reports: SourceReports,
 }
 
@@ -550,12 +560,16 @@ impl Loop {
             }
             let tick = match clock {
                 Some(tick) if tick.rate == rate && tick.size == size => tick,
-                _ => Clock {
-                    rate,
-                    size,
-                    start: Instant::now(),
-                    next: 0,
-                },
+                _ => {
+                    // A new clock has no frame before it to fade from.
+                    self.transitions.reset();
+                    Clock {
+                        rate,
+                        size,
+                        start: Instant::now(),
+                        next: 0,
+                    }
+                }
             };
 
             let deadline = tick.start + rate.frame_time(tick.next);
@@ -580,7 +594,9 @@ impl Loop {
                 continue;
             }
 
-            let drawn = catch_unwind(AssertUnwindSafe(|| self.draw_tick(&view, &project, size, tick.next)));
+            let drawn = catch_unwind(AssertUnwindSafe(|| {
+                self.draw_tick(&view, &project, size, rate, tick.next)
+            }));
             let lost = match drawn {
                 Ok(Ok(())) => None,
                 Ok(Err(why)) => Some(why),
@@ -602,7 +618,14 @@ impl Loop {
     }
 
     /// Draws one frame and publishes it. `Err` says why the device cannot be used any more.
-    fn draw_tick(&mut self, view: &ProgramView, project: &LoadedProject, size: Size, seq: u64) -> Result<(), String> {
+    fn draw_tick(
+        &mut self,
+        view: &ProgramView,
+        project: &LoadedProject,
+        size: Size,
+        rate: Rate,
+        seq: u64,
+    ) -> Result<(), String> {
         let Some(compositor) = self.compositor.as_deref_mut() else {
             return Ok(());
         };
@@ -611,6 +634,7 @@ impl Loop {
         }
         if compositor.logical() != size {
             compositor.resize(size);
+            self.transitions.reset();
         }
         compositor.update_textures(project.revision);
         compositor.update_live(&project.project, view.scene());
@@ -626,7 +650,11 @@ impl Loop {
         };
         check_sources(compositor, &mut self.reports, &list, project.revision);
         compositor.request_preview(self.bus.preview_width());
-        match compositor.submit(&list, seq) {
+        let (mix, started) = self.transitions.step(view, seq, 1000.0 / rate.as_f64());
+        if started {
+            self.stats.counters.transitions.fetch_add(1, Ordering::Relaxed);
+        }
+        match compositor.submit_mixed(&list, seq, mix) {
             Ok(frames) => {
                 // A readback after a removal holds stale or zero pixels: it must not go out.
                 if let Some(why) = compositor.device_problem() {
@@ -742,6 +770,8 @@ impl Loop {
                 self.recovery = None;
                 self.rebuilt_at = Some((Instant::now(), attempt));
                 self.failing = false;
+                // The held picture was on the old device.
+                self.transitions.reset();
                 self.stats.counters.resets.fetch_add(1, Ordering::Relaxed);
                 self.stats.counters.lost.store(false, Ordering::Relaxed);
             }
