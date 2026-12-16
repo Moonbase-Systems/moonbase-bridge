@@ -139,11 +139,15 @@ pub(crate) fn failure(
     }
     if let Some(job) = job {
         details.insert("encoder".to_owned(), Value::from(job.encoder.clone()));
-        let (key, value) = match &job.destination {
-            Destination::Rtmp(_) => ("url", job.destination.redacted()),
-            Destination::File(_) => ("file", job.destination.redacted()),
+        let place = match &job.destination {
+            Destination::Rtmp(_) => Some("url"),
+            Destination::File(_) => Some("file"),
+            // A benchmark has no address and no file to tell.
+            Destination::Discard => None,
         };
-        details.insert(key.to_owned(), Value::from(value));
+        if let Some(key) = place {
+            details.insert(key.to_owned(), Value::from(job.destination.redacted()));
+        }
     }
     if !stderr.is_empty() {
         details.insert("stderr".to_owned(), Value::from(stderr));
@@ -427,6 +431,7 @@ async fn supervise(
                 let what = match job.destination {
                     Destination::Rtmp(_) => "publication",
                     Destination::File(_) => "recording",
+                    Destination::Discard => "benchmark",
                 };
                 let when = if live { format!("after the {what} was up") } else { format!("before the {what} was up") };
                 let code = status.and_then(|status| status.code()).map_or_else(|| "a signal".to_owned(), |code| format!("code {code}"));

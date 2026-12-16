@@ -87,6 +87,8 @@ pub enum Destination {
     Rtmp(Target),
     /// A recording: the path of the file, as text (see [`Destination::file`]).
     File(String),
+    /// Nowhere: `-f null -`. A benchmark encodes to measure the speed and keeps nothing.
+    Discard,
 }
 
 impl Destination {
@@ -101,6 +103,7 @@ impl Destination {
         match self {
             Self::Rtmp(target) => target.full(),
             Self::File(path) => format!("file:{path}"),
+            Self::Discard => "-".to_owned(),
         }
     }
 
@@ -109,6 +112,7 @@ impl Destination {
         match self {
             Self::Rtmp(target) => target.redacted(),
             Self::File(path) => path.clone(),
+            Self::Discard => "-".to_owned(),
         }
     }
 
@@ -116,7 +120,7 @@ impl Destination {
     pub fn redact_text(&self, text: &str) -> String {
         match self {
             Self::Rtmp(target) => target.redact_text(text),
-            Self::File(_) => text.to_owned(),
+            Self::File(_) | Self::Discard => text.to_owned(),
         }
     }
 }
