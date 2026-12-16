@@ -56,6 +56,9 @@ impl CompensatorSpec {
     }
 }
 
+/// Frames the sinc resampler delays what passes through it: half of its 64 taps. A test measures
+/// it through a compensator.
+pub(crate) const RESAMPLER_DELAY_FRAMES: usize = 32;
 /// The largest correction of the ratio: ±1000 ppm.
 pub(crate) const MAX_CORRECTION: f64 = 1e-3;
 /// Proportional gain, 1/s.
@@ -595,6 +598,58 @@ mod tests {
             rig.block();
         }
         assert!(rig.comp.raw_level_ms() < 45.0, "level {} ms", rig.comp.raw_level_ms());
+    }
+
+    /// Where an impulse that a device captured at a known time comes out of the bus, through the
+    /// compensator and `PcmSubscription::next_capture_ns`. Also measures the resampler's delay.
+    #[test]
+    fn an_impulse_comes_out_where_the_bus_says_it_was_captured() {
+        use crate::pcm::PcmBus;
+
+        let format = AudioFormat::new(48_000, 1).expect("format");
+        let (sink, live) = AudioSink::new();
+        let mut writer = sink.start(format);
+        let reader = live.take_reader().expect("reader");
+        let mut comp = DriftCompensator::new(reader, Arc::new(InputStats::default())).expect("compensator");
+        let bus = PcmBus::new();
+        let mut producer = bus.take_producer().expect("producer");
+        let mut subscription = bus.subscribe(0, 0).expect("subscription");
+
+        let frame_ns = |frame: u64| T0 + frame * 1_000_000 / 48;
+        let impulse: u64 = 48_000 + 123;
+        let packet = BLOCK_FRAMES as u64;
+        let mut out = vec![0.0; BLOCK_FRAMES];
+        let mut stereo = vec![0.0; BLOCK_FRAMES * 2];
+        let mut read = vec![0.0; BLOCK_FRAMES * 2];
+        let mut peak = (0.0_f32, 0_u64);
+        for block in 0..300_u64 {
+            // The device delivers the packet that ends with this block.
+            let first = block * packet;
+            let samples: Vec<f32> = (first..first + packet).map(|n| f32::from(n == impulse)).collect();
+            writer.write(&samples, Some(frame_ns(first)));
+            let block_end = T0 + (block + 1) * STEP_NS;
+            comp.render(block_end, &mut out);
+            for (frame, sample) in stereo.as_chunks_mut::<2>().0.iter_mut().zip(&out) {
+                frame.fill(*sample);
+            }
+            assert_eq!(producer.push(&stereo, block_end), 0);
+            let capture = subscription.next_capture_ns().expect("a block was pushed");
+            let read_frames = subscription.read(&mut read);
+            assert_eq!(read_frames.filled, 0);
+            for (index, frame) in read.as_chunks::<2>().0.iter().enumerate() {
+                if frame[0].abs() > peak.0 {
+                    peak = (frame[0].abs(), capture + index as u64 * 1_000_000 / 48);
+                }
+            }
+        }
+        assert!(peak.0 > 0.3, "the impulse came out at {} of its height", peak.0);
+        let captured = peak.1.abs_diff(frame_ns(impulse));
+        assert!(
+            captured <= 100_000,
+            "the bus says the impulse was captured {captured} ns off"
+        );
+        // The resampler alone: half its taps, which the bus counts in its path delay.
+        assert_eq!(comp.resampler.output_delay(), RESAMPLER_DELAY_FRAMES);
     }
 
     #[test]

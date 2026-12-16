@@ -5,12 +5,13 @@
 //! an overfull one drops its oldest samples. While nobody reads, the control thread keeps only the
 //! newest 100 ms, so the ring never fills up.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bridge_project::Rate;
 
 use crate::block::{CHANNELS, SAMPLE_RATE};
+use crate::drift::RESAMPLER_DELAY_FRAMES;
 
 /// Capacity of the bus: 1 s.
 pub const PCM_CAPACITY_FRAMES: usize = 48_000;
@@ -26,6 +27,21 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Frames to nanoseconds at 48 kHz.
+fn frames_ns(frames: u64) -> u64 {
+    u64::try_from(u128::from(frames) * 1_000_000_000 / u128::from(SAMPLE_RATE)).unwrap_or(u64::MAX)
+}
+
+/// Frame `n` of the bus is `anchor_ns + frames_ns(n)` on the media clock when it enters the bus,
+/// and was captured `latency_frames` earlier. Frames count from the birth of the bus.
+///
+/// Ordering: the mixer thread writes `written` and `anchor_ns`, the thread that holds the
+/// subscription writes `consumed`, and the mixer thread sets `latency_frames`. `anchor_ns` is
+/// stored with `Release` after the samples are in the ring and read with `Acquire`, so a reader
+/// that sees an anchor also sees the frames it describes. `consumed` has one writer at a time (the
+/// reader, or the control thread while nobody subscribes, handed over through the `parked` mutex),
+/// so it needs no ordering of its own. The three values are not changed together: the anchor stays
+/// the same from block to block, and `latency_frames` is a delay on its own.
 #[derive(Debug)]
 struct PcmShared {
     /// The mixer's end while no mixer runs.
@@ -33,6 +49,15 @@ struct PcmShared {
     /// The reader's end while nobody subscribes.
     parked: Mutex<Option<rtrb::Consumer<f32>>>,
     mixer_running: AtomicBool,
+    /// Frames written to the ring so far.
+    written: AtomicU64,
+    /// Frames taken out of the ring so far: read, skipped or trimmed.
+    consumed: AtomicU64,
+    /// Media clock time of frame 0 when it entered the bus. `0` before the first push.
+    anchor_ns: AtomicU64,
+    /// Frames between a sample's capture and the bus: the age in the capture ring and the
+    /// resampler, and later the effects.
+    latency_frames: AtomicU64,
 }
 
 /// The ring between the mixer and the encoder. Clones are the same bus.
@@ -56,6 +81,10 @@ impl PcmBus {
                 producer: Mutex::new(Some(producer)),
                 parked: Mutex::new(Some(consumer)),
                 mixer_running: AtomicBool::new(false),
+                written: AtomicU64::new(0),
+                consumed: AtomicU64::new(0),
+                anchor_ns: AtomicU64::new(0),
+                latency_frames: AtomicU64::new((AUDIO_PATH_DELAY_FRAMES + RESAMPLER_DELAY_FRAMES) as u64),
             }),
         }
     }
@@ -64,7 +93,7 @@ impl PcmBus {
     /// oldest samples down to `reserve_frames + tick_frames`.
     pub fn subscribe(&self, reserve_frames: usize, tick_frames: usize) -> Option<PcmSubscription> {
         let mut consumer = lock(&self.shared.parked).take()?;
-        skip_down_to(&mut consumer, reserve_frames + tick_frames);
+        skip_down_to(&mut consumer, &self.shared, reserve_frames + tick_frames);
         Some(PcmSubscription {
             consumer: Some(consumer),
             shared: Arc::clone(&self.shared),
@@ -92,19 +121,20 @@ impl PcmBus {
     /// Control thread: while nobody reads, keeps only the newest [`IDLE_KEEP_FRAMES`].
     pub(crate) fn trim_idle(&self) {
         if let Some(consumer) = lock(&self.shared.parked).as_mut() {
-            skip_down_to(consumer, IDLE_KEEP_FRAMES);
+            skip_down_to(consumer, &self.shared, IDLE_KEEP_FRAMES);
         }
     }
 }
 
 /// Drops the oldest frames until `keep` are left. Returns how many went.
-fn skip_down_to(consumer: &mut rtrb::Consumer<f32>, keep: usize) -> usize {
+fn skip_down_to(consumer: &mut rtrb::Consumer<f32>, shared: &PcmShared, keep: usize) -> usize {
     let frames = consumer.slots() / CHANNELS;
     let skip = frames.saturating_sub(keep);
     if skip > 0
         && let Ok(chunk) = consumer.read_chunk(skip * CHANNELS)
     {
         chunk.commit_all();
+        shared.consumed.fetch_add(skip as u64, Ordering::Relaxed);
     }
     skip
 }
@@ -117,14 +147,26 @@ pub(crate) struct PcmProducer {
 }
 
 impl PcmProducer {
-    /// Writes one block of interleaved stereo. Returns the frames that did not fit.
-    pub(crate) fn push(&mut self, block: &[f32]) -> usize {
+    /// Writes one block of interleaved stereo that ends at `block_end_ns` on the media clock.
+    /// Returns the frames that did not fit. Real time: no allocation, lock or log.
+    pub(crate) fn push(&mut self, block: &[f32], block_end_ns: u64) -> usize {
         let Some(producer) = self.producer.as_mut() else {
             return block.len() / CHANNELS;
         };
         let frames = block.len() / CHANNELS;
         let fits = (producer.slots() / CHANNELS).min(frames);
         let _ = producer.push_partial_slice(&block[..fits * CHANNELS]);
+        if fits > 0 {
+            // What did not fit is the end of the block, so the written part ends earlier.
+            let end = block_end_ns.saturating_sub(frames_ns((frames - fits) as u64));
+            let written = self.shared.written.load(Ordering::Relaxed) + fits as u64;
+            self.shared.written.store(written, Ordering::Relaxed);
+            // After a gap (a skipped block, a restarted mixer, a full ring) the anchor describes
+            // the frames written after it. Frames written before it, and not yet read, are
+            // reported late by the gap.
+            let anchor = end.saturating_sub(frames_ns(written)).max(1);
+            self.shared.anchor_ns.store(anchor, Ordering::Release);
+        }
         frames - fits
     }
 }
@@ -186,11 +228,12 @@ impl PcmSubscription {
         let mut dropped = 0;
         let expected = frames.saturating_add(self.reserve).saturating_add(late);
         if available > expected.saturating_add(MIN_RESERVE_FRAMES) {
-            dropped = skip_down_to(consumer, expected);
+            dropped = skip_down_to(consumer, &self.shared, expected);
             self.dropped += dropped as u64;
         }
         let (first, second) = consumer.pop_partial_slice(&mut out[..frames * CHANNELS]);
         debug_assert_eq!(first.len() + second.len(), frames * CHANNELS);
+        self.shared.consumed.fetch_add(frames as u64, Ordering::Relaxed);
         PcmRead { filled: 0, dropped }
     }
 
@@ -199,8 +242,25 @@ impl PcmSubscription {
     pub fn skip(&mut self, frames: usize) {
         if let Some(consumer) = self.consumer.as_mut() {
             let available = consumer.slots() / CHANNELS;
-            skip_down_to(consumer, available.saturating_sub(frames));
+            skip_down_to(consumer, &self.shared, available.saturating_sub(frames));
         }
+    }
+
+    /// The media clock time at which the next frame a read returns was captured by its device,
+    /// in nanoseconds. `None` until the mixer has pushed a block.
+    pub fn next_capture_ns(&self) -> Option<u64> {
+        let anchor = self.shared.anchor_ns.load(Ordering::Acquire);
+        if anchor == 0 {
+            return None;
+        }
+        let consumed = self.shared.consumed.load(Ordering::Relaxed);
+        let latency = self.shared.latency_frames.load(Ordering::Relaxed);
+        Some((anchor + frames_ns(consumed)).saturating_sub(frames_ns(latency)))
+    }
+
+    /// Frames between a sample's capture and its entering the bus.
+    pub fn latency_frames(&self) -> usize {
+        usize::try_from(self.shared.latency_frames.load(Ordering::Relaxed)).unwrap_or(usize::MAX)
     }
 
     /// Frames in the bus now.
@@ -289,7 +349,7 @@ mod tests {
             let block: Vec<f32> = (start..start.saturating_add(480).min(frames))
                 .flat_map(|index| [f32::from(index), -f32::from(index)])
                 .collect();
-            assert_eq!(producer.push(&block), 0);
+            assert_eq!(producer.push(&block, 0), 0);
         }
         (bus, producer)
     }
@@ -329,7 +389,7 @@ mod tests {
         let mut out = vec![1.0; 1600 * 2];
         assert_eq!(subscription.read(&mut out).filled, 1600);
         assert_eq!(subscription.available_frames(), 1000, "nothing was read");
-        producer.push(&vec![0.5; 960]);
+        producer.push(&vec![0.5; 960], 0);
         assert_eq!(subscription.available_frames(), 1480);
     }
 
@@ -339,13 +399,13 @@ mod tests {
         let mut subscription = bus.subscribe(1760, 1600).expect("subscription");
         assert_eq!(subscription.available_frames(), 3360);
         // Within the limit nothing is dropped: 1600 + 1760 + 960 = 4320.
-        producer.push(&vec![0.0; 960 * 2]);
+        producer.push(&vec![0.0; 960 * 2], 0);
         let mut out = vec![0.0; 1600 * 2];
         assert_eq!(subscription.read(&mut out), PcmRead::default());
         assert_eq!(subscription.available_frames(), 2720);
         // The mixer runs ahead: 2720 + 2400 = 5120 frames, over the limit.
         for _ in 0..5 {
-            producer.push(&vec![0.0; 480 * 2]);
+            producer.push(&vec![0.0; 480 * 2], 0);
         }
         let read = subscription.read(&mut out);
         assert_eq!(read.filled, 0);
@@ -359,11 +419,11 @@ mod tests {
         let (bus, mut producer) = filled_bus(3360);
         let mut subscription = bus.subscribe(1760, 1600).expect("subscription");
         // The tick runs 30 ms late, so the mixer has made 1440 frames more.
-        producer.push(&vec![0.0; 1440 * 2]);
+        producer.push(&vec![0.0; 1440 * 2], 0);
         let mut out = vec![0.0; 1600 * 2];
         assert_eq!(subscription.read_late(&mut out, 1440), PcmRead::default());
         // The next tick is on time: only 1600 − 1440 new frames came.
-        producer.push(&vec![0.0; 160 * 2]);
+        producer.push(&vec![0.0; 160 * 2], 0);
         assert_eq!(subscription.read_late(&mut out, 0), PcmRead::default());
         assert_eq!(subscription.available_frames(), 1760);
     }
@@ -372,12 +432,102 @@ mod tests {
     fn skipping_takes_only_the_skipped_audio() {
         let (bus, mut producer) = filled_bus(3360);
         let mut subscription = bus.subscribe(1760, 1600).expect("subscription");
-        producer.push(&vec![0.0; 4800 * 2]);
+        producer.push(&vec![0.0; 4800 * 2], 0);
         subscription.skip(4800);
         assert_eq!(subscription.available_frames(), 3360);
         assert_eq!(subscription.dropped_frames(), 0);
         subscription.skip(10_000);
         assert_eq!(subscription.available_frames(), 0);
+    }
+
+    const BASE_NS: u64 = 7_000_000_000;
+
+    /// Pushes blocks of 480 frames until `frames` are in the bus. Block `n` ends at `BASE_NS` plus
+    /// `n + 1` blocks, plus `gap_blocks` blocks of silence the mixer skipped.
+    fn push_blocks(producer: &mut PcmProducer, next: &mut u64, frames: usize, gap_blocks: u64) {
+        for _ in 0..frames / 480 {
+            *next += 1;
+            let end = BASE_NS + (*next + gap_blocks) * 10_000_000;
+            assert_eq!(producer.push(&vec![0.0; 480 * 2], end), 0);
+        }
+    }
+
+    #[test]
+    fn the_capture_time_is_unknown_before_the_first_block() {
+        let bus = PcmBus::new();
+        let subscription = bus.subscribe(0, 0).expect("subscription");
+        assert_eq!(subscription.next_capture_ns(), None);
+    }
+
+    #[test]
+    fn the_capture_time_advances_one_tick_per_read() {
+        let bus = PcmBus::new();
+        let mut producer = bus.take_producer().expect("producer");
+        let mut subscription = bus.subscribe(960, 1440).expect("subscription");
+        let mut next = 0;
+        push_blocks(&mut producer, &mut next, 2880, 0);
+        // The first frame went in at BASE_NS, and was captured 1440 + 32 frames before.
+        let first = subscription.next_capture_ns().expect("capture time");
+        assert_eq!(first, BASE_NS - frames_ns(1_472));
+        let mut out = vec![0.0; 1440 * 2];
+        for tick in 0..1000_u64 {
+            let expected = first + frames_ns(tick * 1440);
+            assert_eq!(subscription.next_capture_ns(), Some(expected), "tick {tick}");
+            assert_eq!(subscription.read(&mut out), PcmRead::default());
+            push_blocks(&mut producer, &mut next, 1440, 0);
+        }
+    }
+
+    #[test]
+    fn the_capture_time_stays_right_after_a_skip_and_an_idle_trim() {
+        let bus = PcmBus::new();
+        let mut producer = bus.take_producer().expect("producer");
+        let mut next = 0;
+        push_blocks(&mut producer, &mut next, 48_000, 0);
+        // Idle: the newest 100 ms stay.
+        bus.trim_idle();
+        let mut subscription = bus.subscribe(IDLE_KEEP_FRAMES, 0).expect("subscription");
+        assert_eq!(subscription.available_frames(), IDLE_KEEP_FRAMES);
+        let newest_end = BASE_NS + next * 10_000_000;
+        let latency = frames_ns(1_472);
+        assert_eq!(
+            subscription.next_capture_ns(),
+            Some(newest_end - frames_ns(IDLE_KEEP_FRAMES as u64) - latency)
+        );
+        // Skipping 40 ms moves it by 40 ms.
+        let before = subscription.next_capture_ns().expect("capture time");
+        subscription.skip(1920);
+        assert_eq!(subscription.next_capture_ns(), Some(before + 40_000_000));
+        // A read that finds too little leaves it where it is.
+        let mut out = vec![0.0; 9600 * 2];
+        let at = subscription.next_capture_ns();
+        assert_eq!(subscription.read(&mut out).filled, 9600);
+        assert_eq!(subscription.next_capture_ns(), at);
+        // A read that drops the excess moves it by what it dropped and what it read.
+        push_blocks(&mut producer, &mut next, 9600, 0);
+        let before = subscription.next_capture_ns().expect("capture time");
+        let read = subscription.read_late(&mut out[..960 * 2], 0);
+        assert_eq!(read.filled, 0);
+        let moved = (read.dropped + 960) as u64;
+        assert_eq!(subscription.next_capture_ns(), Some(before + frames_ns(moved)));
+    }
+
+    #[test]
+    fn a_skipped_mixer_block_moves_the_capture_time_of_what_follows() {
+        let bus = PcmBus::new();
+        let mut producer = bus.take_producer().expect("producer");
+        let mut subscription = bus.subscribe(9600, 0).expect("subscription");
+        let mut next = 0;
+        push_blocks(&mut producer, &mut next, 4800, 0);
+        // The mixer was late and skipped 5 blocks: the next block ends 50 ms later.
+        push_blocks(&mut producer, &mut next, 4800, 5);
+        let latency = frames_ns(1_472);
+        let mut out = vec![0.0; 4800 * 2];
+        // The frames before the gap are late by the gap until they are read.
+        assert_eq!(subscription.next_capture_ns(), Some(BASE_NS + 50_000_000 - latency));
+        assert_eq!(subscription.read(&mut out), PcmRead::default());
+        // After them the value is right for the frames that follow the gap.
+        assert_eq!(subscription.next_capture_ns(), Some(BASE_NS + 150_000_000 - latency));
     }
 
     #[test]

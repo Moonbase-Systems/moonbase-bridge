@@ -952,6 +952,10 @@ fn mixer_threads_start_and_stop() {
     }
     assert!(mixer.stats().blocks() >= 40, "{} blocks", mixer.stats().blocks());
     assert!(subscription.available_frames() >= 20 * 480);
+    // The next frame was captured before now, by about the frames in the bus and the path.
+    let next = subscription.next_capture_ns().expect("capture time");
+    let ahead = bridge_platform::MediaClock::now_ns().saturating_sub(next) / MS;
+    assert!((30..=1000).contains(&ahead), "the next frame is {ahead} ms old");
     let mut out = vec![0.0; 480 * 2];
     assert_eq!(subscription.read(&mut out).filled, 0);
     let stopping = Instant::now();

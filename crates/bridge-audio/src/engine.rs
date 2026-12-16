@@ -205,7 +205,7 @@ impl MixerCore {
         if let Some(tap) = self.tap.as_mut() {
             tap.extend_from_slice(&self.program);
         }
-        let lost = self.pcm.push(&self.program);
+        let lost = self.pcm.push(&self.program, block_end_ns);
         if lost > 0 {
             self.counters
                 .pcm_overflow_frames

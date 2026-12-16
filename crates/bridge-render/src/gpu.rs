@@ -342,6 +342,9 @@ pub struct Frame {
     pub width: u32,
     /// Height in pixels.
     pub height: u32,
+    /// Media clock time at which the sources were sampled for this frame, in nanoseconds: the
+    /// time of `update_live`. `0` when the frame was drawn without it.
+    pub drawn_ns: u64,
     /// Rows top to bottom, [`BYTES_PER_PIXEL`] per pixel, no padding.
     pub data: Vec<u8>,
 }
@@ -397,6 +400,7 @@ struct Slot {
 #[derive(Debug)]
 struct Pending {
     seq: u64,
+    drawn_ns: u64,
     submission: wgpu::SubmissionIndex,
     mapped: Arc<OnceLock<Result<(), wgpu::BufferAsyncError>>>,
 }
@@ -471,6 +475,7 @@ impl Target {
             seq: pending.seq,
             width: self.width,
             height: self.height,
+            drawn_ns: pending.drawn_ns,
             data,
         })
     }
@@ -655,6 +660,8 @@ pub struct Compositor {
     live: Box<LiveTextures>,
     /// Where the video decoders read the time of the newest tick.
     tick_hint: Option<Arc<AtomicU64>>,
+    /// Media clock time of the last `update_live`, which the next `submit` stamps on its frame.
+    drawn_ns: u64,
     text: TextLayer,
     effects: Box<EffectLayers>,
     scale: ScalePipeline,
@@ -712,6 +719,7 @@ impl Compositor {
             textures,
             live: Box::default(),
             tick_hint: None,
+            drawn_ns: 0,
             text,
             effects,
             scale,
@@ -773,6 +781,7 @@ impl Compositor {
             seq: pending.seq,
             width: preview.width,
             height: preview.height,
+            drawn_ns: pending.drawn_ns,
             data,
         })
     }
@@ -829,8 +838,9 @@ impl Compositor {
         let wanted = scene.map(|scene| live::wanted(project, scene)).unwrap_or_default();
         self.live
             .update(&self.gpu.device, &self.gpu.queue, &self.texture_layout, &wanted);
+        self.drawn_ns = MediaClock::now_ns();
         if let Some(hint) = &self.tick_hint {
-            hint.store(MediaClock::now_ns(), Ordering::Relaxed);
+            hint.store(self.drawn_ns, Ordering::Relaxed);
         }
     }
 
@@ -930,11 +940,12 @@ impl Compositor {
             });
         self.target.slots[index].pending = Some(Pending {
             seq,
+            drawn_ns: self.drawn_ns,
             submission,
             mapped,
         });
 
-        self.map_preview(preview_seq);
+        self.map_preview(preview_seq, self.drawn_ns);
         self.gpu
             .device
             .poll(wgpu::PollType::Poll)
@@ -998,7 +1009,7 @@ impl Compositor {
         Some(seq)
     }
 
-    fn map_preview(&mut self, seq: Option<u64>) {
+    fn map_preview(&mut self, seq: Option<u64>, drawn_ns: u64) {
         let Some(seq) = seq else {
             return;
         };
@@ -1010,7 +1021,7 @@ impl Compositor {
         preview.buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
             let _ = done.set(result);
         });
-        preview.pending = Some(PreviewPending { seq, mapped });
+        preview.pending = Some(PreviewPending { seq, drawn_ns, mapped });
     }
 
     fn ensure_preview(&mut self, width: u32, height: u32) {
@@ -1829,6 +1840,7 @@ struct PreviewCopy {
 #[derive(Debug)]
 struct PreviewPending {
     seq: u64,
+    drawn_ns: u64,
     mapped: Arc<OnceLock<Result<(), wgpu::BufferAsyncError>>>,
 }
 

@@ -550,6 +550,27 @@ impl AudioOut {
         self.queue.send(bytes).await.map_err(drop)
     }
 
+    /// How much later than the picture the sound is, for the tick that sends `frame` with the
+    /// audio of frame number `written`. Positive: the sound is late. The picture is taken to
+    /// show its time at the middle of its period, so a frame sampled at `drawn_ns` and a sample
+    /// captured half a period earlier belong together. `None` without audio or a stamp.
+    fn av_offset(&self, written: u64, frame: &Frame) -> Option<AvOffset> {
+        let pcm = self.pcm.as_ref()?;
+        let audio_ns = pcm.next_capture_ns()?;
+        if frame.drawn_ns == 0 {
+            return None;
+        }
+        let half_period_ns = i128::try_from(self.rate.frame_time(1).as_nanos() / 2).ok()?;
+        let offset_ns = i128::from(frame.drawn_ns) - half_period_ns - i128::from(audio_ns);
+        Some(AvOffset {
+            offset_ns: i64::try_from(offset_ns).ok()?,
+            reserve_frames: pcm
+                .available_frames()
+                .saturating_sub(samples_for_tick(self.rate, written)),
+            path_frames: pcm.latency_frames(),
+        })
+    }
+
     /// Throws away `frames` of the mix: the audio of ticks the writer skipped. Counts nothing.
     fn discard(&mut self, frames: usize) {
         if let Some(subscription) = self.pcm.as_mut() {
@@ -557,6 +578,30 @@ impl AudioOut {
         }
     }
 }
+
+/// What [`AudioOut::av_offset`] found, for the log.
+struct AvOffset {
+    offset_ns: i64,
+    /// Audio left in the bus after this tick's read.
+    reserve_frames: usize,
+    /// From a sample's capture to the bus.
+    path_frames: usize,
+}
+
+/// Milliseconds with a tenth, for the log.
+#[expect(clippy::cast_precision_loss, reason = "a log value")]
+fn tenths_of_ms(ns: i64) -> String {
+    format!("{:+.1}", ns as f64 / 1e6)
+}
+
+/// Milliseconds of `frames` at 48 kHz, for the log.
+#[expect(clippy::cast_precision_loss, reason = "a log value")]
+fn frames_ms(frames: usize) -> String {
+    format!("{:.1}", frames as f64 * 1000.0 / f64::from(SAMPLE_RATE))
+}
+
+/// How often the offset between picture and sound is logged once the publication is up.
+const AV_LOG_EVERY: Duration = Duration::from_secs(60);
 
 /// Frames of the mix that `time` covers, at most what the bus can hold.
 fn audio_frames(time: Duration) -> usize {
@@ -591,6 +636,7 @@ impl FrameWriter {
         // Frames written to `ffmpeg`: its video timestamps count these, so the audio does too.
         let mut written: u64 = 0;
         let mut mismatch_logged = false;
+        let mut next_av_log: Option<tokio::time::Instant> = None;
         loop {
             tokio::time::sleep_until(start + self.rate.frame_time(tick)).await;
             if let Some(frame) = self.frames.latest() {
@@ -612,6 +658,19 @@ impl FrameWriter {
             let live = self.live();
             let late = tokio::time::Instant::now().saturating_duration_since(start + self.rate.frame_time(tick));
             if let Some(audio) = self.audio.as_mut() {
+                let now = tokio::time::Instant::now();
+                if live
+                    && next_av_log.is_none_or(|at| now >= at)
+                    && let Some(offset) = last.as_ref().and_then(|frame| audio.av_offset(written, frame))
+                {
+                    tracing::info!(
+                        offset_ms = tenths_of_ms(offset.offset_ns),
+                        reserve_ms = frames_ms(offset.reserve_frames),
+                        path_ms = frames_ms(offset.path_frames),
+                        "av offset: positive means the sound is late"
+                    );
+                    next_av_log = Some(now + AV_LOG_EVERY);
+                }
                 if audio.send(written, late, live).await.is_err() {
                     return;
                 }
