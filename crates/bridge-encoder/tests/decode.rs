@@ -700,6 +700,8 @@ fn a_looping_video_loops_its_sound_with_its_picture() {
         looping: true,
         ..sound_key('a')
     });
+    // Starting `ffmpeg` twice takes most of a second on Windows: the time counts from the picture.
+    next_frame(video.source(), 0);
     let seen = collect(video.source(), Duration::from_millis(900));
     // Pictures go 0 to 4 and again, and the sound goes on from its end into the next loop.
     assert!(seen.iter().any(|picture| picture.0 == 4));
