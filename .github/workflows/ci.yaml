@@ -192,14 +192,14 @@ jobs:
         if: matrix.os == 'linux'
         run: |
           mkdir -p "dist/$PACKAGE"
-          cp "target/${{ matrix.target }}/release/moonbase-bridge" README.md "dist/$PACKAGE/"
+          cp "target/${{ matrix.target }}/release/moonbase-bridge" README.md THIRD-PARTY-NOTICES.txt "dist/$PACKAGE/"
           tar -C dist -czf "dist/$PACKAGE.tar.gz" "$PACKAGE"
       - name: Package (Windows)
         if: matrix.os == 'windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "dist/$env:PACKAGE" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/moonbase-bridge.exe", README.md "dist/$env:PACKAGE/"
+          Copy-Item "target/${{ matrix.target }}/release/moonbase-bridge.exe", README.md, THIRD-PARTY-NOTICES.txt "dist/$env:PACKAGE/"
           Compress-Archive -Path "dist/$env:PACKAGE" -DestinationPath "dist/$env:PACKAGE.zip"
       - name: Upload
         uses: actions/upload-artifact@v7
