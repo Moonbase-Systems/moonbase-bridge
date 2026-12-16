@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::watch;
 
 use crate::live::LiveStatus;
+use crate::video::VideoKey;
 
 /// Capacity of the ring of one open, in milliseconds of audio.
 pub const RING_MS: u32 = 1000;
@@ -29,6 +30,10 @@ pub enum AudioKey {
         /// Lowercase hex SHA-256 of the file.
         sha256: String,
     },
+    /// The sound of a video decoder: the sound track of the file of the key, decoded with its
+    /// picture. The session holds no device and no decoder; it names where the decoder writes
+    /// (`VideoSounds`).
+    Video(VideoKey),
 }
 
 /// The format of a device: sample rate and channels.

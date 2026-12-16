@@ -31,6 +31,8 @@ mod share;
 mod sync_test;
 pub mod tone_check;
 mod video;
+mod video_key;
+mod video_sound;
 mod window;
 #[cfg(windows)]
 mod windows;
@@ -63,6 +65,8 @@ pub use sync_test::{
     next_edge, sync_test_key,
 };
 pub use video::VideoKey;
+pub use video_key::{animation_key, element_video_key, has_sound_channel, is_visual_source, scene_video_key};
+pub use video_sound::{Attachment, SoundTarget, VideoSoundSessions, VideoSounds};
 pub use window::{SystemWindow, WINDOW_ID_PREFIX, WindowId, WindowMatch, match_window, picker_list};
 
 /// The backend of this operating system.

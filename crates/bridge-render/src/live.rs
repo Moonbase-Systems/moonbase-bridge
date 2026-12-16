@@ -8,15 +8,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use bridge_contract::{SourceId, source_error_code};
+use bridge_contract::SourceId;
 use bridge_platform::{
     CameraRequest, FramePixels, GpuShare, LiveError, LiveSource, LiveStatus, PixelFormat, Plane, SessionKey, SlotGuard,
-    SourceManager, Subscription, VideoKey,
+    SourceManager, Subscription, element_video_key,
 };
-use bridge_project::{
-    AnimationSource, AssetId, AssetLocation, CameraSource, CaptureTarget, ElementKind, MediaKind, PlaybackMode,
-    Project, Rate, Scene, SourceKind, VideoSettings, VideoSource,
-};
+use bridge_project::{CameraSource, CaptureTarget, ElementKind, Project, Scene, SourceKind};
 
 use crate::geometry::Size;
 use crate::shared_texture::SharedTextures;
@@ -30,91 +27,6 @@ pub(crate) enum Wanted {
     Session(SessionKey),
     /// The source cannot have a session; it says why.
     Unavailable(LiveError),
-}
-
-/// The digest of the stored file `asset_id` names, or why there is none. `what` names the source
-/// in the message.
-fn stored_file<'a>(project: &'a Project, asset_id: Option<&AssetId>, what: &str) -> Result<&'a str, LiveError> {
-    let error = |code, message: String| LiveError { code, message };
-    let Some(asset) = asset_id.and_then(|id| project.asset(id)) else {
-        return Err(error(
-            source_error_code::ASSET_MISSING,
-            format!("the {what} source has no file"),
-        ));
-    };
-    if !matches!(asset.location, AssetLocation::StorageKey(_)) {
-        return Err(error(
-            source_error_code::UNSUPPORTED,
-            format!("asset {} is not a stored file", asset.id),
-        ));
-    }
-    asset.sha256().ok_or_else(|| {
-        error(
-            source_error_code::ASSET_MISSING,
-            format!("asset {} has no digest yet", asset.id),
-        )
-    })
-}
-
-/// What a video element plays, or why it cannot. The settings of the element count, as in Studio,
-/// not the `loop` of the source.
-fn video(project: &Project, source: &VideoSource, settings: &VideoSettings) -> Wanted {
-    let sha256 = match stored_file(project, Some(&source.asset_id), "video") {
-        Ok(sha256) => sha256,
-        Err(error) => return Wanted::Unavailable(error),
-    };
-    // A day is far beyond any clip and keeps the cast exact.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let millis = |seconds: f64| (seconds.clamp(0.0, 86_400.0) * 1000.0).round() as u64;
-    let start_ms = millis(settings.start_time);
-    let rate = if settings.playback_rate.is_finite() && settings.playback_rate > 0.0 {
-        settings.playback_rate.clamp(0.25, 4.0)
-    } else {
-        1.0
-    };
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let rate_milli = (rate * 1000.0).round() as u32;
-    Wanted::Session(SessionKey::Video(VideoKey {
-        sha256: sha256.to_owned(),
-        start_ms,
-        // An end before the start is no end.
-        end_ms: settings.end_time.map(millis).filter(|end| *end > start_ms),
-        looping: settings.looping,
-        rate_milli,
-        fps: Rate::from_fps(project.settings.output_profile.frame_rate),
-        restart_on_activate: settings.restart_on_scene_activate,
-        autoplay: settings.autoplay,
-        sound: false,
-    }))
-}
-
-/// What an animation that is a video file plays. Studio's composition engine reads only
-/// `playbackMode`: it plays at once, from the start, at normal speed, and a clip that does not
-/// loop stays on its last frame. The other fields belong to the inspector preview.
-fn animation_key(source: &AnimationSource, sha256: &str, fps: Rate) -> VideoKey {
-    VideoKey {
-        sha256: sha256.to_owned(),
-        start_ms: 0,
-        end_ms: None,
-        looping: source.playback_mode == PlaybackMode::Loop,
-        rate_milli: 1000,
-        fps,
-        restart_on_activate: false,
-        autoplay: true,
-        sound: false,
-    }
-}
-
-/// What an animation that is a video file plays, or why it cannot.
-fn animation(project: &Project, source: &AnimationSource) -> Wanted {
-    match stored_file(project, source.asset_id.as_ref(), "animation") {
-        Ok(sha256) => Wanted::Session(SessionKey::Video(animation_key(
-            source,
-            sha256,
-            Rate::from_fps(project.settings.output_profile.frame_rate),
-        ))),
-        Err(error) => Wanted::Unavailable(error),
-    }
 }
 
 /// The size and rate a camera source asks for: its own settings, else the output size and the
@@ -201,16 +113,12 @@ pub(crate) fn wanted(project: &Project, scene: &Scene) -> Vec<(SourceId, Wanted)
                 };
                 cameras.push((source_id.clone(), device, camera_request(project, camera)));
             }
-            SourceKind::Video(source) => {
-                if let ElementKind::Video(element) = &element.kind {
-                    wanted.push((source_id.clone(), video(project, source, &element.settings)));
-                }
-            }
-            SourceKind::Animation(source) if source.media_kind == MediaKind::Video => {
-                if matches!(element.kind, ElementKind::Animation(_)) {
-                    wanted.push((source_id.clone(), animation(project, source)));
-                }
-            }
+            // Picture and sound of a video play from one key, which the mixer builds the same way.
+            SourceKind::Video(_) | SourceKind::Animation(_) => match element_video_key(project, element, source) {
+                Some(Ok(key)) => wanted.push((source_id.clone(), Wanted::Session(SessionKey::Video(key)))),
+                Some(Err(error)) => wanted.push((source_id.clone(), Wanted::Unavailable(error))),
+                None => {}
+            },
             _ => {}
         }
     }
@@ -638,7 +546,10 @@ impl Live {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use bridge_contract::ProjectBlob;
+    use bridge_platform::{VideoKey, animation_key, scene_video_key};
+    use bridge_project::{AnimationSource, Rate};
+    use serde_json::{Value, json};
 
     use super::*;
 
@@ -672,5 +583,114 @@ mod tests {
         assert_eq!(key(&source("once")), expected(false));
         assert_eq!(key(&source("loop")), expected(true));
         assert_eq!(key(&source("something-new")), expected(false));
+    }
+
+    const VIDEO_ASSET: &str = "00000000-0000-4000-8000-000000000004";
+    const VIDEO_SOURCE: &str = "00000000-0000-4000-8000-000000000011";
+    const ANIMATION_SOURCE: &str = "00000000-0000-4000-8000-000000000022";
+
+    /// The fixture with a video element and an animation that is a video file on its first scene,
+    /// both visible, and the mixer channels `channels` (each lists the sources it names).
+    fn project_with_channels(channels: &[&[&str]], hide: &[&str]) -> Project {
+        let mut document: Value = serde_json::from_str(include_str!(
+            "../../bridge-project/tests/fixtures/studio/elements-all.json"
+        ))
+        .expect("json");
+        let project = &mut document["project"];
+        let asset = project["assets"]
+            .as_array_mut()
+            .expect("assets")
+            .iter_mut()
+            .find(|asset| asset["id"] == VIDEO_ASSET)
+            .expect("video asset");
+        asset["location"] = json!({ "kind": "storageKey", "key": "video" });
+        asset["metadata"]["sha256"] = json!("a".repeat(64));
+        let animation = project["sources"]
+            .as_array_mut()
+            .expect("sources")
+            .iter_mut()
+            .find(|source| source["id"] == ANIMATION_SOURCE)
+            .expect("animation source");
+        animation["mediaKind"] = json!("video");
+        animation["assetId"] = json!(VIDEO_ASSET);
+        let scene = &mut project["scenes"][0];
+        for element in scene["elements"].as_array_mut().expect("elements") {
+            if hide.iter().any(|id| element["sourceId"] == *id) {
+                element["visibility"] = json!(false);
+            }
+        }
+        let template = project["audioMixer"]["channels"][0].clone();
+        project["audioMixer"]["channels"] = Value::Array(
+            channels
+                .iter()
+                .enumerate()
+                .map(|(index, sources)| {
+                    let mut channel = template.clone();
+                    channel["id"] = json!(format!("00000000-0000-4000-8000-0000000001{index:02}"));
+                    channel["sourceIds"] = json!(sources);
+                    channel
+                })
+                .collect(),
+        );
+        let Value::Object(map) = document else { unreachable!() };
+        bridge_project::parse(&ProjectBlob(map)).expect("project").project
+    }
+
+    fn video_keys(project: &Project) -> Vec<(SourceId, VideoKey)> {
+        wanted(project, &project.scenes[0])
+            .into_iter()
+            .filter_map(|(id, wanted)| match wanted {
+                Wanted::Session(SessionKey::Video(key)) => Some((id, key)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_renderer_and_the_mixer_build_the_same_key_for_a_source() {
+        let project = project_with_channels(&[&[VIDEO_SOURCE], &[]], &[]);
+        let keys = video_keys(&project);
+        assert_eq!(keys.len(), 2);
+        for (id, key) in &keys {
+            let from_the_mixer = scene_video_key(&project, &project.scenes[0], id)
+                .expect("a visible element")
+                .expect("a key");
+            assert_eq!(*key, from_the_mixer, "{id}");
+        }
+        // The video source is in a channel and its decoder decodes the sound. The animation
+        // source is in none.
+        let sound = |wanted: &str| {
+            keys.iter()
+                .find(|(id, _)| id.to_string() == wanted)
+                .map(|(_, key)| key.sound)
+        };
+        assert_eq!(sound(VIDEO_SOURCE), Some(true));
+        assert_eq!(sound(ANIMATION_SOURCE), Some(false));
+    }
+
+    #[test]
+    fn a_source_with_no_channel_plays_the_key_it_always_had() {
+        let silent = video_keys(&project_with_channels(&[&[]], &[]));
+        assert_eq!(silent.len(), 2);
+        assert!(silent.iter().all(|(_, key)| !key.sound));
+        // Listing it changes the key by the one field, and by nothing else.
+        let listed = video_keys(&project_with_channels(&[&[VIDEO_SOURCE]], &[]));
+        for ((id, before), (_, after)) in silent.iter().zip(&listed) {
+            assert_eq!(
+                *after,
+                VideoKey {
+                    sound: id.to_string() == VIDEO_SOURCE,
+                    ..before.clone()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_hidden_element_has_no_key_for_the_mixer_and_none_for_the_renderer() {
+        let project = project_with_channels(&[&[VIDEO_SOURCE]], &[VIDEO_SOURCE]);
+        let keys = video_keys(&project);
+        assert_eq!(keys.len(), 1);
+        assert!(scene_video_key(&project, &project.scenes[0], &SourceId::from(VIDEO_SOURCE)).is_none());
     }
 }
