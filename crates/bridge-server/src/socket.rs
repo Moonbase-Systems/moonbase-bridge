@@ -418,7 +418,9 @@ fn request_id(frame: &ClientFrame) -> &RequestId {
         | ClientFrame::OverlayVoiceStop { id, .. }
         | ClientFrame::OverlayVoiceGain { id, .. }
         | ClientFrame::RecordingStart { id, .. }
-        | ClientFrame::RecordingStop { id, .. } => id,
+        | ClientFrame::RecordingStop { id, .. }
+        | ClientFrame::BenchmarkStart { id, .. }
+        | ClientFrame::BenchmarkCancel { id, .. } => id,
     }
 }
 
@@ -439,6 +441,8 @@ fn command_name(frame: &ClientFrame) -> &'static str {
         ClientFrame::OverlayVoiceGain { .. } => "overlay.voice.gain",
         ClientFrame::RecordingStart { .. } => "recording.start",
         ClientFrame::RecordingStop { .. } => "recording.stop",
+        ClientFrame::BenchmarkStart { .. } => "benchmark.start",
+        ClientFrame::BenchmarkCancel { .. } => "benchmark.cancel",
     }
 }
 

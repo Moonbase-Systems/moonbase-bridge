@@ -152,6 +152,110 @@ pub struct RecordingStatePayload {
     pub error: Option<ErrorPayload>,
 }
 
+/// What the benchmark is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BenchmarkState {
+    /// No benchmark ran since Bridge started, or none is wanted.
+    Idle,
+    /// Measuring. `progress` says what is being measured.
+    Running,
+    /// Finished. `result` holds the numbers.
+    Completed,
+    /// Ended before it finished, and `reason` says why. There is no `result`.
+    Cancelled,
+    /// Could not give a result, and `reason` says why. There is no `result`.
+    Failed,
+}
+
+/// What one step of the benchmark measures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BenchmarkKind {
+    /// How fast the renderer draws a frame and reads it back.
+    Render,
+    /// How fast one encoder takes frames.
+    Encode,
+}
+
+/// Where a running benchmark is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BenchmarkProgress {
+    /// The step being measured, counted from 1.
+    pub index: u32,
+    /// Steps in the whole run. Known when the run starts: 2 for the renderer and 2 for each
+    /// encoder.
+    pub total: u32,
+    /// What the step measures.
+    pub kind: BenchmarkKind,
+    /// The encoder, for an `encode` step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder: Option<String>,
+    /// Frame width of the step.
+    pub width: u32,
+    /// Frame height of the step.
+    pub height: u32,
+}
+
+/// Frames per second one stage reached at one frame size.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SpeedSample {
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
+    /// The speed. Always finite and above 0: a run that gave no number is not a sample.
+    pub fps: f64,
+}
+
+/// What one encoder reached.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EncoderSpeed {
+    /// Encoder id, as in `capabilities.encoders`.
+    pub id: String,
+    /// The sizes that gave a number. Empty when the encoder failed at once.
+    pub samples: Vec<SpeedSample>,
+    /// Present when a run of this encoder failed or ran out of time. A text for logs, not for the
+    /// operator. `samples` still holds the runs that worked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// The numbers of a finished benchmark. `render` and `encoders` are the shape Studio's
+/// recommendation reads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BenchmarkResult {
+    /// RFC 3339 time the run finished.
+    pub measured_at: String,
+    /// The GPU adapter the renderer was measured on, as `capabilities.renderer.adapter`.
+    pub adapter: String,
+    /// The renderer at each size that worked. Never empty in a `completed` result.
+    pub render: Vec<SpeedSample>,
+    /// Every working encoder, in Bridge's order. At least one has a sample.
+    pub encoders: Vec<EncoderSpeed>,
+}
+
+/// Body of a `benchmark.state` event. Added in 1.10.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BenchmarkStatePayload {
+    /// What the benchmark is doing now.
+    pub state: BenchmarkState,
+    /// Where the run is. Present while `state` is `running`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<BenchmarkProgress>,
+    /// Why the run ended, when `state` is `cancelled` or `failed`. A stable string: `user`,
+    /// `stream_started`, `recording_started`, `no_clients`, `timed_out`, `render_failed`,
+    /// `encoders_failed`. A newer Bridge may add more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The numbers. Present when `state` is `completed`, and only then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<BenchmarkResult>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,6 +273,30 @@ mod tests {
         assert_eq!(
             serde_json::to_value(RecordingState::Recording).expect("recording state"),
             "recording"
+        );
+    }
+
+    #[test]
+    fn a_running_benchmark_has_progress_and_no_result_or_reason() {
+        let payload = BenchmarkStatePayload {
+            state: BenchmarkState::Running,
+            progress: Some(BenchmarkProgress {
+                index: 3,
+                total: 6,
+                kind: BenchmarkKind::Encode,
+                encoder: Some("libx264".to_owned()),
+                width: 1920,
+                height: 1080,
+            }),
+            reason: None,
+            result: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&payload).expect("payload"),
+            serde_json::json!({
+                "state": "running",
+                "progress": { "index": 3, "total": 6, "kind": "encode", "encoder": "libx264", "width": 1920, "height": 1080 }
+            })
         );
     }
 }

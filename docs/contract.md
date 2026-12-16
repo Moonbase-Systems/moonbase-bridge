@@ -2,7 +2,7 @@
 
 The types live in `bridge-contract`. `schema/` is generated from them (`just schema`) and is what Studio turns into TypeScript. This document is the conversation those types describe. The decisions are in [ADR-006](./decisions.md).
 
-`CONTRACT_VERSION` is `1.9`. The rules below are binding from `1.0` on. `1.1` added `capabilities.projectFormatVersions` and `session.state.programSceneId`. `1.2` added the error codes `stream_not_configured` and `output_failed` and fills `capabilities.encoders`. A new error code is a minor change: Studio treats a code it does not know as a generic failure. `1.3` added `session.state.projectId` and `projectName`. `1.4` added `capabilities.renderer`, the features `program_preview` and `asset_upload`, `source.error.assetId`, the `runtime.stats` fields `renderFps`, `renderLateFrames`, and `encoderSkippedFrames`, and the HTTP endpoints `/assets` and `/program.mjpeg`. `1.5` added `Device.video` and `Device.formats`, the command `windows.list` with the event `windows.listed`, the `source.error` codes `device_busy`, `permission_denied`, and `window_ambiguous`, `capabilities.renderer.adapters`, the features `screen_capture`, `window_capture`, `camera_capture`, and `source_preview`, the `runtime.stats` fields `sources` and `previews`, and the HTTP endpoint `/sources/{sourceId}.mjpeg`. `1.6` added the features `audio_mix`, `audio_monitor`, `system_audio`, and `overlay_sounds`, the event `audio.levels`, the commands `overlay.voice.start`, `overlay.voice.stop`, `overlay.voice.gain` with the event `overlay.voice.ended`, and the `runtime.stats` field `audio`. `1.7` added the event `monitor.state`. `1.8` added the feature `scene_transitions`. `1.9` added the feature `recording`, the commands `recording.start` and `recording.stop`, the event `recording.state`, and the error code `recording_failed`.
+`CONTRACT_VERSION` is `1.10`. The rules below are binding from `1.0` on. `1.1` added `capabilities.projectFormatVersions` and `session.state.programSceneId`. `1.2` added the error codes `stream_not_configured` and `output_failed` and fills `capabilities.encoders`. A new error code is a minor change: Studio treats a code it does not know as a generic failure. `1.3` added `session.state.projectId` and `projectName`. `1.4` added `capabilities.renderer`, the features `program_preview` and `asset_upload`, `source.error.assetId`, the `runtime.stats` fields `renderFps`, `renderLateFrames`, and `encoderSkippedFrames`, and the HTTP endpoints `/assets` and `/program.mjpeg`. `1.5` added `Device.video` and `Device.formats`, the command `windows.list` with the event `windows.listed`, the `source.error` codes `device_busy`, `permission_denied`, and `window_ambiguous`, `capabilities.renderer.adapters`, the features `screen_capture`, `window_capture`, `camera_capture`, and `source_preview`, the `runtime.stats` fields `sources` and `previews`, and the HTTP endpoint `/sources/{sourceId}.mjpeg`. `1.6` added the features `audio_mix`, `audio_monitor`, `system_audio`, and `overlay_sounds`, the event `audio.levels`, the commands `overlay.voice.start`, `overlay.voice.stop`, `overlay.voice.gain` with the event `overlay.voice.ended`, and the `runtime.stats` field `audio`. `1.7` added the event `monitor.state`. `1.8` added the feature `scene_transitions`. `1.9` added the feature `recording`, the commands `recording.start` and `recording.stop`, the event `recording.state`, and the error code `recording_failed`. `1.10` added the feature `benchmark`, the commands `benchmark.start` and `benchmark.cancel`, and the event `benchmark.state`.
 
 ## Frame
 
@@ -105,6 +105,8 @@ Studio to Bridge. Each row is one `type`. The payload is the object inside `payl
 | `overlay.voice.gain` | `{ instanceId, volumeDb, muted }` | Change the gain of a voice. An unknown instance is `ack` and changes nothing. Added in 1.6. |
 | `recording.start` | `{}` | Record Program and Bridge's mix to a Matroska file (H.264 and AAC) in Bridge's own folder. No command carries a path: the folder is `--recording-dir`, or `Videos/MoonBase`. Needs a loaded document and session `ready`, `running`, or `stopping`, and recording `idle` or `error`; anything else is `invalid_state`. A document whose output profile cannot be recorded is `recording_failed` with `details.reason = "profile_invalid"`. Without the `recording` feature the answer is `not_supported`. `ack` means accepted: a full disk or a missing folder arrive as `recording.state` `error`. The recording does not need a stream and does not change the session or RTMP. Added in 1.9. |
 | `recording.stop` | `{}` | Finish the file. Valid in recording `starting` and `recording`. Added in 1.9. |
+| `benchmark.start` | `{}` | Measure the renderer and each working encoder with generated frames, for the configuration wizard. The command carries no numbers: Bridge decides the sizes, the bitrates and the time (see `benchmark.state`). `ack` means accepted; progress and the result arrive as `benchmark.state`. Refused with `invalid_state` and `details.reason` `stream_active` (session `running` or `stopping`), `recording_active` (recording `starting`, `recording` or `stopping`), or `benchmark_active` (one already runs). A recording in `idle` or `error` does not block it. Without the `benchmark` feature the answer is `not_supported`. Added in 1.10. |
+| `benchmark.cancel` | `{}` | End a running benchmark. Bridge answers `ack` after the encoder process is gone (at most 1 s), and `benchmark.state` `cancelled` with `reason` `user` comes before it. `ack` and no event when none runs. Added in 1.10. |
 
 ## Answers
 
@@ -149,6 +151,7 @@ Bridge to Studio. No `id`.
 | `overlay.voice.ended` | `{ instanceId, reason, code? }` |
 | `monitor.state` | `{ state, deviceId?, code?, message?, echoRisk }` |
 | `recording.state` | `{ state, since, folder?, file?, lowDisk, error? }` |
+| `benchmark.state` | `{ state, progress?, reason?, result? }` |
 
 `since` and `at` are RFC 3339 strings.
 
@@ -177,6 +180,33 @@ Bridge to Studio. No `id`.
 `recording.state` says what the recording is doing. Bridge sends it only with `recording`. `state` is `idle`, `starting` (the file opens, also after a change of the output profile), `recording`, `stopping`, or `error`. `since` is the time of the transition. `folder` is the folder Bridge writes to and `file` the name of the file, without the folder; both are absent until a recording has opened its file, and after `stopping` `file` still names the last file, so Studio can show what was recorded. `lowDisk` is `true` while little space is left on the disk (below 5 GiB): the recording goes on, and Bridge stops it cleanly, with a complete file, when less than 1 GiB is left, and refuses to start below 2 GiB. An `error` state carries `error` with the code `recording_failed` and `details.reason`: `disk_low` (too little space, at the start or while recording; the file is complete), `disk_full` (the disk filled before that; the file plays up to there), `folder_unavailable` (the folder cannot be created or written, or vanished), `file_exists` (a file of that name appeared first and nothing was overwritten), `write_failed` (the file stopped growing or could not be written), `not_finalized` (`ffmpeg` had to be killed or failed while finishing, so the file may lack its index but plays), `encoder_failed` (the encoder did not open; Bridge does not fall back to another one), `ffmpeg_missing`, `spawn_failed`, `start_timeout` (no data reached the file in time), `profile_invalid`, and `exited` (`ffmpeg` ended on its own). A newer Bridge may add reasons; Studio shows an unknown one as a general failure. `details` may carry `file`, `encoder`, `exitCode`, `freeBytes`, and `stderr` for logs.
 
 The recording is a third machine, independent of the other two. A recording never changes `session.state` (with only a recording the session stays `ready`) or `rtmp.state`, and `stream.*` commands, a lost RTMP connection, and closing Studio never change the recording. While a recording is `starting`, `recording`, or `stopping`, a `session.load` or `project.update` with another `project.id` is `invalid_state`; the same project is accepted. A change of the output profile (size or frame rate) during a recording closes the file and opens a new one: the state goes through `starting`, and there is a short gap between the two files. When a recording ends (to `idle` or `error`) Bridge also sends the unchanged `session.state` again, so a tab that waited for the end of a recording on air retries at once. Bridge repeats the newest `recording.state` after each handshake, after the snapshot, like `monitor.state` (the repeat reaches every connected tab, and is the same state again); without the feature there is none.
+
+`benchmark.state` says what the benchmark is doing. Bridge sends it only with `benchmark`, on every change, and repeats the newest one after each handshake, after the snapshot, like `monitor.state`. Until the first run the newest one is `{ "state": "idle" }`. After a finished run it is `completed` with its `result` until the next run starts, so a Studio that reconnects during or after a run sees where it is. `state` is `idle`, `running`, `completed`, `cancelled`, or `failed`.
+
+A run measures in this order and reports each step before it starts, with `progress` `{ index, total, kind, encoder?, width, height }` (`index` from 1, `kind` `render` or `encode`):
+
+1. The renderer at 1920×1080, then at 2560×1440, about 1 s each.
+2. Each working encoder at 1920×1080, in the order of `capabilities.encoders`, about 4.5 s each.
+3. Each encoder that reached at least 90 fps at 1920×1080 at 2560×1440. Every other encoder that worked at 1920×1080 at 1280×720. Bridge runs the 2560×1440 group first.
+
+`total` is `2 + 2 × encoders` and is known at the first event. An encoder that failed at 1920×1080 has no second step: `index` jumps over it, so the last step has `index` equal to `total`. Bridge encodes with the arguments of a stream (same filter, options, keyframes), at 60 fps and a bitrate of 4500 kb/s at 720p, 6000 at 1080p and 12000 at 1440p, writes the frames as fast as `ffmpeg` takes them, and throws the output away. The speed is the frames between two progress reports of `ffmpeg` over a 3 s window that opens after 1 s and 30 frames of warm-up. The renderer is measured with a fixed synthetic scene on a second compositor on the adapter the renderer uses, with the frame read back. Both numbers are upper bounds: a real scene adds capture uploads, and a game running at the same time takes the GPU and the CPU.
+
+The run ends in one of these ways:
+
+| `state` | `reason` | When |
+| --- | --- | --- |
+| `completed` | none | Finished. `result` is present. |
+| `cancelled` | `user` | `benchmark.cancel`. |
+| `cancelled` | `stream_started` | `stream.start` or `stream.resume` arrived. Bridge ended the run and waited for the encoder process to exit, at most 1 s, before it passed the command on. The command is never refused or delayed longer because of a benchmark, and an invalid one still gets its own error. |
+| `cancelled` | `recording_started` | `recording.start` arrived, handled the same way. |
+| `cancelled` | `no_clients` | No Studio was connected for 1 s, or Bridge is shutting down. |
+| `failed` | `timed_out` | The whole run took more than 60 s. |
+| `failed` | `render_failed` | The renderer gave no number at any size. |
+| `failed` | `encoders_failed` | No encoder gave a number at any size. |
+
+A newer Bridge may add reasons; Studio shows an unknown one as a general failure. `cancelled` and `failed` carry no `result`, and neither does `running`.
+
+`result` is `{ measuredAt, adapter, render, encoders }`. `render` is a list of `{ width, height, fps }`, one for each size that worked, and never empty. `encoders` is `{ id, samples, error? }` for every working encoder, in Bridge's order, and at least one has a sample. `samples` has the same shape as `render` and holds the sizes that worked; every `fps` is finite and above 0. `error` is set when a run of that encoder failed or ran out of time (8 s), as text for logs, and `samples` then holds what did work: possibly one sample, possibly none. `render` and `encoders[].samples` are the `BenchmarkInput` of Studio's recommendation, without conversion. A software renderer (`capabilities.renderer.software`) is measured like any other. One failing encoder does not end the run.
 
 `runtime.stats.audio` is `{ filledMs, droppedMs, programDelayMs, sources }`. `filledMs` is the silence the writer added because the mix was late, and `droppedMs` the audio it dropped because the mix ran ahead. Both count from the moment the publication is `live`, for each `ffmpeg` run, like `encoderSkippedFrames`: a reconnect starts them at 0. `programDelayMs` is how far the mix runs behind real time. `sources` lists `{ sourceId, driftPpm, bufferMs }` for each audio source. The field is `null` while Bridge does not mix. A 1.5 Bridge omits it. Added in 1.6.
 
@@ -298,6 +328,8 @@ Valid commands per session state:
 | `devices.list` | every state |
 | `windows.list` | every state |
 | `overlay.voice.start`, `overlay.voice.stop`, `overlay.voice.gain` | `ready`, `running`, `stopping` (a document is loaded) |
+| `benchmark.start` | `connected`, `ready`, `error`, with no recording `starting`, `recording` or `stopping`, and no benchmark running |
+| `benchmark.cancel` | every state |
 
 | `recording.start` | `ready`, `running`, `stopping` (a document is loaded), with recording `idle` or `error` |
 | `recording.stop` | any session state, with recording `starting` or `recording` |
@@ -334,5 +366,16 @@ Recording, after `hello`, for a Bridge with the `recording` feature. It has no e
 | `recording` | the output profile changed | `starting` (a new file) |
 | `stopping` | the file is finished | `idle` |
 | `starting`, `recording`, `stopping` | the recording failed | `error` |
+
+Benchmark, after `hello`, for a Bridge with the `benchmark` feature. It runs beside the other machines and yields to them.
+
+| From | Cause | To |
+| --- | --- | --- |
+| `idle`, `completed`, `cancelled`, `failed` | `benchmark.start` | `running` |
+| `running` | all steps done, an encoder has a number | `completed` |
+| `running` | `benchmark.cancel`, `stream.start`, `stream.resume`, `recording.start`, no Studio connected | `cancelled` |
+| `running` | over 60 s, no renderer number, no encoder number | `failed` |
+
+`stream.start`, `stream.resume` and `recording.start` end a running benchmark first: they are passed on only after the encoder process of the benchmark has exited (at most 1 s). Nothing else moves the benchmark: `session.*`, `project.*`, `program.*` and `stream.stop` leave it alone.
 
 A report from the recorder that no longer fits the state (for example "started" after `recording.stop`) changes nothing. `recording.start` in any other state, and `recording.stop` in `idle`, `stopping`, and `error`, is `invalid_state`.

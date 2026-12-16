@@ -41,7 +41,7 @@ pub enum Command {
 }
 
 impl Command {
-    /// The session command inside a frame. `None` for `hello`, `devices.list`, `windows.list` and `overlay.voice.*`.
+    /// The session command inside a frame. `None` for `hello`, `devices.list`, `windows.list`, `overlay.voice.*` and `benchmark.*`.
     pub fn from_frame(frame: ClientFrame) -> Option<Self> {
         Some(match frame {
             ClientFrame::SessionLoad { payload, .. } => Self::Load(payload),
@@ -58,7 +58,9 @@ impl Command {
             | ClientFrame::WindowsList { .. }
             | ClientFrame::OverlayVoiceStart { .. }
             | ClientFrame::OverlayVoiceStop { .. }
-            | ClientFrame::OverlayVoiceGain { .. } => {
+            | ClientFrame::OverlayVoiceGain { .. }
+            | ClientFrame::BenchmarkStart { .. }
+            | ClientFrame::BenchmarkCancel { .. } => {
                 return None;
             }
         })

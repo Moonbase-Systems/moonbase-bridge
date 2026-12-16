@@ -38,13 +38,14 @@ pub use frame::{
 };
 pub use hello::{
     AdapterInfo, BridgeHello, Capabilities, ClientHello, ClientInfo, DevicePlatform, EncoderInfo, FEATURE_ASSET_UPLOAD,
-    FEATURE_AUDIO_MIX, FEATURE_AUDIO_MONITOR, FEATURE_CAMERA_CAPTURE, FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW,
-    FEATURE_RECORDING, FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO,
-    FEATURE_WINDOW_CAPTURE, HealthResponse, RendererInfo,
+    FEATURE_AUDIO_MIX, FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_CAMERA_CAPTURE, FEATURE_OVERLAY_SOUNDS,
+    FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING, FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE,
+    FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO, FEATURE_WINDOW_CAPTURE, HealthResponse, RendererInfo,
 };
 pub use ids::{DeviceId, RequestId, SceneId, SourceId};
 pub use state::{
+    BenchmarkKind, BenchmarkProgress, BenchmarkResult, BenchmarkState, BenchmarkStatePayload, EncoderSpeed,
     MonitorState, MonitorStatePayload, RecordingState, RecordingStatePayload, RtmpState, RtmpStatePayload,
-    SessionState, SessionStatePayload,
+    SessionState, SessionStatePayload, SpeedSample,
 };
 pub use version::{CONTRACT_VERSION, Version};

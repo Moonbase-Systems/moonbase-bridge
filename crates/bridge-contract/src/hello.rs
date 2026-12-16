@@ -61,6 +61,10 @@ pub const FEATURE_SCENE_TRANSITIONS: &str = "scene_transitions";
 /// in Bridge's folder, and `recording.state` is sent. Added in 1.9.
 pub const FEATURE_RECORDING: &str = "recording";
 
+/// `capabilities.features` value: `benchmark.start` and `benchmark.cancel` measure the renderer
+/// and each encoder, and `benchmark.state` is sent. Added in 1.10.
+pub const FEATURE_BENCHMARK: &str = "benchmark";
+
 /// A GPU adapter Bridge can render with. Added in 1.5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

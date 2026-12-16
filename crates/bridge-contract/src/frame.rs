@@ -17,7 +17,9 @@ use crate::event::{
 };
 use crate::hello::{BridgeHello, ClientHello};
 use crate::ids::RequestId;
-use crate::state::{MonitorStatePayload, RecordingStatePayload, RtmpStatePayload, SessionStatePayload};
+use crate::state::{
+    BenchmarkStatePayload, MonitorStatePayload, RecordingStatePayload, RtmpStatePayload, SessionStatePayload,
+};
 
 /// Largest frame the transport accepts, in bytes.
 ///
@@ -48,6 +50,8 @@ pub const CLIENT_COMMANDS: &[&str] = &[
     "overlay.voice.gain",
     "recording.start",
     "recording.stop",
+    "benchmark.start",
+    "benchmark.cancel",
 ];
 
 /// Payload of a command that takes no parameters.
@@ -124,6 +128,13 @@ pub enum ClientFrame {
     /// Finish the recording. Added in 1.9.
     #[serde(rename = "recording.stop")]
     RecordingStop { id: RequestId, payload: Empty },
+    /// Measure the renderer and each encoder. Carries no numbers: Bridge decides what to measure.
+    /// Added in 1.10.
+    #[serde(rename = "benchmark.start")]
+    BenchmarkStart { id: RequestId, payload: Empty },
+    /// End a running benchmark. `ack` when none runs. Added in 1.10.
+    #[serde(rename = "benchmark.cancel")]
+    BenchmarkCancel { id: RequestId, payload: Empty },
 }
 
 /// A frame Bridge sends.
@@ -180,6 +191,9 @@ pub enum ServerFrame {
     /// What the recording is doing. Sent with `recording` only. Added in 1.9.
     #[serde(rename = "recording.state")]
     RecordingState { payload: RecordingStatePayload },
+    /// What the benchmark is doing. Sent with `benchmark` only. Added in 1.10.
+    #[serde(rename = "benchmark.state")]
+    BenchmarkState { payload: BenchmarkStatePayload },
 }
 
 /// Failure of [`parse_client_frame`].
