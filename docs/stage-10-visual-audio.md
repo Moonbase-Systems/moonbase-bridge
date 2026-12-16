@@ -47,6 +47,36 @@ Operator pauzuje, zatrzymuje, wznawia i restartuje film. Plan: `plans-stage10/pl
 
 `just av-check-win media-control`, `media-control-click` i `media-control-hold` (około 4 minuty razem). Granice w `tools/video-sound.mjs` to wartości początkowe: pauza ma dać nieruchomy obraz i ciszę w ciągu 200 ms, ten sam dekoder po Play, zgodność obrazu i dźwięku po Play i Restart (średnia 16 ms, para 40 ms), największy skok próbki najwyżej 1,1 raza skoku stałego tonu, Restart poniżej 500 ms, Stop i Play poniżej 100 ms (mierzone w `audio.levels`, które przychodzą co około 67 ms, więc to granica gruba). Blokada musi przeżyć zmianę suwaka, wyłączenie i włączenie dźwięku oraz 15 s w innej scenie. Trzask przy wznowieniu: wznowiony dźwięk zaczyna od próbki w fazie tonu, której pauza nie zna, więc krok przy wznowieniu może być duży. Przebieg `media-control-click` to zmierzy, a wynik trzeba obejrzeć.
 
+## Pozycja filmu w `audio.levels` (`positionMs`, kontrakt 1.12)
+
+Kanał z dokładnie jednym filmem niesie `positionMs`: miejsce w filmie dźwięku, który właśnie wychodzi z odsłuchu. Studio prowadzi po nim swoją wyciszoną kopię filmu na płótnie.
+
+**Jak powstaje.**
+- Wątek `video-sound` przy każdej paczce dźwięku (10 ms) zapisuje kotwicę w `FilmClock` sinka: kiedy (zegar mediów) zaczął się bieg, od którego miejsca w pliku (`seek`), jaki jest okres pętli i od kiedy trwa ten ciągły odcinek dźwięku. Kotwica nie rusza się sama: pozycję liczy dopiero zadanie `audio.levels` dla czasu „teraz minus opóźnienie”. Muteks jest tylko między dekoderem a zadaniem poziomów; wątek `audio-mix` go nie dotyka.
+- Opóźnienie od paczki do ucha: rezerwa wejścia i resampler (30,7 ms), efekty kanału (własny łańcuch kanału, bo odsłuch jest przed opóźnieniem programu i przed masterem), rezerwa odsłuchu i resampler (20,7 ms), bufor urządzenia (`padding_ms`, zmierzony przy każdym napełnieniu) i silnik systemu (10 ms, założony stały). Gdy odsłuch nie gra, przyjmowane jest 50 ms.
+- Pozycja = `seek + (t − start biegu)`, a przy pętli reszta z dzielenia przez okres.
+- **Okres pętli jest mierzony**, bo długość, którą plik podaje, myli się o milisekundy do dziesiątych części sekundy (przy pętli 2 s błąd 19 ms to 35 s na godzinę). W tle, raz na plik (skrót), startuje `ffmpeg`: trzy pętle (`-stream_loop 2`), dźwięk dekodowany, obraz kopiowany, plus drugi odczyt pliku, który mówi, ile paczek ma jedna pętla. Okres to odległość końca drugiej pętli od końca trzeciej. Pierwszej pętli nie bierze się pod uwagę: Opus w WebM ma w niej ucięty pierwszy pakiet i druga pętla jest o 0,5 ms dalej. Pomiar zaczyna się po 300 ms dźwięku (nie zabiera procesora startowi), na Windows z niskim priorytetem, kończy się z sesją albo z Bridge'em (`child_guard`) i po 60 s się poddaje. Film bez dźwięku i film grany raz (bez pętli) nie są mierzone.
+- Ten sam okres służy do pozycji wznowienia (`Player::offset`).
+
+**Kiedy nie ma pozycji (`positionMs` nie jest wysyłane).**
+- Pętla, której okres jeszcze nie jest zmierzony albo pomiar się nie udał: lepiej nic niż błąd rosnący z każdą pętlą.
+- Prędkość inna niż 1, przycięcie (`startMs`, `endMs`): płótno ich nie obsługuje.
+- Pauza, stop, restart, koniec, błąd dekodera, zamknięcie sesji: kotwica jest czyszczona. Po restarcie i po skoku dźwięku (starved wątek, przesunięcie zegara) nowy odcinek zaczyna się dopiero od swojego pierwszego dźwięku, więc stara pozycja nie jest przypisana nowemu.
+- Wejście filmu nie jest `live`, albo w kanale są dwa filmy.
+- Czas, dla którego liczona jest pozycja, wypada po najnowszej zapisanej paczce (wątek zagłodzony).
+
+**Limity.**
+- Opóźnienie Bluetooth (zwykle 100 do 250 ms) nie jest znane Bridge'owi: cel dotyczy wyjść przewodowych.
+- 10 ms silnika systemu to założenie, a bufor urządzenia jest wartością z ostatniego napełnienia.
+- Na `WebM` z Opusem dźwięk w pętlach od drugiej leży o ok. 23 ms za linią czasu obrazu (zmierzone `ffmpeg` 6.1 w teście dekodowania). `positionMs` mówi, gdzie na linii czasu pliku jest dźwięk, nie gdzie jest sama treść. Nie sprawdzono, czy to samo dotyczy `ffmpeg` 8.1.4.
+- Okres zmierzony jest dokładny do mikrosekund dla MP4 z AAC i WebM z Opusem (porównanie z odstępem kliknięć w prawdziwym dekodowaniu, test `the_period_is_what_the_decode_of_the_loop_plays`).
+
+**Czego nie sprawdzono.**
+- Pomiaru od końca do końca (obraz na płótnie wobec raportu i prawdziwego dźwięku, przypadek `film-sync` w `tools/av-check.mjs`): robi właściciel na Windows.
+- `ffmpeg` 8.1.4: lokalnie jest 6.1.1. Ręcznie sprawdzono też 8.0.1 z Windows na dwóch plikach (okres zgodny z odstępem kliknięć do 0,5 ms); test jednostkowy z prawdziwym `ffmpeg` używa tego, co jest na `PATH`.
+- Okresu dla filmów dłuższych niż kilka minut ani pomiaru w czasie (godziny pętli) na prawdziwym dźwięku.
+- Prawdziwego odsłuchu (urządzenie, bufor, silnik): bez pętli zwrotnej tego nie da się sprawdzić.
+
 ## Limity
 
 - Dźwięk wideo nigdy nie wstrzymuje obrazu: brakujący dźwięk to cisza, spóźniony jest odrzucany. Spóźniona klatka jest odrzucana, dopóki dźwięk jest na czas (najwyżej 8 pod rząd), potem zegar się opóźnia, jak bez dźwięku.
