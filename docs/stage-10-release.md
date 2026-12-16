@@ -44,6 +44,15 @@ Przygotowanie pakietu `moonbase-bridge-<wersja>-windows-x64.zip`. **Nic nie jest
 9. Sprawdzenie na Windowsie (orkiestrator, poza tym zadaniem).
 10. Link do pobrania w Studio (osobne zadanie).
 
+## Wynik na Linuksie
+
+Kroki 1 do 8 zrobione na Linuksie (cross-build przez cargo-xwin). Nic nie uruchomiono na Windowsie.
+
+- `just package-win https://studio.example` i `just package-win` przechodzą sprawdzenie `tools/check-package.mjs`. Zip jest powtarzalny: dwa złożenia z tego samego exe dają ten sam SHA-256.
+- Exe z `+crt-static` importuje tylko biblioteki systemowe (kernel32, d3d11, mfplat i podobne), bez `vcruntime*`, `msvcp*` i `api-ms-win-crt-*`. Podsystem 2, x64.
+- **Celowa porażka.** Ten sam build bez `+crt-static`, potem `just assemble-win`: sprawdzenie kończy się kodem 1 z komunikatami `moonbase-bridge.exe imports vcruntime140.dll` i `imports api-ms-win-crt-*.dll (heap, locale, math, runtime, stdio, string)`. Po przywróceniu flagi pakiet przechodzi.
+- **Odstępstwo od planu.** Generator cargo-about nie znajduje plików licencji pisanych małymi literami (`license-mit` w 12 crate'ach `windows*`) ani niestandardnego pliku `libm`. Zamiast dopisywać je do ręcznej listy, `about.toml` ma dla nich wpisy `clarify` z sumą kontrolną pliku: zmieniony plik zatrzymuje generowanie. Ręcznie zostają tylko `harfrust`, `profiling` i `spirv`.
+
 ## Czego nie sprawdzono
 
 - Zachowania na Windowsie: podwójne kliknięcie, druga instancja, `stop-bridge.cmd`, SmartScreen dla plików ze zipa, Bridge na runnerze GitHuba bez GPU.
