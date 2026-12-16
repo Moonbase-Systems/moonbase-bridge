@@ -13,7 +13,7 @@ use bridge_encoder::{FfmpegConfig, FfmpegOutput, Telemetry, candidates, locate, 
 use bridge_platform::{
     AudioManager, FakeAudioSessions, FakeScript, FakeSignal, MediaClock, test_tone_key, test_tone_script,
 };
-use bridge_render::{Compositor, FrameBus, Gpu, ProgramRenderer, Size};
+use bridge_render::{Compositor, Frame, FrameBus, Gpu, ProgramRenderer, Size};
 use bridge_session::{LoadedProject, Output, OutputCommand, OutputEvent, ProgramView, Reporter, StreamSettings};
 use serde_json::{Value, json};
 use tokio::process::Command;
@@ -253,25 +253,26 @@ async fn publishes_the_color_background() {
 
 /// One decoded frame from the live stream. Retries past the black frame written before the first draw.
 async fn grab_center(ffmpeg: &std::path::Path, url: &str, key: &str, width: u32, height: u32) -> [u8; 3] {
+    grab_center_with(ffmpeg, url, key, width, height, &[]).await
+}
+
+/// [`grab_center`] with extra decoder arguments (a `-vf`, for one).
+async fn grab_center_with(
+    ffmpeg: &std::path::Path,
+    url: &str,
+    key: &str,
+    width: u32,
+    height: u32,
+    extra: &[&str],
+) -> [u8; 3] {
     let pixels = (width as usize) * (height as usize);
     let mut last = String::new();
     for _ in 0..8 {
         let output = Command::new(ffmpeg)
-            .args([
-                "-v",
-                "error",
-                "-rw_timeout",
-                "5000000",
-                "-i",
-                &format!("{url}/{key}"),
-                "-frames:v",
-                "1",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgb24",
-                "pipe:1",
-            ])
+            .args(["-v", "error", "-rw_timeout", "5000000", "-i", &format!("{url}/{key}")])
+            .args(["-frames:v", "1"])
+            .args(extra)
+            .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
             .output();
         let output = timeout(Duration::from_secs(20), output)
             .await
@@ -290,6 +291,102 @@ async fn grab_center(ffmpeg: &std::path::Path, url: &str, key: &str, width: u32,
         tokio::time::sleep(Duration::from_millis(400)).await;
     }
     panic!("no program frame from RTMP: {last}");
+}
+
+/// What `ffmpeg` prints for the video stream of the live stream, e.g. `yuv420p(tv, bt709, progressive)`.
+async fn video_line(ffmpeg: &std::path::Path, url: &str, key: &str) -> String {
+    let mut last = String::new();
+    for _ in 0..8 {
+        let output = Command::new(ffmpeg)
+            .args(["-hide_banner", "-rw_timeout", "5000000", "-i", &format!("{url}/{key}")])
+            .args(["-frames:v", "1", "-f", "null", "-"])
+            .output();
+        let output = timeout(Duration::from_secs(20), output)
+            .await
+            .expect("ffmpeg in time")
+            .expect("ffmpeg");
+        last = String::from_utf8_lossy(&output.stderr).into_owned();
+        if let Some(line) = last.lines().find(|line| line.contains("Video:")) {
+            return line.trim().to_owned();
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    panic!("no video stream from RTMP: {last}");
+}
+
+/// MoonBase green goes through the encoder and the RTMP server and arrives as the same color for a
+/// viewer who reads HD video as BT.709. Needs no GPU: the frames are drawn here.
+#[tokio::test]
+#[ignore = "needs ffmpeg and an RTMP server; run with `just e2e-rtmp`"]
+async fn publishes_colors_in_bt709() {
+    const KEY: &str = "e2e-bt709";
+    const WIDTH: u32 = 1280;
+    const HEIGHT: u32 = 720;
+    const GREEN: [u8; 3] = [33, 255, 136];
+    const TOLERANCE: u8 = 4;
+
+    let ffmpeg = locate(None).expect("ffmpeg on PATH");
+    let encoders = probe_encoders(&ffmpeg, candidates(), Duration::from_secs(5)).await;
+    assert!(!encoders.is_empty(), "no working encoder");
+    let url = std::env::var("MOONBASE_E2E_RTMP").unwrap_or_else(|_| "rtmp://127.0.0.1:1935/live".to_owned());
+
+    let bus = FrameBus::new();
+    let drawing = {
+        let bus = bus.clone();
+        tokio::spawn(async move {
+            let mut data = Vec::with_capacity((WIDTH * HEIGHT * 4) as usize);
+            for _ in 0..WIDTH * HEIGHT {
+                data.extend([GREEN[0], GREEN[1], GREEN[2], 255]);
+            }
+            for seq in 0..=u64::MAX {
+                bus.publish(Some(Arc::new(Frame {
+                    seq,
+                    width: WIDTH,
+                    height: HEIGHT,
+                    drawn_ns: 0,
+                    data: data.clone(),
+                })));
+                tokio::time::sleep(Duration::from_millis(33)).await;
+            }
+        })
+    };
+
+    let (reporter, mut reports) = Reporter::channel();
+    let (telemetry_tx, _telemetry) = watch::channel(Telemetry::default());
+    let config = FfmpegConfig::new(Some(ffmpeg.clone()), encoders).with_program(bus);
+    let mut output = FfmpegOutput::new(config, reporter, telemetry_tx, None);
+    output.command(OutputCommand::Start(settings_key(&url, WIDTH, HEIGHT, 30.0, KEY)));
+    let first = timeout(Duration::from_secs(15), reports.recv())
+        .await
+        .expect("report in time");
+    assert_eq!(first, Some(OutputEvent::Live));
+
+    // The input matrix is named, so the check does not depend on how `ffmpeg` reads the tag.
+    let pixel = grab_center_with(
+        &ffmpeg,
+        &url,
+        KEY,
+        WIDTH,
+        HEIGHT,
+        &["-vf", "scale=in_color_matrix=bt709:in_range=tv"],
+    )
+    .await;
+    let line = video_line(&ffmpeg, &url, KEY).await;
+    eprintln!("BT.709 decode of {GREEN:?}: {pixel:?}; {line}");
+    output.command(OutputCommand::Stop);
+    let stopped = timeout(Duration::from_secs(10), reports.recv())
+        .await
+        .expect("stop in time");
+    assert_eq!(stopped, Some(OutputEvent::Stopped));
+    drawing.abort();
+
+    for (channel, (got, want)) in pixel.into_iter().zip(GREEN).enumerate() {
+        assert!(
+            got.abs_diff(want) <= TOLERANCE,
+            "channel {channel} is {got}, want {want} ± {TOLERANCE} ({pixel:?})"
+        );
+    }
+    assert!(line.contains("tv, bt709"), "the stream is not tagged BT.709: {line}");
 }
 
 const BLACK_SCENE: &str = "00000000-0000-4000-8000-000000000002";

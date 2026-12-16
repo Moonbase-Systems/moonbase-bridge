@@ -1,6 +1,6 @@
 //! The `ffmpeg` command line for one publication.
 
-use crate::encoders::{global_args, video_args};
+use crate::encoders::{colour_args, global_args, video_args};
 use crate::target::Target;
 use bridge_project::Rate;
 
@@ -149,7 +149,7 @@ fn with_output(job: &EncoderJob, output: String) -> Vec<String> {
     }
 
     args.extend(["-map", "0:v", "-map", "1:a"].map(str::to_owned));
-    args.extend(video_args(&job.encoder));
+    args.extend(colour_args(&job.encoder).into_iter().chain(video_args(&job.encoder)));
     let video = job.video_bitrate_kbps;
     let gop = job.gop().to_string();
     args.extend([
@@ -224,6 +224,8 @@ mod tests {
              -re -f lavfi -i testsrc2=size=1920x1080:rate=30000/1001 \
              -re -f lavfi -i sine=frequency=1000:sample_rate=48000 \
              -map 0:v -map 1:a \
+             -vf scale=out_color_matrix=bt709:out_range=tv \
+             -colorspace bt709 -color_primaries bt709 -color_trc bt709 \
              -c:v libx264 -preset veryfast -tune zerolatency -profile:v high -pix_fmt yuv420p -sc_threshold 0 \
              -b:v 4500k -maxrate 4500k -bufsize 9000k -g 60 -keyint_min 60 \
              -force_key_frames expr:gte(t,n_forced*2) \
@@ -242,6 +244,8 @@ mod tests {
              -f rawvideo -pix_fmt rgba -s 1920x1080 -framerate 30000/1001 -i pipe:0 \
              -re -f lavfi -i anullsrc=r=48000:cl=stereo \
              -map 0:v -map 1:a \
+             -vf scale=out_color_matrix=bt709:out_range=tv \
+             -colorspace bt709 -color_primaries bt709 -color_trc bt709 \
              -c:v libx264 -preset veryfast -tune zerolatency -profile:v high -pix_fmt yuv420p -sc_threshold 0 \
              -b:v 4500k -maxrate 4500k -bufsize 9000k -g 60 -keyint_min 60 \
              -force_key_frames expr:gte(t,n_forced*2) \
@@ -263,6 +267,8 @@ mod tests {
              -thread_queue_size 1024 -f rawvideo -pix_fmt rgba -s 1920x1080 -framerate 30000/1001 -i pipe:0 \
              -thread_queue_size 1024 -probesize 32 -f f32le -ar 48000 -ac 2 -i tcp://127.0.0.1:50123 \
              -map 0:v -map 1:a \
+             -vf scale=out_color_matrix=bt709:out_range=tv \
+             -colorspace bt709 -color_primaries bt709 -color_trc bt709 \
              -c:v libx264 -preset veryfast -tune zerolatency -profile:v high -pix_fmt yuv420p -sc_threshold 0 \
              -b:v 4500k -maxrate 4500k -bufsize 9000k -g 60 -keyint_min 60 \
              -force_key_frames expr:gte(t,n_forced*2) \
@@ -292,6 +298,12 @@ mod tests {
             let args = build_args(&job(encoder, 30.0));
             let codec = args.iter().position(|arg| arg == "-c:v").expect("-c:v");
             assert_eq!(args[codec + 1], encoder);
+            assert_eq!(args.iter().filter(|arg| *arg == "-vf").count(), 1, "{encoder}");
+            let joined = args.join(" ");
+            assert!(
+                joined.contains("-colorspace bt709 -color_primaries bt709 -color_trc bt709"),
+                "{encoder}"
+            );
             assert_eq!(
                 args.last().map(String::as_str),
                 Some("rtmp://127.0.0.1:1935/live/moonbase")
@@ -312,7 +324,9 @@ mod tests {
         let device = args.iter().position(|arg| arg == "-vaapi_device").expect("device");
         let input = args.iter().position(|arg| arg == "-i").expect("input");
         assert!(device < input);
-        assert!(args.contains(&"format=nv12,hwupload".to_owned()));
+        // One `-vf`: the scale comes before the upload.
+        assert_eq!(args.iter().filter(|arg| *arg == "-vf").count(), 1);
+        assert!(args.contains(&"scale=out_color_matrix=bt709:out_range=tv,format=nv12,hwupload".to_owned()));
     }
 
     #[test]

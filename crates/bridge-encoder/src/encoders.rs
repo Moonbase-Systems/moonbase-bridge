@@ -116,6 +116,33 @@ pub(crate) fn global_args(id: &str) -> Vec<String> {
     }
 }
 
+/// The filter that hands frames to a hardware encoder, last in the video chain.
+pub(crate) fn upload_filter(id: &str) -> Option<&'static str> {
+    (id == "h264_vaapi").then_some("format=nv12,hwupload")
+}
+
+/// How RGB becomes YUV, and what the stream says about it. `ffmpeg` converts with BT.601 by
+/// default and leaves the stream untagged, and players read untagged HD video as BT.709, so the
+/// colors shift (green 33,255,136 arrives as 14,225,133). Convert with BT.709, limited range, and
+/// tag it. The one `-vf` also carries the encoder's upload filter: a second `-vf` would replace it.
+pub(crate) fn colour_args(id: &str) -> Vec<String> {
+    let mut chain = String::from("scale=out_color_matrix=bt709:out_range=tv");
+    if let Some(upload) = upload_filter(id) {
+        chain.push(',');
+        chain.push_str(upload);
+    }
+    let mut args = vec!["-vf".to_owned(), chain];
+    args.extend(strings(&[
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+    ]));
+    args
+}
+
 /// Video encoder options without bitrate and keyframes.
 pub(crate) fn video_args(id: &str) -> Vec<String> {
     match id {
@@ -161,7 +188,7 @@ pub(crate) fn video_args(id: &str) -> Vec<String> {
             "-forced_idr",
             "1",
         ]),
-        "h264_vaapi" => strings(&["-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-rc_mode", "CBR"]),
+        "h264_vaapi" => strings(&["-c:v", "h264_vaapi", "-rc_mode", "CBR"]),
         LIBX264 => strings(&[
             "-c:v",
             LIBX264,

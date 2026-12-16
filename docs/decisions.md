@@ -203,3 +203,13 @@ The `browser` source is a separate question. It needs an engine that renders a p
 - A frame clock in the writer keeps the stream at a constant rate whatever the GPU does. An unbounded queue of frames would only turn a slow encoder into growing delay; the one that lines the picture up with the sound holds 250 ms at most, whatever the encoder does.
 - An editor that waits for Bridge for every drag would lag by a render, an encode, and a decode, and Studio must work without Bridge anyway. Professional mixers also pair an editing preview with a separate Program monitor. MJPEG into an `<img>` needs no decoder code and stays out of the WebSocket event queue. H.264 with WebCodecs can replace it behind the same panel if a full-rate monitor is needed.
 - Rendering a video file, cameras, blur, text outline and shadow, and transitions are later stages.
+
+## ADR-012: The stream is BT.709, limited range, and says so
+
+**Decision:** Every `ffmpeg` job that turns Program RGBA into H.264 gets `-vf scale=out_color_matrix=bt709:out_range=tv` and `-colorspace bt709 -color_primaries bt709 -color_trc bt709`. For VA-API the scale is the first part of the same `-vf` (`scale=…,format=nv12,hwupload`); there is one `-vf`. The recorder files of stage 10 use the same arguments.
+
+**Why:**
+
+- Without them `ffmpeg` converts RGB to YUV with the BT.601 matrix and leaves the stream untagged. Players read untagged HD video as BT.709, so colors shift: MoonBase green (33, 255, 136) reached a viewer as (14, 225, 133), and pure red picked up 23 of green. With the arguments it arrives as (32, 254, 135).
+- The e2e test `publishes_colors_in_bt709` decodes with an explicit BT.709 matrix and checks the tag, so it holds whichever way a player treats a tag.
+- RTMP arguments are therefore not byte-identical to those before this change; they are stable from here on, and the golden tests pin them.

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use bridge_contract::EncoderInfo;
 use tokio::task::JoinSet;
 
-use crate::encoders::{global_args, info, spec, video_args};
+use crate::encoders::{global_args, info, spec, upload_filter, video_args};
 use crate::process::ffmpeg_command;
 
 /// The first line of `ffmpeg -version`, for example `ffmpeg version 7.1 ...`.
@@ -93,6 +93,7 @@ async fn test_encode(ffmpeg: &Path, id: &str, timeout: Duration) -> Result<(), S
             "-frames:v",
             "3",
         ])
+        .args(upload_filter(id).into_iter().flat_map(|filter| ["-vf", filter]))
         .args(video_args(id))
         .args(["-f", "null", "-"])
         .stderr(Stdio::piped());

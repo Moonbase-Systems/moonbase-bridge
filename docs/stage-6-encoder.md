@@ -98,6 +98,7 @@ Wspólne:
 -hide_banner -loglevel warning -nostats -progress pipe:1 -stats_period 1
 ... wejścia ...
 -map 0:v -map 1:a
+-vf scale=out_color_matrix=bt709:out_range=tv -colorspace bt709 -color_primaries bt709 -color_trc bt709
 {koder wideo}
 -b:v {B}k -maxrate {B}k -bufsize {2B}k -g {round(R*K)} -keyint_min {round(R*K)} -sc_threshold 0
 -c:a aac -b:a {A}k -ar {SR} -ac {CH}
@@ -112,8 +113,9 @@ Koder wideo:
 | `h264_nvenc` | `-c:v h264_nvenc -preset p4 -tune ll -rc cbr -profile:v high -pix_fmt yuv420p` |
 | `h264_qsv` | `-c:v h264_qsv -preset veryfast -profile:v high -pix_fmt nv12` |
 | `h264_amf` | `-c:v h264_amf -usage lowlatency -quality speed -rc cbr -profile:v high -pix_fmt yuv420p` |
-| `h264_vaapi` | `-vaapi_device /dev/dri/renderD128 -vf format=nv12,hwupload -c:v h264_vaapi -rc_mode CBR` |
+| `h264_vaapi` | `-vaapi_device /dev/dri/renderD128 -c:v h264_vaapi -rc_mode CBR` (filtr `format=nv12,hwupload` idzie za `scale` w tym samym `-vf`) |
 
+- Kolor: `ffmpeg` bez tych opcji liczy RGB→YUV macierzą BT.601 i nie znakuje strumienia, a odtwarzacze czytają nieoznaczone HD jako BT.709. Zieleń MoonBase (33, 255, 136) docierała jako (14, 225, 133). Z `scale=out_color_matrix=bt709:out_range=tv` i znacznikami dociera jako (32, 254, 135). Jeden `-vf` (VA-API dokłada upload po `scale`). ADR-012.
 - Budowanie argumentów to czysta funkcja `build_args(&EncoderJob) -> Vec<OsString>`. Testy snapshotów (`insta`) dla każdego kodera i 29.97.
 - Złączenie adresu: `url` bez końcowego `/`, potem `/{key}`. Pusty klucz: sam `url`.
 - Argumenty dostrajamy przy pierwszym teście na NVENC i QSV. Tabela w tym dokumencie zostaje źródłem prawdy.
