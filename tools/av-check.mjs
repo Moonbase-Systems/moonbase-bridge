@@ -4,26 +4,34 @@
 // because WSL cannot reach the Windows loopback. `just av-check-win` builds Bridge, copies
 // everything into %LOCALAPPDATA%/MoonBase/Bridge/av-check and starts this file there.
 //
-//   node av-check.mjs --rtmp rtmp://HOST:1935/live [--minutes N] [--fps N] [case ...]
+//   node av-check.mjs --rtmp rtmp://HOST:1935/live [--minutes N] [--fps N] [--size WxH] [case ...]
 //
-//   Without a name these cases run, in about 8 minutes: file, file-missing, overlay,
-//   overlay-policy, sync, sync-effects, sync-offset. By name only: sync-long. The sync cases start
-//   Bridge with `--av-sync-test`, also for the cases before them: its devices open only when a
-//   document names them. `--minutes` is the length of `file` (1) and of `sync-long` (3 or more),
-//   `--fps` runs one frame rate of the sync cases.
+//   Without a name these cases run, in about 10 minutes: file, file-missing, overlay,
+//   overlay-policy, routing, ffmpeg-killed, sync, sync-effects, sync-offset. By name only:
+//   sync-long. The sync cases start Bridge with `--av-sync-test`, also for the cases before them:
+//   its devices open only when a document names them. `--minutes` is the length of `file` (1) and
+//   of `sync-long` (3 or more), `--fps` runs one frame rate of the sync cases, `--size` is the
+//   picture of `sync-long` (320x180).
+//
+//   The soak of the milestone: sync-long --minutes 120 --fps 30 --size 1920x1080. It records one
+//   minute at the start, in the middle and at the end, and reads the memory, handles and CPU of
+//   its own Bridge and ffmpeg once a minute. From 30 minutes on it also checks that they stay flat.
 //
 // What it does, in plain words:
 //   1. Starts its OWN Bridge on port 9573 with its own log and asset folders, keeps that PID.
 //   2. Makes short WAV files with ffmpeg (a beep, a tone burst, a one-second tone loop).
 //   3. Loads a document that has only colour scenes, audio FILE sources and overlay sounds.
 //      No device, no microphone, no camera, no system audio, no screen: nothing sounds anywhere.
+//      The sync cases use the synthetic camera and microphone of Bridge instead.
 //   4. Starts a stream to RTMP, records it back with `ffmpeg -c copy`, finds the flashes in the
 //      picture and the beeps in the sound with the same filters as crates/bridge-encoder/tests/e2e.rs,
 //      and compares the times with the limits of the plan.
 //   5. Prints one line per measurement, PASS or FAIL, and exits non-zero when anything failed.
 //
 // Safety: only processes started here are stopped, by PID, in every exit path (done, failed,
-// exception, Ctrl+C). It never uses taskkill by image name and never touches Windows volume.
+// exception, Ctrl+C). `ffmpeg-killed` also stops one process that Bridge started: the child of our
+// Bridge that publishes to our stream key. It never uses taskkill by image name and never touches
+// Windows volume.
 
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -45,9 +53,15 @@ const BRIDGE_EXE = path.join(DIR, `moonbase-bridge${EXE}`);
 const FFMPEG_EXE = path.join(DIR, `ffmpeg${EXE}`);
 const STREAM_KEY = `av-check-${process.pid}`;
 
-const FRAME_W = 320;
-const FRAME_H = 180;
+const FRAME_SIZE = { width: 320, height: 180 };
 const FRAME_RATE = 30;
+
+// `sync-long`: one sample of our processes a minute. The first ten minutes are the warm-up, and
+// the ten after it are compared with the last ten, so a check of growth needs 30 minutes.
+const SAMPLE_MS = 60000;
+const WARMUP_MINUTES = 10;
+const WINDOW_MINUTES = 10;
+const SOAK_MINUTES = WARMUP_MINUTES + 2 * WINDOW_MINUTES;
 
 // Ids in the document. They look like the ids of the Studio fixtures.
 const uuid = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
@@ -68,7 +82,20 @@ const LIMITS = {
   silenceMs: 1000, // `overlay-policy`: silence within this after the socket closes
   syncMeanMs: 8, // `sync*`: mean of sound minus picture within this (of the wanted offset)
   syncOffsetMs: 10, // `sync-offset`: the mean follows `syncOffsetMs` within this
-  syncLongMs: 5, // `sync-long`: the means at the start and at the end differ by less than this
+  syncLongMs: 5, // `sync-long`: the means at the start and later differ by less than this
+  privateMb: 50, // `sync-long`: private memory of Bridge grows less than this after the warm-up
+  handles: 20, // `sync-long`: handles of Bridge grow less than this after the warm-up
+  silentDb: -60, // `routing`: a silent channel stays under this, the floor of audio.levels
+  // `routing`: sound and picture of a scene change. The audio control thread looks for a new scene
+  // every 50 ms, the mixer plays it from its next block (10 ms), the picture from its next frame (33 ms).
+  routingSwitchMs: 100,
+  toneDb: 1, // `routing`, `ffmpeg-killed`: a steady tone keeps its level, as the meters of the milestone
+  // `ffmpeg-killed`: rtmp.state error after the kill. Bridge sees the exit at once and waits up to
+  // 500 ms for the last lines of ffmpeg. The rest is for the two processes and the socket.
+  killErrorMs: 1000,
+  // `ffmpeg-killed`: longest pause in audio.levels. They come every 67 ms, so this is three of them.
+  levelsGapMs: 200,
+  resumeSeconds: 10, // `ffmpeg-killed`: live after stream.resume. Bridge itself gives up after this
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -152,6 +179,70 @@ async function ffmpeg(args, cwd = WORK_DIR) {
   if (code !== 0) throw new Error(`ffmpeg ${args.join(' ')} exited ${code}: ${tail}`);
 }
 
+// Runs one PowerShell command and returns the lines it wrote. It is ended when it takes too long.
+function powershell(command, timeoutMs = 20000) {
+  return new Promise((resolve, reject) => {
+    const args = ['-NoProfile', '-NonInteractive', '-Command', command];
+    const child = track(spawn('powershell.exe', args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }), 'powershell');
+    let out = '';
+    let tail = '';
+    child.stdout.on('data', (chunk) => (out += chunk));
+    child.stderr.on('data', (chunk) => (tail = (tail + chunk).slice(-500)));
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`powershell gave no answer in ${timeoutMs} ms`));
+    }, timeoutMs);
+    child.once('error', (error) => (clearTimeout(timer), reject(error)));
+    child.once('close', () => {
+      clearTimeout(timer);
+      const lines = out.split(/\r?\n/).filter((line) => line.trim() !== '');
+      if (lines.length) resolve(lines);
+      else reject(new Error(`powershell wrote nothing: ${tail.trim()}`));
+    });
+  });
+}
+
+// The PIDs in `PID command line` lines whose command line ends with `output`, as that of an encoder
+// does. A decoder of Bridge ends with `pipe:1`.
+function pidsWithOutput(lines, output) {
+  return lines
+    .map((line) => /^(\d+) (.*)$/.exec(line.trim()))
+    .filter((match) => match && match[2].trim().replace(/"$/, '').endsWith(`/${output}`))
+    .map((match) => Number(match[1]));
+}
+
+// The ffmpeg that publishes for OUR Bridge: a child of its PID that writes to our stream key.
+async function findEncoder(env) {
+  const lines = await powershell(
+    `Get-CimInstance Win32_Process -Filter 'ParentProcessId=${env.bridgePid}' | ` +
+      `ForEach-Object { [Console]::Out.WriteLine('{0} {1}', $_.ProcessId, $_.CommandLine) }`,
+  );
+  const pids = pidsWithOutput(lines, STREAM_KEY);
+  if (pids.length !== 1) throw new Error(`${pids.length} encoders among the ${lines.length} children of Bridge, expected 1`);
+  return pids[0];
+}
+
+// One row per PID that runs: memory in bytes, handles, CPU time in ms. Whole numbers only, because
+// a Windows in Polish writes a decimal comma.
+function parseProcesses(lines) {
+  const rows = new Map();
+  for (const line of lines) {
+    const [pid, workingSet, privateBytes, handles, cpuMs] = line.trim().split(' ').map(Number);
+    if ([pid, workingSet, privateBytes, handles, cpuMs].every(Number.isFinite)) rows.set(pid, { workingSet, privateBytes, handles, cpuMs });
+  }
+  return rows;
+}
+
+async function readProcesses(pids) {
+  return parseProcesses(
+    await powershell(
+      `Get-Process -Id ${pids.join(',')} -ErrorAction SilentlyContinue | ForEach-Object { ` +
+        `[Console]::Out.WriteLine([string]::Join(' ', @($_.Id, $_.WorkingSet64, $_.PrivateMemorySize64, $_.HandleCount, ` +
+        `([long]$_.TotalProcessorTime.TotalMilliseconds)))) }`,
+    ),
+  );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Results
 
@@ -169,7 +260,8 @@ function info(what, text) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// WebSocket client. Keeps every event except audio.levels (15 a second) in a list.
+// WebSocket client. Keeps every event in a list, except runtime.stats (the last one stays) and
+// audio.levels (15 a second): those only go to `levels` while a case has put a list there.
 
 class Client {
   constructor(name) {
@@ -179,7 +271,11 @@ class Client {
     this.pending = new Map();
     this.counter = 0;
     this.stats = null;
-    this.statsHistory = [];
+    this.statsAt = -Infinity;
+    this.levels = null; // [{ at, masterDb }]
+    this.liveAt = null; // when `rtmp.state` said live
+    this.liveMark = 0; // events from here on belong to the run that is live
+    this.closing = false;
     this.closedAt = null;
     this.hello = null;
   }
@@ -233,10 +329,13 @@ class Client {
   onMessage(message) {
     const at = now();
     const { type, id, payload } = message;
-    if (type === 'audio.levels') return;
+    if (type === 'audio.levels') {
+      this.levels?.push({ at, masterDb: payload.master.peakDb });
+      return;
+    }
     if (type === 'runtime.stats') {
       this.stats = payload;
-      if (payload?.audio) this.statsHistory.push({ at, audio: payload.audio });
+      this.statsAt = at;
       return;
     }
     if ((type === 'ack' || type === 'error') && id && this.pending.has(id)) {
@@ -289,7 +388,15 @@ class Client {
     return this.events.length;
   }
 
+  // Why the stream is not live any more, or null while it is.
+  broken() {
+    if (this.closedAt !== null && !this.closing) return 'the socket closed';
+    const error = this.events.slice(this.liveMark).find((e) => e.type === 'rtmp.state' && e.payload.state === 'error');
+    return error ? `rtmp.state error: ${error.payload.error?.message ?? ''}` : null;
+  }
+
   close() {
+    this.closing = true;
     try {
       this.ws.close();
     } catch {
@@ -313,6 +420,18 @@ async function makeWav(name, graph, samples) {
   }
   const data = fs.readFileSync(file);
   return { name, file, bytes, sha256: createHash('sha256').update(data).digest('hex'), data, durationMs: (samples / 48000) * 1000 };
+}
+
+// The loudest sample of a WAV from makeWav, in dBFS.
+function wavPeakDb(media) {
+  let peak = 0;
+  for (let at = wavHeaderBytes; at + 1 < media.data.length; at += 2) peak = Math.max(peak, Math.abs(media.data.readInt16LE(at)));
+  return 20 * Math.log10(peak / 32768);
+}
+
+// One second of a steady 1 kHz tone. A whole number of periods, so a loop of it has no seam.
+async function makeTone(name) {
+  return makeWav(name, 'sine=frequency=1000:sample_rate=48000:duration=1,aformat=channel_layouts=stereo,volume=4', 48000);
 }
 
 // A beep (-6 dBFS, 1 kHz or `hz`) of 0.2 s that starts at `startSec` in a file of `lengthSec`.
@@ -346,17 +465,36 @@ const colorScene = (id, name, color) => ({
   elements: [],
 });
 
-// `files`: audio assets used as FILE sources of one channel. `sounds`: overlay sounds.
-// Both are media objects from makeWav with an `assetId`.
-function buildDocument({ rtmpUrl, files = [], sounds = [], frameRate = FRAME_RATE, sync = null }) {
+// An element over the whole picture.
+const fullScreenElement = (id, name, { width, height }, fields) => ({
+  id,
+  name,
+  parentGroupId: null,
+  transform: {
+    x: 0, y: 0, width, height, scaleX: 1, scaleY: 1, rotation: 0,
+    anchorX: 0.5, anchorY: 0.5, flipX: false, flipY: false, keepAspectRatio: false,
+  },
+  crop: { left: 0, right: 0, top: 0, bottom: 0 },
+  appearance: { opacity: 1 },
+  effects: [],
+  visibility: true,
+  locked: false,
+  ...fields,
+});
+
+// `files`: audio assets used as FILE sources, one channel each. `sounds`: overlay sounds.
+// Both are media objects from makeWav with an `assetId`. `onlyInScene`: the channels are not global
+// and have their `audioVisual` element in this scene alone.
+function buildDocument({ rtmpUrl, files = [], sounds = [], onlyInScene = null, frameRate = FRAME_RATE, size = FRAME_SIZE, sync = null }) {
   const doc = loadFixture();
   const project = doc.project;
-  project.settings.outputProfile = { ...project.settings.outputProfile, width: FRAME_W, height: FRAME_H, frameRate };
+  project.settings.outputProfile = { ...project.settings.outputProfile, ...size, frameRate };
   // No monitorDeviceId: nothing may sound on the operator's speakers.
   project.settings.audio = { sampleRate: 48000, channels: 2 };
   project.settings.output = {
     destination: { service: 'custom', url: rtmpUrl, streamKey: STREAM_KEY },
-    video: { bitrateKbps: 1500, encoder: 'auto', keyframeIntervalSec: 1 },
+    // A bigger picture gets the default bitrate of Studio.
+    video: { bitrateKbps: size.width > FRAME_SIZE.width ? 4500 : 1500, encoder: 'auto', keyframeIntervalSec: 1 },
     audio: { bitrateKbps: 160 },
   };
   project.scenes = [colorScene(BLACK, 'Black', '#000000'), colorScene(WHITE, 'White', '#ffffff')];
@@ -383,7 +521,7 @@ function buildDocument({ rtmpUrl, files = [], sounds = [], frameRate = FRAME_RAT
       solo: false,
       monitoring: 'off',
       syncOffsetMs: 0,
-      global: true, // plays in every scene
+      global: onlyInScene === null, // plays in every scene
       filters: [],
       effects: [],
     })),
@@ -413,7 +551,13 @@ function buildDocument({ rtmpUrl, files = [], sounds = [], frameRate = FRAME_RAT
       triggers: [],
     },
   };
-  if (sync) addSyncDevices(project, sync);
+  if (onlyInScene !== null) {
+    const scene = project.scenes.find((s) => s.id === onlyInScene);
+    scene.elements = project.audioMixer.channels.map((channel, i) =>
+      fullScreenElement(uuid(60 + i), channel.name, size, { type: 'audioVisual', channelId: channel.id, settings: {} }),
+    );
+  }
+  if (sync) addSyncDevices(project, size, sync);
   assertNoDevices(doc);
   return doc;
 }
@@ -425,31 +569,18 @@ const compressor = (n) =>
 
 // The synthetic camera is a full-screen element of the Program scene, the synthetic microphone is
 // the only channel. `effects`: a compressor and a limiter on the channel and a limiter on the master.
-function addSyncDevices(project, { effects = false, syncOffsetMs = 0 }) {
+function addSyncDevices(project, size, { effects = false, syncOffsetMs = 0 }) {
   const cameraSource = uuid(10);
   const micSource = uuid(11);
-  const elementTransform = {
-    x: 0, y: 0, width: FRAME_W, height: FRAME_H, scaleX: 1, scaleY: 1, rotation: 0,
-    anchorX: 0.5, anchorY: 0.5, flipX: false, flipY: false, keepAspectRatio: false,
-  };
   project.scenes = [
     {
       ...colorScene(SYNC_SCENE, 'Sync', '#000000'),
       elements: [
-        {
-          id: uuid(12),
-          name: 'Sync camera',
-          parentGroupId: null,
-          transform: elementTransform,
-          crop: { left: 0, right: 0, top: 0, bottom: 0 },
-          appearance: { opacity: 1 },
-          effects: [],
-          visibility: true,
-          locked: false,
+        fullScreenElement(uuid(12), 'Sync camera', size, {
           type: 'camera',
           sourceId: cameraSource,
           settings: { fitMode: 'cover', cornerRadius: 0, maskSourceId: null, mirror: false, preferredAspectRatio: null },
-        },
+        }),
       ],
     },
     ...project.scenes,
@@ -516,7 +647,7 @@ function assetFile(media) {
 // ---------------------------------------------------------------------------------------------
 // Recording and analysis
 
-// Records the stream with `-c copy` until `stop()` (or `seconds`, when given).
+// Records the stream with `-c copy` until `stop()`, or for `seconds` and then `finished()` waits for it.
 async function startRecorder(env, name, seconds) {
   const file = path.join(WORK_DIR, `${name}.mkv`);
   const url = `${env.rtmp}/${STREAM_KEY}`;
@@ -528,20 +659,30 @@ async function startRecorder(env, name, seconds) {
     const child = track(spawn(FFMPEG_EXE, args, { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true, cwd: WORK_DIR }), 'recorder');
     let tail = '';
     child.stderr.on('data', (c) => (tail = (tail + c).slice(-2000)));
-    const exited = new Promise((resolve) => child.once('exit', (code) => resolve(code)));
+    child.stdin.on('error', () => {}); // it ended while `stop` wrote to it
+    const exited = new Promise((resolve) => {
+      child.once('exit', (code) => resolve(code));
+      child.once('error', (error) => resolve(error.message));
+    });
     let early = null;
     exited.then((code) => (early = code));
-    // The recording has started when the file has bytes in it.
-    for (let i = 0; i < 100 && early === null; i++) {
-      if (fs.existsSync(file) && fs.statSync(file).size > 0) break;
-      await sleep(100);
-    }
-    if (early === null) {
-      return {
+    // The recording has started when the file has bytes in it. A short one may end before that.
+    const written = () => fs.existsSync(file) && fs.statSync(file).size > 0;
+    for (let i = 0; i < 100 && early === null && !written(); i++) await sleep(100);
+    if (early === null || (early === 0 && written())) {
+      const recorder = {
         file,
-        exited,
+        // Waits for the end of a recording of `seconds`. A server that stops sending must not hang
+        // the check, so half a minute later the recording is ended as it is.
+        async finished() {
+          const end = await Promise.race([exited, sleep((seconds + 30) * 1000).then(() => 'timeout')]);
+          if (end !== 'timeout') return;
+          info('recorder', `${name} did not end by itself`);
+          await recorder.stop();
+        },
         // Asks ffmpeg to finish the file ('q'), and kills it by PID if it does not.
         async stop() {
+          if (early !== null) return;
           try {
             child.stdin.write('q');
           } catch {
@@ -554,6 +695,7 @@ async function startRecorder(env, name, seconds) {
           }
         },
       };
+      return recorder;
     }
     console.log(`recorder attempt ${attempt} ended with ${early}: ${tail.trim().split('\n').pop()}`);
     await sleep(1000);
@@ -644,21 +786,24 @@ async function withStream(env, tag, doc, { recordSeconds, record = true, sceneId
     const mark = client.mark();
     await client.request('stream.start', {});
     streaming = true;
-    await client.waitFor((e) => e.type === 'rtmp.state' && e.payload.state === 'live', 30000, 'rtmp.state live', mark);
+    const live = await client.waitFor((e) => e.type === 'rtmp.state' && e.payload.state === 'live', 30000, 'rtmp.state live', mark);
+    client.liveAt = live.at;
+    client.liveMark = mark;
     if (record) {
       await sleep(1000); // the server needs a moment before it serves a new stream
       recorder = await startRecorder(env, tag, recordSeconds);
     }
     const result = await body(client, recorder);
     // A publication that broke (for example the RTMP server restarted) shows as an rtmp.state error.
-    const broken = client.events.slice(mark).filter((e) => e.type === 'rtmp.state' && e.payload.state === 'error');
-    check('stream stayed live', broken.length ? `rtmp.state error: ${broken[0].payload.error ?? ''}` : 'no rtmp error', 'no rtmp.state error', broken.length === 0);
+    const broken = client.broken();
+    check('stream stayed live', broken ?? 'no rtmp error', 'no rtmp.state error', broken === null);
     return result;
   } finally {
     if (recorder) await recorder.stop().catch(() => {});
     if (streaming && client.closedAt === null) {
+      const stopping = client.mark();
       await client.request('stream.stop', {}).catch(() => {});
-      await client.waitFor((e) => e.type === 'session.state' && e.payload.state === 'ready', 10000, 'ready after stop').catch(() => {});
+      await client.waitFor((e) => e.type === 'session.state' && e.payload.state === 'ready', 10000, 'ready after stop', stopping).catch(() => {});
     }
     client.close();
     // Let MediaMTX forget the path before the next case publishes to it again.
@@ -666,11 +811,35 @@ async function withStream(env, tag, doc, { recordSeconds, record = true, sceneId
   }
 }
 
-function reportStats(client, from = null) {
+function reportStats(client) {
   const audio = client.stats?.audio;
   if (!audio) return info('runtime.stats audio', 'none received');
-  const parts = `filledMs=${audio.filledMs} droppedMs=${audio.droppedMs} programDelayMs=${audio.programDelayMs}`;
-  info('runtime.stats audio', from ? `${parts} (after the first minute: filledMs=${from.filledMs} droppedMs=${from.droppedMs})` : parts);
+  info('runtime.stats audio', `filledMs=${audio.filledMs} droppedMs=${audio.droppedMs} programDelayMs=${audio.programDelayMs}`);
+}
+
+// The counters of the last runtime.stats, or null when none came in the last 5 s (one comes every second).
+function counters(client) {
+  if (!client.stats?.audio || now() - client.statsAt > 5000) return null;
+  const { filledMs, droppedMs } = client.stats.audio;
+  return { filledMs, droppedMs, encoderSkippedFrames: client.stats.encoderSkippedFrames };
+}
+
+// The counters at least 1 s after the stream went live: what happens while it starts is not growth.
+async function startCounters(client) {
+  while (client.statsAt < client.liveAt + 1000) {
+    if (now() > client.liveAt + 6000) return null;
+    await sleep(100);
+  }
+  return counters(client);
+}
+
+// Sound that Bridge filled or dropped, and frames ffmpeg did not take, between two snapshots: none.
+// A count that went down belongs to another ffmpeg run, so it fails too.
+function checkGrowth(label, from, to) {
+  for (const key of ['filledMs', 'droppedMs', 'encoderSkippedFrames']) {
+    const known = Number.isFinite(from?.[key]) && Number.isFinite(to?.[key]);
+    check(`${label}: ${key}`, known ? `${from[key]} to ${to[key]}` : 'missing in runtime.stats', 'no growth', known && to[key] === from[key]);
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -685,14 +854,10 @@ async function caseFile(env) {
   const doc = buildDocument({ rtmpUrl: env.rtmp, files: [media] });
   const seconds = Math.round(env.minutes * 60);
   await withStream(env, 'file', doc, { recordSeconds: seconds }, async (client, recorder) => {
-    const startedAt = now();
-    let firstMinute = null;
-    // Sample the stats while the recording runs.
-    const sampler = setInterval(() => {
-      if (!firstMinute && now() - startedAt > 60000 && client.stats?.audio) firstMinute = { ...client.stats.audio };
-    }, 1000);
-    await recorder.exited;
-    clearInterval(sampler);
+    const from = await startCounters(client);
+    await recorder.finished();
+    checkGrowth('whole run', from, counters(client));
+    reportStats(client);
     const sound = await audioWindows(recorder.file, 'file');
     const edges = risingEdges(sound, -40, -20);
     const wanted = Math.floor(seconds / 5) - 3;
@@ -708,7 +873,6 @@ async function caseFile(env) {
     );
     const drift = (edges[edges.length - 1] - edges[0] - (edges.length - 1) * 5) * 1000;
     check('first and last beep consistent', `${f1(drift)} ms over ${edges.length - 1} beeps`, `+/-${LIMITS.firstLastMs} ms`, Math.abs(drift) <= LIMITS.firstLastMs);
-    reportStats(client, firstMinute);
   });
 }
 
@@ -752,6 +916,7 @@ async function caseOverlay(env) {
   const ids = [];
   await withStream(env, 'overlay', doc, { recordSeconds: 120 }, async (client, recorder) => {
     await sleep(3000); // let the picture and the sound settle
+    const before = await startCounters(client);
     const from = client.mark();
     for (let i = 0; i < 10; i++) {
       const instanceId = `ov-${i}`;
@@ -777,6 +942,7 @@ async function caseOverlay(env) {
     const counts = ids.map((id) => ended.filter((e) => e.payload.instanceId === id));
     const bad = counts.filter((c) => c.length !== 1 || c[0].payload.reason !== 'ended');
     check('overlay.voice.ended', `once each: ${counts.map((c) => c.map((e) => e.payload.reason).join('+') || 'none').join(' ')}`, 'exactly one `ended` for each of 10', bad.length === 0 && ended.length === 10);
+    checkGrowth('whole run', before, counters(client));
     reportStats(client);
     await recorder.stop();
     const luma = await videoLuma(recorder.file, 'overlay');
@@ -797,7 +963,7 @@ async function caseOverlay(env) {
 
 // Loop, gain, stop, five scene switches, and a closed socket.
 async function caseOverlayPolicy(env) {
-  const tone = await makeWav('tone1s', 'sine=frequency=1000:sample_rate=48000:duration=1,aformat=channel_layouts=stereo,volume=4', 48000);
+  const tone = await makeTone('tone1s');
   tone.assetId = uuid(33);
   await uploadAsset(tone);
   const doc = buildDocument({ rtmpUrl: env.rtmp, sounds: [tone] });
@@ -883,14 +1049,146 @@ async function caseOverlayPolicy(env) {
   });
 }
 
+// A channel without `global` whose `audioVisual` is only in the white scene: the program is silent in
+// the black one, plays in the white one, and is silent again after going back (milestone 4).
+async function caseRouting(env) {
+  const tone = await makeTone('routing');
+  tone.assetId = uuid(34);
+  await uploadAsset(tone);
+  const doc = buildDocument({ rtmpUrl: env.rtmp, files: [tone], onlyInScene: WHITE });
+  await withStream(env, 'routing', doc, { recordSeconds: 120 }, async (client, recorder) => {
+    const from = await startCounters(client);
+    await sleep(3000);
+    await client.request('program.setScene', { sceneId: WHITE });
+    await sleep(4000);
+    await client.request('program.setScene', { sceneId: BLACK });
+    await sleep(4000);
+    checkGrowth('whole run', from, counters(client));
+    const errors = client.events.filter((e) => e.type === 'source.error');
+    check('the file source plays', errors.length ? errors.map((e) => e.payload.code).join(', ') : 'no source.error', 'no source.error', errors.length === 0);
+    await recorder.stop();
+
+    const luma = await videoLuma(recorder.file, 'routing');
+    const sound = await audioWindows(recorder.file, 'routing');
+    const taken = risingEdges(luma, 126, 126);
+    const left = risingEdges({ times: luma.times, values: luma.values.map((v) => -v) }, -126, -126);
+    if (!check('scene changes in the picture', `${taken.length} to white, ${left.length} to black`, '1 and 1', taken.length === 1 && left.length === 1)) return;
+    // The edges of the sound are measured apart, so the levels leave them out.
+    const margin = LIMITS.routingSwitchMs / 1000;
+    const wanted = wavPeakDb(tone);
+    const silent = (label, part) => {
+      const loudest = part.reduce((a, b) => Math.max(a, b), -Infinity);
+      check(label, `${f1(loudest)} dB at most in ${part.length} ms`, `under ${LIMITS.silentDb} dB, at least 1000 ms`, part.length >= 1000 && loudest < LIMITS.silentDb);
+    };
+    silent('before its scene: silence', slice(sound, 0, taken[0] - margin));
+    const playing = slice(sound, taken[0] + margin, left[0] - margin);
+    const level = median(playing);
+    check('in its scene: level', `${f1(level)} dB`, `${f1(wanted)} +/-${LIMITS.toneDb} dB, as in the file`, Math.abs(level - wanted) <= LIMITS.toneDb);
+    const gaps = playing.filter((v) => v < level - 15).length;
+    check('in its scene: gaps (1 ms windows 15 dB under the level)', `${gaps} in ${playing.length} ms`, '0', gaps === 0 && playing.length >= 1000);
+    silent('after going back: silence', slice(sound, left[0] + margin, Infinity));
+    const heard = segments(sound);
+    if (!check('tone stretches found', `${heard.length}`, '1', heard.length === 1)) return;
+    const edges = [heard[0].start - taken[0], heard[0].end - left[0]].map((seconds) => seconds * 1000);
+    check('sound minus picture when the scene comes and goes', `${edges.map(f1).join(' and ')} ms`, `+/-${LIMITS.routingSwitchMs} ms`, edges.every((ms) => Math.abs(ms) <= LIMITS.routingSwitchMs));
+  });
+}
+
+// The encoder ffmpeg of OUR Bridge ends while the stream is live (milestone 12). Bridge says
+// `rtmp.state` error and stays there: nothing retries by itself. The operator resumes in Studio, which
+// sends `stream.resume`, and so does this case.
+async function caseFfmpegKilled(env) {
+  const tone = await makeTone('killed');
+  tone.assetId = uuid(35);
+  await uploadAsset(tone);
+  const wanted = wavPeakDb(tone);
+  const doc = buildDocument({ rtmpUrl: env.rtmp, files: [tone] });
+  const steady = async (label, name) => {
+    const sound = await audioWindows(path.join(WORK_DIR, `${name}.mkv`), name);
+    const part = slice(sound, 0.5, (sound.times.at(-1) ?? 0) - 0.5); // a recording starts and ends inside a packet
+    const level = median(part);
+    check(`${label}: level of the recorded tone`, `${f1(level)} dB`, `${f1(wanted)} +/-${LIMITS.toneDb} dB, as in the file`, Math.abs(level - wanted) <= LIMITS.toneDb);
+    const gaps = part.filter((v) => v < level - 15).length;
+    check(`${label}: gaps (1 ms windows 15 dB under the level)`, `${gaps} in ${part.length} ms`, '0, at least 3000 ms', gaps === 0 && part.length >= 3000);
+  };
+  await withStream(env, 'killed-before', doc, { recordSeconds: 5 }, async (client, recorder) => {
+    await recorder.finished();
+    // Only this one PID, just found as the child of our Bridge that writes to our key. The search
+    // starts PowerShell, which can hold this script up, so it comes before the meters are timed.
+    const encoder = await findEncoder(env);
+    client.levels = [];
+    const levelsFrom = now();
+    await sleep(1000);
+    const killed = client.mark();
+    const killedAt = now();
+    process.kill(encoder, 'SIGKILL');
+    info('killed', `ffmpeg PID ${encoder}, child of Bridge ${env.bridgePid}`);
+    const isRtmp = (state) => (e) => e.type === 'rtmp.state' && e.payload.state === state;
+    const failed = await client.waitFor(isRtmp('error'), 10000, 'rtmp.state error', killed).catch(() => null);
+    const errorMs = failed ? failed.at - killedAt : NaN;
+    const error = failed?.payload.error;
+    check('rtmp.state error after the kill', failed ? `${f1(errorMs)} ms` : 'never', `within ${LIMITS.killErrorMs} ms`, errorMs <= LIMITS.killErrorMs);
+    if (!failed) return;
+    check('what it says', `code=${error?.code} reason=${error?.details?.reason} exitCode=${error?.details?.exitCode}`, 'output_failed, exited', error?.code === 'output_failed' && error?.details?.reason === 'exited');
+
+    // Without an encoder the mixer goes on, and Bridge waits for the operator.
+    await sleep(3000);
+    const states = client.events.slice(killed);
+    const alone = states.filter((e) => e.type === 'rtmp.state').map((e) => e.payload.state);
+    check('rtmp.state until stream.resume', alone.join(', '), 'error, once: no retry by itself', alone.length === 1);
+    const session = states.filter((e) => e.type === 'session.state' && e.payload.state !== 'running');
+    check('session', session.length ? session.map((e) => e.payload.state).join(', ') : 'running', 'running', session.length === 0);
+
+    const resumed = client.mark();
+    const resumedAt = now();
+    await client.request('stream.resume', {});
+    const back = await client
+      .waitFor((e) => isRtmp('live')(e) || isRtmp('error')(e), (LIMITS.resumeSeconds + 2) * 1000, 'rtmp.state live', resumed)
+      .catch(() => null);
+    const live = back?.payload.state === 'live';
+    const seconds = live ? (back.at - resumedAt) / 1000 : NaN;
+    check('live after stream.resume', live ? `${seconds.toFixed(2)} s` : `${back?.payload.state ?? 'never'}`, `within ${LIMITS.resumeSeconds} s`, seconds <= LIMITS.resumeSeconds);
+
+    // The meters of the program, from a second before the kill until the stream is back.
+    const levels = client.levels;
+    client.levels = null;
+    const times = [levelsFrom, ...levels.map((l) => l.at), now()];
+    const longest = times.slice(1).reduce((max, at, i) => Math.max(max, at - times[i]), 0);
+    check('longest pause in audio.levels', `${f1(longest)} ms, ${levels.length} events`, `${LIMITS.levelsGapMs} ms`, longest <= LIMITS.levelsGapMs);
+    const quietest = levels.reduce((min, l) => Math.min(min, l.masterDb), Infinity);
+    const loudest = levels.reduce((max, l) => Math.max(max, l.masterDb), -Infinity);
+    check('master in audio.levels', `${f1(quietest)} to ${f1(loudest)} dB`, `${f1(wanted)} +/-${LIMITS.toneDb} dB`, levels.length > 0 && quietest >= wanted - LIMITS.toneDb && loudest <= wanted + LIMITS.toneDb);
+    if (!live) return;
+
+    // From here on the new run must hold like any other: the error above was asked for.
+    client.liveAt = back.at;
+    client.liveMark = resumed;
+    const from = await startCounters(client);
+    const second = await startRecorder(env, 'killed-after', 30);
+    try {
+      await sleep(1000);
+      for (let i = 0; i < 3; i++) {
+        await client.request('program.setScene', { sceneId: WHITE });
+        await sleep(700);
+        await client.request('program.setScene', { sceneId: BLACK });
+        await sleep(1300);
+      }
+      checkGrowth('after the resume', from, counters(client));
+    } finally {
+      await second.stop();
+    }
+    const flashes = risingEdges(await videoLuma(second.file, 'killed-after'), 126, 126);
+    check('after the resume: flashes in the picture', `${flashes.length}`, '3', flashes.length === 3);
+    await steady('before the kill', 'killed-before');
+    await steady('after the resume', 'killed-after');
+  });
+}
+
 // ---------------------------------------------------------------------------------------------
 // Step K: picture and sound of the synthetic camera and microphone (`--av-sync-test`). Both flash
 // and beep from the same schedule, so the recording shows how far the sound lags the picture
 // (positive: the sound is later). The document uses the camera as a full-screen element and the
 // microphone as the only channel, so the path is the real one: managers, renderer, mixer, encoder.
-
-// The first sample of `stats` now, or null before the first runtime.stats.
-const audioStats = (client) => (client.stats?.audio ? { ...client.stats.audio } : null);
 
 // Sound minus picture, in ms, of every flash that has a beep within half a second.
 async function measureSync(recording, tag) {
@@ -917,21 +1215,15 @@ function checkSync(label, measured, { fps, seconds, wanted = 0, meanMs = LIMITS.
   check(`${label}: every flash`, `offsets=${list(offsets)}`, `${wanted} +/-${f1(frameMs)} ms (one frame)`, offsets.every((o) => Math.abs(o - wanted) < frameMs));
 }
 
-// `filledMs` and `droppedMs` of the program audio between two snapshots.
-function reportGrowth(label, from, to) {
-  if (!from || !to) return info(`${label} filledMs/droppedMs growth`, 'no runtime.stats');
-  info(`${label} filledMs/droppedMs growth`, `filledMs +${to.filledMs - from.filledMs} droppedMs +${to.droppedMs - from.droppedMs}`);
-}
-
 // One stream at `fps`: `SYNC_SECONDS` of recording.
 async function syncStream(env, tag, { fps, effects = false }) {
   const doc = buildDocument({ rtmpUrl: env.rtmp, frameRate: fps, sync: { effects } });
   await withStream(env, tag, doc, { recordSeconds: SYNC_SECONDS, sceneId: SYNC_SCENE }, async (client, recorder) => {
-    const from = audioStats(client);
-    await recorder.exited;
-    const to = audioStats(client);
+    const from = await startCounters(client);
+    await recorder.finished();
+    const to = counters(client);
     checkSync(`${fps} fps`, await measureSync(recorder.file, tag), { fps, seconds: SYNC_SECONDS });
-    reportGrowth(`${fps} fps`, from, to);
+    checkGrowth(`${fps} fps`, from, to);
     reportStats(client);
   });
 }
@@ -949,10 +1241,9 @@ async function caseSyncOffset(env) {
   const fps = env.fps ?? 30;
   const doc = buildDocument({ rtmpUrl: env.rtmp, frameRate: fps, sync: { syncOffsetMs: 200 } });
   await withStream(env, 'sync-offset', doc, { record: false, sceneId: SYNC_SCENE }, async (client) => {
-    await sleep(1000);
-    const first = audioStats(client);
+    const from = await startCounters(client);
     let recorder = await startRecorder(env, 'sync-offset-a', 30);
-    await recorder.exited;
+    await recorder.finished();
     checkSync('at 200 ms', await measureSync(recorder.file, 'sync-offset-a'), { fps, seconds: 30, wanted: 200, meanMs: LIMITS.syncOffsetMs });
     const back = buildDocument({ rtmpUrl: env.rtmp, frameRate: fps, sync: { syncOffsetMs: 0 } });
     const revision = client.revision + 1;
@@ -960,44 +1251,163 @@ async function caseSyncOffset(env) {
     client.revision = revision;
     await sleep(3000); // the picture and the sound settle
     recorder = await startRecorder(env, 'sync-offset-b', 30);
-    await recorder.exited;
+    await recorder.finished();
     checkSync('back at 0 ms', await measureSync(recorder.file, 'sync-offset-b'), { fps, seconds: 30 });
-    reportGrowth('whole run', first, audioStats(client));
+    checkGrowth('whole run', from, counters(client));
     reportStats(client);
   });
 }
 
-// A recording of `SYNC_SECONDS` at the start and one at the end of `--minutes` (3 or more).
+// Megabytes, and CPU cores used between two samples of one process. '-' when a sample failed.
+const mb = (bytes) => f1(bytes / 1e6);
+function cores(from, to, name) {
+  if (!from?.[name] || !to?.[name]) return '-';
+  return round((to[name].cpuMs - from[name].cpuMs) / (to.at - from.at), 2);
+}
+
+// Samples our Bridge and its encoder once a minute, by PID, and prints a line each time, so a reader
+// of the log sees that the run is alive. A sample that fails is only a line. The two PowerShell calls
+// have 20 s each, so one sample ends before the next one starts.
+function startSampling(env, client) {
+  const rows = [];
+  let encoder = null;
+  const sample = async () => {
+    const row = {
+      at: now(),
+      minute: (now() - client.liveAt) / 60000,
+      counters: counters(client),
+      speed: client.stats?.speed ?? null,
+      driftPpm: (client.stats?.audio?.sources ?? []).map((source) => source.driftPpm),
+      bridge: null,
+      ffmpeg: null,
+    };
+    let problem = '';
+    try {
+      // After a sample without it the encoder is looked for again.
+      encoder ??= await findEncoder(env).catch((error) => ((problem = `; ${error.message}`), null));
+      const pids = encoder === null ? [env.bridgePid] : [env.bridgePid, encoder];
+      row.at = now();
+      const found = await readProcesses(pids);
+      row.bridge = found.get(env.bridgePid) ?? null;
+      row.ffmpeg = found.get(encoder) ?? null;
+      if (!row.ffmpeg) encoder = null;
+    } catch (error) {
+      problem = `; sample failed: ${error.message}`;
+    }
+    const previous = rows.at(-1);
+    rows.push(row);
+    const c = row.counters;
+    info(
+      `${f1(row.minute)} min`,
+      `bridge ${row.bridge ? `${mb(row.bridge.privateBytes)} MB, ${row.bridge.handles} handles` : '-'}, ${cores(previous, row, 'bridge')} cores; ` +
+        `ffmpeg ${cores(previous, row, 'ffmpeg')} cores; ` +
+        (c ? `filledMs=${c.filledMs} droppedMs=${c.droppedMs} skipped=${c.encoderSkippedFrames}` : 'no runtime.stats') +
+        `${client.broken() ? `; ${client.broken()}` : ''}${problem}`,
+    );
+    if (rows.length > 1 && (rows.length - 1) % WINDOW_MINUTES === 0) printTable(rows[rows.length - 1 - WINDOW_MINUTES], row);
+  };
+  let busy = sample();
+  const timer = setInterval(() => (busy = sample()), SAMPLE_MS);
+  return {
+    rows,
+    async stop() {
+      clearInterval(timer);
+      await busy;
+      // The last minutes have no sample on the minute: take one more and close with a table line.
+      await sample();
+      if ((rows.length - 1) % WINDOW_MINUTES !== 0) printTable(rows[Math.max(0, rows.length - 1 - WINDOW_MINUTES)], rows.at(-1));
+    },
+  };
+}
+
+// The line for the last ten minutes. The columns are named in each one, the log is long.
+function printTable(from, to) {
+  const side = (name) => {
+    const p = to[name];
+    return p ? `${mb(p.privateBytes)} MB private, ${mb(p.workingSet)} MB working set, ${p.handles} handles, ${cores(from, to, name)} cores` : 'no sample';
+  };
+  const drift = to.driftPpm.length ? to.driftPpm.map((ppm) => f1(ppm)).join(', ') : '-';
+  info(`table ${Math.round(to.minute)} min`, `| bridge ${side('bridge')} | ffmpeg ${side('ffmpeg')} | speed ${to.speed ?? '-'} | driftPpm ${drift} |`);
+}
+
+// Memory and handles of Bridge: the median of the ten minutes after the warm-up against the last ten.
+function checkFlat(rows) {
+  const sampled = rows.filter((row) => row.bridge);
+  const end = rows.at(-1)?.minute ?? 0;
+  const first = sampled.filter((row) => row.minute >= WARMUP_MINUTES && row.minute < WARMUP_MINUTES + WINDOW_MINUTES);
+  const last = sampled.filter((row) => row.minute > end - WINDOW_MINUTES);
+  const need = WINDOW_MINUTES / 2; // half of the samples may fail
+  if (!check('samples of Bridge after the warm-up and at the end', `${first.length} and ${last.length}`, `at least ${need} each`, first.length >= need && last.length >= need)) return;
+  const medians = (read) => [first, last].map((part) => median(part.map((row) => read(row.bridge))));
+  const [memoryFrom, memoryTo] = medians((bridge) => bridge.privateBytes);
+  const grownMb = (memoryTo - memoryFrom) / 1e6;
+  check('private memory of Bridge', `${mb(memoryFrom)} to ${mb(memoryTo)} MB`, `grows less than ${LIMITS.privateMb} MB`, grownMb < LIMITS.privateMb);
+  const [handlesFrom, handlesTo] = medians((bridge) => bridge.handles);
+  check('handles of Bridge', `${handlesFrom} to ${handlesTo}`, `grow less than ${LIMITS.handles}`, handlesTo - handlesFrom < LIMITS.handles);
+}
+
+// Waits until `at`. Returns early when the stream broke: nothing is left to wait for then.
+async function waitWhileLive(client, at) {
+  while (now() < at && client.broken() === null) await sleep(Math.min(1000, Math.max(0, at - now())));
+}
+
+// Three recordings of `SYNC_SECONDS`, at the start, in the middle and at the end of `--minutes` (3 or
+// more; no middle under 5), and samples of our own processes all the time. They are measured after the
+// last counters are taken, so decoding them cannot disturb the stream.
 async function caseSyncLong(env) {
   const minutes = env.longMinutes;
   if (!(minutes >= 3)) throw new Error('sync-long needs --minutes 3 or more');
   const fps = env.fps ?? 30;
-  const doc = buildDocument({ rtmpUrl: env.rtmp, frameRate: fps, sync: {} });
+  const doc = buildDocument({ rtmpUrl: env.rtmp, frameRate: fps, size: env.size, sync: {} });
+  info('plan', `${minutes} min at ${env.size.width}x${env.size.height}, ${fps} fps`);
   await withStream(env, 'sync-long', doc, { record: false, sceneId: SYNC_SCENE }, async (client) => {
-    const started = now();
-    await sleep(1000);
-    let recorder = await startRecorder(env, 'sync-long-a', SYNC_SECONDS);
-    await recorder.exited;
-    const afterFirstMinute = audioStats(client);
-    const startFile = recorder.file;
-    // The second recording ends with the run.
-    await sleep(Math.max(0, started + (minutes * 60 - SYNC_SECONDS - 2) * 1000 - now()));
-    recorder = await startRecorder(env, 'sync-long-b', SYNC_SECONDS);
-    await recorder.exited;
-    const end = audioStats(client);
-    const first = await measureSync(startFile, 'sync-long-a');
-    const last = await measureSync(recorder.file, 'sync-long-b');
-    checkSync('start', first, { fps, seconds: SYNC_SECONDS });
-    checkSync('end', last, { fps, seconds: SYNC_SECONDS });
-    if (first.offsets.length && last.offsets.length) {
-      const diff = summary(last.offsets).mean - summary(first.offsets).mean;
-      check(`means at the start and at the end of ${minutes} min`, `${f1(diff)} ms`, `under ${LIMITS.syncLongMs} ms`, Math.abs(diff) < LIMITS.syncLongMs);
+    const from = await startCounters(client);
+    const endAt = client.liveAt + minutes * 60000;
+    const parts = [{ label: 'start', at: 0 }];
+    if (minutes >= 5) parts.push({ label: 'middle', at: (client.liveAt + endAt) / 2 - (SYNC_SECONDS / 2) * 1000 });
+    parts.push({ label: 'end', at: endAt - (SYNC_SECONDS + 2) * 1000 });
+    const sampling = startSampling(env, client);
+    let to = null;
+    try {
+      for (const part of parts) {
+        await waitWhileLive(client, part.at);
+        if (client.broken() !== null) break;
+        try {
+          const recorder = await startRecorder(env, `sync-long-${part.label}`, SYNC_SECONDS);
+          part.file = recorder.file;
+          await recorder.finished();
+          info('recording', `${part.label}: done`);
+        } catch (error) {
+          info('recording', `${part.label}: ${error.message}`); // the run goes on, the check below fails
+        }
+      }
+      to = counters(client);
+    } finally {
+      await sampling.stop();
     }
-    reportGrowth('after the first minute', afterFirstMinute, end);
-    if (afterFirstMinute && end) {
-      check('filledMs after the first minute', `+${end.filledMs - afterFirstMinute.filledMs}`, 'no growth', end.filledMs <= afterFirstMinute.filledMs);
-      check('droppedMs after the first minute', `+${end.droppedMs - afterFirstMinute.droppedMs}`, 'no growth', end.droppedMs <= afterFirstMinute.droppedMs);
+    const { rows } = sampling;
+
+    for (const part of parts) {
+      if (!check(`${part.label}: recording`, part.file ? 'made' : 'none', 'made', Boolean(part.file))) continue;
+      const measured = await measureSync(part.file, `sync-long-${part.label}`);
+      checkSync(part.label, measured, { fps, seconds: SYNC_SECONDS });
+      if (measured.offsets.length) part.mean = summary(measured.offsets).mean;
+      if (part.label === 'start' || part.mean === undefined || parts[0].mean === undefined) continue;
+      const diff = part.mean - parts[0].mean;
+      check(`means at the start and at the ${part.label} of ${minutes} min`, `${f1(diff)} ms`, `under ${LIMITS.syncLongMs} ms`, Math.abs(diff) < LIMITS.syncLongMs);
     }
+    checkGrowth('whole run', from, to);
+    const warm = rows.find((row) => row.minute >= WARMUP_MINUTES && row.counters);
+    if (minutes >= SOAK_MINUTES) {
+      checkGrowth('after the warm-up', warm?.counters ?? null, to);
+      checkFlat(rows);
+    }
+    const sampled = rows.filter((row) => row.bridge && row.ffmpeg && row.minute >= (warm?.minute ?? 0));
+    info('CPU cores', `bridge ${cores(sampled[0], sampled.at(-1), 'bridge')}, ffmpeg ${cores(sampled[0], sampled.at(-1), 'ffmpeg')}${warm ? ' after the warm-up' : ''}`);
+    const speeds = rows.map((row) => row.speed).filter(Number.isFinite);
+    if (speeds.length) info('encoder speed', `min=${Math.min(...speeds)} max=${Math.max(...speeds)}`);
+    const drifts = rows.flatMap((row) => row.driftPpm).filter(Number.isFinite);
+    if (drifts.length) info('driftPpm', `min=${f1(Math.min(...drifts))} max=${f1(Math.max(...drifts))}`);
     reportStats(client);
   });
 }
@@ -1008,6 +1418,8 @@ const CASES = {
   'file-missing': { run: caseFileMissing, default: true },
   overlay: { run: caseOverlay, default: true },
   'overlay-policy': { run: caseOverlayPolicy, default: true },
+  routing: { run: caseRouting, default: true },
+  'ffmpeg-killed': { run: caseFfmpegKilled, default: true },
   sync: { run: caseSync, default: true, sync: true },
   'sync-effects': { run: caseSyncEffects, default: true, sync: true },
   'sync-offset': { run: caseSyncOffset, default: true, sync: true },
@@ -1017,13 +1429,21 @@ const CASES = {
 // ---------------------------------------------------------------------------------------------
 // Start, prerequisites, Bridge
 
+// `1920x1080`. Even sides, because the encoder takes no others.
+function parseSize(text) {
+  const [, width, height] = (/^(\d+)x(\d+)$/.exec(text ?? '') ?? []).map(Number);
+  if (!(width > 0 && height > 0 && width % 2 === 0 && height % 2 === 0)) throw new Error('--size needs even WIDTHxHEIGHT, for example 1920x1080');
+  return { width, height };
+}
+
 function parseArgs(argv) {
-  const args = { rtmp: null, minutes: null, fps: null, cases: [], allowRunning: false, keep: false };
+  const args = { rtmp: null, minutes: null, fps: null, size: FRAME_SIZE, cases: [], allowRunning: false, keep: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--rtmp') args.rtmp = argv[++i];
     else if (a === '--minutes') args.minutes = Number(argv[++i]);
     else if (a === '--fps') args.fps = Number(argv[++i]);
+    else if (a === '--size') args.size = parseSize(argv[++i]);
     else if (a === '--allow-running') args.allowRunning = true;
     else if (a === '--keep') args.keep = true;
     else if (a.startsWith('--')) throw new Error(`unknown option ${a}`);
@@ -1099,9 +1519,10 @@ async function main() {
   await preflight(args);
   fs.rmSync(WORK_DIR, { recursive: true, force: true });
   fs.mkdirSync(WORK_DIR, { recursive: true });
-  const env = { rtmp: args.rtmp, minutes: args.minutes ?? 1, longMinutes: args.minutes ?? 3, fps: args.fps, revision: 0 };
+  const env = { rtmp: args.rtmp, minutes: args.minutes ?? 1, longMinutes: args.minutes ?? 3, fps: args.fps, size: args.size, revision: 0, bridgePid: null };
   console.log(`av-check: cases ${args.cases.join(', ')}; stream ${env.rtmp}/${STREAM_KEY}; node ${process.version}`);
   const bridge = await startBridge(args.cases.some((name) => CASES[name].sync));
+  env.bridgePid = bridge.pid;
 
   // Capabilities: the features this check needs must be advertised, or nothing else means anything.
   currentCase = 'capabilities';
