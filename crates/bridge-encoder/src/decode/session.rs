@@ -15,8 +15,9 @@ use std::time::Duration;
 
 use bridge_contract::source_error_code;
 use bridge_platform::{
-    AudioFormat, AudioWriter, CapturePath, CpuReason, FramePixels, LiveError, LiveSink, LiveStatus, MediaClock,
-    PixelFormat, Plane, Session, SessionFactory, SessionKey, TickHint, VideoFrame, VideoKey, VideoSounds,
+    AudioFormat, AudioWriter, CapturePath, CpuReason, FilmAction, FilmShared, FramePixels, LiveError, LiveSink,
+    LiveStatus, MediaClock, PixelFormat, Plane, Session, SessionFactory, SessionKey, TickHint, VideoFrame, VideoKey,
+    VideoSounds,
 };
 
 use super::args::{decode_args_for, streams_loop};
@@ -32,6 +33,10 @@ const START_TIMEOUT: Duration = Duration::from_secs(5);
 const TAIL_LINES: usize = 20;
 /// Videos whose position is remembered after their decoder closed.
 const REMEMBERED: usize = 64;
+/// Packets of silence after the faded one when the sound of a run stops. The compensator of the mix
+/// leaves up to a block unread in the ring, so what stays there must be silence, not the end of the
+/// sound.
+const TAIL_SILENCE_PACKETS: u64 = 2;
 /// How far before its end a finished video is opened again to get its last frame back.
 const SEEK_BACK: Duration = Duration::from_secs(1);
 /// No picture is larger than this on a side.
@@ -125,6 +130,7 @@ impl VideoSessions {
         sink.set_status(LiveStatus::Starting);
         sink.set_path(CapturePath::Cpu(CpuReason::DeviceMemory));
         let control = Arc::new(Control::default());
+        let film = Arc::clone(sink.film());
         let player = Player {
             ffmpeg,
             path,
@@ -141,6 +147,7 @@ impl VideoSessions {
             .map_err(|error| failure(source_error_code::DECODE_FAILED, error.to_string()))?;
         Ok(Box::new(VideoSession {
             control,
+            film,
             restart_on_activate: key.restart_on_activate,
             thread: Some(thread),
         }))
@@ -193,14 +200,18 @@ struct Position {
 }
 
 impl Library {
+    /// Where the film of `key` stopped. The sound of the key does not matter: turning it on or off
+    /// opens another session of the same film.
     fn position(&self, key: &VideoKey) -> Option<Position> {
+        let film = key.film();
         lock(&self.positions)
             .iter()
-            .find(|(other, _)| other == key)
+            .find(|(other, _)| *other == film)
             .map(|(_, position)| *position)
     }
 
     fn remember(&self, key: &VideoKey, position: Option<Position>) {
+        let key = &key.film();
         let mut positions = lock(&self.positions);
         positions.retain(|(other, _)| other != key);
         if let Some(position) = position {
@@ -254,27 +265,60 @@ impl State {
 
 struct VideoSession {
     control: Arc<Control>,
+    /// What the operator did to the film, read when the clock must run or not.
+    film: Arc<FilmShared>,
     restart_on_activate: bool,
     thread: Option<JoinHandle<()>>,
+}
+
+impl VideoSession {
+    /// The clock runs only while somebody shows the film and the operator does not hold it.
+    fn sync_clock(&self, state: &mut State) {
+        let paused = state.idle || self.film.hold().is_some();
+        let now = MediaClock::now_ns();
+        if let Some(clock) = &mut state.clock {
+            if paused {
+                clock.pause(now);
+            } else {
+                clock.resume(now);
+            }
+        }
+    }
 }
 
 impl Session for VideoSession {
     fn consumers_changed(&self, count: usize) {
         let mut state = lock(&self.control.state);
-        let now = MediaClock::now_ns();
         if count == 0 {
             state.idle = true;
-            if let Some(clock) = &mut state.clock {
-                clock.pause(now);
-            }
+            self.sync_clock(&mut state);
         } else if std::mem::take(&mut state.idle) {
             if self.restart_on_activate {
                 state.restart = true;
                 if !state.probing {
                     state.kill();
                 }
-            } else if let Some(clock) = &mut state.clock {
-                clock.resume(now);
+            } else {
+                // A held film stays held: the consumers are not the operator.
+                self.sync_clock(&mut state);
+            }
+        }
+        drop(state);
+        self.control.changed.notify_all();
+    }
+
+    fn film(&self, action: FilmAction) {
+        let mut state = lock(&self.control.state);
+        match action {
+            // The hold is in the cell. The clock follows it, and nothing else changes.
+            FilmAction::Play | FilmAction::Pause => self.sync_clock(&mut state),
+            // A new run reads the hold when its clock starts: held, it shows the first frame and
+            // waits there with `ffmpeg` and the sound ready.
+            FilmAction::Stop | FilmAction::Restart => {
+                state.restart = true;
+                if !state.probing {
+                    state.kill();
+                }
             }
         }
         drop(state);
@@ -398,7 +442,12 @@ impl Player {
             .position(&self.key)
             .filter(|_| self.key.autoplay)
             .unwrap_or_default();
+        // A stop or a restart of a film nobody had open: it starts at the first frame.
+        if self.film().take_from_start() {
+            position = Position::default();
+        }
         loop {
+            self.film().set_ended(position.ended);
             let seek = if position.ended {
                 position.offset.saturating_sub(SEEK_BACK)
             } else {
@@ -409,6 +458,7 @@ impl Player {
                 Run::Restart => {
                     lock(&self.control.state).restart = false;
                     position = Position::default();
+                    self.film().set_ended(false);
                 }
                 // Nothing left after the seek: the range starts past the end of the file.
                 Run::Ended { frames: 0 } if seek.is_zero() => {
@@ -423,10 +473,13 @@ impl Player {
                 }
                 Run::Ended { .. } => {
                     position.ended = true;
+                    // Reported without a lock or a wait: the manager reads it.
+                    self.film().set_ended(true);
                     if !self.hold() {
                         break;
                     }
                     position = Position::default();
+                    self.film().set_ended(false);
                 }
                 Run::Held => {
                     if !self.hold() {
@@ -441,6 +494,11 @@ impl Player {
         }
         let forget = self.key.restart_on_activate && lock(&self.control.state).idle;
         self.library.remember(&self.key, (!forget).then_some(position));
+    }
+
+    /// What the operator did to this film.
+    fn film(&self) -> &FilmShared {
+        self.sink.film()
     }
 
     /// Keeps the last frame until the session closes (`false`) or must start over (`true`).
@@ -675,7 +733,7 @@ impl Player {
                 None => now,
             };
             let mut clock = PlayClock::new(origin, self.key.fps);
-            if state.idle {
+            if state.idle || self.film().hold().is_some() {
                 clock.pause(now);
             }
             state.clock = Some(clock);
@@ -688,8 +746,14 @@ impl Player {
             }
             let now = MediaClock::now_ns();
             let idle = state.idle;
+            let held = self.film().hold().is_some();
+            // The first picture of a run is shown at once even when the film is held: a stop shows
+            // the first frame and a film opened held shows where it stands. Only the next ones wait.
+            if n == 0 && held && !idle {
+                return Some(Due::At(now));
+            }
             let clock = state.clock.as_mut()?;
-            let wait = if idle {
+            let wait = if idle || held {
                 None
             } else {
                 let due = clock.due(n);
@@ -954,22 +1018,58 @@ impl Player {
         let mut pos = 0_u64;
         let mut seen: Option<u32> = None;
         let mut first = true;
-        while let Some(ready) = self.next_packet(shared, pos) {
-            let mut start = ready.start_ns;
-            let mut jumped = seen.is_some_and(|shifts| shifts != ready.shifts) || (first && self.has_ring());
-            seen = Some(ready.shifts);
-            first = false;
-            if ready.late_ns > MAX_LATE_NS {
-                // This thread was starved: go on from where the clock is, never in a burst.
-                let skipped = frames_at(ready.late_ns);
-                pos += skipped;
-                start += nanos_of(skipped);
-                jumped = true;
+        // Nothing is playing before the first packet, so a pause then has nothing to end.
+        let mut ended = true;
+        loop {
+            match self.next_packet(shared, pos, ended) {
+                Next::Packet(ready) => {
+                    let mut start = ready.start_ns;
+                    let mut jumped = seen.is_some_and(|shifts| shifts != ready.shifts) || (first && self.has_ring());
+                    seen = Some(ready.shifts);
+                    first = false;
+                    ended = false;
+                    if ready.late_ns > MAX_LATE_NS {
+                        // This thread was starved: go on from where the clock is, never in a burst.
+                        let skipped = frames_at(ready.late_ns);
+                        pos += skipped;
+                        start += nanos_of(skipped);
+                        jumped = true;
+                    }
+                    lock(&shared.queue).take(pos, PACKET_FRAMES, &mut packet);
+                    self.write_sound(format, &packet, start, jumped);
+                    pos += PACKET_FRAMES as u64;
+                }
+                // The clock paused: the sound ends here, and goes on from `pos` when it runs again.
+                Next::Pause(start) => {
+                    pos += self.end_sound(shared, format, pos, start);
+                    ended = true;
+                }
+                // The run starts over: its sound ends the same way, and the next run marks the jump.
+                Next::Restart(start) => {
+                    if !ended && let Some(start) = start {
+                        self.end_sound(shared, format, pos, start);
+                    }
+                    break;
+                }
+                Next::End => break,
             }
-            lock(&shared.queue).take(pos, PACKET_FRAMES, &mut packet);
-            self.write_sound(format, &packet, start, jumped);
-            pos += PACKET_FRAMES as u64;
         }
+    }
+
+    /// Ends the sound without a step: the packet at `pos` fades to zero, and silence follows, so
+    /// the end of the sound never sits in the ring, where the compensator could cut it. Returns the
+    /// frames of sound that the faded packet used up. `start_ns` is the time of the packet.
+    fn end_sound(&self, shared: &SoundShared, format: AudioFormat, pos: u64, start_ns: u64) -> u64 {
+        let mut packet = vec![0.0_f32; PACKET_FRAMES * usize::from(format.channels)];
+        lock(&shared.queue).take(pos, PACKET_FRAMES, &mut packet);
+        fade_out(&mut packet, usize::from(format.channels));
+        self.write_sound(format, &packet, start_ns, false);
+        packet.fill(0.0);
+        for index in 1..=TAIL_SILENCE_PACKETS {
+            let at = start_ns + nanos_of(index * PACKET_FRAMES as u64);
+            self.write_sound(format, &packet, at, false);
+        }
+        PACKET_FRAMES as u64
     }
 
     /// Whether the run must end.
@@ -982,23 +1082,26 @@ impl Player {
         lock(&self.sound_out).is_some()
     }
 
-    /// Waits until the packet at `pos` is over on the clock of the run. `None` when the run ends
-    /// first, or the stream is read and the sound at `pos` is gone. A paused clock waits.
-    fn next_packet(&self, shared: &SoundShared, pos: u64) -> Option<ReadyPacket> {
+    /// Waits until the packet at `pos` is over on the clock of the run. A paused clock waits, and
+    /// says so once (`ended` is whether the sound has ended already); the run ends when it is
+    /// interrupted, or when the stream is read and the sound at `pos` is gone.
+    fn next_packet(&self, shared: &SoundShared, pos: u64, ended: bool) -> Next {
         let mut state = lock(&self.control.state);
         loop {
             if state.interrupted() {
-                return None;
+                let start = state.clock.as_ref().map(|clock| clock.at(nanos_of(pos)));
+                return if state.stop { Next::End } else { Next::Restart(start) };
             }
             if shared.ended.load(Ordering::Acquire) && lock(&shared.queue).end() <= pos {
-                return None;
+                return Next::End;
             }
             let now = MediaClock::now_ns();
             let wait = match state.clock.as_ref() {
+                Some(clock) if clock.paused() && !ended => return Next::Pause(clock.at(nanos_of(pos))),
                 Some(clock) if !clock.paused() => {
                     let over = clock.at(nanos_of(pos + PACKET_FRAMES as u64));
                     if now >= over {
-                        return Some(ReadyPacket {
+                        return Next::Packet(ReadyPacket {
                             start_ns: clock.at(nanos_of(pos)),
                             shifts: clock.shifts(),
                             late_ns: now - over,
@@ -1053,6 +1156,31 @@ impl Player {
         if !out.announced {
             out.announced = true;
             out.sink.set_status(LiveStatus::Live);
+        }
+    }
+}
+
+/// What the thread that plays the sound does next.
+enum Next {
+    /// A packet is over on the clock.
+    Packet(ReadyPacket),
+    /// The clock paused; the packet at the position would have started at this time.
+    Pause(u64),
+    /// The run starts over; the time of the packet at the position, when a clock ran.
+    Restart(Option<u64>),
+    /// The run is over: the stream played out, or the session closes.
+    End,
+}
+
+/// Fades one packet of interleaved samples to zero: the last frame is silent.
+fn fade_out(packet: &mut [f32], channels: usize) {
+    let frames = packet.len() / channels.max(1);
+    for (index, frame) in packet.chunks_exact_mut(channels.max(1)).enumerate() {
+        // Counts frames and a gain below 1, far from the limits of an f32.
+        #[expect(clippy::cast_precision_loss, reason = "a packet is 480 frames")]
+        let gain = 1.0 - (index + 1) as f32 / frames as f32;
+        for sample in frame {
+            *sample *= gain;
         }
     }
 }
@@ -1170,6 +1298,18 @@ mod tests {
     use bridge_platform::ColorInfo;
 
     use super::*;
+
+    #[test]
+    #[expect(clippy::float_cmp, reason = "the fade must end at exactly zero")]
+    fn a_packet_fades_to_exactly_zero_in_every_channel() {
+        let mut packet = vec![1.0_f32; 480 * 2];
+        fade_out(&mut packet, 2);
+        assert_eq!(packet[479 * 2], 0.0);
+        assert_eq!(packet[479 * 2 + 1], 0.0);
+        assert!(packet.as_chunks::<2>().0.iter().all(|frame| frame[0] == frame[1]));
+        assert!(packet.windows(2).all(|pair| pair[0] >= pair[1]));
+        assert!((packet[0] - (1.0 - 1.0 / 480.0)).abs() < 1e-6, "starts at full level");
+    }
 
     #[test]
     fn colour_is_multiplied_by_alpha() {

@@ -661,4 +661,68 @@ mod tests {
         pi.reset();
         assert!(pi.update(0.0).abs() < 1e-12);
     }
+
+    /// A steady level through a compensator, then the ending a film's pause writes: a packet faded
+    /// to zero and `silent` packets of silence. Returns the largest step between two samples of
+    /// the output after the input settled. `shift` moves the phase of the ring.
+    fn ending_step(silent: usize, shift: usize) -> f32 {
+        const LEVEL: f32 = 0.5;
+        let format = AudioFormat::new(48_000, 1).expect("format");
+        let (sink, live) = AudioSink::new();
+        let mut writer = sink.start(format);
+        let reader = live.take_reader().expect("reader");
+        let stats = Arc::new(InputStats::default());
+        let mut comp = DriftCompensator::new(reader, stats).expect("compensator");
+        let mut out = vec![0.0_f32; BLOCK_FRAMES];
+        let mut heard: Vec<f32> = Vec::new();
+        writer.write(&vec![LEVEL; 1440 + shift], None);
+        let mut now = T0;
+        for block in 0..40 {
+            now += STEP_NS;
+            writer.write(&[LEVEL; 480], None);
+            comp.render(now, &mut out);
+            if block >= 10 {
+                heard.extend_from_slice(&out);
+            }
+        }
+        // The ending: the sound at the next packet fades to zero, then silence.
+        let mut fade = [LEVEL; 480];
+        for (index, sample) in fade.iter_mut().enumerate() {
+            *sample *= 1.0 - f32::from(u16::try_from(index + 1).expect("a packet")) / 480.0;
+        }
+        writer.write(&fade, None);
+        for _ in 0..silent {
+            writer.write(&[0.0; 480], None);
+        }
+        for _ in 0..12 {
+            now += STEP_NS;
+            comp.render(now, &mut out);
+            heard.extend_from_slice(&out);
+        }
+        heard
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn a_faded_ending_with_two_silent_packets_leaves_no_step_whatever_the_phase_of_the_ring() {
+        // A 480-frame fade falls 0.001 a sample. A cut at a level of 0.2, or 0.5, is a step of that size.
+        for shift in (0..480).step_by(13) {
+            let step = ending_step(2, shift);
+            assert!(step < 0.01, "a step of {step} with the ring shifted by {shift}");
+        }
+    }
+
+    #[test]
+    fn an_ending_without_the_silent_packets_leaves_a_step_for_some_phase() {
+        let worst = |silent: usize| {
+            (0..480)
+                .step_by(13)
+                .map(|shift| ending_step(silent, shift))
+                .fold(0.0, f32::max)
+        };
+        assert!(worst(0) > 0.02, "no silent packet: {}", worst(0));
+        assert!(worst(1) > 0.02, "one silent packet: {}", worst(1));
+    }
 }

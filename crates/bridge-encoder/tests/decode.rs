@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use bridge_encoder::{Rate, VideoSessions};
 use bridge_platform::{
-    Attachment, AudioKey, AudioLive, AudioManager, AudioReader, AudioSink, CapturePath, CpuReason, FramePixels,
-    LiveError, LiveSink, LiveSource, LiveStatus, MediaClock, NoAudioSessions, PixelFormat, Session, SessionFactory,
-    SessionKey, SourceManager, Subscription, TickHint, VideoFrame, VideoKey, VideoSoundSessions, VideoSounds,
+    Attachment, AudioKey, AudioLive, AudioManager, AudioReader, AudioSink, CapturePath, CpuReason, FilmAction,
+    FilmHold, FilmState, FramePixels, LiveError, LiveSink, LiveSource, LiveStatus, MediaClock, NoAudioSessions,
+    PixelFormat, Session, SessionFactory, SessionKey, SourceManager, Subscription, TickHint, VideoFrame, VideoKey,
+    VideoSoundSessions, VideoSounds,
 };
 use pretty_assertions::assert_eq;
 
@@ -162,6 +163,97 @@ fn failure(source: &LiveSource) -> Option<LiveError> {
         LiveStatus::Failed(error) => Some(error.clone()),
         LiveStatus::Starting | LiveStatus::Live => None,
     }
+}
+
+#[test]
+fn a_paused_film_stays_paused_when_the_consumers_come_and_go() {
+    let bench = bench();
+    bench.store('a', "fake-video 16x16 frames=1000");
+    let video = bench.play(key('a'));
+    let source = video.source().clone();
+    next_frame(&source, 0);
+
+    bench.manager.film(&key('a'), FilmAction::Pause);
+    std::thread::sleep(Duration::from_millis(150));
+    let paused = newest(&source).expect("a frame");
+    // Nobody shows it, then somebody does: the operator's hold is not the consumers'.
+    drop(video);
+    let again = bench.play(key('a'));
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(newest(&source).expect("a frame").seq, paused.seq, "it played on");
+
+    bench.manager.film(&key('a'), FilmAction::Play);
+    let next = next_frame(again.source(), paused.seq);
+    assert_eq!(next.seq, paused.seq + 1, "goes on where it was");
+    assert_eq!(bench.decodes('a').len(), 1, "the same ffmpeg");
+}
+
+#[test]
+fn a_stop_shows_the_first_frame_only_and_play_goes_on_with_the_same_ffmpeg() {
+    let bench = bench();
+    bench.store('a', "fake-video 16x16 frames=1000");
+    let video = bench.play(key('a'));
+    let source = video.source().clone();
+    let before = next_frame(&source, 0);
+    next_frame(&source, before.seq + 5);
+
+    bench.manager.film(&key('a'), FilmAction::Stop);
+    let newest_before = newest(&source).expect("a frame").seq;
+    let first = next_frame(&source, newest_before);
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        newest(&source).expect("a frame").seq,
+        first.seq,
+        "only the first frame is shown"
+    );
+    assert_eq!(bench.decodes('a').len(), 2, "the stop started the film again");
+    assert_eq!(
+        bench.manager.film_states(),
+        [(key('a'), FilmState::Held(FilmHold::Stopped))]
+    );
+
+    bench.manager.film(&key('a'), FilmAction::Play);
+    let next = next_frame(&source, first.seq);
+    assert_eq!(next.seq, first.seq + 1);
+    assert_eq!(bench.decodes('a').len(), 2, "play went on with the same ffmpeg");
+    assert!(bench.manager.film_states().is_empty());
+}
+
+#[test]
+fn play_after_the_end_starts_the_film_again() {
+    let bench = bench();
+    bench.store('a', "fake-video 16x16 frames=5");
+    let video = bench.play(key('a'));
+    let source = video.source().clone();
+    let frames = all_frames(&source);
+    assert_eq!(frames.len(), 5);
+    wait_until("the end is reported", || {
+        bench.manager.film_states() == [(key('a'), FilmState::Ended)]
+    });
+
+    bench.manager.film(&key('a'), FilmAction::Play);
+    let again = next_frame(&source, frames[4].seq);
+    assert!(again.seq > frames[4].seq);
+    assert_eq!(bench.decodes('a').len(), 2, "a second decode");
+    wait_until("it ends again", || {
+        bench.manager.film_states() == [(key('a'), FilmState::Ended)]
+    });
+    assert_eq!(
+        newest(&source).expect("a frame").seq,
+        frames[4].seq + 5,
+        "all five frames came"
+    );
+}
+
+#[test]
+fn a_film_opened_held_shows_one_frame_and_waits() {
+    let bench = bench();
+    bench.store('a', "fake-video 16x16 frames=1000");
+    bench.manager.film(&key('a'), FilmAction::Pause);
+    let video = bench.play(key('a'));
+    let first = next_frame(video.source(), 0);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(newest(video.source()).expect("a frame").seq, first.seq);
 }
 
 #[test]
@@ -554,12 +646,102 @@ fn a_pause_stops_picture_and_sound_and_both_go_on_together() {
     // Both read one clock, so the first sample of the run is where picture 0 is, as before the pause.
     let frame = next_frame(again.source(), 0);
     let from_picture = frame.captured_ns - (frame.seq - 1) * PERIOD_NS;
-    let drift = ring.origin_ns().abs_diff(from_picture);
+    // The pause wrote 20 ms of silence after its faded packet. They are in the count of written
+    // frames and not in the sound of the run, so the origin the count gives is that much early.
+    let drift = (ring.origin_ns() + 20_000_000).abs_diff(from_picture);
     assert!(
         drift <= 2_000_000,
         "after the pause the sound is {drift} ns from the picture"
     );
     assert!(ring.reader().discontinuities() >= 1, "the pause was not marked");
+}
+
+#[test]
+fn a_paused_film_makes_no_sound_when_the_consumers_come_and_go() {
+    let bench = bench_with_sound();
+    bench.store('a', "fake-video 16x16 frames=1000 sound");
+    let mut ring = bench.attach(&sound_key('a'));
+    let video = bench.play(sound_key('a'));
+    let source = video.source().clone();
+    let first = next_frame(&source, 0);
+    next_frame(&source, first.seq + 6);
+    let until = Instant::now() + Duration::from_secs(5);
+    while ring.reader().written_frames() < 4800 {
+        assert!(Instant::now() < until, "the sound did not come");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    bench.manager.film(&key('a'), FilmAction::Pause);
+    std::thread::sleep(Duration::from_millis(200));
+    let (picture, sound) = (newest(&source).expect("a frame").seq, ring.reader().written_frames());
+    drop(video);
+    let again = bench.play(sound_key('a'));
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(newest(&source).expect("a frame").seq, picture, "the picture went on");
+    assert_eq!(ring.reader().written_frames(), sound, "the sound went on");
+
+    bench.manager.film(&key('a'), FilmAction::Play);
+    next_frame(again.source(), picture + 3);
+    let until = Instant::now() + Duration::from_secs(5);
+    while ring.reader().written_frames() < sound + 2400 {
+        assert!(Instant::now() < until, "the sound did not go on");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(bench.decodes('a').len(), 1, "the same ffmpeg");
+}
+
+#[expect(clippy::float_cmp, reason = "silence and the end of a fade are exactly zero")]
+/// Asserts that `sound` ends with a packet that fades to zero and 20 ms of silence.
+fn assert_ends_with_a_fade_and_silence(sound: &[f32], what: &str) {
+    assert!(sound.len() >= 1440, "{what}: only {} frames", sound.len());
+    let (body, silence) = sound.split_at(sound.len() - 960);
+    assert!(
+        silence.iter().all(|value| *value == 0.0),
+        "{what}: the last 20 ms are not silent"
+    );
+    let fade = &body[body.len() - 480..];
+    assert_eq!(fade[479], 0.0, "{what}: the fade does not reach zero");
+    // The fake sound is a rising ramp, so a fade shows as a gain that falls to zero.
+    let before = body[body.len() - 481];
+    assert!(before > 0.0 && fade[0] > 0.0, "{what}: no sound before the fade");
+    assert!(fade[240] < fade[0] * 0.6 && fade[240] > 0.0, "{what}: not a fade");
+}
+
+#[test]
+fn a_pause_and_a_restart_end_the_sound_with_a_fade_and_20_ms_of_silence() {
+    let bench = bench_with_sound();
+    bench.store('a', "fake-video 16x16 frames=1000 sound");
+    let mut ring = bench.attach(&sound_key('a'));
+    let video = bench.play(sound_key('a'));
+    let source = video.source().clone();
+    let first = next_frame(&source, 0);
+    next_frame(&source, first.seq + 6);
+    let until = Instant::now() + Duration::from_secs(5);
+    while ring.reader().written_frames() < 4800 {
+        assert!(Instant::now() < until, "the sound did not come");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    bench.manager.film(&key('a'), FilmAction::Pause);
+    std::thread::sleep(Duration::from_millis(200));
+    ring.drain();
+    assert_ends_with_a_fade_and_silence(&ring.read, "pause");
+    ring.read.clear();
+
+    // Play goes on, and a restart ends what plays in the same way.
+    bench.manager.film(&key('a'), FilmAction::Play);
+    let seen = newest(&source).expect("a frame").seq;
+    next_frame(&source, seen + 8);
+    bench.manager.film(&key('a'), FilmAction::Restart);
+    std::thread::sleep(Duration::from_millis(60));
+    ring.drain();
+    let run: Vec<f32> = ring.read.clone();
+    let silence_at = run
+        // The last zero of the fade and 20 ms of silence.
+        .windows(961)
+        .position(|window| window.iter().all(|value| *value == 0.0))
+        .expect("a silent stretch of 20 ms after the restart");
+    assert_ends_with_a_fade_and_silence(&run[..silence_at + 961], "restart");
 }
 
 #[test]
