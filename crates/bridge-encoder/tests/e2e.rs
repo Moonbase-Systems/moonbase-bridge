@@ -295,8 +295,10 @@ async fn grab_center(ffmpeg: &std::path::Path, url: &str, key: &str, width: u32,
 const BLACK_SCENE: &str = "00000000-0000-4000-8000-000000000002";
 const WHITE_SCENE: &str = "00000000-0000-4000-8000-000000000003";
 
-/// A 320x180 document at `fps` with a black and a white scene and nothing in them.
-fn flash_project(fps: f64) -> Arc<LoadedProject> {
+/// The document behind [`flash_project`]: 320x180 at `fps` with a black and a white scene and
+/// nothing in them. The white scene is entered with `fade_ms` of linear fade, if given.
+fn flash_document(fps: f64, fade_ms: Option<f64>) -> Value {
+    const FADE: &str = "00000000-0000-4000-8000-000000000020";
     let mut document: Value = serde_json::from_str(include_str!(
         "../../bridge-project/tests/fixtures/studio/elements-all.json"
     ))
@@ -305,17 +307,31 @@ fn flash_project(fps: f64) -> Arc<LoadedProject> {
     project["settings"]["outputProfile"]["width"] = json!(320);
     project["settings"]["outputProfile"]["height"] = json!(180);
     project["settings"]["outputProfile"]["frameRate"] = json!(fps);
-    let scene = |id: &str, color: &str| {
+    let scene = |id: &str, color: &str, transition: Option<&str>| {
         json!({
             "id": id,
             "name": color,
-            "settings": { "defaultTransitionId": null },
+            "settings": { "defaultTransitionId": transition },
             "groups": [],
             "background": { "kind": "color", "color": color },
             "elements": [],
         })
     };
-    project["scenes"] = json!([scene(BLACK_SCENE, "#000000"), scene(WHITE_SCENE, "#ffffff")]);
+    let entering = fade_ms.map(|_| FADE);
+    project["scenes"] = json!([
+        scene(BLACK_SCENE, "#000000", None),
+        scene(WHITE_SCENE, "#ffffff", entering)
+    ]);
+    project["transitions"] = match fade_ms {
+        Some(ms) => {
+            json!([{ "id": FADE, "durationMs": ms, "easing": "linear", "type": "fade", "settings": { "curve": "linear" } }])
+        }
+        None => json!([]),
+    };
+    document
+}
+
+fn load(document: Value) -> Arc<LoadedProject> {
     let Value::Object(map) = document else { unreachable!() };
     let project = bridge_project::parse(&ProjectBlob(map)).expect("project").project;
     Arc::new(LoadedProject {
@@ -323,6 +339,11 @@ fn flash_project(fps: f64) -> Arc<LoadedProject> {
         project,
         issues: Vec::new(),
     })
+}
+
+/// A 320x180 document at `fps` with a black and a white scene and nothing in them.
+fn flash_project(fps: f64) -> Arc<LoadedProject> {
+    load(flash_document(fps, None))
 }
 
 /// `(pts_time, value)` pairs of a `metadata=mode=print` or `ametadata=mode=print` file.
@@ -543,4 +564,141 @@ async fn publishes_program_audio_with_the_picture() {
 #[ignore = "needs a GPU, ffmpeg and an RTMP server; run with `just e2e-rtmp`"]
 async fn publishes_program_audio_with_the_picture_at_60_fps() {
     picture_and_sound_together(60.0, "e2e-av-60").await;
+}
+
+/// What the luma of the recording says about one fade from black to white.
+#[derive(Debug, PartialEq)]
+struct Ramp {
+    /// Frames strictly between black and white.
+    mixed: usize,
+    /// The luma never fell by more than 2 levels from one frame to the next.
+    rising: bool,
+    /// Frames in the recording, and what its length says it should hold.
+    frames: usize,
+    expected_frames: f64,
+}
+
+/// Reads the `(pts_time, luma)` of a recording that starts black and ends white.
+fn ramp(values: &[(f64, f64)], fps: f64) -> Ramp {
+    let low = values.first().expect("frames").1;
+    let high = values.last().expect("frames").1;
+    Ramp {
+        mixed: values
+            .iter()
+            .filter(|(_, luma)| *luma > low + 3.0 && *luma < high - 3.0)
+            .count(),
+        rising: values.windows(2).all(|pair| pair[1].1 >= pair[0].1 - 2.0),
+        frames: values.len(),
+        expected_frames: (values[values.len() - 1].0 - values[0].0) * fps + 1.0,
+    }
+}
+
+#[test]
+#[expect(clippy::cast_precision_loss, reason = "small counts")]
+fn a_ramp_is_read_from_the_luma() {
+    // What `signalstats` prints for 30 fps video fading from black to white in 500 ms.
+    let fade = [31, 45, 60, 74, 89, 104, 118, 133, 147, 162, 177, 191, 206, 220];
+    let values: Vec<(f64, f64)> = std::iter::repeat_n(16, 7)
+        .chain(fade)
+        .chain(std::iter::repeat_n(235, 5))
+        .enumerate()
+        .map(|(index, luma)| (index as f64 / 30.0, f64::from(luma)))
+        .collect();
+    let read = ramp(&values, 30.0);
+    assert_eq!(read.mixed, 14);
+    assert!(read.rising);
+    assert_eq!(read.frames, 26);
+    assert!((read.expected_frames - 26.0).abs() < 1e-9);
+    // A frame that jumps back, and a dropped frame, show.
+    let mut broken = values.clone();
+    broken.swap(12, 14);
+    assert!(!ramp(&broken, 30.0).rising);
+    broken.remove(20);
+    let read = ramp(&broken, 30.0);
+    assert!((read.expected_frames - read.frames as f64 - 1.0).abs() < 1e-9);
+}
+
+/// Black to white with a 500 ms fade, through the encoder and the RTMP server. The recording
+/// is copied, so what it holds is what the encoder made: 12 to 16 mixed frames, none brighter
+/// than the next, and every frame of the length there.
+#[tokio::test]
+#[ignore = "needs a GPU, ffmpeg and an RTMP server; run with `just e2e-rtmp`"]
+#[expect(clippy::cast_precision_loss, reason = "small counts")]
+async fn publishes_a_fade_from_black_to_white() {
+    const FPS: f64 = 30.0;
+    const KEY: &str = "e2e-fade";
+    let ffmpeg = locate(None).expect("ffmpeg on PATH");
+    let encoders = probe_encoders(&ffmpeg, candidates(), Duration::from_secs(5)).await;
+    assert!(!encoders.is_empty(), "no working encoder");
+    let url = std::env::var("MOONBASE_E2E_RTMP").unwrap_or_else(|_| "rtmp://127.0.0.1:1935/live".to_owned());
+
+    let project = load(flash_document(FPS, Some(500.0)));
+    let view = |scene: &str| ProgramView {
+        project: Some(Arc::clone(&project)),
+        scene_id: Some(SceneId::from(scene)),
+    };
+    let (view_tx, view_rx) = watch::channel(view(BLACK_SCENE));
+    let gpu = Gpu::new().expect("GPU adapter");
+    let bus = FrameBus::new();
+    let renderer = ProgramRenderer::spawn(Compositor::new(gpu, Size::new(320.0, 180.0)), view_rx, bus.clone())
+        .expect("render thread");
+    let (reporter, mut reports) = Reporter::channel();
+    let (telemetry_tx, _telemetry) = watch::channel(Telemetry::default());
+    let config = FfmpegConfig::new(Some(ffmpeg.clone()), encoders).with_program(bus);
+    let mut output = FfmpegOutput::new(config, reporter, telemetry_tx, None);
+    let mut stream = settings_key(&url, 320, 180, FPS, KEY);
+    stream.keyframe_interval_sec = 1.0;
+    output.command(OutputCommand::Start(stream));
+    let first = timeout(Duration::from_secs(15), reports.recv())
+        .await
+        .expect("report in time");
+    assert_eq!(first, Some(OutputEvent::Live));
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let record = Command::new(&ffmpeg)
+        .current_dir(dir.path())
+        .args(["-v", "error", "-rw_timeout", "5000000", "-i"])
+        .arg(format!("{url}/{KEY}"))
+        .args(["-t", "8", "-an", "-c", "copy", "-f", "matroska", "av.mkv"])
+        .output();
+    let recording = tokio::spawn(record);
+    // The recording takes a moment to connect and wait for a key frame.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let renderer_frames = renderer.stats().frames();
+    view_tx.send_replace(view(WHITE_SCENE));
+    let recorded = timeout(Duration::from_secs(30), recording)
+        .await
+        .expect("the recording ends")
+        .expect("task")
+        .expect("ffmpeg");
+    assert!(
+        recorded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&recorded.stderr)
+    );
+    assert!(renderer.stats().frames() > renderer_frames, "the renderer stopped");
+    assert_eq!(renderer.stats().transitions(), 1, "the fade did not start");
+
+    let luma = "signalstats,metadata=mode=print:key=lavfi.signalstats.YAVG:file=video.txt";
+    ffmpeg_in(
+        &ffmpeg,
+        dir.path(),
+        &["-v", "error", "-i", "av.mkv", "-vf", luma, "-f", "null", "-"],
+    )
+    .await;
+    let values = read_prints(&dir.path().join("video.txt"));
+    let read = ramp(&values, FPS);
+    eprintln!("fade: {read:?}");
+    assert!((12..=16).contains(&read.mixed), "mixed frames: {read:?}");
+    assert!(read.rising, "the luma fell: {values:?}");
+    assert!(
+        (read.frames as f64 - read.expected_frames).abs() <= 1.0,
+        "frames lost or doubled: {read:?}"
+    );
+
+    output.command(OutputCommand::Stop);
+    let stopped = timeout(Duration::from_secs(10), reports.recv())
+        .await
+        .expect("stop in time");
+    assert_eq!(stopped, Some(OutputEvent::Stopped));
 }

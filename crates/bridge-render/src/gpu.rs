@@ -674,7 +674,7 @@ pub struct Compositor {
     effects: Box<EffectLayers>,
     scale: ScalePipeline,
     /// The picture a fade starts from.
-    fade: FadeLayer,
+    fade: Box<FadeLayer>,
     /// Preview copy in flight, if a monitor asked for one.
     preview: Option<PreviewCopy>,
     /// Width of the preview to record on the next submit. `0` records nothing.
@@ -717,7 +717,7 @@ impl Compositor {
         let text = TextLayer::new(device, &gpu.queue, &texture_layout, max_side);
         let effects = Box::new(EffectLayers::new(device, &gpu.queue, &texture_layout, BLENDS, max_side));
         let scale = ScalePipeline::new(device);
-        let fade = FadeLayer::new(device);
+        let fade = Box::new(FadeLayer::new(device));
 
         Self {
             gpu,
