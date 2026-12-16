@@ -6,8 +6,8 @@
 //
 //   node av-check.mjs --rtmp rtmp://HOST:1935/live [--minutes N] [--fps N] [--size WxH] [case ...]
 //
-//   Without a name these cases run, in about 10 minutes: file, file-missing, overlay,
-//   overlay-policy, routing, ffmpeg-killed, sync, sync-effects, sync-offset. By name only:
+//   Without a name these cases run, in about 11 minutes: file, file-missing, overlay,
+//   overlay-policy, routing, ffmpeg-killed, sync, sync-effects, sync-offset, fade. By name only:
 //   sync-long. The sync cases start Bridge with `--av-sync-test`, also for the cases before them:
 //   its devices open only when a document names them. `--minutes` is the length of `file` (1) and
 //   of `sync-long` (3 or more), `--fps` runs one frame rate of the sync cases, `--size` is the
@@ -67,6 +67,9 @@ const SOAK_MINUTES = WARMUP_MINUTES + 2 * WINDOW_MINUTES;
 const uuid = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const BLACK = uuid(2);
 const WHITE = uuid(3);
+const FADE = uuid(80); // the fade that the white scene of `fade` enters with
+const FADE_MS = 500;
+const FADE_CYCLES = 3; // `fade`: black to white and back, this many times, at each frame rate
 
 // The id of the synthetic camera and microphone of `moonbase-bridge --av-sync-test`.
 const SYNC_DEVICE = 'moonbase:sync-test';
@@ -96,6 +99,19 @@ const LIMITS = {
   // `ffmpeg-killed`: longest pause in audio.levels. They come every 67 ms, so this is three of them.
   levelsGapMs: 200,
   resumeSeconds: 10, // `ffmpeg-killed`: live after stream.resume. Bridge itself gives up after this
+  // `fade`: a picture is black or white when its mean luma is this near (in levels) to that of the
+  // flat scenes, and the ramp may fall back by this much. A flat colour keeps its level through
+  // the encode, so this is the noise of the coder, not of the picture. The first and the last mixed
+  // frame are 7 levels (60 fps) or 15 (30 fps) from black and white, so they stay outside it.
+  fadeLumaLevels: 2,
+  // `fade`: the mixed frames and the length of the ramp may differ from the rule of transition.rs
+  // by this many frames. The encode and the recording can move each of the two edges of the ramp by
+  // one frame, and no more: the edge frame is one step of the ramp (7 or 15 levels) from the flat colour.
+  fadeFrames: 2,
+  // `fade`: the gap between two frames of the recording, against the period. The stamps are whole
+  // ms in RTMP, so a 33.33 ms period shows as 33 or 34 ms. A frame that was dropped or doubled is
+  // a whole period away, far outside this.
+  frameGapMs: 1.5,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -485,7 +501,7 @@ const fullScreenElement = (id, name, { width, height }, fields) => ({
 // `files`: audio assets used as FILE sources, one channel each. `sounds`: overlay sounds.
 // Both are media objects from makeWav with an `assetId`. `onlyInScene`: the channels are not global
 // and have their `audioVisual` element in this scene alone.
-function buildDocument({ rtmpUrl, files = [], sounds = [], onlyInScene = null, frameRate = FRAME_RATE, size = FRAME_SIZE, sync = null }) {
+function buildDocument({ rtmpUrl, files = [], sounds = [], onlyInScene = null, frameRate = FRAME_RATE, size = FRAME_SIZE, sync = null, fadeMs = null }) {
   const doc = loadFixture();
   const project = doc.project;
   project.settings.outputProfile = { ...project.settings.outputProfile, ...size, frameRate };
@@ -508,6 +524,11 @@ function buildDocument({ rtmpUrl, files = [], sounds = [], onlyInScene = null, f
     metadata: { mimeType: 'audio/wav', byteSize: media.bytes, durationMs: media.durationMs, sha256: media.sha256 },
   }));
   project.transitions = [];
+  if (fadeMs !== null) {
+    // Only the white scene has an entry transition: the way back to black is a cut.
+    project.transitions.push({ id: FADE, durationMs: fadeMs, easing: 'linear', type: 'fade', settings: { curve: 'linear' } });
+    project.scenes.find((scene) => scene.id === WHITE).settings.defaultTransitionId = FADE;
+  }
   project.audioMixer = {
     master: { volume: 1, muted: false, effects: [] },
     channels: files.map((file, i) => ({
@@ -766,6 +787,17 @@ function slice({ times, values }, from, to) {
   const out = [];
   for (let i = 0; i < times.length; i++) if (times[i] >= from && times[i] < to) out.push(values[i]);
   return out;
+}
+
+// A recording of a steady tone (`wanted`, its peak in dB): its level is that of the file, and no
+// 1 ms window of it is 15 dB under the level.
+async function steadyTone(label, recording, tag, wanted) {
+  const sound = await audioWindows(recording, tag);
+  const part = slice(sound, 0.5, (sound.times.at(-1) ?? 0) - 0.5); // a recording starts and ends inside a packet
+  const level = median(part);
+  check(`${label}: level of the recorded tone`, `${f1(level)} dB`, `${f1(wanted)} +/-${LIMITS.toneDb} dB, as in the file`, Math.abs(level - wanted) <= LIMITS.toneDb);
+  const gaps = part.filter((v) => v < level - 15).length;
+  check(`${label}: gaps (1 ms windows 15 dB under the level)`, `${gaps} in ${part.length} ms`, '0, at least 3000 ms', gaps === 0 && part.length >= 3000);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1103,14 +1135,7 @@ async function caseFfmpegKilled(env) {
   await uploadAsset(tone);
   const wanted = wavPeakDb(tone);
   const doc = buildDocument({ rtmpUrl: env.rtmp, files: [tone] });
-  const steady = async (label, name) => {
-    const sound = await audioWindows(path.join(WORK_DIR, `${name}.mkv`), name);
-    const part = slice(sound, 0.5, (sound.times.at(-1) ?? 0) - 0.5); // a recording starts and ends inside a packet
-    const level = median(part);
-    check(`${label}: level of the recorded tone`, `${f1(level)} dB`, `${f1(wanted)} +/-${LIMITS.toneDb} dB, as in the file`, Math.abs(level - wanted) <= LIMITS.toneDb);
-    const gaps = part.filter((v) => v < level - 15).length;
-    check(`${label}: gaps (1 ms windows 15 dB under the level)`, `${gaps} in ${part.length} ms`, '0, at least 3000 ms', gaps === 0 && part.length >= 3000);
-  };
+  const steady = (label, name) => steadyTone(label, path.join(WORK_DIR, `${name}.mkv`), name, wanted);
   await withStream(env, 'killed-before', doc, { recordSeconds: 5 }, async (client, recorder) => {
     await recorder.finished();
     // Only this one PID, just found as the child of our Bridge that writes to our key. The search
@@ -1256,6 +1281,96 @@ async function caseSyncOffset(env) {
     checkGrowth('whole run', from, counters(client));
     reportStats(client);
   });
+}
+
+// Mixed frames of a fade of `FADE_MS` at `fps`, by the rule of crates/bridge-render/src/transition.rs:
+// frame k after the change is mixed while k * period is under the duration. 14 at 30 fps, 29 at 60.
+const mixedFrames = (fps) => Math.ceil((FADE_MS * fps) / 1000 - 1e-6) - 1;
+
+// What the mean luma of each recorded frame says about the scenes: the picture is black, white, or
+// a mix of both. `black` and `white` are the medians of the two halves, as the levels are those of
+// the encode (16 and 235 for full black and white).
+function fadeShape(luma) {
+  const dark = luma.values.filter((v) => v < 126);
+  const light = luma.values.filter((v) => v >= 126);
+  const black = median(dark);
+  const white = median(light);
+  const kind = (v) => (v <= black + LIMITS.fadeLumaLevels ? 'black' : v >= white - LIMITS.fadeLumaLevels ? 'white' : 'mixed');
+  const frames = luma.values.map((v, i) => ({ t: luma.times[i], v, kind: kind(v) }));
+  // Every stretch of mixed frames, with the flat picture before and after it.
+  const runs = [];
+  for (let i = 0; i < frames.length; i++) {
+    if (frames[i].kind !== 'mixed') continue;
+    let end = i;
+    while (end + 1 < frames.length && frames[end + 1].kind === 'mixed') end++;
+    runs.push({ before: frames[i - 1] ?? null, mixed: frames.slice(i, end + 1), after: frames[end + 1] ?? null });
+    i = end;
+  }
+  const cuts = frames.filter((f, i) => i > 0 && frames[i - 1].kind === 'white' && f.kind === 'black').length;
+  return { black, white, frames, runs, cuts };
+}
+
+// One stream at `fps`: black to white with a fade and back with a cut, `FADE_CYCLES` times, with a
+// tone playing in both scenes.
+async function fadeStream(env, tag, fps, tone) {
+  const doc = buildDocument({ rtmpUrl: env.rtmp, files: [tone], frameRate: fps, fadeMs: FADE_MS });
+  await withStream(env, tag, doc, { recordSeconds: 120 }, async (client, recorder) => {
+    await sleep(3000); // let the picture and the sound settle
+    const from = await startCounters(client);
+    for (let i = 0; i < FADE_CYCLES; i++) {
+      await client.request('program.setScene', { sceneId: WHITE });
+      await sleep(2000);
+      await client.request('program.setScene', { sceneId: BLACK });
+      await sleep(2000);
+    }
+    checkGrowth(`${fps} fps`, from, counters(client));
+    reportStats(client);
+    await recorder.stop();
+
+    const label = `${fps} fps`;
+    const period = 1000 / fps;
+    const luma = await videoLuma(recorder.file, tag);
+    const shape = fadeShape(luma);
+    if (!check(`${label}: black and white pictures`, `black ${f1(shape.black)}, white ${f1(shape.white)}, ${luma.values.length} frames`, 'both found, and 100 levels apart', shape.white - shape.black > 100)) return;
+    const fades = shape.runs.filter((run) => run.before?.kind === 'black' && run.after?.kind === 'white');
+    if (!check(`${label}: fades from black to white`, `${fades.length}`, `${FADE_CYCLES}`, fades.length === FADE_CYCLES)) return;
+
+    const want = mixedFrames(fps);
+    const counts = fades.map((run) => run.mixed.length);
+    check(`${label}: mixed frames in each fade`, `${list(counts, 0)}`, `${want} +/-${LIMITS.fadeFrames}, the rule of transition.rs`, counts.every((n) => Math.abs(n - want) <= LIMITS.fadeFrames));
+    // From the last black frame to the first white one: 15 periods for 500 ms at 30 fps.
+    const lengths = fades.map((run) => (run.after.t - run.before.t) * 1000);
+    check(`${label}: length of each fade`, `${list(lengths)} ms`, `${FADE_MS} +/-${f1(LIMITS.fadeFrames * period)} ms (${LIMITS.fadeFrames} frames)`, lengths.every((ms) => Math.abs(ms - FADE_MS) <= LIMITS.fadeFrames * period));
+    // The luma goes up: no frame is lower than an earlier one by more than a few levels.
+    const falls = fades.map((run) => {
+      const ramp = [run.before, ...run.mixed, run.after].map((f) => f.v);
+      return ramp.reduce((worst, v, i) => Math.max(worst, Math.max(...ramp.slice(0, i)) - v), 0);
+    });
+    check(`${label}: luma never falls in a fade`, `deepest fall ${list(falls)} levels`, `at most ${LIMITS.fadeLumaLevels} levels`, falls.every((fall) => fall <= LIMITS.fadeLumaLevels));
+
+    // The way back is a cut: white is followed by black, and no mixed frame is anywhere else.
+    check(`${label}: cuts from white to black`, `${shape.cuts}`, `${FADE_CYCLES}`, shape.cuts === FADE_CYCLES);
+    const stray = shape.runs.filter((run) => !fades.includes(run)).reduce((sum, run) => sum + run.mixed.length, 0);
+    check(`${label}: mixed frames outside the fades`, `${stray}`, '0', stray === 0);
+
+    // No frame dropped or doubled: every gap between stamps is one period.
+    const gaps = shape.frames.slice(1).map((f, i) => (f.t - shape.frames[i].t) * 1000);
+    const off = gaps.filter((gap) => Math.abs(gap - period) > LIMITS.frameGapMs);
+    check(`${label}: gaps between frames`, `${gaps.length} gaps, ${off.length} off (${list(off)} ms)`, `${f1(period)} +/-${LIMITS.frameGapMs} ms, all`, gaps.length > 0 && off.length === 0);
+
+    await steadyTone(label, recorder.file, tag, wavPeakDb(tone));
+  });
+}
+
+// A fade of 500 ms from black to white, three times, and a cut back each time: at 30 and 60 fps, with a
+// tone playing. Bridge must advertise `scene_transitions`, or the case fails at once.
+async function caseFade(env) {
+  const advertised = env.features.includes('scene_transitions');
+  if (!check('feature scene_transitions', advertised ? 'advertised' : 'missing: no fade can be tested', 'advertised', advertised)) return;
+  const tone = await makeTone('fade');
+  tone.assetId = uuid(36);
+  await uploadAsset(tone);
+  for (const fps of env.fps ? [env.fps] : [30, 60]) await fadeStream(env, `fade-${fps}`, fps, tone);
 }
 
 // Megabytes, and CPU cores used between two samples of one process. '-' when a sample failed.
@@ -1423,6 +1538,7 @@ const CASES = {
   sync: { run: caseSync, default: true, sync: true },
   'sync-effects': { run: caseSyncEffects, default: true, sync: true },
   'sync-offset': { run: caseSyncOffset, default: true, sync: true },
+  fade: { run: caseFade, default: true },
   'sync-long': { run: caseSyncLong, default: false, sync: true },
 };
 
@@ -1519,7 +1635,7 @@ async function main() {
   await preflight(args);
   fs.rmSync(WORK_DIR, { recursive: true, force: true });
   fs.mkdirSync(WORK_DIR, { recursive: true });
-  const env = { rtmp: args.rtmp, minutes: args.minutes ?? 1, longMinutes: args.minutes ?? 3, fps: args.fps, size: args.size, revision: 0, bridgePid: null };
+  const env = { rtmp: args.rtmp, minutes: args.minutes ?? 1, longMinutes: args.minutes ?? 3, fps: args.fps, size: args.size, revision: 0, bridgePid: null, features: [] };
   console.log(`av-check: cases ${args.cases.join(', ')}; stream ${env.rtmp}/${STREAM_KEY}; node ${process.version}`);
   const bridge = await startBridge(args.cases.some((name) => CASES[name].sync));
   env.bridgePid = bridge.pid;
@@ -1530,6 +1646,7 @@ async function main() {
   const caps = probe.hello.capabilities;
   info('bridge', `${probe.hello.bridgeVersion} ${probe.hello.os}/${probe.hello.arch}, contract ${JSON.stringify(probe.hello.contract)}`);
   info('features', JSON.stringify(caps.features));
+  env.features = caps.features;
   info('encoders', JSON.stringify(caps.encoders));
   for (const feature of ['audio_mix', 'overlay_sounds', 'asset_upload']) {
     check(`feature ${feature}`, caps.features.includes(feature) ? 'advertised' : 'missing', 'advertised', caps.features.includes(feature));
