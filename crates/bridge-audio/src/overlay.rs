@@ -119,6 +119,10 @@ struct State {
     expected: Vec<String>,
     /// Digests that were tried ahead since the document last changed.
     tried: HashSet<String>,
+    /// Decodes whose result [`State::loaded`] has dealt with. Tests wait for it, because a loader
+    /// can only say that a decode began.
+    #[cfg(test)]
+    settled: usize,
 }
 
 impl State {
@@ -138,6 +142,8 @@ impl State {
             project: None,
             expected: Vec::new(),
             tried: HashSet::new(),
+            #[cfg(test)]
+            settled: 0,
         }
     }
 
@@ -363,6 +369,10 @@ impl State {
 
     /// A decode ended. Every start that waited for the file begins or fails.
     fn loaded(&mut self, job: &Job, result: Result<AudioClip, LiveError>) {
+        #[cfg(test)]
+        {
+            self.settled += 1;
+        }
         let mut waiting: Vec<(u64, String)> = self
             .voices
             .iter()
@@ -454,6 +464,22 @@ pub struct OverlayDesk {
 impl std::fmt::Debug for OverlayDesk {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.debug_struct("OverlayDesk").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+impl OverlayDesk {
+    /// Decodes whose result the cache has dealt with.
+    fn settled(&self) -> usize {
+        self.shared.lock().settled
+    }
+
+    /// The digests in the cache, sorted, and the bytes they take.
+    fn cached(&self) -> (Vec<String>, usize) {
+        let state = self.shared.lock();
+        let mut digests: Vec<String> = state.clips.keys().cloned().collect();
+        digests.sort();
+        (digests, state.cache_bytes)
     }
 }
 
@@ -773,6 +799,11 @@ mod tests {
             self.peak() > 0.0
         }
 
+        /// Pumps blocks until `done` is true.
+        fn wait_until(&mut self, what: &str, mut done: impl FnMut(&Self) -> bool) {
+            self.pump_until(what, |bench, _| done(bench));
+        }
+
         fn wait_for_sound(&mut self) {
             self.pump_until("a voice to sound", |_, block| block.iter().any(|sample| *sample != 0.0));
         }
@@ -1016,18 +1047,31 @@ mod tests {
         }
         let doc = document_with_sounds(&digests);
         bench.view.send_replace(view(&doc, 1));
-        bench.pump_until("the first two clips", |bench, _| {
-            bench.loader.loads_of(&digests[0]) == 1 && bench.loader.loads_of(&digests[1]) == 1
-        });
-        thread::sleep(Duration::from_millis(200));
+        // All three were tried, and the cache has dealt with each result. A loader only says that a
+        // decode began, so the cache is asked.
+        bench.wait_until("three decodes to settle", |bench| bench.desk.settled() == 3);
         assert_eq!(bench.loader.loads_of(&digests[2]), 1, "it was tried");
-        // The third did not fit and was not kept: starting it decodes it again.
-        bench.desk.start(request("v1", &digests[2]));
+        // The third did not fit and was not kept, and nothing was evicted for it.
+        assert_eq!(
+            bench.desk.cached(),
+            (vec![digests[0].clone(), digests[1].clone()], 3_840)
+        );
+        // Starting the first two decodes nothing again.
+        bench.desk.start(request("v0", &digests[0]));
+        bench.desk.start(request("v1", &digests[1]));
         bench.wait_for_sound();
-        assert_eq!(bench.loader.loads_of(&digests[2]), 2);
-        // The first two are still there, and so is nothing evicted for the third.
-        bench.desk.start(request("v2", &digests[0]));
         assert_eq!(bench.loader.loads_of(&digests[0]), 1);
+        assert_eq!(bench.loader.loads_of(&digests[1]), 1);
+        // Starting the third decodes it again, because it was not kept. This start is not
+        // decoding ahead, so it keeps its clip. The cache goes over its budget, because the clips of
+        // the two voices that play are not evicted.
+        bench.desk.start(request("v2", &digests[2]));
+        bench.pump_until("the third sounds", |bench, _| bench.loader.loads_of(&digests[2]) == 2);
+        bench.wait_until("the third to settle", |bench| bench.desk.settled() == 4);
+        let (kept, _) = bench.desk.cached();
+        assert!(kept.contains(&digests[2]), "the started clip stays while it plays");
+        // The two voices of the first clips still play them, so nothing can be evicted for the third.
+        assert_eq!(kept.len(), 3, "a clip that a voice plays is never evicted");
     }
 
     #[test]
