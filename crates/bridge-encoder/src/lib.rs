@@ -28,8 +28,8 @@ pub use args::{EncoderJob, Input, build_args, redacted_args};
 pub use bridge_project::Rate;
 pub use classify::{FailureReason, classify};
 pub use decode::{
-    AudioClips, AudioFileSessions, OutputStream, PlayClock, ProbedInput, VideoSessions, align, decode_args,
-    parse_input, parse_output_stream,
+    AudioClips, AudioFileSessions, AviError, AviReader, Chunk, OutputStream, PlayClock, ProbedInput, VideoSessions,
+    align, decode_args, decode_args_for, parse_input, parse_output_sound, parse_output_stream,
 };
 pub use disk::{DiskLimits, FreeSpace, free_bytes};
 pub use encoders::{EncoderSpec, LIBX264, Pick, candidates, candidates_for, info, pick, spec};

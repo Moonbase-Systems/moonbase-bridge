@@ -5,12 +5,14 @@
 
 mod args;
 mod audio;
+mod avi;
 mod pace;
 mod probe;
 mod session;
 
-pub use args::decode_args;
+pub use args::{decode_args, decode_args_for};
 pub use audio::{AudioClips, AudioFileSessions};
+pub use avi::{AviError, AviReader, Chunk};
 pub use pace::{PlayClock, align};
-pub use probe::{OutputStream, ProbedInput, parse_input, parse_output_stream};
+pub use probe::{OutputStream, ProbedInput, parse_input, parse_output_sound, parse_output_stream};
 pub use session::VideoSessions;

@@ -17,6 +17,8 @@ pub struct ProbedInput {
     pub rotation: i32,
     /// Length of the file, when it says.
     pub duration: Option<Duration>,
+    /// The file has a sound track `ffmpeg` can decode, wherever it stands in the stream list.
+    pub has_audio: bool,
 }
 
 impl ProbedInput {
@@ -38,9 +40,20 @@ impl ProbedInput {
     }
 }
 
+/// Whether a line of the report describes a sound stream that has a decoder.
+fn is_audio_stream(line: &str) -> bool {
+    line.starts_with("Stream #")
+        && line
+            .split_once(": Audio: ")
+            .is_some_and(|(_, rest)| !rest.starts_with("none") && !rest.starts_with("unknown"))
+}
+
 /// Reads the report of `ffmpeg -i FILE`. `None` when the file has no video stream.
 pub fn parse_input(report: &str) -> Option<ProbedInput> {
     let mut duration = None;
+    // The sound track can stand before or after the picture, and the picture's own lines end at
+    // the next stream.
+    let has_audio = report.lines().map(str::trim).any(is_audio_stream);
     let mut lines = report.lines().map(str::trim);
     let video = loop {
         let line = lines.next()?;
@@ -61,6 +74,7 @@ pub fn parse_input(report: &str) -> Option<ProbedInput> {
         alpha_mode: false,
         rotation: 0,
         duration,
+        has_audio,
     };
     for line in lines.take_while(|line| !line.starts_with("Stream #")) {
         if let Some((name, value)) = line.split_once(':')
@@ -156,6 +170,22 @@ pub fn parse_output_stream(line: &str) -> Option<OutputStream> {
     })
 }
 
+/// The channels of the sound stream a decode writes into its AVI output, from the line
+/// `Stream #0:1: Audio: pcm_f32le ([3][0][0][0] / 0x0003), 48000 Hz, mono, flt, 1536 kb/s`. `None`
+/// for any other line, and for a rate other than 48 kHz.
+pub fn parse_output_sound(line: &str) -> Option<u16> {
+    let (_, rest) = line.split_once("Audio: pcm_f32le")?;
+    let fields = fields(rest);
+    if *fields.get(1)? != "48000 Hz" {
+        return None;
+    }
+    match *fields.get(2)? {
+        "mono" => Some(1),
+        "stereo" => Some(2),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
@@ -186,6 +216,32 @@ mod tests {
         assert_eq!(parse_input("Stream #0:0: Audio: aac, 44100 Hz"), None);
     }
 
+    #[test]
+    fn the_sound_track_is_found_before_and_after_the_picture() {
+        // The picture comes first, the sound track after it: the parser used to stop at the
+        // picture.
+        assert!(parse_input(fixture!("probe_h264-audio")).expect("video").has_audio);
+        // The sound track comes first.
+        assert!(parse_input(fixture!("probe_audio-first")).expect("video").has_audio);
+        // Files with no sound track.
+        assert!(!parse_input(fixture!("probe_vp9-alpha")).expect("video").has_audio);
+        assert!(!parse_input(fixture!("probe_rotated")).expect("video").has_audio);
+    }
+
+    #[test]
+    fn a_sound_track_without_a_decoder_is_no_sound() {
+        let report = "Input #0, avi, from 'x.avi':\n  Duration: 00:00:01.00, start: 0.0, bitrate: 1 kb/s\n  \
+                      Stream #0:0: Video: h264, yuv420p, 64x36, 25 fps\n  \
+                      Stream #0:1: Audio: none, 44100 Hz, stereo\n";
+        let input = parse_input(report).expect("video");
+        assert!(!input.has_audio);
+        assert!(
+            parse_input(&report.replace("Audio: none", "Audio: aac (LC)"))
+                .expect("video")
+                .has_audio
+        );
+    }
+
     /// The output stream line of a whole decode report.
     fn output(report: &str) -> OutputStream {
         report
@@ -210,6 +266,22 @@ mod tests {
         let rotated = output(fixture!("decode_rotated"));
         assert_eq!((rotated.width, rotated.height), (36, 64));
         assert_eq!(output(fixture!("decode_vp9-alpha")).color.range, ColorRange::Full);
+    }
+
+    #[test]
+    fn the_avi_output_of_a_sound_decode() {
+        let report = fixture!("decode_sound-avi");
+        let video = output(report);
+        assert_eq!((video.width, video.height), (64, 36));
+        let channels = report
+            .lines()
+            .skip_while(|line| !line.starts_with("Output #0"))
+            .find_map(parse_output_sound);
+        assert_eq!(channels, Some(1));
+        let stereo = "  Stream #0:1: Audio: pcm_f32le ([3][0][0][0] / 0x0003), 48000 Hz, stereo, flt, 3072 kb/s";
+        assert_eq!(parse_output_sound(stereo), Some(2));
+        assert_eq!(parse_output_sound(&stereo.replace("48000", "44100")), None);
+        assert_eq!(parse_output_sound(&stereo.replace("stereo", "5.1")), None);
     }
 
     #[test]

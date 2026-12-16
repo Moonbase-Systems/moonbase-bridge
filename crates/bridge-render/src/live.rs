@@ -84,6 +84,7 @@ fn video(project: &Project, source: &VideoSource, settings: &VideoSettings) -> W
         fps: Rate::from_fps(project.settings.output_profile.frame_rate),
         restart_on_activate: settings.restart_on_scene_activate,
         autoplay: settings.autoplay,
+        sound: false,
     }))
 }
 
@@ -100,6 +101,7 @@ fn animation_key(source: &AnimationSource, sha256: &str, fps: Rate) -> VideoKey 
         fps,
         restart_on_activate: false,
         autoplay: true,
+        sound: false,
     }
 }
 
@@ -665,6 +667,7 @@ mod tests {
             fps: Rate::from_fps(30.0),
             restart_on_activate: false,
             autoplay: true,
+            sound: false,
         };
         assert_eq!(key(&source("once")), expected(false));
         assert_eq!(key(&source("loop")), expected(true));

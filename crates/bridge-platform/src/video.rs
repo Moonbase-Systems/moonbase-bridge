@@ -8,6 +8,7 @@
 use bridge_project::Rate;
 
 /// One video file and how it plays. Elements with equal keys share one decoder.
+#[expect(clippy::struct_excessive_bools, reason = "independent play settings of one file")]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VideoKey {
     /// Lowercase hex SHA-256 of the file, its name in the asset cache.
@@ -26,4 +27,7 @@ pub struct VideoKey {
     pub restart_on_activate: bool,
     /// Play at once. Otherwise the first frame stays.
     pub autoplay: bool,
+    /// A mixer channel lists the source: the decoder also decodes the sound track and hands it to
+    /// the mix. Turning sound on or off starts the decoder again; volume and mute never do.
+    pub sound: bool,
 }

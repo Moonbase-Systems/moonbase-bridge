@@ -64,6 +64,7 @@ fn key(id: char) -> VideoKey {
         fps: Rate::from_fps(25.0),
         restart_on_activate: false,
         autoplay: true,
+        sound: false,
     }
 }
 

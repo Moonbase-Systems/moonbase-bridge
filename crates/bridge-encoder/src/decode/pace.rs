@@ -10,6 +10,8 @@ pub struct PlayClock {
     origin_ns: u64,
     paused_at: Option<u64>,
     rate: Rate,
+    /// How often the clock was paused, run again, or delayed.
+    shifts: u32,
 }
 
 impl PlayClock {
@@ -19,25 +21,43 @@ impl PlayClock {
             origin_ns,
             paused_at: None,
             rate,
+            shifts: 0,
         }
+    }
+
+    /// When the position `offset_ns` into the run is due: a frame, a sample, anything with a
+    /// place on the time line of the run. The picture and the sound read the same clock, so they
+    /// stay together through every pause and delay.
+    pub fn at(&self, offset_ns: u64) -> u64 {
+        self.origin_ns.saturating_add(offset_ns)
     }
 
     /// When frame `n` is due. Moves on while the clock is paused, by the length of the pause,
     /// once [`resume`](Self::resume) is called.
     pub fn due(&self, n: u64) -> u64 {
-        self.origin_ns.saturating_add(nanos(self.rate.frame_time(n)))
+        self.at(nanos(self.rate.frame_time(n)))
     }
 
     /// Stops the clock at `now_ns`. A paused clock stays paused from the first call.
     pub fn pause(&mut self, now_ns: u64) {
-        self.paused_at.get_or_insert(now_ns);
+        if self.paused_at.is_none() {
+            self.paused_at = Some(now_ns);
+            self.shifts += 1;
+        }
     }
 
     /// Runs the clock again at `now_ns`: what was left until each frame still is.
     pub fn resume(&mut self, now_ns: u64) {
         if let Some(paused) = self.paused_at.take() {
             self.origin_ns = self.origin_ns.saturating_add(now_ns.saturating_sub(paused));
+            self.shifts += 1;
         }
+    }
+
+    /// How often the clock was paused, run again, or delayed. A sound that follows the clock
+    /// knows by a change of this number that its position jumped.
+    pub const fn shifts(&self) -> u32 {
+        self.shifts
     }
 
     /// Whether the clock is paused.
@@ -49,6 +69,7 @@ impl PlayClock {
     /// instead of rushing.
     pub fn delay(&mut self, late_ns: u64) {
         self.origin_ns = self.origin_ns.saturating_add(late_ns);
+        self.shifts += 1;
     }
 }
 
@@ -93,6 +114,35 @@ mod tests {
         clock.resume(900 * MS);
         assert!(!clock.paused());
         assert_eq!(clock.due(3), 120 * MS + 500 * MS);
+    }
+
+    #[test]
+    fn any_position_follows_the_frames_through_a_pause() {
+        let mut clock = PlayClock::new(10 * MS, RATE);
+        // Frame 3 of 25 fps sits 120 ms into the run, and so does the sample 5760 of 48 kHz.
+        let sample_ns = 5760 * 1_000_000_000 / 48_000;
+        assert_eq!(clock.at(sample_ns), clock.due(3));
+        clock.pause(100 * MS);
+        clock.resume(600 * MS);
+        assert_eq!(clock.at(sample_ns), 10 * MS + 500 * MS + 120 * MS);
+        assert_eq!(clock.at(sample_ns), clock.due(3));
+        clock.delay(30 * MS);
+        assert_eq!(clock.at(sample_ns), clock.due(3));
+        assert_eq!(clock.at(0), 540 * MS);
+    }
+
+    #[test]
+    fn the_clock_counts_its_jumps() {
+        let mut clock = PlayClock::new(0, RATE);
+        assert_eq!(clock.shifts(), 0);
+        clock.pause(10 * MS);
+        clock.pause(20 * MS);
+        assert_eq!(clock.shifts(), 1);
+        clock.resume(30 * MS);
+        clock.resume(40 * MS);
+        assert_eq!(clock.shifts(), 2);
+        clock.delay(MS);
+        assert_eq!(clock.shifts(), 3);
     }
 
     #[test]
