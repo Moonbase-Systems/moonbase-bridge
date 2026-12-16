@@ -2,14 +2,13 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use bridge_encoder::{Rate, VideoSessions};
 use bridge_platform::{
     Attachment, AudioLive, AudioReader, AudioSink, CapturePath, CpuReason, FramePixels, LiveError, LiveSink,
-    LiveSource, LiveStatus, PixelFormat, Session, SessionFactory, SessionKey, SourceManager, Subscription, VideoFrame,
-    VideoKey, VideoSounds,
+    LiveSource, LiveStatus, MediaClock, PixelFormat, Session, SessionFactory, SessionKey, SourceManager, Subscription,
+    TickHint, VideoFrame, VideoKey, VideoSounds,
 };
 use pretty_assertions::assert_eq;
 
@@ -34,6 +33,8 @@ struct Bench {
     /// Where the sound of videos goes. Only a bench made with [`bench_with_sound`] gives it to the
     /// sessions.
     sounds: VideoSounds,
+    /// The newest Program tick, which a test moves like a renderer whose clock restarts.
+    ticks: Arc<TickHint>,
 }
 
 fn bench() -> Bench {
@@ -48,12 +49,8 @@ fn bench_with_sound() -> Bench {
 fn bench_with(ffmpeg: Option<PathBuf>, sound: bool) -> Bench {
     let dir = tempfile::tempdir().expect("dir");
     let sounds = VideoSounds::default();
-    let mut sessions = VideoSessions::new(
-        ffmpeg,
-        dir.path().to_owned(),
-        Box::new(NoDevices),
-        Arc::new(AtomicU64::new(0)),
-    );
+    let ticks = Arc::new(TickHint::new());
+    let mut sessions = VideoSessions::new(ffmpeg, dir.path().to_owned(), Box::new(NoDevices), Arc::clone(&ticks));
     if sound {
         sessions = sessions.with_sounds(sounds.clone());
     }
@@ -61,6 +58,7 @@ fn bench_with(ffmpeg: Option<PathBuf>, sound: bool) -> Bench {
         dir,
         manager: SourceManager::manual(Box::new(sessions), Duration::from_secs(10), Duration::from_secs(2)),
         sounds,
+        ticks,
     }
 }
 
@@ -445,9 +443,17 @@ fn number(frame: &VideoFrame) -> u8 {
 
 /// Every new picture for `time`: its number, `captured_ns`, and `seq`.
 fn collect(source: &LiveSource, time: Duration) -> Vec<(u8, u64, u64)> {
+    collect_reading(source, None, time)
+}
+
+/// [`collect`], and reads the ring meanwhile, so that it never fills up.
+fn collect_reading(source: &LiveSource, mut ring: Option<&mut Ring>, time: Duration) -> Vec<(u8, u64, u64)> {
     let until = Instant::now() + time;
     let mut seen: Vec<(u8, u64, u64)> = Vec::new();
     while Instant::now() < until {
+        if let Some(ring) = ring.as_deref_mut() {
+            ring.drain();
+        }
         if let Some(frame) = newest(source)
             && seen.last().is_none_or(|last| frame.seq > last.2)
         {
@@ -782,4 +788,134 @@ fn a_picture_of_the_wrong_length_in_the_stream_is_a_decode_error() {
     let video = bench.play(sound_key('a'));
     wait_until("decode_failed", || failure(video.source()).is_some());
     assert_eq!(failure(video.source()).expect("failed").code, "decode_failed");
+}
+
+// --- The phase of the pictures ---------------------------------------------------------------
+
+/// Where `time_ns` lies against the phase pictures keep: half a period before a tick of the grid
+/// that has `tick_ns` on it. In `-period/2..period/2`.
+fn phase_off(time_ns: u64, tick_ns: u64) -> i64 {
+    let period = PERIOD_NS.cast_signed();
+    let off = (time_ns.cast_signed() - tick_ns.cast_signed() + period / 2).rem_euclid(period);
+    if off >= period / 2 { off - period } else { off }
+}
+
+/// A tick at `phase_ms` into a grid of the clip's period, near now.
+fn tick_at(phase_ms: u64) -> u64 {
+    let now = MediaClock::now_ns();
+    now - now % PERIOD_NS + phase_ms * 1_000_000
+}
+
+impl Bench {
+    /// Tells the decoders of a tick on a grid of the clip's period.
+    fn tick(&self, planned_ns: u64) {
+        self.ticks.publish(planned_ns, PERIOD_NS);
+    }
+}
+
+#[test]
+fn pictures_keep_their_phase_when_the_renderers_clock_restarts() {
+    let bench = bench_with_sound();
+    bench.store('a', "fake-video 16x16 frames=1000 sound");
+    let mut ring = bench.attach(&sound_key('a'));
+    let first_tick = tick_at(3);
+    bench.tick(first_tick);
+    let video = bench.play(sound_key('a'));
+    let source = video.source().clone();
+    let before = collect_reading(&source, Some(&mut ring), Duration::from_millis(600));
+    assert!(before.len() >= 10, "{} pictures", before.len());
+    for (number, captured, _) in &before {
+        let off = phase_off(*captured, first_tick);
+        assert!(off.abs() <= 1_000_000, "picture {number} is {off} ns off its phase");
+    }
+    // A clean start has nothing to correct, and the ring had no jump but its first.
+    assert_eq!(ring.reader().discontinuities(), 0, "a steady tick moved the run");
+
+    // The renderer's clock restarts with another phase, 13 ms later.
+    let second_tick = first_tick + 13_000_000;
+    bench.tick(second_tick);
+    let meanwhile = collect_reading(&source, Some(&mut ring), Duration::from_millis(150));
+    assert!(!meanwhile.is_empty());
+    let after = collect_reading(&source, Some(&mut ring), Duration::from_millis(600));
+    assert!(after.len() >= 10, "{} pictures", after.len());
+    for (number, captured, _) in &after {
+        let off = phase_off(*captured, second_tick);
+        assert!(
+            off.abs() <= 1_000_000,
+            "after the restart picture {number} is {off} ns off its phase"
+        );
+    }
+    // The same tick, many pictures: one correction and the sound told so, once.
+    assert_eq!(ring.reader().discontinuities(), 1, "not exactly one correction");
+    // Picture and sound moved together: the first sample is still where picture 0 is.
+    let (number, captured, _) = *after.last().expect("a picture");
+    let from_picture = captured - u64::from(number) * PERIOD_NS;
+    let drift = ring.origin_ns().abs_diff(from_picture);
+    assert!(
+        drift <= 2_000_000,
+        "the sound is {drift} ns from the picture after the correction"
+    );
+    // Not by more than a period: no picture was lost or shown twice.
+    let gaps: Vec<u64> = after.windows(2).map(|pair| pair[1].1 - pair[0].1).collect();
+    assert!(gaps.iter().all(|gap| gap.abs_diff(PERIOD_NS) <= 2_000_000), "{gaps:?}");
+}
+
+#[test]
+fn a_tick_that_jitters_inside_the_band_moves_nothing() {
+    let bench = bench_with_sound();
+    bench.store('a', "fake-video 16x16 frames=1000 sound");
+    let mut ring = bench.attach(&sound_key('a'));
+    let base = tick_at(3);
+    bench.tick(base);
+    let video = bench.play(sound_key('a'));
+    // 4 ms either way is inside an eighth of 40 ms (5 ms).
+    for jitter in [4_000_000_i64, -4_000_000, 2_000_000, -3_000_000] {
+        bench.tick(base.saturating_add_signed(jitter));
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    next_frame(video.source(), 0);
+    assert_eq!(ring.reader().discontinuities(), 0);
+}
+
+#[test]
+fn a_clip_off_the_grid_of_the_ticks_is_not_moved() {
+    let bench = bench_with_sound();
+    bench.store('a', "fake-video 16x16 frames=1000 sound");
+    let mut ring = bench.attach(&sound_key('a'));
+    // A Program at 30 fps and a clip at 25.
+    bench.ticks.publish(tick_at(3), 33_333_333);
+    let video = bench.play(sound_key('a'));
+    next_frame(video.source(), 0);
+    bench.ticks.publish(tick_at(3) + 11_000_000, 33_333_333);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(ring.reader().discontinuities(), 0);
+    // A hint without a period is no grid either.
+    bench.ticks.publish(tick_at(3) + 7_000_000, 0);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(ring.reader().discontinuities(), 0);
+}
+
+#[test]
+fn a_paused_run_is_aligned_again_when_it_goes_on() {
+    let bench = bench_with_sound();
+    bench.store('a', "fake-video 16x16 frames=1000 sound");
+    let mut ring = bench.attach(&sound_key('a'));
+    let tick = tick_at(3);
+    bench.tick(tick);
+    let video = bench.play(sound_key('a'));
+    let source = video.source().clone();
+    next_frame(&source, 5);
+    drop(video);
+    // A pause of an arbitrary length (not a whole number of periods) moves the phase.
+    std::thread::sleep(Duration::from_millis(257));
+    let again = bench.play(sound_key('a'));
+    std::thread::sleep(Duration::from_millis(200));
+    let pictures = collect(again.source(), Duration::from_millis(500));
+    assert!(pictures.len() >= 8);
+    // The grid of ticks goes on in the same phase while the run was paused.
+    for (number, captured, _) in &pictures {
+        let off = phase_off(*captured, tick);
+        assert!(off.abs() <= 1_000_000, "picture {number} is {off} ns off its phase");
+    }
+    let _ = ring.reader().discontinuities();
 }

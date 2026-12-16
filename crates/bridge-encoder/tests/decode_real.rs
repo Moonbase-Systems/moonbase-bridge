@@ -4,14 +4,13 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use bridge_contract::ProjectBlob;
 use bridge_encoder::{Rate, VideoSessions};
 use bridge_platform::{
     AudioSink, FramePixels, LiveError, LiveSink, LiveStatus, Session, SessionFactory, SessionKey, SourceManager,
-    VideoKey, VideoSounds,
+    TickHint, VideoKey, VideoSounds,
 };
 use bridge_project::Project;
 use bridge_render::{Compositor, Frame, Gpu, Size, layout};
@@ -118,7 +117,7 @@ fn bench() -> Option<Bench> {
         Some(ffmpeg.clone()),
         dir.path().to_owned(),
         Box::new(NoDevices),
-        Arc::new(AtomicU64::new(0)),
+        Arc::new(TickHint::new()),
     );
     let manager = Arc::new(SourceManager::manual(
         Box::new(sessions),
@@ -289,7 +288,7 @@ fn flash_to_beep(ffmpeg: &Path, sound_seconds: f64, loops: usize) -> Option<Vec<
         Some(ffmpeg.to_owned()),
         dir.path().to_owned(),
         Box::new(NoDevices),
-        Arc::new(AtomicU64::new(0)),
+        Arc::new(TickHint::new()),
     )
     .with_sounds(sounds.clone());
     let manager = SourceManager::manual(Box::new(sessions), Duration::from_secs(10), Duration::from_secs(2));

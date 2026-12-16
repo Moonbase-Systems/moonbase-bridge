@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bridge_contract::{SourceError, SourceId, SourceRecovered, source_error_code};
-use bridge_platform::{LiveSource, Subscription};
+use bridge_platform::{LiveSource, MediaClock, Subscription};
 use bridge_project::{Asset, ElementKind, Rate, SourceBacked};
 use bridge_session::{LoadedProject, ProgramView};
 use tokio::sync::{mpsc, watch};
@@ -529,6 +529,13 @@ struct Loop {
     reports: SourceReports,
 }
 
+/// When the tick due at `deadline` was due on the media clock, given that it is `now` (`media_now` on
+/// that clock). A draw that starts late does not move it.
+fn planned_ns(media_now: u64, now: Instant, deadline: Instant) -> u64 {
+    let behind = now.saturating_duration_since(deadline);
+    media_now.saturating_sub(u64::try_from(behind.as_nanos()).unwrap_or(0))
+}
+
 impl Loop {
     fn run(mut self) {
         let mut clock: Option<Clock> = None;
@@ -594,6 +601,12 @@ impl Loop {
                 continue;
             }
 
+            // The decoders align to when this tick was due, not to when its draw begins.
+            let planned = planned_ns(MediaClock::now_ns(), Instant::now(), deadline);
+            let period = u64::try_from(rate.frame_time(1).as_nanos()).unwrap_or(0);
+            if let Some(compositor) = self.compositor.as_deref_mut() {
+                compositor.plan_tick(planned, period);
+            }
             let drawn = catch_unwind(AssertUnwindSafe(|| {
                 self.draw_tick(&view, &project, size, rate, tick.next)
             }));
@@ -1063,6 +1076,21 @@ fn check_masks<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_draw_does_not_move_the_planned_time_of_its_tick() {
+        let now = Instant::now();
+        let deadline = now.checked_sub(Duration::from_millis(7)).expect("an instant 7 ms ago");
+        assert_eq!(planned_ns(1_000_000_000, now, deadline), 993_000_000);
+        // On time, or before its deadline: the time is the media time.
+        assert_eq!(planned_ns(1_000_000_000, now, now), 1_000_000_000);
+        assert_eq!(
+            planned_ns(1_000_000_000, now, now + Duration::from_millis(3)),
+            1_000_000_000
+        );
+        // A clock younger than the lateness does not wrap.
+        assert_eq!(planned_ns(2_000_000, now, deadline), 0);
+    }
 
     fn frame(seq: u64) -> Arc<Frame> {
         Arc::new(Frame {

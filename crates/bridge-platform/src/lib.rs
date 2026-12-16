@@ -49,7 +49,7 @@ pub use audio_output::{AudioOutput, AudioOutputFactory, FeedBuilder, NoAudioOutp
 pub use audio_output_fake::{FAKE_DEFAULT_ENDPOINT, FakeOutputScript, FakeOutputs};
 pub use audio_thread::{AudioThreadPriority, pro_audio_thread};
 pub use camera::{CameraFormat, CameraMode, CameraRequest, nv12_to_bgra, pick_mode, yuy2_to_bgra};
-pub use clock::MediaClock;
+pub use clock::{MediaClock, Tick, TickHint};
 pub use frame::{
     ColorInfo, ColorMatrix, ColorRange, FramePixels, GpuShare, NtHandle, PixelFormat, Plane, SLOTS, SharedFrame,
     SlotGuard, VideoFrame,

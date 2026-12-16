@@ -16,12 +16,12 @@ use std::time::Duration;
 use bridge_contract::source_error_code;
 use bridge_platform::{
     AudioFormat, AudioWriter, CapturePath, CpuReason, FramePixels, LiveError, LiveSink, LiveStatus, MediaClock,
-    PixelFormat, Plane, Session, SessionFactory, SessionKey, VideoFrame, VideoKey, VideoSounds,
+    PixelFormat, Plane, Session, SessionFactory, SessionKey, TickHint, VideoFrame, VideoKey, VideoSounds,
 };
 
 use super::args::{decode_args_for, streams_loop};
 use super::avi::{AviReader, Chunk};
-use super::pace::{PlayClock, align};
+use super::pace::{PlayClock, align, correction, on_grid};
 use super::probe::{OutputStream, ProbedInput, parse_input, parse_output_sound, parse_output_stream};
 use super::sound::{PACKET_FRAMES, SAMPLE_RATE, SoundQueue, frames_at, nanos_of};
 use crate::child_guard;
@@ -52,6 +52,12 @@ const MAX_LATE_NS: u64 = 100_000_000;
 const MAX_DROPPED_IN_A_ROW: u32 = 8;
 /// How long a thread of a decode with sound sleeps at most before it looks at the run again.
 const LOOK_EVERY: Duration = Duration::from_millis(10);
+/// The last part of a wait for a time is slept without the condvar. A condvar wait on Windows wakes
+/// up to one timer tick (15.6 ms) late, while `thread::sleep` uses a high-resolution timer. So the
+/// far part of a wait is the condvar's, and what is left within this much of the time is slept. A
+/// thread in that sleep does not hear a stop, a pause or a restart: it hears it at the end of the
+/// sleep, so the stop is at most this late.
+const PRECISE_TAIL: Duration = Duration::from_millis(20);
 
 /// Opens video files itself and every other session with `inner`.
 pub struct VideoSessions {
@@ -73,14 +79,10 @@ impl std::fmt::Debug for VideoSessions {
 impl VideoSessions {
     /// Videos from the files `{assets}/{sha256}`, decoded with `ffmpeg`.
     ///
-    /// `ticks` holds the media clock time of the newest Program tick (`0` before the first), so
-    /// frames are published between two ticks.
-    pub fn new(
-        ffmpeg: Option<PathBuf>,
-        assets: PathBuf,
-        inner: Box<dyn SessionFactory>,
-        ticks: Arc<AtomicU64>,
-    ) -> Self {
+    /// `ticks` holds the time the newest Program tick was due, and the time between ticks, so
+    /// frames are published between two ticks, and between the same two again after the renderer's
+    /// clock restarts.
+    pub fn new(ffmpeg: Option<PathBuf>, assets: PathBuf, inner: Box<dyn SessionFactory>, ticks: Arc<TickHint>) -> Self {
         Self {
             ffmpeg,
             inner,
@@ -162,7 +164,7 @@ fn failure(code: &'static str, message: impl Into<String>) -> LiveError {
 /// What all video sessions share.
 struct Library {
     assets: PathBuf,
-    ticks: Arc<AtomicU64>,
+    ticks: Arc<TickHint>,
     /// Frame numbers, unique over all runs: the renderer uploads when it sees a new one.
     seq: AtomicU64,
     /// What each file is, by digest.
@@ -317,6 +319,25 @@ struct Player {
     sounds: Option<VideoSounds>,
     /// The ring the sound goes into. It stays over runs, like the one of an audio file.
     sound_out: Mutex<Option<SoundOut>>,
+}
+
+/// The next step of a wait.
+#[derive(Debug, PartialEq, Eq)]
+enum WaitStep {
+    /// Wait on the condvar for this long, which a change of state ends at once.
+    Condvar(Duration),
+    /// Sleep this long, to the time.
+    Sleep(Duration),
+}
+
+/// What to do first to wait `wait`: the far part is the condvar's, and only the last
+/// [`PRECISE_TAIL`] before the time is slept.
+fn wait_step(wait: Duration) -> WaitStep {
+    if wait > PRECISE_TAIL {
+        WaitStep::Condvar(wait.saturating_sub(PRECISE_TAIL))
+    } else {
+        WaitStep::Sleep(wait)
+    }
 }
 
 /// A ring of the mixer that this decoder writes into.
@@ -637,7 +658,10 @@ impl Player {
         let mut state = lock(&self.control.state);
         if state.clock.is_none() {
             let now = MediaClock::now_ns();
-            let origin = align(now, self.library.ticks.load(Ordering::Relaxed), period);
+            let origin = match self.grid(period) {
+                Some(tick) => align(now, tick.planned_ns, tick.period_ns),
+                None => now,
+            };
             let mut clock = PlayClock::new(origin, self.key.fps);
             if state.idle {
                 clock.pause(now);
@@ -673,18 +697,45 @@ impl Player {
                     clock.delay(late);
                     return Some(Due::At(now));
                 }
+                // The renderer's clock may have restarted, or the run was paused or delayed: the
+                // picture is brought back to its phase while it waits, never while it is late,
+                // so a decoder that cannot keep up is not pulled back and forth.
+                if let Some(delta) = correction(clock.at(0), self.library.ticks.get(), period) {
+                    clock.retime(delta);
+                    // The sound follows the clock.
+                    self.control.changed.notify_all();
+                    continue;
+                }
                 Some(Duration::from_nanos(due - now))
             };
             state = match wait {
-                Some(wait) => {
-                    self.control
-                        .changed
-                        .wait_timeout(state, wait)
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .0
-                }
+                Some(wait) => self.wait_near(state, wait),
                 None => self.control.changed.wait(state).unwrap_or_else(PoisonError::into_inner),
             };
+        }
+    }
+
+    /// The newest tick, when the frames of this clip sit on the grid of the ticks.
+    fn grid(&self, period: u64) -> Option<bridge_platform::Tick> {
+        self.library.ticks.get().filter(|tick| on_grid(period, tick.period_ns))
+    }
+
+    /// Waits for `wait`: on the condvar while the time is far away, and then by `thread::sleep`,
+    /// which is precise ([`PRECISE_TAIL`]), with the lock released.
+    fn wait_near<'a>(&'a self, state: MutexGuard<'a, State>, wait: Duration) -> MutexGuard<'a, State> {
+        match wait_step(wait) {
+            WaitStep::Condvar(part) => {
+                self.control
+                    .changed
+                    .wait_timeout(state, part)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+            }
+            WaitStep::Sleep(part) => {
+                drop(state);
+                thread::sleep(part);
+                lock(&self.control.state)
+            }
         }
     }
 
@@ -941,16 +992,21 @@ impl Player {
                             late_ns: now - over,
                         });
                     }
-                    Duration::from_nanos(over - now).min(LOOK_EVERY)
+                    Some(Duration::from_nanos(over - now).min(LOOK_EVERY))
                 }
-                _ => LOOK_EVERY,
+                _ => None,
             };
-            state = self
-                .control
-                .changed
-                .wait_timeout(state, wait)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            state = match wait {
+                // A packet is over within 10 ms: sleep to it precisely.
+                Some(wait) => self.wait_near(state, wait),
+                None => {
+                    self.control
+                        .changed
+                        .wait_timeout(state, LOOK_EVERY)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+            };
         }
     }
 
@@ -1122,5 +1178,19 @@ mod tests {
         assert_eq!(frame_length(output(64, 36), true), Some(64 * 36 * 4));
         assert_eq!(frame_length(output(0, 36), false), None);
         assert_eq!(frame_length(output(64, 100_000), false), None);
+    }
+
+    #[test]
+    fn a_far_wait_is_the_condvars_and_the_last_part_is_slept() {
+        let ms = Duration::from_millis;
+        assert_eq!(wait_step(ms(100)), WaitStep::Condvar(ms(80)));
+        assert_eq!(wait_step(ms(21)), WaitStep::Condvar(ms(1)));
+        // Within the tail: the sleep is the whole wait, so it ends at the time and not a timer tick after.
+        assert_eq!(wait_step(ms(20)), WaitStep::Sleep(ms(20)));
+        assert_eq!(wait_step(ms(5)), WaitStep::Sleep(ms(5)));
+        assert_eq!(wait_step(Duration::ZERO), WaitStep::Sleep(Duration::ZERO));
+        // The condvar part leaves the whole tail for the sleep, whatever a coarse timer adds to it
+        // up to 15.6 ms.
+        assert!(PRECISE_TAIL >= Duration::from_micros(15_600));
     }
 }

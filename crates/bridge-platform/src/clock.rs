@@ -1,6 +1,7 @@
 //! The clock `captured_ns` is on (D1a).
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 static START: OnceLock<Instant> = OnceLock::new();
@@ -28,6 +29,48 @@ impl MediaClock {
     }
 }
 
+/// The newest Program tick, as the renderer plans it. Video decoders read it to publish their frames
+/// half a period after a tick.
+///
+/// The time is when the tick was due, not when its draw began: a slow draw must not move the phase
+/// the decoders align to. The period is the Program's, so a decoder knows whether its own frames
+/// sit on the grid of the ticks at all.
+#[derive(Debug, Default)]
+pub struct TickHint {
+    planned_ns: AtomicU64,
+    period_ns: AtomicU64,
+}
+
+/// What [`TickHint::get`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tick {
+    /// When the tick was due, on the [`MediaClock`].
+    pub planned_ns: u64,
+    /// Time between ticks. `0` when the writer does not know it.
+    pub period_ns: u64,
+}
+
+impl TickHint {
+    /// A hint with no tick yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records a tick. `planned_ns` `0` means none.
+    pub fn publish(&self, planned_ns: u64, period_ns: u64) {
+        // The period first: a reader that sees the new time sees its period too.
+        self.period_ns.store(period_ns, Ordering::Release);
+        self.planned_ns.store(planned_ns, Ordering::Release);
+    }
+
+    /// The newest tick, `None` before the first.
+    pub fn get(&self) -> Option<Tick> {
+        let planned_ns = self.planned_ns.load(Ordering::Acquire);
+        let period_ns = self.period_ns.load(Ordering::Acquire);
+        (planned_ns != 0).then_some(Tick { planned_ns, period_ns })
+    }
+}
+
 /// How long ago `stamp_ns` was, `now_ns` minus it, clamped to `0..=u64::MAX`. A stamp from the
 /// future is 0 old.
 #[cfg_attr(
@@ -43,6 +86,24 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn a_tick_hint_is_empty_until_a_tick_is_published() {
+        let hint = TickHint::new();
+        assert_eq!(hint.get(), None);
+        hint.publish(5, 0);
+        assert_eq!(
+            hint.get(),
+            Some(Tick {
+                planned_ns: 5,
+                period_ns: 0
+            })
+        );
+        hint.publish(40_000_000, 33_333_333);
+        assert_eq!(hint.get().map(|tick| tick.period_ns), Some(33_333_333));
+        hint.publish(0, 33_333_333);
+        assert_eq!(hint.get(), None);
+    }
 
     #[test]
     fn the_clock_only_moves_forward() {

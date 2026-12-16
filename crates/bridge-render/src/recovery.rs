@@ -5,9 +5,8 @@
 //! compositor with it, and the Program loop calls it again ([`Rebuild`]) when the device is lost.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 
-use bridge_platform::{CpuReason, GpuShareSlot, LiveError, SessionKey, SourceManager};
+use bridge_platform::{CpuReason, GpuShareSlot, LiveError, SessionKey, SourceManager, TickHint};
 
 use crate::geometry::Size;
 use crate::gpu::{Compositor, Gpu, RenderError, SoftwareAdapter};
@@ -32,7 +31,7 @@ pub struct RendererSetup {
     /// `--capture-path auto`: frames may stay on the GPU. `false` sends them through memory.
     pub share_allowed: bool,
     /// Where video decoders read the time of the newest tick.
-    pub tick_hint: Option<Arc<AtomicU64>>,
+    pub tick_hint: Option<Arc<TickHint>>,
     /// Whether the first device was a software adapter. Such a Bridge may rebuild on one at once.
     started_on_software: Option<bool>,
 }

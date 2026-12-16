@@ -16,7 +16,6 @@ mod source_events;
 mod stats;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -37,7 +36,7 @@ use bridge_encoder::{
 };
 use bridge_platform::{
     AudioManager, DeviceWatcher, GpuShareSlot, SourceManager, SyncTestAudio, SyncTestSessions, TestToneSessions,
-    VideoSoundSessions, VideoSounds, test_tone_key,
+    TickHint, VideoSoundSessions, VideoSounds, test_tone_key,
 };
 use bridge_render::{
     AssetDir, Compositor, FrameBus, PreviewSubscription, ProgramHooks, ProgramRenderer, RendererSetup, Size,
@@ -649,7 +648,7 @@ fn open_renderer(
     sounds: VideoSounds,
 ) -> Option<(Render, RendererInfo)> {
     let slot = GpuShareSlot::resetting();
-    let tick_hint = Arc::new(AtomicU64::new(0));
+    let tick_hint = Arc::new(TickHint::new());
     let mut sessions = bridge_platform::system_sessions_with(slot.clone());
     if cli.av_sync_test {
         // The camera `moonbase:sync-test` flashes; the audio side is wired in `AudioSetup`.

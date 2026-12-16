@@ -48,7 +48,7 @@ struct Running {
 }
 
 async fn start() -> Running {
-    start_with(None).await
+    Box::pin(start_with(None)).await
 }
 
 /// Bridge with Program Output, or `None` without a GPU adapter.
@@ -64,7 +64,7 @@ async fn start_rendering() -> Option<Running> {
         }
         Err(error) => panic!("BRIDGE_REQUIRE_GPU is set: {error}"),
     };
-    Some(start_with(Some(Compositor::new(gpu, Size::new(320.0, 180.0)))).await)
+    Some(Box::pin(start_with(Some(Compositor::new(gpu, Size::new(320.0, 180.0))))).await)
 }
 
 async fn start_with(compositor: Option<Compositor>) -> Running {
@@ -239,7 +239,7 @@ fn stream(kind: &'static str) -> impl FnOnce(RequestId) -> ClientFrame {
 
 #[tokio::test]
 async fn a_full_cycle_with_ffmpeg() {
-    let running = start().await;
+    let running = Box::pin(start()).await;
     let mut studio = Client::open(&running).await;
     studio.load("live").await;
 
@@ -262,7 +262,7 @@ async fn a_full_cycle_with_ffmpeg() {
 
 #[tokio::test]
 async fn a_refused_connection_is_an_rtmp_error_and_bridge_keeps_working() {
-    let running = start().await;
+    let running = Box::pin(start()).await;
     let mut studio = Client::open(&running).await;
     studio.load("refuse").await;
 
@@ -286,7 +286,9 @@ async fn a_refused_connection_is_an_rtmp_error_and_bridge_keeps_working() {
 
 #[tokio::test]
 async fn program_output_flows_through_scene_changes_without_a_restart() {
-    let Some(running) = start_rendering().await else { return };
+    let Some(running) = Box::pin(start_rendering()).await else {
+        return;
+    };
     let mut studio = Client::open(&running).await;
     let mut document = document("live");
     document["project"]["settings"]["outputProfile"]["width"] = json!(320);

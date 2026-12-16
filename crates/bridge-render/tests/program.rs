@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bridge_contract::SceneId;
-use bridge_platform::MediaClock;
+use bridge_platform::{MediaClock, TickHint};
 use bridge_project::Project;
 use bridge_render::{Compositor, Frame, FrameBus, ProgramRenderer, Size};
 use bridge_session::{LoadedProject, ProgramView};
@@ -118,6 +118,42 @@ fn draws_thirty_frames_a_second() {
         (27..=34).contains(&ticks),
         "the clock moved {ticks} ticks in one second"
     );
+}
+
+/// Video decoders align to the tick the hint names, so it is the time the tick was due, on a grid
+/// one period apart, and not the time its draw began, which a slow draw moves.
+#[test]
+fn the_tick_hint_names_the_planned_time_of_each_tick() {
+    // 60 fps at a large picture: the draws take longer than a period, so they are late and uneven.
+    let project = project_at(60, 1920);
+    let Some(mut compositor) = gpu().map(|gpu| Compositor::new(gpu, Size::new(WIDTH, HEIGHT))) else {
+        return;
+    };
+    let hint = Arc::new(TickHint::new());
+    compositor.set_tick_hint(Arc::clone(&hint));
+    let (_view, receiver) = watch::channel(view(&project, RED));
+    let bus = FrameBus::new();
+    let _renderer = ProgramRenderer::spawn(compositor, receiver, bus.clone()).expect("thread");
+    let _subscription = bus.subscribe();
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut seen: Vec<u64> = Vec::new();
+    while seen.len() < 40 && Instant::now() < until {
+        if let Some(tick) = hint.get() {
+            assert_eq!(tick.period_ns, 16_666_666, "the period of the Program");
+            if seen.last() != Some(&tick.planned_ns) {
+                seen.push(tick.planned_ns);
+            }
+        }
+        std::thread::sleep(Duration::from_micros(300));
+    }
+    assert!(seen.len() >= 20, "{} ticks", seen.len());
+    let first = seen[0];
+    for planned in &seen {
+        // However long the draws took, every tick is on the grid of the first one.
+        let off = (planned - first) % 16_666_666;
+        let off = off.min(16_666_666 - off);
+        assert!(off <= 500_000, "a tick {off} ns off the grid");
+    }
 }
 
 /// A frame shows the sources as they are when it is drawn, so the frames must be drawn one period

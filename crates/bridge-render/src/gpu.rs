@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use bridge_contract::{AdapterInfo, RendererInfo, SourceId};
-use bridge_platform::MediaClock;
+use bridge_platform::{MediaClock, TickHint};
 use bridge_project::{
     Asset, AssetId, BlendMode, ElementId, ElementKind, GradientKind, Project, Scene, SceneElement, ShapeSettings,
     ShapeType,
@@ -667,7 +667,9 @@ pub struct Compositor {
     textures: Textures,
     live: Box<LiveTextures>,
     /// Where the video decoders read the time of the newest tick.
-    tick_hint: Option<Arc<AtomicU64>>,
+    tick_hint: Option<Arc<TickHint>>,
+    /// When the tick being drawn was due, and the time between ticks: what the hint gets.
+    tick_plan: Option<(u64, u64)>,
     /// Media clock time of the last `update_live`, which the next `submit` stamps on its frame.
     drawn_ns: u64,
     text: TextLayer,
@@ -730,6 +732,7 @@ impl Compositor {
             textures,
             live: Box::default(),
             tick_hint: None,
+            tick_plan: None,
             drawn_ns: 0,
             text,
             effects,
@@ -853,13 +856,22 @@ impl Compositor {
             .update(&self.gpu.device, &self.gpu.queue, &self.texture_layout, &wanted);
         self.drawn_ns = MediaClock::now_ns();
         if let Some(hint) = &self.tick_hint {
-            hint.store(self.drawn_ns, Ordering::Relaxed);
+            // Without a plan the draw time is all there is, and no period.
+            let (planned, period) = self.tick_plan.take().unwrap_or((self.drawn_ns, 0));
+            hint.publish(planned.max(1), period);
         }
+    }
+
+    /// Says when the tick drawn next was due and how long a tick is. The next `update_live` hands it
+    /// to the video decoders instead of the time the draw began, so a slow draw does not move their
+    /// phase.
+    pub fn plan_tick(&mut self, planned_ns: u64, period_ns: u64) {
+        self.tick_plan = Some((planned_ns, period_ns));
     }
 
     /// Writes the media clock time of every tick into `hint`, so video decoders publish their
     /// frames between two ticks.
-    pub fn set_tick_hint(&mut self, hint: Arc<AtomicU64>) {
+    pub fn set_tick_hint(&mut self, hint: Arc<TickHint>) {
         self.tick_hint = Some(hint);
     }
 
