@@ -637,6 +637,27 @@
       "type": "object"
     },
     {
+      "description": "Open Bridge's recording folder in the file manager of the machine Bridge runs on. Carries\nnothing: Bridge opens its own folder and never one a client names. Added in 1.13.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "payload": {
+          "$ref": "#/$defs/Empty"
+        },
+        "type": {
+          "const": "recording.openFolder",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
       "description": "Measure the renderer and each encoder. Carries no numbers: Bridge decides what to measure.\nAdded in 1.10.",
       "properties": {
         "id": {

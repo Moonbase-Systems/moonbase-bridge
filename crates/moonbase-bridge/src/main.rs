@@ -12,6 +12,7 @@ mod levels;
 mod logging;
 mod monitor_events;
 mod previews;
+mod recording_folder;
 mod shutdown;
 mod source_events;
 mod stats;
@@ -28,9 +29,9 @@ use bridge_audio::{
 use bridge_contract::{
     CONTRACT_VERSION, Capabilities, Device, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_AUDIO_MIX,
     FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_CAMERA_CAPTURE, FEATURE_MEDIA_CONTROL, FEATURE_OVERLAY_SOUNDS,
-    FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING, FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE,
-    FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO, FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE, MonitorStatePayload,
-    OverlayVoiceEnded, RecordingState, RendererInfo, ServerFrame, SessionState, SourceId,
+    FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING, FEATURE_RECORDING_OPEN_FOLDER, FEATURE_SCENE_TRANSITIONS,
+    FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO, FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE,
+    MonitorStatePayload, OverlayVoiceEnded, RecordingState, RendererInfo, ServerFrame, SessionState, SourceId,
 };
 use bridge_encoder::{
     AudioClips, AudioFileSessions, FfmpegConfig, FfmpegOutput, FfmpegRecorder, Input, RecorderConfig, ShutdownTrigger,
@@ -59,6 +60,7 @@ use crate::cli::{CapturePathChoice, Cli};
 use crate::films::FilmDesk;
 use crate::monitor_events::LastMonitor;
 use crate::previews::Hub;
+use crate::recording_folder::RecordingFolder;
 use crate::source_events::OpenErrors;
 
 /// How long the simulated output takes to go live.
@@ -110,6 +112,8 @@ struct RecorderSetup {
     config: RecorderConfig,
     telemetry: watch::Sender<Telemetry>,
     shutdown: bridge_encoder::ShutdownSignal,
+    /// `recording.openFolder` is advertised, so Bridge answers it.
+    open_folder: bool,
 }
 
 /// Whether Bridge advertises `recording`: Program is drawn (a renderer), `ffmpeg` is there with at
@@ -125,6 +129,7 @@ fn set_recorder(app: &SessionApp<FfmpegOutput>, setup: RecorderSetup) {
         config,
         telemetry,
         shutdown,
+        open_folder: _,
     } = setup;
     app.set_recorder(|reporter| Arc::new(FfmpegRecorder::new(config, reporter, telemetry, Some(shutdown))));
 }
@@ -139,6 +144,8 @@ struct RecorderInputs<'a> {
     /// The recorder's copy of the mix.
     record: &'a PcmBus,
     dir: &'a Path,
+    /// This system can open a folder in a file manager ([`bridge_platform::can_open_folders`]).
+    can_open_folder: bool,
 }
 
 /// The recorder, when Bridge can record, and the trigger that finishes its file at exit. Adds
@@ -151,6 +158,7 @@ fn recorder_setup(inputs: RecorderInputs<'_>, features: &mut Vec<String>) -> Opt
         encoders,
         record,
         dir,
+        can_open_folder,
     } = inputs;
     if !recording_announced(simulate, frames.is_some(), ffmpeg.is_some(), encoders.len()) {
         return None;
@@ -165,11 +173,15 @@ fn recorder_setup(inputs: RecorderInputs<'_>, features: &mut Vec<String>) -> Opt
     );
     let (trigger, shutdown) = shutdown_pair();
     features.push(FEATURE_RECORDING.to_owned());
+    if can_open_folder {
+        features.push(FEATURE_RECORDING_OPEN_FOLDER.to_owned());
+    }
     Some((
         RecorderSetup {
             config,
             telemetry: watch::channel(Telemetry::default()).0,
             shutdown,
+            open_folder: can_open_folder,
         },
         trigger,
     ))
@@ -417,6 +429,8 @@ struct App {
     benchmark: Option<Benchmark>,
     /// What decides whether the benchmark may start. `None` without an `ffmpeg` output.
     encoder_use: Option<EncoderUse>,
+    /// `recording.openFolder`. `None` when Bridge does not advertise it.
+    recording_folder: Option<RecordingFolder>,
     /// Dropping it stops the render thread.
     _renderer: Option<ProgramRenderer>,
     /// Dropping it stops the mixer threads.
@@ -446,6 +460,22 @@ impl EncoderUse {
             recording: app.recording_state(),
         }
     }
+}
+
+/// What the sampler and `recording.openFolder` need from the recorder's setup: the channels of its
+/// numbers, and the folder when opening it is advertised.
+#[expect(clippy::type_complexity, reason = "a pair of two small options, used once")]
+fn recorder_wiring(
+    setup: Option<&RecorderSetup>,
+) -> (
+    Option<(watch::Receiver<Telemetry>, watch::Receiver<Option<u64>>)>,
+    Option<PathBuf>,
+) {
+    let feed = setup.map(|setup| (setup.telemetry.subscribe(), setup.config.free.subscribe()));
+    let folder = setup
+        .filter(|setup| setup.open_folder)
+        .map(|setup| setup.config.dir.clone());
+    (feed, folder)
 }
 
 /// The recorder's numbers for the sampler. `None` when Bridge cannot record.
@@ -500,7 +530,7 @@ impl App {
         let clock: Clock = Arc::new(rfc3339_now);
         let device_list = devices.as_ref().map(DeviceWatcher::devices);
         let monitor_devices = device_list.clone();
-        let (session, program, telemetry, benchmark, encoder_use, recorder_feed) = match choice {
+        let (session, program, telemetry, benchmark, encoder_use, recorder_feed, folder) = match choice {
             OutputChoice::Simulated => {
                 let app = SessionApp::new(publisher.clone(), Arc::clone(&clock), |reporter| {
                     SimulatedOutput::new(reporter, SIMULATED_CONNECT)
@@ -508,7 +538,7 @@ impl App {
                 let app = wire(app, device_list);
                 let program = app.program();
                 let (_, telemetry) = watch::channel(Telemetry::default());
-                (Session::Simulated(app), program, telemetry, None, None, None)
+                (Session::Simulated(app), program, telemetry, None, None, None, None)
             }
             OutputChoice::Ffmpeg {
                 config,
@@ -519,9 +549,7 @@ impl App {
             } => {
                 let receiver = telemetry.subscribe();
                 // Before `set_recorder` consumes the setup.
-                let recorder_feed = recorder
-                    .as_ref()
-                    .map(|setup| (setup.telemetry.subscribe(), setup.config.free.subscribe()));
+                let (recorder_feed, folder) = recorder_wiring(recorder.as_deref());
                 let app = SessionApp::new(publisher.clone(), Arc::clone(&clock), |reporter| {
                     FfmpegOutput::new(config, reporter, telemetry, Some(shutdown))
                 });
@@ -539,6 +567,7 @@ impl App {
                     benchmark,
                     Some(encoder_use),
                     recorder_feed,
+                    folder,
                 )
             }
         };
@@ -592,6 +621,7 @@ impl App {
             program,
             benchmark,
             encoder_use,
+            recording_folder: folder.map(|dir| RecordingFolder::new(dir, Arc::new(bridge_platform::open_folder))),
             _renderer: renderer,
             _mixer: mixer,
             _devices: devices,
@@ -634,6 +664,13 @@ impl bridge_server::Application for App {
     }
 
     async fn handle(&self, command: bridge_contract::ClientFrame) -> Result<(), bridge_contract::ErrorPayload> {
+        // Bridge's own folder, nothing from the command. Without the feature the session answers
+        // `not_supported`.
+        if let bridge_contract::ClientFrame::RecordingOpenFolder { .. } = command
+            && let Some(folder) = &self.recording_folder
+        {
+            return folder.open().await;
+        }
         // Without a benchmark the command goes straight to the session, which answers
         // `benchmark.*` with `not_supported`.
         let Some(benchmark) = &self.benchmark else {
@@ -891,6 +928,7 @@ async fn choose_output(
             encoders: &working,
             record: &audio.record,
             dir: recording_dir,
+            can_open_folder: bridge_platform::can_open_folders(),
         },
         features,
     )
@@ -1109,6 +1147,14 @@ mod tests {
 
     /// Features after `recorder_setup` with the given pieces, and whether a recorder came back.
     fn recording(simulate: bool, renderer: bool, ffmpeg: bool, encoders: &[EncoderInfo]) -> (Vec<String>, bool) {
+        recording_with((simulate, renderer, ffmpeg), encoders, false)
+    }
+
+    fn recording_with(
+        (simulate, renderer, ffmpeg): (bool, bool, bool),
+        encoders: &[EncoderInfo],
+        open_folder: bool,
+    ) -> (Vec<String>, bool) {
         let mut features = Vec::new();
         let path = PathBuf::from("ffmpeg");
         let record = PcmBus::new();
@@ -1120,6 +1166,7 @@ mod tests {
                 encoders,
                 record: &record,
                 dir: Path::new("/never/made"),
+                can_open_folder: open_folder,
             },
             &mut features,
         );
@@ -1172,6 +1219,25 @@ mod tests {
     }
 
     #[test]
+    fn opening_the_folder_is_advertised_only_with_a_recorder_and_a_system_that_can() {
+        let x264 = [encoder(bridge_encoder::LIBX264)];
+        let (features, _) = recording_with((false, true, true), &x264, true);
+        assert_eq!(features, [FEATURE_RECORDING, FEATURE_RECORDING_OPEN_FOLDER]);
+        let (features, _) = recording_with((false, true, true), &x264, false);
+        assert_eq!(features, [FEATURE_RECORDING]);
+        // Without a recorder the flag stays away, whatever the system can do.
+        for (simulate, renderer, ffmpeg, encoders) in [
+            (true, true, true, &x264[..]),
+            (false, false, true, &x264[..]),
+            (false, true, false, &x264[..]),
+            (false, true, true, &[][..]),
+        ] {
+            let (features, has) = recording_with((simulate, renderer, ffmpeg), encoders, true);
+            assert!(features.is_empty() && !has, "{simulate} {renderer} {ffmpeg}");
+        }
+    }
+
+    #[test]
     fn asking_for_the_recorder_makes_no_folder() {
         let root = std::env::temp_dir().join(format!("moonbase-no-folder-{}", std::process::id()));
         let dir = root.join("Videos").join("MoonBase");
@@ -1186,6 +1252,7 @@ mod tests {
                 encoders: &[encoder(bridge_encoder::LIBX264)],
                 record: &record,
                 dir: &dir,
+                can_open_folder: true,
             },
             &mut features,
         );

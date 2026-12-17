@@ -61,6 +61,10 @@ pub const FEATURE_SCENE_TRANSITIONS: &str = "scene_transitions";
 /// in Bridge's folder, and `recording.state` is sent. Added in 1.9.
 pub const FEATURE_RECORDING: &str = "recording";
 
+/// `capabilities.features` value: `recording.openFolder` opens the recording folder in the file
+/// manager. Sent only with `recording`, and only where Bridge can open a folder. Added in 1.13.
+pub const FEATURE_RECORDING_OPEN_FOLDER: &str = "recording_open_folder";
+
 /// `capabilities.features` value: `benchmark.start` and `benchmark.cancel` measure the renderer
 /// and each encoder, and `benchmark.state` is sent. Added in 1.10.
 pub const FEATURE_BENCHMARK: &str = "benchmark";
