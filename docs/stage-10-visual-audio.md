@@ -72,7 +72,8 @@ Kanał z dokładnie jednym filmem niesie `positionMs`: miejsce w filmie dźwięk
 - Okres zmierzony zgadza się do 1 ms dla MP4 z AAC i WebM z Opusem, dźwięk krótszy i dłuższy od obrazu (porównanie z odstępem kliknięć w prawdziwym dekodowaniu, test `the_period_is_what_the_decode_of_the_loop_plays`).
 
 **Czego nie sprawdzono.**
-- Pomiaru od końca do końca (obraz na płótnie wobec raportu i prawdziwego dźwięku, przypadek `film-sync` w `tools/av-check.mjs`): robi właściciel na Windows.
+- Automatycznego pomiaru od końca do końca z prawdziwym dźwiękiem z głośnika. Zrobiono dwa osobne sprawdzenia 16 grudnia 2026 na Windows: obraz na płótnie wobec `positionMs` (mediana 7 ms, 99. percentyl 29 ms) i `positionMs` wobec dźwięku w pliku (954–1033 ms dla sygnału w 1000 ms, bez dryfu przez 2 min). Właściciel potwierdził zgodność na oko i ucho.
+- Słuchawek Bluetooth: ich opóźnienia Bridge nie zna.
 - `ffmpeg` 8.1.4: lokalnie jest 6.1.1. Ręcznie sprawdzono też 8.0.1 z Windows na dwóch plikach (okres zgodny z odstępem kliknięć do 0,5 ms); test jednostkowy z prawdziwym `ffmpeg` używa tego, co jest na `PATH`.
 - Okresu dla filmów dłuższych niż kilka minut ani pomiaru w czasie (godziny pętli) na prawdziwym dźwięku.
 - Prawdziwego odsłuchu (urządzenie, bufor, silnik): bez pętli zwrotnej tego nie da się sprawdzić.

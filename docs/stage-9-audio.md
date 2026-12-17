@@ -702,10 +702,10 @@ Kod etapu 9 jest gotowy na Windows. Zostało sprawdzenie z prawdziwymi urządzen
 | 2. Fader, pan, mute, solo w `live` | Sprawdzone z operatorem 15 grudnia. Solo z odsłuchem Bridge: do sprawdzenia |
 | 3. Ten sam łańcuch efektów w Studio i Bridge | Liczby zgodne w testach, na ucho sprawdzone 15 grudnia. Porównania ±1 dB na tym samym głosie nie zrobiono |
 | 4. Kanał bez `global` gra tylko w swojej scenie | Sprawdzone: `just av-check-win routing` |
-| 5. Wyjęcie mikrofonu w `live` | Do sprawdzenia |
+| 5. Wyjęcie mikrofonu w `live` | Sprawdzone z operatorem 17 grudnia 2026: `device_lost`, RTMP bez przerwy, powrót sam po 50 s, także po przeładowaniu Studio w trakcie |
 | 6. `device_busy`, `permission_denied` | Mapowanie błędów w testach, na sprzęcie do sprawdzenia |
-| 7. Brak echa odsłuchu w dźwięku systemu | Do sprawdzenia |
-| 8. Zmiana i wyjęcie słuchawek | Do sprawdzenia |
+| 7. Brak echa odsłuchu w dźwięku systemu | Do sprawdzenia. W przebiegu 17 grudnia Bridge nie otworzył dźwięku systemu |
+| 8. Zmiana i wyjęcie słuchawek | Do sprawdzenia. W przebiegu 17 grudnia odsłuch grał cały czas na jednym wyjściu |
 | 9. Dźwięki nakładek | Sprawdzone w strumieniu (`av-check`). Słuchawki i VLC: do sprawdzenia |
 | 10. Synchronizacja na początku i po 2 h | Z syntetyczną kamerą i mikrofonem: średnio −2,2 ms w środku i −2,0 ms na końcu, zmiana przez 2 h poniżej 1 ms. Prawdziwa kamera: do sprawdzenia |
 | 11. 2 godziny `live` | Sprawdzone bez operatora, na obrazie i dźwięku testowym (tabela niżej). Bez prawdziwych mikrofonów, dźwięku systemu, odsłuchu i otwartego Studio: do powtórzenia razem |
@@ -725,6 +725,8 @@ Przebieg 2 h z 16 grudnia 2026: `just av-check-win sync-long --minutes 120 --fps
 | CPU | Bridge 0,36 rdzenia, `ffmpeg` 0,42 rdzenia |
 
 CPU nie da się wprost porównać z etapem 8 (około 0,7 rdzenia), bo tamten przebieg miał ekran, okno i kamerę.
+
+Przebieg z operatorem 17 grudnia 2026 (około 2,5 min `live`, jeden mikrofon, kamera, odsłuch): operator zgłosił, że wszystko działa. Log Bridge potwierdza wyjęcie i powrót mikrofonu. Nie ma w nim drugiego mikrofonu, dźwięku systemu ani zmiany wyjścia odsłuchu, więc te punkty zostają otwarte. Przesunięcie dźwięku liczone przez Bridge: od −0,5 do +0,8 ms. Klaśnięcia nie zmierzono w nagraniu.
 
 #### Do sprawdzenia z operatorem
 
