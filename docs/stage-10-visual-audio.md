@@ -58,8 +58,18 @@ Błąd: gdy w warstwie wideo włączono albo wyłączono dźwięk (to inny klucz
 
 **Odstępstwo od planu.** Obraz z zamkniętej sesji ma `seq` 0, bo test `a_closed_video_resumes_where_it_stopped` czeka na pierwszą klatkę przez `next_frame(.., 0)`, a z obrazem o starym `seq` wracałby od razu, przed drugim dekodowaniem. Obraz z otwartej sesji zachowuje `seq`, więc renderer nie wgrywa go drugi raz.
 
+**Start ze środka filmu.** Windows pokazał starszy błąd, ukryty przez złe miejsce filmu. Około połowy miejsc między dwiema klatkami dawało w strumieniu AVI pustą pierwszą klatkę (140 z 288 w `ffmpeg` 6.1, 42 z 88 w 8.1.4). Bridge kończył wtedy dekodowanie, a zapisane miejsce psuło każdą następną próbę. Filtr `fps` ma teraz `start_time=0` i pustych klatek nie ma. Miejsce za ostatnią klatką, po którym `ffmpeg` 8 kończy się błędem, przenosi film na początek. Plik naprawdę zepsuty nadal daje `decode_failed`.
+
+**Wyniki na Windows (17 grudnia 2026, RX 9070 XT, drugi Bridge na porcie 9573).**
+
+| Przypadek | Przed poprawką | Po poprawce |
+| --- | --- | --- |
+| `media-control-switch`, najkrótszy odstęp błysków (limit 1933 ms) | 834 ms | 2000 ms |
+| `media-control-hold`, nieruchomy obraz (limit 36 s) | 23,0 s | 39,2 s, sam i po innych przypadkach |
+
+`media-control`, `-once`, `-click`, `video-sound-hidden` i `-idle` przeszły. `video-sound-scene` raz nie przeszedł (117 ze 118 sprawdzeń w przebiegu): cięcie trafiło 0,1 s po początku błysku, a błysk jest biały tak jak druga scena, więc test zaliczył do niej resztkę błysku z jego dźwiękiem. Dane nagrania to potwierdzają: dźwięk uciął się z obrazem. Dwa kolejne przebiegi są czyste. Testu nie zmieniono, więc może się to powtórzyć.
+
 **Czego nie sprawdzono.**
-- Przypadku `media-control-switch` i `media-control-hold` na Windows z prawdziwym `ffmpeg` i rendererem: testy jednostkowe używają `fake-ffmpeg`. Granica 2 klatek w ocenie `judgeSwitch` jest wartością początkową.
 - Pamięci: 1080p NV12 to około 3 MB na zachowany obraz, 4K BGRA około 33 MB, najwyżej cztery filmy (do około 133 MB). Kopia przy zamknięciu sesji dzieje się poza blokadą menedżera, ale nie mierzono jej czasu.
 - Powrotu do pierwszego dźwięku w ciągu 250 ms: stara sesja może jeszcze istnieć i film cofnie się o tyle.
 - Pierwsza pętla po starcie z zapisanego miejsca używa dawnej drogi bez `-stream_loop`, więc przy końcu pliku obraz może na chwilę stanąć (jak przy powrocie sceny przed tą zmianą).
