@@ -909,6 +909,13 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let log_dir = cli.log_dir.clone().map_or_else(logging::default_log_dir, Ok)?;
     let _log_guard = logging::init(&log_dir, &cli.log_filter)?;
+    // The release build has no console, so without this line a busy port looks like nothing happened.
+    run(cli, &log_dir)
+        .await
+        .inspect_err(|error| tracing::error!(error = format!("{error:#}"), "bridge cannot run and exits"))
+}
+
+async fn run(cli: Cli, log_dir: &Path) -> Result<()> {
     let origins = cli.origins.len();
     let simulate = cli.simulate_output;
     let test_pattern = cli.test_pattern;
