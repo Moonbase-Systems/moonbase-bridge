@@ -688,8 +688,58 @@ Zakres około ±16 ms przy 30 kl./s to sama siatka klatek: błysk może się zac
 
 ### M. Kamień milowy i domknięcie (1 dzień)
 
-- [ ] Sprawdzenie na Windows według listy niżej.
-- [ ] `plan.md`: punkty etapu 9 odhaczone, sekcja „Stan” w tym dokumencie.
+- [x] Punkty kamienia milowego, które da się sprawdzić bez operatora (tabela niżej).
+- [ ] Punkty z operatorem: lista niżej.
+- [x] `plan.md` i sekcja „Stan”.
+
+#### Stan (16 grudnia 2026)
+
+Kod etapu 9 jest gotowy na Windows. Zostało sprawdzenie z prawdziwymi urządzeniami i uszami, razem z operatorem.
+
+| Punkt kamienia milowego | Stan |
+| --- | --- |
+| 1. Dwa mikrofony i dźwięk systemu | Jeden mikrofon sprawdzony z operatorem 15 grudnia. Dwa naraz i dźwięk systemu: do sprawdzenia |
+| 2. Fader, pan, mute, solo w `live` | Sprawdzone z operatorem 15 grudnia. Solo z odsłuchem Bridge: do sprawdzenia |
+| 3. Ten sam łańcuch efektów w Studio i Bridge | Liczby zgodne w testach, na ucho sprawdzone 15 grudnia. Porównania ±1 dB na tym samym głosie nie zrobiono |
+| 4. Kanał bez `global` gra tylko w swojej scenie | Sprawdzone: `just av-check-win routing` |
+| 5. Wyjęcie mikrofonu w `live` | Do sprawdzenia |
+| 6. `device_busy`, `permission_denied` | Mapowanie błędów w testach, na sprzęcie do sprawdzenia |
+| 7. Brak echa odsłuchu w dźwięku systemu | Do sprawdzenia |
+| 8. Zmiana i wyjęcie słuchawek | Do sprawdzenia |
+| 9. Dźwięki nakładek | Sprawdzone w strumieniu (`av-check`). Słuchawki i VLC: do sprawdzenia |
+| 10. Synchronizacja na początku i po 2 h | Z syntetyczną kamerą i mikrofonem: średnio −2,2 ms w środku i −2,0 ms na końcu, zmiana przez 2 h poniżej 1 ms. Prawdziwa kamera: do sprawdzenia |
+| 11. 2 godziny `live` | Sprawdzone bez operatora, na obrazie i dźwięku testowym (tabela niżej). Bez prawdziwych mikrofonów, dźwięku systemu, odsłuchu i otwartego Studio: do powtórzenia razem |
+| 12. Zabicie `ffmpeg` | Sprawdzone: `just av-check-win ffmpeg-killed`. Odsłuch przy tym: do sprawdzenia |
+| 13. Restart sterownika karty | Do sprawdzenia |
+| 14. Studio bez Bridge | Nagranie lokalne sprawdzone 15 grudnia z Bridge. Bez Bridge: do sprawdzenia |
+
+Przebieg 2 h z 16 grudnia 2026: `just av-check-win sync-long --minutes 120 --fps 30 --size 1920x1080`, RX 9070 XT, koder AMF, 28 z 28 punktów.
+
+| Pomiar | Wynik |
+| --- | --- |
+| Prędkość kodera | 1,0 od 20. minuty do końca |
+| `filledMs`, `droppedMs`, pominięte klatki | 0 przez cały przebieg |
+| `driftPpm` | od −2,4 do 2,8 |
+| Pamięć prywatna Bridge | 591,8 MB po rozgrzewce, 592,2 MB na końcu |
+| Uchwyty Bridge | 459 po rozgrzewce i na końcu |
+| CPU | Bridge 0,36 rdzenia, `ffmpeg` 0,42 rdzenia |
+
+CPU nie da się wprost porównać z etapem 8 (około 0,7 rdzenia), bo tamten przebieg miał ekran, okno i kamerę.
+
+#### Do sprawdzenia z operatorem
+
+Na start: `just run-win`, MediaMTX, Studio w przeglądarce, VLC, dwa mikrofony (jeden USB) i słuchawki.
+
+1. **Mikrofony.** Dwa mikrofony i dźwięk systemu naraz w VLC, mierniki ruszają się z głosem.
+2. **Wyjęcie mikrofonu USB w `live`.** Obraz idzie dalej, Studio pokazuje „odłączony” (także po przeładowaniu karty), po podłączeniu dźwięk wraca sam.
+3. **Słuchawki.** Zmiana wyjścia w opcjach w `live`, wyjęcie i powrót. Bez trzasków, strumień bez przerwy.
+4. **Dźwięk systemu.** Film w przeglądarce i odsłuch na tym samym wyjściu: w VLC nie ma echa.
+5. **Pliki i nakładki.** Dźwięk nakładki i plik na kanale słychać raz, w VLC i w słuchawkach. Fader i mute działają na plik.
+6. **Studio i Bridge.** Po zamknięciu karty odsłuch milknie w 10 s. Zatrzymanie i start Bridge przełącza mierniki. Bez Bridge Studio miksuje i nagrywa samo.
+7. **Klaśnięcie** przed kamerą z mikrofonem: wynik mówi, jaki `syncOffsetMs` ustawić.
+8. **Restart karty** (`Win+Ctrl+Shift+B`) w `live`: dźwięk w VLC bez przerwy.
+9. **Blokady mikrofonu.** Zajęty na wyłączność i wyłączony w ustawieniach prywatności: Studio podaje powód.
+10. **Pomiary z cichym tonem**, po zapowiedzi: `just monitor-win 60`, `just monitor-win 600`, `just loopback-win`.
 
 ## Kamień milowy
 
