@@ -7,7 +7,8 @@
 //   3. Sends the built-in origin (the first of --origins; default Studio's dev server) and expects
 //      access-control-allow-origin. Sends https://evil.example and expects none.
 //   4. Reads the log: "ffmpeg found" with the ffmpeg.exe of this folder.
-//   5. Starts a second Bridge on the same port. It must exit by itself while the first still answers.
+//   5. Starts a second Bridge on the same port. It must exit by itself, write why to its log, and the
+//      first still answers.
 // It loads no document, so no device is opened. It stops only the PIDs it started.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -108,6 +109,7 @@ async function main() {
   const exited = await Promise.race([new Promise((r) => second.once('exit', () => r(true))), sleep(30_000).then(() => false)]);
   check(exited, 'the second Bridge on the same port exits by itself');
   if (!exited) console.log(`second Bridge output:\n${second.tail}`);
+  check(readLog('second').includes('bridge cannot run and exits'), 'the second Bridge writes the reason to its log');
   check(await get().then(() => true, () => false), 'the first Bridge still answers');
 }
 

@@ -39,9 +39,9 @@ Przygotowanie pakietu `moonbase-bridge-<wersja>-windows-x64.zip`. **Nic nie jest
 4. Zadanie `notices` w CI.
 5. `tools/package-win.mjs` i `tools/check-package.mjs` z testami.
 6. `just package-win` i `just assemble-win`.
-7. `tools/smoke-win.mjs` i `just smoke-win` (napisane, nieuruchomione).
+7. `tools/smoke-win.mjs` i `just smoke-win`.
 8. `release.yaml` (szkic wydania po tagu `v*`), notices w `ci.yaml`, README.
-9. Sprawdzenie na Windowsie (orkiestrator, poza tym zadaniem).
+9. Sprawdzenie na Windowsie: automatyczna część zrobiona, reszta niżej.
 10. Link do pobrania w Studio (osobne zadanie).
 
 ## Wynik na Linuksie
@@ -53,9 +53,18 @@ Kroki 1 do 8 zrobione na Linuksie (cross-build przez cargo-xwin). Nic nie urucho
 - **Celowa porażka.** Ten sam build bez `+crt-static`, potem `just assemble-win`: sprawdzenie kończy się kodem 1 z komunikatami `moonbase-bridge.exe imports vcruntime140.dll` i `imports api-ms-win-crt-*.dll (heap, locale, math, runtime, stdio, string)`. Po przywróceniu flagi pakiet przechodzi.
 - **Odstępstwo od planu.** Generator cargo-about nie znajduje plików licencji pisanych małymi literami (`license-mit` w 12 crate'ach `windows*`) ani niestandardnego pliku `libm`. Zamiast dopisywać je do ręcznej listy, `about.toml` ma dla nich wpisy `clarify` z sumą kontrolną pliku: zmieniony plik zatrzymuje generowanie. Ręcznie zostają tylko `harfrust`, `profiling` i `spirv`.
 
+## Wynik na Windows (17 grudnia 2026)
+
+`just package-win` i `just smoke-win` na Windows 11, pakiet `-dev` z rozpakowanego zipa, port 9673: wszystkie sprawdzenia przeszły.
+
+- Bridge z pakietu odpowiada z wersją `0.1.0` i znajduje `ffmpeg.exe` z własnego folderu.
+- Wbudowany adres Studio jest wpuszczany, obcy nie.
+- Druga instancja na tym samym porcie sama się kończy, a pierwsza działa dalej.
+- **Zmiana:** gdy Bridge nie może wystartować, powód trafia do logu („bridge cannot run and exits”). Wcześniej szedł tylko na stderr, którego wersja release nie pokazuje.
+
 ## Czego nie sprawdzono
 
-- Zachowania na Windowsie: podwójne kliknięcie, druga instancja, `stop-bridge.cmd`, SmartScreen dla plików ze zipa, Bridge na runnerze GitHuba bez GPU.
+- Na Windowsie: podwójne kliknięcie, `stop-bridge.cmd`, SmartScreen dla plików ze zipa, czysty komputer bez narzędzi programisty, Bridge na runnerze GitHuba bez GPU.
 - Czy każdy z 91 wpisów `scripts.d` BtbN przypina swoje źródło. Przeczytano tylko x264.
 - Nagłówków produkcyjnych Studio (`nuxt-security`: `img-src 'self' data:`, `camera: []`) w działaniu. Z konfiguracji wynika, że `/program.mjpeg` i kamery przeglądarki byłyby zablokowane. To osobne zadanie przed wydaniem.
 - Tego, jak przeglądarki pytają dziś o dostęp do sieci lokalnej.
@@ -65,7 +74,6 @@ Kroki 1 do 8 zrobione na Linuksie (cross-build przez cargo-xwin). Nic nie urucho
 ## Poza etapem
 
 - Łagodne zamknięcie przez nazwane zdarzenie w `shutdown.rs` (wymaga `unsafe` i odbioru na Windowsie).
-- Gdy Bridge nie może wystartować (np. port zajęty), błąd idzie tylko na stderr, którego wersja release nie pokazuje. Zapis do logu to mała zmiana w `main.rs`.
 - Pakiety arm64 i Linux.
 
 ## Decyzje właściciela
