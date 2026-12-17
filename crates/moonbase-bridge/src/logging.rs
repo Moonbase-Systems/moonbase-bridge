@@ -1,11 +1,15 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use directories::BaseDirs;
+use directories::{BaseDirs, UserDirs};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
 const LOG_FILE_PREFIX: &str = "bridge";
+
+/// GPU crates that log every shader and resource at `debug`. They stay at `warn` unless the
+/// filter names them.
+const NOISY_GPU_TARGETS: [&str; 4] = ["wgpu_core", "wgpu_hal", "naga", "wgpu"];
 
 /// Per-user log directory.
 ///
@@ -15,6 +19,30 @@ const LOG_FILE_PREFIX: &str = "bridge";
 pub(crate) fn default_log_dir() -> Result<PathBuf> {
     let dirs = BaseDirs::new().context("cannot determine the user's home directory")?;
     Ok(log_dir_under(&dirs))
+}
+
+/// Per-user directory for copies of Studio's files (ADR-010).
+///
+/// - Windows: `%LOCALAPPDATA%\MoonBase\Bridge\assets`
+/// - Elsewhere: `$XDG_DATA_HOME/moonbase/bridge/assets` (`~/.local/share/...`)
+pub(crate) fn default_asset_dir() -> Result<PathBuf> {
+    let dirs = BaseDirs::new().context("cannot determine the user's home directory")?;
+    Ok(if cfg!(windows) {
+        dirs.data_local_dir().join("MoonBase").join("Bridge").join("assets")
+    } else {
+        dirs.data_local_dir().join("moonbase").join("bridge").join("assets")
+    })
+}
+
+/// Where recordings go: `MoonBase` in the user's Videos folder, or in the home folder when the
+/// system names no Videos folder. The folder is made when a recording starts.
+pub(crate) fn default_recording_dir() -> Result<PathBuf> {
+    let dirs = UserDirs::new().context("cannot determine the user's home directory")?;
+    Ok(recording_dir_in(dirs.video_dir(), dirs.home_dir()))
+}
+
+fn recording_dir_in(video: Option<&Path>, home: &Path) -> PathBuf {
+    video.unwrap_or(home).join("MoonBase")
 }
 
 #[cfg(windows)]
@@ -39,7 +67,7 @@ pub(crate) fn init(log_dir: &Path, filter: &str) -> Result<WorkerGuard> {
 
     let file_appender = tracing_appender::rolling::daily(log_dir, LOG_FILE_PREFIX);
     let (file_writer, guard) = tracing_appender::non_blocking(file_appender);
-    let filter = EnvFilter::try_new(filter).with_context(|| format!("invalid log filter `{filter}`"))?;
+    let filter = EnvFilter::try_new(quiet_gpu(filter)).with_context(|| format!("invalid log filter `{filter}`"))?;
 
     tracing_subscriber::registry()
         .with(filter)
@@ -51,9 +79,50 @@ pub(crate) fn init(log_dir: &Path, filter: &str) -> Result<WorkerGuard> {
     Ok(guard)
 }
 
+/// `filter` with the GPU crates at `warn`, unless it sets them itself.
+fn quiet_gpu(filter: &str) -> String {
+    let mut directives = filter.to_owned();
+    for target in NOISY_GPU_TARGETS {
+        let named = filter
+            .split(',')
+            .any(|directive| directive.trim().split(['=', '[']).next() == Some(target));
+        if !named {
+            if !directives.is_empty() {
+                directives.push(',');
+            }
+            directives.push_str(target);
+            directives.push_str("=warn");
+        }
+    }
+    directives
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_crates_stay_quiet_unless_asked_for() {
+        assert_eq!(
+            quiet_gpu("debug"),
+            "debug,wgpu_core=warn,wgpu_hal=warn,naga=warn,wgpu=warn"
+        );
+        assert_eq!(
+            quiet_gpu("info,wgpu_hal=trace"),
+            "info,wgpu_hal=trace,wgpu_core=warn,naga=warn,wgpu=warn"
+        );
+        assert!(EnvFilter::try_new(quiet_gpu("debug")).is_ok());
+    }
+
+    #[test]
+    fn recordings_go_to_videos_or_else_to_home() {
+        let home = Path::new("/home/ola");
+        assert_eq!(
+            recording_dir_in(Some(Path::new("/home/ola/Wideo")), home),
+            Path::new("/home/ola/Wideo/MoonBase")
+        );
+        assert_eq!(recording_dir_in(None, home), Path::new("/home/ola/MoonBase"));
+    }
 
     #[test]
     fn default_log_dir_ends_with_bridge_logs() {

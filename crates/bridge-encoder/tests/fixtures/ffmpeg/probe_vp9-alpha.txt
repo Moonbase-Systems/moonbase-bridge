@@ -1,0 +1,10 @@
+Input #0, matroska,webm, from 'vp9-alpha.webm':
+  Metadata:
+    ENCODER         : Lavf60.16.100
+  Duration: 00:00:01.00, start: 0.000000, bitrate: 24 kb/s
+  Stream #0:0: Video: vp9 (Profile 0), yuv420p(tv, progressive), 64x36, SAR 1:1 DAR 16:9, 25 fps, 25 tbr, 1k tbn
+    Metadata:
+      alpha_mode      : 1
+      ENCODER         : Lavc60.31.102 libvpx-vp9
+      DURATION        : 00:00:01.000000000
+At least one output file must be specified

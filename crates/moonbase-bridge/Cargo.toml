@@ -1,6 +1,6 @@
 [package]
 name = "moonbase-bridge"
-description = "Local execution engine for Moonbase Studio"
+description = "Local execution engine for MoonBase Studio"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,13 +10,26 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+bridge-audio.workspace = true
 bridge-contract.workspace = true
+bridge-encoder.workspace = true
+bridge-project.workspace = true
+bridge-platform.workspace = true
+bridge-render.workspace = true
+bridge-server.workspace = true
+bridge-session.workspace = true
 clap.workspace = true
 directories.workspace = true
-tokio.workspace = true
+serde_json.workspace = true
+sysinfo.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

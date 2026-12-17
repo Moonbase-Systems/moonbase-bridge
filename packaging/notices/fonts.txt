@@ -1,0 +1,9 @@
+3. Fonts
+
+MoonBase Bridge draws text with these fonts. All three are under the SIL Open Font License 1.1.
+
+  - Inter 4.001, https://github.com/rsms/inter
+  - Roboto 3.015, https://github.com/googlefonts/roboto-classic
+  - Arimo 1.341, https://github.com/googlefonts/arimo
+
+The license texts follow.

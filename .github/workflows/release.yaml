@@ -1,0 +1,146 @@
+name: Release
+
+# A version tag makes a DRAFT release of the Windows x64 package. The owner publishes it by hand.
+# There is no manual trigger. Before the first tag set the repository variable STUDIO_ORIGIN (the
+# production origin of Studio, e.g. https://studio.example) and, if the pinned FFmpeg zip is gone
+# from BtbN, FFMPEG_WIN_URL (a mirror of that exact zip; its SHA-256 is still checked).
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: short
+
+jobs:
+  preflight:
+    name: Preflight
+    runs-on: ubuntu-latest
+    env:
+      STUDIO_ORIGIN: ${{ vars.STUDIO_ORIGIN }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install --no-self-update
+      - name: Tag equals the workspace version
+        run: |
+          version="$(node --input-type=module -e "import { readVersion } from './tools/package-win.mjs'; import { readFileSync } from 'node:fs'; console.log(readVersion(readFileSync('Cargo.toml', 'utf8')))")"
+          if [[ "$TAG" != "v${version}" ]]; then
+            echo "The tag is $TAG but the workspace version is ${version}" >&2
+            exit 1
+          fi
+      - name: Studio origin is set and exact
+        run: node tools/package-win.mjs --check-origins "$STUDIO_ORIGIN"
+      - name: Third-party notices
+        run: node tools/notices.mjs --check
+      - name: Tool tests
+        run: node --test tools/*.test.mjs
+
+  build:
+    name: Build (windows-x64)
+    needs: [preflight]
+    runs-on: windows-latest
+    env:
+      MOONBASE_BRIDGE_DEFAULT_ORIGINS: ${{ vars.STUDIO_ORIGIN }}
+      # A clean Windows has no VCRUNTIME140.dll, so the C runtime is linked in.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install --no-self-update
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+          save-if: false
+      - name: Build
+        run: cargo build --release --locked -p moonbase-bridge --target x86_64-pc-windows-msvc
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: exe
+          path: target/x86_64-pc-windows-msvc/release/moonbase-bridge.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  package:
+    name: Package
+    needs: [build]
+    runs-on: ubuntu-latest
+    env:
+      STUDIO_ORIGIN: ${{ vars.STUDIO_ORIGIN }}
+      FFMPEG_WIN_URL: ${{ vars.FFMPEG_WIN_URL }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install --no-self-update
+      - name: Install just
+        run: cargo install --locked just --version 1.59.0
+      - name: Download the exe
+        uses: actions/download-artifact@v7
+        with:
+          name: exe
+          path: target/x86_64-pc-windows-msvc/release
+      - name: Fetch ffmpeg
+        run: just fetch-ffmpeg-win
+      - name: Assemble and check
+        run: just assemble-win target/x86_64-pc-windows-msvc/release/moonbase-bridge.exe "$STUDIO_ORIGIN"
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: package
+          path: target/package/*.zip*
+          if-no-files-found: error
+          retention-days: 7
+
+  smoke:
+    name: Start the package
+    needs: [package]
+    runs-on: windows-latest
+    env:
+      STUDIO_ORIGIN: ${{ vars.STUDIO_ORIGIN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Download the package
+        uses: actions/download-artifact@v7
+        with:
+          name: package
+          path: package
+      - name: Start it
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem package/*.zip | Select-Object -First 1
+          Expand-Archive -Path $zip.FullName -DestinationPath unpacked
+          node tools/smoke-win.mjs "unpacked/$($zip.BaseName)" --origins "$env:STUDIO_ORIGIN"
+
+  draft:
+    name: Draft release
+    needs: [smoke]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Download the package
+        uses: actions/download-artifact@v7
+        with:
+          name: package
+          path: dist
+      - name: Create the draft
+        run: |
+          gh release create "$TAG" --draft --verify-tag --title "MoonBase Bridge $TAG" \
+            --notes-file packaging/release-notes.md dist/*.zip dist/*.sha256

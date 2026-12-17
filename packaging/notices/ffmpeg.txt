@@ -1,0 +1,20 @@
+1. FFmpeg
+
+This section applies only to a package that contains ffmpeg.exe.
+
+ffmpeg.exe is FFmpeg {{FFMPEG_VERSION}}, a static GPL build made by BtbN
+(https://github.com/BtbN/FFmpeg-Builds). It is configured with --enable-gpl --enable-version3
+and so it is licensed under the GNU General Public License version 3. The full text is in
+licenses/FFmpeg-LICENSE.txt.
+
+ffmpeg.exe is a separate program that MoonBase Bridge starts. It is not modified, and FFmpeg is not
+owned by Moonbase Systems.
+
+Binary: {{FFMPEG_ZIP}}
+  from the release {{FFMPEG_TAG}} of BtbN/FFmpeg-Builds
+  SHA-256 of the zip: {{FFMPEG_ZIP_SHA256}}
+  SHA-256 of ffmpeg.exe: {{FFMPEG_EXE_SHA256}}
+
+Source of FFmpeg: https://github.com/FFmpeg/FFmpeg/tree/{{FFMPEG_SOURCE_COMMIT}}
+Build scripts, patches and the sources of the libraries linked into it:
+https://github.com/BtbN/FFmpeg-Builds/tree/{{FFMPEG_BUILD_COMMIT}} (scripts.d, patches)

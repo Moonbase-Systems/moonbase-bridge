@@ -1,0 +1,229 @@
+//! Devices of MoonBase Bridge, per operating system.
+//!
+//! Everything except device access is platform-neutral. [`order`] and [`DeviceWatcher`] are plain
+//! code with tests on every system. The operating system sits behind [`DeviceBackend`]:
+//! Windows lists displays (`QueryDisplayConfig`), cameras (Media Foundation), and audio
+//! endpoints (`MMDevice`). Other systems get [`NoDevices`] until their backend lands.
+//!
+//! Audio capture (stage 9) follows the same shape: [`AudioManager`] shares one session per
+//! [`AudioKey`], and a session writes an SPSC ring the mixer reads ([`AudioLive`]).
+
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "used by the WASAPI session; tested on every system")
+)]
+mod audio_device;
+mod audio_fake;
+mod audio_live;
+mod audio_manager;
+mod audio_output;
+mod audio_output_fake;
+mod audio_thread;
+mod camera;
+mod clock;
+mod film;
+mod frame;
+mod list;
+mod live;
+mod loopback_state;
+mod manager;
+mod preview;
+mod share;
+mod sync_test;
+pub mod tone_check;
+mod video;
+mod video_key;
+mod video_sound;
+mod window;
+#[cfg(windows)]
+mod windows;
+
+use bridge_contract::DevicePlatform;
+
+pub use audio_fake::{
+    FakeAudio, FakeAudioSessions, FakeScript, FakeSignal, TEST_TONE_AMPLITUDE, TEST_TONE_ENDPOINT, TEST_TONE_HZ,
+    TestToneSessions, test_tone_key, test_tone_script,
+};
+pub use audio_live::{
+    AudioFormat, AudioKey, AudioLive, AudioReader, AudioSink, AudioWriter, FilmClock, FilmRun, RING_MS,
+};
+pub use audio_manager::{AudioManager, AudioSession, AudioSessionFactory, AudioSubscription, NoAudioSessions};
+pub use audio_output::{AudioOutput, AudioOutputFactory, FeedBuilder, NoAudioOutputs, OutputFeed, OutputTarget};
+pub use audio_output_fake::{FAKE_DEFAULT_ENDPOINT, FakeOutputScript, FakeOutputs};
+pub use audio_thread::{AudioThreadPriority, pro_audio_thread};
+pub use camera::{CameraFormat, CameraMode, CameraRequest, nv12_to_bgra, pick_mode, yuy2_to_bgra};
+pub use clock::{MediaClock, Tick, TickHint};
+pub use film::{FilmAction, FilmHold, FilmShared, FilmState};
+pub use frame::{
+    ColorInfo, ColorMatrix, ColorRange, FramePixels, GpuShare, NtHandle, PixelFormat, Plane, SLOTS, SharedFrame,
+    SlotGuard, VideoFrame,
+};
+pub use list::{DeviceBackend, DeviceError, DeviceWatcher, NoDevices, POLL_INTERVAL, order};
+pub use live::{CapturePath, CpuReason, LiveError, LiveSink, LiveSource, LiveStatus, PathChoice, choose_path};
+pub use loopback_state::LoopbackState;
+pub use manager::{LINGER, RECOVERY_DELAYS, RETRY, Session, SessionFactory, SessionKey, SourceManager, Subscription};
+pub use preview::{PreviewDemand, PreviewLease, PreviewPace, PreviewPath, PreviewPicture, preview_size};
+pub use share::{GpuShareSlot, is_device_removed};
+pub use sync_test::{
+    BEEP_AMPLITUDE, BEEP_HZ, FLASH_NS, FLASH_PERIOD_NS, SYNC_TEST_DEVICE, SyncTestAudio, SyncTestSessions, flash_on,
+    next_edge, sync_test_key,
+};
+pub use video::VideoKey;
+pub use video_key::{animation_key, element_video_key, film_key, has_sound_channel, is_visual_source, scene_video_key};
+pub use video_sound::{Attachment, SoundTarget, VideoSoundSessions, VideoSounds};
+pub use window::{SystemWindow, WINDOW_ID_PREFIX, WindowId, WindowMatch, match_window, picker_list};
+
+/// The backend of this operating system.
+pub fn system_backend() -> Box<dyn DeviceBackend> {
+    #[cfg(windows)]
+    {
+        Box::new(windows::WindowsDevices::default())
+    }
+    #[cfg(not(windows))]
+    {
+        Box::new(NoDevices)
+    }
+}
+
+/// Windows Studio can pick for capture (D4), front to back. Asked for on demand, not polled: the
+/// list changes all the time. Empty where the system picks windows itself (the Linux portal, D11).
+pub fn list_windows() -> Vec<bridge_contract::WindowInfo> {
+    #[cfg(windows)]
+    {
+        windows::list_windows()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// What `capabilities.devicePlatform` says about this build.
+pub const fn device_platform() -> DevicePlatform {
+    if cfg!(windows) {
+        DevicePlatform::MediaFoundation
+    } else {
+        DevicePlatform::None
+    }
+}
+
+/// Opens capture sessions on this operating system.
+///
+/// `share` is what the renderer gives capture so that frames stay on the GPU. Without it, and
+/// `no_share` says why, every frame goes through memory.
+pub fn system_sessions(share: Option<std::sync::Arc<GpuShare>>, no_share: CpuReason) -> Box<dyn SessionFactory> {
+    system_sessions_with(GpuShareSlot::new(share, no_share))
+}
+
+/// Like [`system_sessions`], reading the renderer's share from `slot` at every open, so display
+/// and window sessions follow a renderer rebuilt on a new GPU device (D12).
+#[cfg_attr(
+    not(windows),
+    allow(clippy::needless_pass_by_value, reason = "Windows keeps the slot")
+)]
+pub fn system_sessions_with(slot: GpuShareSlot) -> Box<dyn SessionFactory> {
+    #[cfg(windows)]
+    {
+        Box::new(windows::WindowsSessions::new(slot))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = slot;
+        Box::new(NoSessions)
+    }
+}
+
+/// A system without capture: every session fails as unsupported.
+#[cfg(not(windows))]
+#[derive(Debug, Default, Clone, Copy)]
+struct NoSessions;
+
+#[cfg(not(windows))]
+impl SessionFactory for NoSessions {
+    fn open(&self, _: &SessionKey, _: LiveSink) -> Result<Box<dyn Session>, LiveError> {
+        Err(LiveError {
+            code: bridge_contract::source_error_code::UNSUPPORTED,
+            message: "this system cannot capture screens yet".to_owned(),
+        })
+    }
+}
+
+/// Opens audio capture sessions on this operating system: microphones through WASAPI on Windows
+/// (system audio through process loopback, files in step J). Elsewhere every session is unsupported.
+pub fn system_audio_sessions() -> Box<dyn AudioSessionFactory> {
+    system_audio_sessions_with(LoopbackState::default())
+}
+
+/// [`system_audio_sessions`] with a `state` the system audio session reports its fallback in.
+#[cfg_attr(not(windows), allow(clippy::needless_pass_by_value, reason = "Windows keeps it"))]
+pub fn system_audio_sessions_with(state: LoopbackState) -> Box<dyn AudioSessionFactory> {
+    #[cfg(windows)]
+    {
+        Box::new(windows::WasapiSessions::new(state))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+        Box::new(NoAudioSessions)
+    }
+}
+
+/// Opens audio outputs on this operating system: WASAPI on Windows. Elsewhere every open is
+/// unsupported.
+pub fn system_audio_outputs() -> Box<dyn AudioOutputFactory> {
+    #[cfg(windows)]
+    {
+        Box::new(windows::WasapiOutputs)
+    }
+    #[cfg(not(windows))]
+    {
+        Box::new(NoAudioOutputs)
+    }
+}
+
+/// What a loopback captures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoopbackSource {
+    /// Everything one render endpoint plays, by its `MMDevice` id.
+    Endpoint(String),
+    /// What process `pid` and its children play (`exclude: false`), or everything except them
+    /// (`exclude: true`). Windows 10 build 20348 and later; earlier
+    /// Windows answers `unsupported`.
+    ProcessTree { pid: u32, exclude: bool },
+}
+
+/// Captures what an output plays, into `sink`. Windows sends nothing while the output is silent,
+/// which is not a failure. Off Windows the answer is unsupported.
+#[cfg_attr(not(windows), allow(clippy::needless_pass_by_value, reason = "Windows keeps both"))]
+pub fn open_loopback(source: LoopbackSource, sink: AudioSink) -> Result<Box<dyn AudioSession>, LiveError> {
+    #[cfg(windows)]
+    {
+        windows::open_loopback(source, sink)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (source, sink);
+        Err(LiveError {
+            code: bridge_contract::source_error_code::UNSUPPORTED,
+            message: "this system cannot capture what an output plays yet".to_owned(),
+        })
+    }
+}
+
+/// Reads, and never sets, the volume and mute of the output `endpoint` and of the session of
+/// process `pid` on it. The hardware checks need them: a loopback sits after both. Off Windows the
+/// answer is unsupported.
+pub fn output_volume(endpoint: &str, pid: u32) -> Result<tone_check::OutputVolume, LiveError> {
+    #[cfg(windows)]
+    {
+        windows::read_output_volume(endpoint, pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (endpoint, pid);
+        Err(LiveError {
+            code: bridge_contract::source_error_code::UNSUPPORTED,
+            message: "this system cannot read the volume of an output yet".to_owned(),
+        })
+    }
+}

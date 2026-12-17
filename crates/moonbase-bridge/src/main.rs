@@ -1,36 +1,1303 @@
-//! Moonbase Bridge: local execution engine for Moonbase Studio.
+//! MoonBase Bridge: local execution engine for MoonBase Studio.
 //!
 //! The process has no operator window. Studio shows its state.
 
 // Release builds on Windows start without a console window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod benchmark;
 mod cli;
+mod films;
+mod levels;
 mod logging;
+mod monitor_events;
+mod previews;
 mod shutdown;
+mod source_events;
+mod stats;
 
-use anyhow::Result;
-use bridge_contract::CONTRACT_VERSION;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use bridge_audio::{
+    AudioSourceEvent, Mixer, MixerConfig, MonitorConfig, OverlayConfig, OverlayDesk, PcmBus, VoiceBank,
+};
+use bridge_contract::{
+    CONTRACT_VERSION, Capabilities, Device, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_AUDIO_MIX,
+    FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_CAMERA_CAPTURE, FEATURE_MEDIA_CONTROL, FEATURE_OVERLAY_SOUNDS,
+    FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING, FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE,
+    FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO, FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE, MonitorStatePayload,
+    OverlayVoiceEnded, RecordingState, RendererInfo, ServerFrame, SessionState, SourceId,
+};
+use bridge_encoder::{
+    AudioClips, AudioFileSessions, FfmpegConfig, FfmpegOutput, FfmpegRecorder, Input, RecorderConfig, ShutdownTrigger,
+    Telemetry, VideoSessions, shutdown_pair,
+};
+use bridge_platform::{
+    AudioManager, DeviceWatcher, GpuShareSlot, SourceManager, SyncTestAudio, SyncTestSessions, TestToneSessions,
+    TickHint, VideoSoundSessions, VideoSounds, test_tone_key,
+};
+use bridge_render::{
+    AssetDir, Compositor, FrameBus, PreviewSubscription, ProgramHooks, ProgramRenderer, RendererSetup, Size,
+    SoftwareAdapter, SourceEvent,
+};
+use bridge_server::{
+    Application as _, AssetStore, Config, PreviewMeter, PreviewPixels, PreviewSource, PreviewWatch, ProgramPreview,
+    Publisher, Server,
+};
+use bridge_session::{Clock, Output, ProgramView, SessionApp, SimulatedOutput};
 use clap::Parser;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use tokio::sync::{mpsc, watch};
 
-use crate::cli::Cli;
+use crate::benchmark::{Benchmark, FfmpegSpeeds, Speeds};
+use crate::cli::{CapturePathChoice, Cli};
+use crate::films::FilmDesk;
+use crate::monitor_events::LastMonitor;
+use crate::previews::Hub;
+use crate::source_events::OpenErrors;
+
+/// How long the simulated output takes to go live.
+const SIMULATED_CONNECT: Duration = Duration::from_millis(500);
+
+/// Feature flag Studio reads to label a simulated stream.
+const FEATURE_SIMULATED_OUTPUT: &str = "simulated_output";
+
+/// Limit for `ffmpeg -version` and each test encode of the probe.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long `ffmpeg` gets to finish when Bridge exits.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(6);
+
+/// How long the recorder gets to finish its file when Bridge exits: its own grace period (15 s)
+/// and a second for the checks around it.
+const RECORDER_SHUTDOWN_WAIT: Duration = Duration::from_secs(16);
+
+fn rfc3339_now() -> String {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
+}
+
+/// The output chosen on the command line.
+enum OutputChoice {
+    Simulated,
+    Ffmpeg {
+        config: FfmpegConfig,
+        telemetry: watch::Sender<Telemetry>,
+        shutdown: bridge_encoder::ShutdownSignal,
+        /// `None` when Bridge cannot record (see [`recording_announced`]).
+        recorder: Option<Box<RecorderSetup>>,
+        /// `None` when Bridge cannot measure (see [`benchmark::announced`]).
+        benchmark: Option<Box<BenchmarkSetup>>,
+    },
+}
+
+/// What the benchmark needs, ready before the session exists.
+struct BenchmarkSetup {
+    speeds: Arc<dyn Speeds>,
+    encoders: Vec<EncoderInfo>,
+    /// Filled when the benchmark is built, so `main` can stop it at exit.
+    slot: Arc<OnceLock<Benchmark>>,
+}
+
+/// What the recorder needs, ready before the session exists.
+struct RecorderSetup {
+    config: RecorderConfig,
+    telemetry: watch::Sender<Telemetry>,
+    shutdown: bridge_encoder::ShutdownSignal,
+}
+
+/// Whether Bridge advertises `recording`: Program is drawn (a renderer), `ffmpeg` is there with at
+/// least one working H.264 encoder, and the output is a real one. The simulated output pretends
+/// to publish and writes nothing, so it cannot record either.
+const fn recording_announced(simulate: bool, has_renderer: bool, has_ffmpeg: bool, encoders: usize) -> bool {
+    !simulate && has_renderer && has_ffmpeg && encoders > 0
+}
+
+/// Plugs the recorder into the session.
+fn set_recorder(app: &SessionApp<FfmpegOutput>, setup: RecorderSetup) {
+    let RecorderSetup {
+        config,
+        telemetry,
+        shutdown,
+    } = setup;
+    app.set_recorder(|reporter| Arc::new(FfmpegRecorder::new(config, reporter, telemetry, Some(shutdown))));
+}
+
+/// What decides whether Bridge can record, and what it records from.
+struct RecorderInputs<'a> {
+    simulate: bool,
+    /// Program frames. `None` without a renderer.
+    frames: Option<FrameBus>,
+    ffmpeg: Option<&'a Path>,
+    encoders: &'a [EncoderInfo],
+    /// The recorder's copy of the mix.
+    record: &'a PcmBus,
+    dir: &'a Path,
+}
+
+/// The recorder, when Bridge can record, and the trigger that finishes its file at exit. Adds
+/// `recording` to the features then, and only then.
+fn recorder_setup(inputs: RecorderInputs<'_>, features: &mut Vec<String>) -> Option<(RecorderSetup, ShutdownTrigger)> {
+    let RecorderInputs {
+        simulate,
+        frames,
+        ffmpeg,
+        encoders,
+        record,
+        dir,
+    } = inputs;
+    if !recording_announced(simulate, frames.is_some(), ffmpeg.is_some(), encoders.len()) {
+        return None;
+    }
+    let config = RecorderConfig::new(
+        ffmpeg?.to_owned(),
+        encoders.to_vec(),
+        frames?,
+        record.clone(),
+        dir.to_owned(),
+        Arc::new(local_file_stamp),
+    );
+    let (trigger, shutdown) = shutdown_pair();
+    features.push(FEATURE_RECORDING.to_owned());
+    Some((
+        RecorderSetup {
+            config,
+            telemetry: watch::channel(Telemetry::default()).0,
+            shutdown,
+        },
+        trigger,
+    ))
+}
+
+/// `YYYYMMDD-HHMMSS` of `time`, for the name of a recording.
+fn file_stamp(time: OffsetDateTime) -> String {
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        time.year(),
+        u8::from(time.month()),
+        time.day(),
+        time.hour(),
+        time.minute(),
+        time.second()
+    )
+}
+
+/// The file stamp in the user's time zone. Where the zone cannot be read, in UTC.
+fn local_file_stamp() -> String {
+    file_stamp(OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc()))
+}
+
+/// The GPU side of Program Output, ready before the session exists.
+struct Render {
+    compositor: Compositor,
+    bus: FrameBus,
+    /// Captures for the editor's source previews. `None` when the manager did not start.
+    sources: Option<Arc<SourceManager>>,
+    /// Opens the compositor again after its GPU device was lost (D12).
+    setup: RendererSetup,
+    /// Bridge controls films: `media.control` is wired to `sources`, and `media_control` is advertised.
+    films: bool,
+}
+
+/// Who sent a source report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reporter {
+    Renderer,
+    Mix,
+}
+
+/// Keeps a failed film from being reported twice, once by the renderer and once by the mix, which
+/// both watch its decoder. An error that the other reporter already sent for the same source and
+/// code, and has not recovered, is dropped, and so is the second recovery. Each reporter still
+/// says its own errors again for a new document revision.
+#[derive(Debug, Default)]
+struct OneReport {
+    open: HashMap<SourceId, (String, Reporter)>,
+}
+
+impl OneReport {
+    /// Whether to send an error from `by`.
+    fn error(&mut self, source: &SourceId, code: &str, by: Reporter) -> bool {
+        match self.open.get(source) {
+            Some((open_code, first)) if open_code == code && *first != by => false,
+            _ => {
+                self.open.insert(source.clone(), (code.to_owned(), by));
+                true
+            }
+        }
+    }
+
+    /// Whether to send a recovery.
+    fn recovered(&mut self, source: &SourceId) -> bool {
+        self.open.remove(source).is_some()
+    }
+}
+
+/// Sends the source reports of the renderer and of the audio mixer to every Studio connection, and
+/// keeps the open ones for the snapshot of the next.
+fn forward_source_events(
+    publisher: Publisher,
+    open_errors: OpenErrors,
+) -> (
+    mpsc::UnboundedSender<SourceEvent>,
+    mpsc::UnboundedSender<AudioSourceEvent>,
+) {
+    let (events, mut receiver) = mpsc::unbounded_channel();
+    let (audio_events, mut audio_receiver) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut once = OneReport::default();
+        loop {
+            let (frame, by) = tokio::select! {
+                Some(event) = receiver.recv() => (match event {
+                    SourceEvent::Error(payload) => ServerFrame::SourceError { payload },
+                    SourceEvent::Recovered(payload) => ServerFrame::SourceRecovered { payload },
+                }, Reporter::Renderer),
+                Some(event) = audio_receiver.recv() => (match event {
+                    AudioSourceEvent::Error(payload) => ServerFrame::SourceError { payload },
+                    AudioSourceEvent::Recovered(payload) => ServerFrame::SourceRecovered { payload },
+                }, Reporter::Mix),
+                else => break,
+            };
+            let send = match &frame {
+                ServerFrame::SourceError { payload } => once.error(&payload.source_id, &payload.code, by),
+                ServerFrame::SourceRecovered { payload } => once.recovered(&payload.source_id),
+                _ => true,
+            };
+            if !send {
+                continue;
+            }
+            open_errors.publish(&publisher, &frame);
+        }
+    });
+    (events, audio_events)
+}
+
+/// What the program mix needs from `main`.
+struct AudioSetup {
+    pcm: PcmBus,
+    /// The recorder's own copy of the mix.
+    record: PcmBus,
+    /// The capture sessions. `None` when they did not start, and then the program stays silent.
+    sessions: Option<Arc<AudioManager>>,
+    /// `--audio-test-tone`.
+    test_tone: bool,
+    /// Bridge advertises `audio_mix` and sends `audio.levels`.
+    announce: bool,
+    /// Bridge plays the headphone monitor and advertises `audio_monitor`.
+    monitor: bool,
+    /// What system audio reports: the endpoint it captures when process loopback is not available.
+    loopback: bridge_platform::LoopbackState,
+    /// Decodes the clips of the overlay sounds. Set only when Bridge advertises `overlay_sounds`.
+    clips: Option<Arc<AudioClips>>,
+}
+
+/// What audio files need: `ffmpeg` to decode them and the asset store that holds them.
+#[derive(Debug, Default)]
+struct AudioFiles {
+    ffmpeg: Option<PathBuf>,
+    /// `None` when the asset directory did not open.
+    assets: Option<PathBuf>,
+    /// Where the sound of video layers goes: the mix registers its sinks here and the video
+    /// decoders of the renderer write to them.
+    sounds: VideoSounds,
+}
+
+impl AudioFiles {
+    /// Audio files and overlay sounds need the same two things.
+    fn new(ffmpeg: Option<PathBuf>, store: Option<&AssetStore>) -> Self {
+        Self {
+            ffmpeg,
+            assets: store.map(|store| store.dir().to_owned()),
+            sounds: VideoSounds::default(),
+        }
+    }
+}
+
+/// Whether Bridge advertises `media_control`: a renderer that draws films from a source manager,
+/// the asset store they are read from, and an `ffmpeg` that decodes them. The mix is not needed.
+const fn film_control_announced(manager: bool, assets: bool, decoder: bool) -> bool {
+    manager && assets && decoder
+}
+
+/// Whether Bridge advertises `overlay_sounds`: the mix is announced, the asset store is open, and
+/// an `ffmpeg` was found. The same three things make audio files play.
+const fn overlay_announced(announce: bool, assets: bool, decoder: bool) -> bool {
+    announce && assets && decoder
+}
+
+impl AudioSetup {
+    /// Starts the sessions now, because `audio_mix` is decided before the server binds.
+    ///
+    /// The program is the mix unless `--test-pattern` publishes a sine instead, and with a renderer
+    /// or a simulated output, because without one `with_audio` is not wired. Then Bridge
+    /// advertises `audio_mix` and sends `audio.levels`, on Windows only, where devices open. It
+    /// also advertises `system_audio`, and `audio_monitor` with the monitor, unless `--no-monitor`,
+    /// and `overlay_sounds` when the asset store is open and `ffmpeg` is there. No output has to
+    /// exist yet: one can be plugged in later.
+    fn new(cli: &Cli, has_renderer: bool, features: &mut Vec<String>, files: AudioFiles) -> Self {
+        let test_tone = cli.audio_test_tone;
+        let loopback = bridge_platform::LoopbackState::default();
+        let mut factory = bridge_platform::system_audio_sessions_with(loopback.clone());
+        if let Some(assets) = &files.assets {
+            // A file source plays the file of the asset store, decoded by `ffmpeg`.
+            factory = Box::new(AudioFileSessions::new(files.ffmpeg.clone(), assets.clone(), factory));
+        }
+        // The sound of a video layer has no device: its decoder writes into the sink that the mix
+        // registers here. Nothing asks for it until the mix has a video source (V4).
+        factory = Box::new(VideoSoundSessions::new(files.sounds.clone(), factory));
+        if cli.av_sync_test {
+            factory = Box::new(SyncTestAudio::new(factory));
+            tracing::warn!("the camera and microphone moonbase:sync-test flash and beep together (--av-sync-test)");
+        }
+        if test_tone {
+            factory = Box::new(TestToneSessions::new(factory));
+            tracing::warn!("the program mix carries a 1 kHz test tone at -12 dBFS (--audio-test-tone)");
+        }
+        let sessions = AudioManager::spawn(factory)
+            .inspect_err(
+                |error| tracing::error!(%error, "cannot start the audio sessions; the program mix stays silent"),
+            )
+            .ok()
+            .map(Arc::new);
+        let carries_mix = !cli.test_pattern && (cli.simulate_output || has_renderer);
+        let announce = cfg!(windows) && carries_mix && sessions.is_some();
+        let monitor = announce && !cli.no_monitor;
+        if announce {
+            features.push(FEATURE_AUDIO_MIX.to_owned());
+        }
+        if monitor {
+            features.push(FEATURE_AUDIO_MONITOR.to_owned());
+        }
+        // Not tied to the monitor or to an output: without process loopback the capture falls back
+        // on the loopback of the default output, and with no output it reports `source.error`.
+        if announce {
+            features.push(FEATURE_SYSTEM_AUDIO.to_owned());
+        }
+        // The mix, the asset store and `ffmpeg` as for `overlay_sounds`, and a renderer, because the
+        // sound is the sound of the picture it draws.
+        if overlay_announced(announce && has_renderer, files.assets.is_some(), files.ffmpeg.is_some()) {
+            features.push(FEATURE_VISUAL_AUDIO.to_owned());
+        }
+        let clips = overlay_announced(announce, files.assets.is_some(), files.ffmpeg.is_some())
+            .then(|| files.ffmpeg.zip(files.assets))
+            .flatten()
+            .map(|(ffmpeg, assets)| Arc::new(AudioClips::new(ffmpeg, assets)));
+        if clips.is_some() {
+            features.push(FEATURE_OVERLAY_SOUNDS.to_owned());
+        }
+        Self {
+            pcm: PcmBus::new(),
+            record: PcmBus::new(),
+            sessions,
+            test_tone,
+            announce,
+            monitor,
+            loopback,
+            clips,
+        }
+    }
+}
+
+/// The session with its output, and the renderer that draws its Program scene.
+struct App {
+    session: Session,
+    publisher: Publisher,
+    /// Source errors that are still open, repeated after every snapshot.
+    open_errors: OpenErrors,
+    /// The newest `monitor.state`, repeated after every snapshot.
+    last_monitor: LastMonitor,
+    program: watch::Receiver<ProgramView>,
+    /// The benchmark of the wizard. `None` when Bridge does not advertise it.
+    benchmark: Option<Benchmark>,
+    /// What decides whether the benchmark may start. `None` without an `ffmpeg` output.
+    encoder_use: Option<EncoderUse>,
+    /// Dropping it stops the render thread.
+    _renderer: Option<ProgramRenderer>,
+    /// Dropping it stops the mixer threads.
+    _mixer: Option<Mixer>,
+    /// Dropping it stops the device polling thread.
+    _devices: Option<DeviceWatcher>,
+}
+
+/// The benchmark, and the slot `main` stops it through at exit.
+fn build_benchmark(setup: BenchmarkSetup, publisher: &Publisher, clock: &Clock) -> Benchmark {
+    let BenchmarkSetup { speeds, encoders, slot } = setup;
+    let benchmark = Benchmark::new(Arc::new(publisher.clone()), speeds, encoders, Arc::clone(clock));
+    let _ = slot.set(benchmark.clone());
+    benchmark
+}
+
+/// The session and the recording, as far as they hold an encoder.
+struct EncoderUse {
+    session: watch::Receiver<SessionState>,
+    recording: watch::Receiver<RecordingState>,
+}
+
+impl EncoderUse {
+    fn of(app: &SessionApp<FfmpegOutput>) -> Self {
+        Self {
+            session: app.session_state(),
+            recording: app.recording_state(),
+        }
+    }
+}
+
+enum Session {
+    Simulated(SessionApp<SimulatedOutput>),
+    Ffmpeg(SessionApp<FfmpegOutput>),
+}
+
+impl App {
+    fn new(
+        publisher: Publisher,
+        choice: OutputChoice,
+        render: Option<Render>,
+        devices: Option<DeviceWatcher>,
+        previews: Option<&Arc<Hub>>,
+        meter: Option<Arc<PreviewMeter>>,
+        audio: AudioSetup,
+    ) -> Self {
+        let clock: Clock = Arc::new(rfc3339_now);
+        let device_list = devices.as_ref().map(DeviceWatcher::devices);
+        let monitor_devices = device_list.clone();
+        let (session, program, telemetry, benchmark, encoder_use) = match choice {
+            OutputChoice::Simulated => {
+                let app = SessionApp::new(publisher.clone(), Arc::clone(&clock), |reporter| {
+                    SimulatedOutput::new(reporter, SIMULATED_CONNECT)
+                });
+                let app = wire(app, device_list);
+                let program = app.program();
+                let (_, telemetry) = watch::channel(Telemetry::default());
+                (Session::Simulated(app), program, telemetry, None, None)
+            }
+            OutputChoice::Ffmpeg {
+                config,
+                telemetry,
+                shutdown,
+                recorder,
+                benchmark,
+            } => {
+                let receiver = telemetry.subscribe();
+                let app = SessionApp::new(publisher.clone(), Arc::clone(&clock), |reporter| {
+                    FfmpegOutput::new(config, reporter, telemetry, Some(shutdown))
+                });
+                if let Some(setup) = recorder {
+                    set_recorder(&app, *setup);
+                }
+                let encoder_use = EncoderUse::of(&app);
+                let benchmark = benchmark.map(|setup| build_benchmark(*setup, &publisher, &clock));
+                let app = wire(app, device_list);
+                let program = app.program();
+                (Session::Ffmpeg(app), program, receiver, benchmark, Some(encoder_use))
+            }
+        };
+        if let Some(hub) = previews {
+            hub.set_program(program.clone());
+        }
+        let open_errors = OpenErrors::default();
+        let (events, audio_events) = forward_source_events(publisher.clone(), open_errors.clone());
+        let last_monitor = LastMonitor::default();
+        let monitor = audio
+            .monitor
+            .then(|| monitor_config(&publisher, &last_monitor, monitor_devices));
+        let announce = audio.announce;
+        let (desk, voices) = audio
+            .clips
+            .clone()
+            .and_then(|clips| spawn_overlay(&publisher, program.clone(), clips))
+            .unzip();
+        let mixer = start_mixer(program.clone(), audio, audio_events, monitor, voices);
+        if announce && let Some(mixer) = &mixer {
+            levels::spawn(publisher.clone(), mixer.stats().clone());
+        }
+        // The voices need the mixer: without it the port stays unset and Studio hears
+        // `not_supported`. The session keeps the desk alive.
+        if mixer.is_some()
+            && let Some(desk) = desk
+        {
+            match &session {
+                Session::Simulated(app) => app.set_overlay(desk),
+                Session::Ffmpeg(app) => app.set_overlay(desk),
+            }
+        }
+        set_films(&session, render.as_ref());
+        let renderer_view = program.clone();
+        let renderer = render.and_then(|render| {
+            let hooks = ProgramHooks {
+                events: Some(events),
+                rebuild: Some(Box::new(render.setup)),
+                delays: None,
+            };
+            ProgramRenderer::spawn_with(render.compositor, renderer_view, render.bus, hooks)
+                .inspect_err(|error| tracing::error!(%error, "cannot start the Program Output thread"))
+                .ok()
+        });
+        let state = match &session {
+            Session::Simulated(app) => app.session_state(),
+            Session::Ffmpeg(app) => app.session_state(),
+        };
+        let render_stats = renderer.as_ref().map(|renderer| renderer.stats().clone());
+        let mix_stats = mixer.as_ref().map(|mixer| mixer.stats().clone());
+        stats::spawn(
+            publisher.clone(),
+            state,
+            telemetry,
+            render_stats,
+            mix_stats,
+            meter,
+            clock,
+        );
+        Self {
+            session,
+            publisher,
+            open_errors,
+            last_monitor,
+            program,
+            benchmark,
+            encoder_use,
+            _renderer: renderer,
+            _mixer: mixer,
+            _devices: devices,
+        }
+    }
+}
+
+impl App {
+    /// The command, as the session runs it.
+    async fn pass_on(&self, command: bridge_contract::ClientFrame) -> Result<(), bridge_contract::ErrorPayload> {
+        match &self.session {
+            Session::Simulated(app) => app.handle(command).await,
+            Session::Ffmpeg(app) => app.handle(command).await,
+        }
+    }
+
+    /// Why a benchmark may not start now, if a stream or a recording holds the encoder.
+    fn encoder_busy(&self) -> Option<&'static str> {
+        let held = self.encoder_use.as_ref()?;
+        let (session, recording) = (*held.session.borrow(), *held.recording.borrow());
+        benchmark::busy(session, recording)
+    }
+}
+
+impl bridge_server::Application for App {
+    async fn snapshot(&self) -> bridge_server::Snapshot {
+        let snapshot = match &self.session {
+            Session::Simulated(app) => app.snapshot().await,
+            Session::Ffmpeg(app) => app.snapshot().await,
+        };
+        // The new socket is already subscribed, so these reach it after the snapshot. Studio
+        // clears its errors at the handshake and Bridge reports each problem once.
+        let view = self.program.borrow().clone();
+        self.open_errors.repeat(&self.publisher, &view);
+        self.last_monitor.repeat(&self.publisher);
+        if let Some(benchmark) = &self.benchmark {
+            benchmark.repeat();
+        }
+        snapshot
+    }
+
+    async fn handle(&self, command: bridge_contract::ClientFrame) -> Result<(), bridge_contract::ErrorPayload> {
+        // Without a benchmark the command goes straight to the session, which answers
+        // `benchmark.*` with `not_supported`.
+        let Some(benchmark) = &self.benchmark else {
+            return self.pass_on(command).await;
+        };
+        benchmark
+            .handle(command, || self.encoder_busy(), |command| self.pass_on(command))
+            .await
+    }
+}
+
+/// The program mix (stage 9). It runs with or without audio sources; the frame writer of each
+/// `ffmpeg` run subscribes to `pcm`. With `test_tone` the mix carries a 1 kHz tone from a fake
+/// session, whatever the document says.
+fn start_mixer(
+    view: watch::Receiver<ProgramView>,
+    audio: AudioSetup,
+    events: mpsc::UnboundedSender<AudioSourceEvent>,
+    monitor: Option<MonitorConfig>,
+    voices: Option<VoiceBank>,
+) -> Option<Mixer> {
+    Mixer::spawn(MixerConfig {
+        view,
+        sessions: audio.sessions?,
+        pcm: audio.pcm,
+        record: Some(audio.record),
+        events: Some(events),
+        test_tone: audio.test_tone.then(test_tone_key),
+        monitor,
+        loopback: audio.loopback.clone(),
+        voices,
+    })
+    .inspect_err(|error| tracing::error!(%error, "cannot start the mixer; the program mix stays silent"))
+    .ok()
+}
+
+/// Wires `media.control` to the source manager the renderer draws films from, when Bridge
+/// advertises it.
+fn set_films(session: &Session, render: Option<&Render>) {
+    let Some(sources) = render
+        .filter(|render| render.films)
+        .and_then(|render| render.sources.clone())
+    else {
+        return;
+    };
+    let desk = Arc::new(FilmDesk::new(sources));
+    match session {
+        Session::Simulated(app) => app.set_films(desk),
+        Session::Ffmpeg(app) => app.set_films(desk),
+    }
+}
+
+/// The overlay desk: the voices Studio starts, and `overlay.voice.ended` going back to every
+/// Studio connection. Its loops end while no Studio is connected.
+fn spawn_overlay(
+    publisher: &Publisher,
+    view: watch::Receiver<ProgramView>,
+    clips: Arc<AudioClips>,
+) -> Option<(Arc<OverlayDesk>, VoiceBank)> {
+    let (events, mut receiver) = mpsc::unbounded_channel::<OverlayVoiceEnded>();
+    let counter = publisher.clone();
+    let spawned = OverlayDesk::spawn(OverlayConfig {
+        loader: clips,
+        view,
+        events,
+        listening: Box::new(move || counter.subscribers() > 0),
+    })
+    .inspect_err(|error| tracing::error!(%error, "cannot start the overlay sounds; Studio plays them itself"))
+    .ok()?;
+    tokio::spawn({
+        let publisher = publisher.clone();
+        async move {
+            while let Some(payload) = receiver.recv().await {
+                publisher.publish(&ServerFrame::OverlayVoiceEnded { payload });
+            }
+        }
+    });
+    Some(spawned)
+}
+
+/// The headphone monitor: it plays on the output the document chooses, while a Studio is
+/// connected, and every change of its state goes to Studio as `monitor.state`.
+fn monitor_config(
+    publisher: &Publisher,
+    last: &LastMonitor,
+    devices: Option<watch::Receiver<Vec<Device>>>,
+) -> MonitorConfig {
+    let (events, mut receiver) = mpsc::unbounded_channel::<MonitorStatePayload>();
+    tokio::spawn({
+        let (publisher, last) = (publisher.clone(), last.clone());
+        async move {
+            while let Some(payload) = receiver.recv().await {
+                last.publish(&publisher, payload);
+            }
+        }
+    });
+    let counter = publisher.clone();
+    MonitorConfig {
+        outputs: bridge_platform::system_audio_outputs(),
+        devices,
+        clients: Arc::new(move || counter.subscribers()),
+        events: Some(events),
+    }
+}
+
+/// Opens the GPU for Program Output. `None` leaves Bridge without a renderer.
+///
+/// The source manager starts first, reading the renderer's share from a slot: the renderer may
+/// be rebuilt on another device later, and capture follows it (D12).
+fn open_renderer(
+    cli: &Cli,
+    assets: Option<AssetDir>,
+    ffmpeg: Option<PathBuf>,
+    sounds: &VideoSounds,
+) -> Option<(Render, RendererInfo)> {
+    let (assets_open, decoder_found) = (assets.is_some(), ffmpeg.is_some());
+    let slot = GpuShareSlot::resetting();
+    let tick_hint = Arc::new(TickHint::new());
+    let mut sessions = bridge_platform::system_sessions_with(slot.clone());
+    if cli.av_sync_test {
+        // The camera `moonbase:sync-test` flashes; the audio side is wired in `AudioSetup`.
+        sessions = Box::new(SyncTestSessions::new(sessions));
+    }
+    if let Some(assets) = &assets {
+        // Video files are sources like the devices, decoded by `ffmpeg`.
+        sessions = Box::new(
+            VideoSessions::new(ffmpeg, assets.dir.clone(), sessions, Arc::clone(&tick_hint))
+                .with_sounds(sounds.clone()),
+        );
+    }
+    let sources = match SourceManager::spawn(sessions) {
+        Ok(sources) => Some(Arc::new(sources)),
+        Err(error) => {
+            tracing::error!(%error, "cannot start the source manager; screens stay empty");
+            None
+        }
+    };
+    if let Some(sources) = &sources {
+        // The mix subscribes to the film it plays, so it decodes while the renderer sleeps.
+        sounds.set_pictures(sources);
+    }
+    let mut setup = RendererSetup::new(cli.gpu.clone(), cli.capture_path == CapturePathChoice::Auto);
+    setup.assets = assets;
+    setup.sources.clone_from(&sources);
+    setup.share = Some(slot);
+    setup.tick_hint = Some(tick_hint);
+    // The loop resizes to the loaded profile; this is only the first target.
+    match setup.open(Size::new(1920.0, 1080.0), SoftwareAdapter::Allow) {
+        Ok(compositor) => {
+            let info = compositor.info().clone();
+            // A test pattern replaces Program, so no film is on air.
+            let films = !cli.test_pattern && film_control_announced(sources.is_some(), assets_open, decoder_found);
+            let render = Render {
+                compositor,
+                bus: FrameBus::new(),
+                sources,
+                setup,
+                films,
+            };
+            Some((render, info))
+        }
+        Err(error) => {
+            tracing::error!(%error, "no GPU for Program Output; stream.start needs --test-pattern");
+            None
+        }
+    }
+}
+
+/// The asset directory as the renderer reads it.
+fn render_assets(store: &AssetStore) -> AssetDir {
+    AssetDir {
+        dir: store.dir().to_owned(),
+        arrivals: store.arrivals(),
+    }
+}
+
+/// Finds `ffmpeg` and the encoders that work with it.
+async fn discover_ffmpeg(explicit: Option<&PathBuf>) -> (Option<PathBuf>, Vec<EncoderInfo>) {
+    let Some(ffmpeg) = bridge_encoder::locate(explicit.map(PathBuf::as_path)) else {
+        if let Some(path) = explicit {
+            tracing::warn!(path = %path.display(), "--ffmpeg is not a file; streaming is off");
+        } else {
+            tracing::warn!(
+                "{} not found next to Bridge or on PATH; streaming is off",
+                bridge_encoder::EXE_NAME
+            );
+        }
+        return (None, Vec::new());
+    };
+    let Some(version) = bridge_encoder::version(&ffmpeg, PROBE_TIMEOUT).await else {
+        tracing::warn!(ffmpeg = %ffmpeg.display(), "ffmpeg -version failed; streaming is off");
+        return (None, Vec::new());
+    };
+    tracing::info!(ffmpeg = %ffmpeg.display(), %version, "ffmpeg found");
+    let encoders = bridge_encoder::probe_encoders(&ffmpeg, bridge_encoder::candidates(), PROBE_TIMEOUT).await;
+    if encoders.is_empty() {
+        tracing::warn!("no H.264 encoder works with this ffmpeg; streaming is off");
+    }
+    (Some(ffmpeg), encoders)
+}
+
+/// The folders Bridge uses. The asset store is opened. The recording folder is only named: it is
+/// made when a recording starts, so a Bridge that never records leaves nothing in Videos.
+fn open_folders(cli: &Cli) -> Result<(PathBuf, PathBuf, Option<Arc<AssetStore>>)> {
+    let asset_dir = cli.asset_dir.clone().map_or_else(logging::default_asset_dir, Ok)?;
+    let recording_dir = cli
+        .recording_dir
+        .clone()
+        .map_or_else(logging::default_recording_dir, Ok)?;
+    let assets = AssetStore::open(&asset_dir)
+        .inspect_err(|error| {
+            tracing::error!(%error, dir = %asset_dir.display(), "cannot open the asset directory; pictures stay empty");
+        })
+        .ok()
+        .map(Arc::new);
+    Ok((asset_dir, recording_dir, assets))
+}
+
+/// The output Bridge runs, the encoders that work with it, and what finishes their files at exit.
+struct Chosen {
+    output: OutputChoice,
+    encoders: Vec<EncoderInfo>,
+    stream_trigger: Option<ShutdownTrigger>,
+    recorder_trigger: Option<ShutdownTrigger>,
+    /// The benchmark, once the session exists. Stopped before the `ffmpeg` processes at exit.
+    benchmark: Option<Arc<OnceLock<Benchmark>>>,
+}
+
+/// Picks the simulated output, or finds `ffmpeg` and builds the stream's output and the recorder.
+async fn choose_output(
+    cli: &Cli,
+    render: Option<&Render>,
+    audio: &AudioSetup,
+    recording_dir: &Path,
+    features: &mut Vec<String>,
+) -> Chosen {
+    if cli.simulate_output {
+        features.push(FEATURE_SIMULATED_OUTPUT.to_owned());
+        return Chosen {
+            output: OutputChoice::Simulated,
+            encoders: Vec::new(),
+            stream_trigger: None,
+            recorder_trigger: None,
+            benchmark: None,
+        };
+    }
+    let (ffmpeg, working) = discover_ffmpeg(cli.ffmpeg.as_ref()).await;
+    let (stream_trigger, shutdown) = shutdown_pair();
+    let (telemetry, _) = watch::channel(Telemetry::default());
+    let (recorder, recorder_trigger) = recorder_setup(
+        RecorderInputs {
+            simulate: cli.simulate_output,
+            frames: render.map(|render| render.bus.clone()),
+            ffmpeg: ffmpeg.as_deref(),
+            encoders: &working,
+            record: &audio.record,
+            dir: recording_dir,
+        },
+        features,
+    )
+    .unzip();
+    let encoders = working.clone();
+    let slot = Arc::new(OnceLock::new());
+    let program = render.is_some() && !cli.test_pattern;
+    let benchmark = benchmark::announced(cli.simulate_output, program, ffmpeg.is_some(), working.len())
+        .then(|| {
+            features.push(FEATURE_BENCHMARK.to_owned());
+            ffmpeg.clone().map(|ffmpeg| {
+                Box::new(BenchmarkSetup {
+                    speeds: Arc::new(FfmpegSpeeds::new(ffmpeg, cli.gpu.clone())),
+                    encoders: working.clone(),
+                    slot: Arc::clone(&slot),
+                })
+            })
+        })
+        .flatten();
+    let announced = benchmark.is_some();
+    let mut config = FfmpegConfig::new(ffmpeg, working);
+    if !cli.test_pattern {
+        // Without a renderer the input stays Program Output, so `stream.start` explains why it
+        // cannot start (`render_unavailable`) instead of publishing a test pattern.
+        config.input = Input::RawPipe;
+        if let Some(render) = render {
+            config = config.with_program(render.bus.clone()).with_audio(audio.pcm.clone());
+        }
+    }
+    Chosen {
+        output: OutputChoice::Ffmpeg {
+            config,
+            telemetry,
+            shutdown,
+            recorder: recorder.map(Box::new),
+            benchmark,
+        },
+        encoders,
+        stream_trigger: Some(stream_trigger),
+        recorder_trigger,
+        benchmark: announced.then_some(slot),
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let log_dir = cli.log_dir.clone().map_or_else(logging::default_log_dir, Ok)?;
     let _log_guard = logging::init(&log_dir, &cli.log_filter)?;
+    let origins = cli.origins.len();
+    let simulate = cli.simulate_output;
+    let test_pattern = cli.test_pattern;
+    let (asset_dir, recording_dir, assets) = open_folders(&cli)?;
+    let asset_dir_for_render = assets.as_deref().map(render_assets);
+    // Video files need it even when nothing is streamed. `discover_ffmpeg` says when it is missing.
+    let decoder = bridge_encoder::locate(cli.ffmpeg.as_deref());
+    let audio_files = AudioFiles::new(decoder.clone(), assets.as_deref());
+    let (render, renderer_info) = open_renderer(&cli, asset_dir_for_render, decoder, &audio_files.sounds).unzip();
+
+    let (mut features, preview) = preview_and_features(render.as_ref(), assets.is_some());
+    let meter = Arc::default();
+    let hub = source_preview_hub(render.as_ref(), cli.max_previews, &mut features);
+    let source_previews = hub.as_ref().map(|hub| Hub::source(hub, &meter));
+    let audio = AudioSetup::new(&cli, render.is_some(), &mut features, audio_files);
+    let Chosen {
+        output: choice,
+        encoders,
+        stream_trigger: trigger,
+        recorder_trigger,
+        benchmark,
+    } = choose_output(&cli, render.as_ref(), &audio, &recording_dir, &mut features).await;
+
+    let devices = DeviceWatcher::spawn(bridge_platform::system_backend(), bridge_platform::POLL_INTERVAL)
+        .inspect_err(|error| tracing::error!(%error, "cannot start the device list; Studio sees no devices"))
+        .ok();
+
+    let (server, _publisher) = Server::bind(
+        Config {
+            port: cli.port,
+            origins: cli.origins,
+            bridge_version: env!("CARGO_PKG_VERSION").to_owned(),
+            assets: assets.clone(),
+            preview,
+            source_previews,
+            capabilities: Capabilities {
+                device_platform: bridge_platform::device_platform(),
+                encoders: encoders.clone(),
+                features,
+                project_format_versions: bridge_project::SUPPORTED_FORMAT_VERSIONS.to_vec(),
+                renderer: renderer_info.clone(),
+            },
+        },
+        move |publisher| App::new(publisher, choice, render, devices, hub.as_ref(), Some(meter), audio),
+    )
+    .await?;
+    let addr = server.local_addr();
 
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         contract = %CONTRACT_VERSION,
         os = std::env::consts::OS,
         arch = std::env::consts::ARCH,
+        %addr,
+        origins,
+        simulate_output = simulate,
+        test_pattern,
+        renderer = ?renderer_info.as_ref().map(|info| format!("{} ({})", info.adapter, info.backend)),
+        encoders = ?encoders.iter().map(|encoder| encoder.id.as_str()).collect::<Vec<_>>(),
         log_dir = %log_dir.display(),
+        asset_dir = %asset_dir.display(),
+        recording_dir = %recording_dir.display(),
         "bridge started",
     );
 
-    shutdown::wait_for_signal().await?;
+    server
+        .serve(async {
+            if let Err(error) = shutdown::wait_for_signal().await {
+                tracing::error!(%error, "cannot wait for a shutdown signal");
+            }
+        })
+        .await
+        .context("http server failed")?;
+    // The benchmark's encoder goes first, so it cannot hold a hardware session while the others
+    // finish.
+    if let Some(benchmark) = benchmark.as_ref().and_then(|slot| slot.get()) {
+        benchmark.stop("no_clients").await;
+    }
+    // Both finish at once: a recording that needs its grace period does not delay the stream's.
+    tokio::join!(
+        async {
+            if let Some(trigger) = trigger {
+                trigger.shutdown(SHUTDOWN_WAIT).await;
+            }
+        },
+        async {
+            if let Some(trigger) = recorder_trigger {
+                trigger.shutdown(RECORDER_SHUTDOWN_WAIT).await;
+            }
+        }
+    );
     tracing::info!("bridge stopped");
     Ok(())
+}
+
+/// Serves the platform's devices and, where windows are captured, its window list to Studio.
+fn wire<O: Output>(app: SessionApp<O>, devices: Option<watch::Receiver<Vec<Device>>>) -> SessionApp<O> {
+    let app = match devices {
+        Some(list) => app.with_devices(list),
+        None => app,
+    };
+    if cfg!(windows) {
+        app.with_windows(Arc::new(bridge_platform::list_windows))
+    } else {
+        app
+    }
+}
+
+/// Source previews, where sources are captured (Windows with a renderer).
+fn source_preview_hub(render: Option<&Render>, max: usize, features: &mut Vec<String>) -> Option<Arc<Hub>> {
+    let manager = render?.sources.clone()?;
+    let hub = cfg!(windows).then(|| Arc::new(Hub::new(manager, max)))?;
+    features.push(FEATURE_SOURCE_PREVIEW.to_owned());
+    Some(hub)
+}
+
+/// Feature flags and the preview source that follow from a renderer and an asset directory.
+fn preview_and_features(render: Option<&Render>, assets: bool) -> (Vec<String>, Option<PreviewSource>) {
+    let mut features = Vec::new();
+    if assets {
+        features.push(FEATURE_ASSET_UPLOAD.to_owned());
+    }
+    let preview = render.map(|render| PreviewSource(Arc::new(LivePreview(render.bus.clone()))));
+    if preview.is_some() {
+        features.push(FEATURE_PROGRAM_PREVIEW.to_owned());
+    }
+    if render.is_some() {
+        features.push(FEATURE_SCENE_TRANSITIONS.to_owned());
+    }
+    if render.is_some_and(|render| render.films) {
+        features.push(FEATURE_MEDIA_CONTROL.to_owned());
+    }
+    if render.is_some() && cfg!(windows) {
+        features.push(FEATURE_SCREEN_CAPTURE.to_owned());
+        features.push(FEATURE_WINDOW_CAPTURE.to_owned());
+        features.push(FEATURE_CAMERA_CAPTURE.to_owned());
+    }
+    (features, preview)
+}
+
+/// `GET /program.mjpeg` reading the renderer's preview frames.
+struct LivePreview(FrameBus);
+
+impl ProgramPreview for LivePreview {
+    fn watch(&self, width: u32) -> Box<dyn PreviewWatch> {
+        Box::new(LiveWatch(self.0.open_preview(width)))
+    }
+}
+
+struct LiveWatch(PreviewSubscription);
+
+impl PreviewWatch for LiveWatch {
+    fn latest(&self) -> Option<Arc<PreviewPixels>> {
+        self.0
+            .latest()
+            .map(|frame| Arc::new(PreviewPixels::memory(frame.width, frame.height, frame.data.clone())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encoder(id: &str) -> EncoderInfo {
+        bridge_encoder::info(bridge_encoder::spec(id).expect("known encoder"))
+    }
+
+    /// Features after `recorder_setup` with the given pieces, and whether a recorder came back.
+    fn recording(simulate: bool, renderer: bool, ffmpeg: bool, encoders: &[EncoderInfo]) -> (Vec<String>, bool) {
+        let mut features = Vec::new();
+        let path = PathBuf::from("ffmpeg");
+        let record = PcmBus::new();
+        let setup = recorder_setup(
+            RecorderInputs {
+                simulate,
+                frames: renderer.then(FrameBus::new),
+                ffmpeg: ffmpeg.then_some(path.as_path()),
+                encoders,
+                record: &record,
+                dir: Path::new("/never/made"),
+            },
+            &mut features,
+        );
+        (features, setup.is_some())
+    }
+
+    #[test]
+    fn a_film_that_fails_is_reported_once_whoever_sees_it_first() {
+        let film = SourceId::from("film");
+        let other = SourceId::from("other");
+        let mut once = OneReport::default();
+        // The renderer first: the mix says the same and is not heard.
+        assert!(once.error(&film, "asset_missing", Reporter::Renderer));
+        assert!(!once.error(&film, "asset_missing", Reporter::Mix));
+        // The renderer says it again for a new revision.
+        assert!(once.error(&film, "asset_missing", Reporter::Renderer));
+        // Another cause, or another source, is a report of its own.
+        assert!(once.error(&film, "decode_failed", Reporter::Mix));
+        assert!(once.error(&other, "decode_failed", Reporter::Mix));
+        // One recovery, not two.
+        assert!(once.recovered(&film));
+        assert!(!once.recovered(&film));
+        // The mix first, while the renderer sleeps, and the renderer wakes to the same failure.
+        let mut once = OneReport::default();
+        assert!(once.error(&film, "asset_missing", Reporter::Mix));
+        assert!(!once.error(&film, "asset_missing", Reporter::Renderer));
+        assert!(once.recovered(&film));
+        assert!(!once.recovered(&film));
+        // A recovery nobody reported is nothing.
+        assert!(!OneReport::default().recovered(&film));
+    }
+
+    #[test]
+    fn recording_is_advertised_only_with_a_renderer_ffmpeg_an_encoder_and_a_real_output() {
+        let x264 = [encoder(bridge_encoder::LIBX264)];
+        let (features, has) = recording(false, true, true, &x264);
+        assert!(has);
+        assert_eq!(features, [FEATURE_RECORDING]);
+        // Every missing piece takes the flag away, and the recorder with it.
+        for (simulate, renderer, ffmpeg, encoders) in [
+            (true, true, true, &x264[..]),
+            (false, false, true, &x264[..]),
+            (false, true, false, &x264[..]),
+            (false, true, true, &[][..]),
+        ] {
+            let (features, has) = recording(simulate, renderer, ffmpeg, encoders);
+            assert!(features.is_empty(), "{simulate} {renderer} {ffmpeg} {}", encoders.len());
+            assert!(!has);
+        }
+    }
+
+    #[test]
+    fn asking_for_the_recorder_makes_no_folder() {
+        let root = std::env::temp_dir().join(format!("moonbase-no-folder-{}", std::process::id()));
+        let dir = root.join("Videos").join("MoonBase");
+        let mut features = Vec::new();
+        let path = PathBuf::from("ffmpeg");
+        let record = PcmBus::new();
+        let _ = recorder_setup(
+            RecorderInputs {
+                simulate: false,
+                frames: Some(FrameBus::new()),
+                ffmpeg: Some(path.as_path()),
+                encoders: &[encoder(bridge_encoder::LIBX264)],
+                record: &record,
+                dir: &dir,
+            },
+            &mut features,
+        );
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn file_stamps_are_sortable_and_have_fixed_width() {
+        let time = OffsetDateTime::from_unix_timestamp(1_767_225_600 + 3 * 3600 + 4 * 60 + 5).unwrap();
+        assert_eq!(file_stamp(time), "20260101-030405");
+        assert_eq!(local_file_stamp().len(), "20260101-030405".len());
+    }
+
+    fn advertised(arguments: &[&str]) -> Vec<String> {
+        advertised_with(arguments, AudioFiles::default())
+    }
+
+    fn advertised_with(arguments: &[&str], files: AudioFiles) -> Vec<String> {
+        let cli = Cli::try_parse_from(arguments).unwrap();
+        let mut features = Vec::new();
+        let _audio = AudioSetup::new(&cli, false, &mut features, files);
+        features
+    }
+
+    #[test]
+    fn scene_transitions_are_advertised_with_a_renderer() {
+        let has = |features: &[String]| features.iter().any(|name| name == FEATURE_SCENE_TRANSITIONS);
+        assert!(!has(&preview_and_features(None, true).0));
+        let Ok(gpu) = bridge_render::Gpu::new() else {
+            return;
+        };
+        let render = Render {
+            compositor: Compositor::new(gpu, bridge_render::Size::new(200.0, 100.0)),
+            bus: FrameBus::new(),
+            sources: None,
+            setup: RendererSetup::new(None, false),
+            films: false,
+        };
+        assert!(has(&preview_and_features(Some(&render), false).0));
+    }
+
+    fn files(ffmpeg: bool, assets: bool) -> AudioFiles {
+        AudioFiles {
+            ffmpeg: ffmpeg.then(|| PathBuf::from("ffmpeg")),
+            assets: assets.then(|| PathBuf::from("assets")),
+            sounds: VideoSounds::default(),
+        }
+    }
+
+    #[test]
+    fn system_audio_is_advertised_with_the_mix_even_without_the_monitor() {
+        let windows = cfg!(windows);
+        let both = advertised(&["moonbase-bridge", "--simulate-output"]);
+        assert_eq!(both.iter().any(|name| name == FEATURE_AUDIO_MIX), windows);
+        assert_eq!(both.iter().any(|name| name == FEATURE_AUDIO_MONITOR), windows);
+        assert_eq!(both.iter().any(|name| name == FEATURE_SYSTEM_AUDIO), windows);
+        let silent = advertised(&["moonbase-bridge", "--simulate-output", "--no-monitor"]);
+        assert!(!silent.iter().any(|name| name == FEATURE_AUDIO_MONITOR));
+        assert_eq!(silent.iter().any(|name| name == FEATURE_SYSTEM_AUDIO), windows);
+    }
+
+    #[test]
+    fn nothing_audio_is_advertised_for_a_test_pattern() {
+        let features = advertised(&["moonbase-bridge", "--simulate-output", "--test-pattern"]);
+        assert!(
+            !features
+                .iter()
+                .any(|name| name == FEATURE_SYSTEM_AUDIO || name == FEATURE_AUDIO_MIX)
+        );
+    }
+
+    #[test]
+    fn overlay_sounds_need_the_mix_the_asset_store_and_ffmpeg() {
+        for announce in [false, true] {
+            for assets in [false, true] {
+                for decoder in [false, true] {
+                    assert_eq!(
+                        overlay_announced(announce, assets, decoder),
+                        announce && assets && decoder,
+                        "announce {announce}, assets {assets}, decoder {decoder}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overlay_sounds_are_advertised_only_when_all_three_are_there() {
+        let simulate = ["moonbase-bridge", "--simulate-output"];
+        let has = |features: &[String]| features.iter().any(|name| name == FEATURE_OVERLAY_SOUNDS);
+        for (ffmpeg, assets) in [(false, false), (true, false), (false, true), (true, true)] {
+            let features = advertised_with(&simulate, files(ffmpeg, assets));
+            assert_eq!(
+                has(&features),
+                cfg!(windows) && ffmpeg && assets,
+                "ffmpeg {ffmpeg}, assets {assets}"
+            );
+        }
+        let features = advertised_with(
+            &["moonbase-bridge", "--simulate-output", "--test-pattern"],
+            files(true, true),
+        );
+        assert!(!has(&features), "a test pattern carries no mix");
+    }
+
+    #[test]
+    fn media_control_needs_the_manager_the_asset_store_and_ffmpeg_but_not_the_mix() {
+        for (manager, assets, decoder) in [
+            (true, true, true),
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            assert_eq!(
+                film_control_announced(manager, assets, decoder),
+                manager && assets && decoder,
+                "{manager} {assets} {decoder}"
+            );
+        }
+    }
+
+    #[test]
+    fn visual_audio_is_advertised_only_with_a_renderer_the_asset_store_and_ffmpeg() {
+        let has = |features: &[String]| features.iter().any(|name| name == FEATURE_VISUAL_AUDIO);
+        // `advertised_with` has no renderer, so a simulated output carries the mix but not this.
+        for (ffmpeg, assets) in [(false, false), (true, false), (false, true), (true, true)] {
+            let features = advertised_with(&["moonbase-bridge", "--simulate-output"], files(ffmpeg, assets));
+            assert!(!has(&features), "no renderer: ffmpeg {ffmpeg}, assets {assets}");
+        }
+        // With a renderer, the other three decide.
+        for (ffmpeg, assets) in [(false, false), (true, false), (false, true), (true, true)] {
+            let cli = Cli::try_parse_from(["moonbase-bridge", "--simulate-output"]).unwrap();
+            let mut features = Vec::new();
+            let _audio = AudioSetup::new(&cli, true, &mut features, files(ffmpeg, assets));
+            assert_eq!(
+                has(&features),
+                cfg!(windows) && ffmpeg && assets,
+                "ffmpeg {ffmpeg}, assets {assets}"
+            );
+        }
+        let cli = Cli::try_parse_from(["moonbase-bridge", "--simulate-output", "--test-pattern"]).unwrap();
+        let mut features = Vec::new();
+        let _audio = AudioSetup::new(&cli, true, &mut features, files(true, true));
+        assert!(!has(&features), "a test pattern carries no mix");
+    }
 }

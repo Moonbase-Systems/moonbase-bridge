@@ -1,0 +1,17 @@
+sound_avi-head.avi is the first 30000 bytes of the output of this command, so it ends in the
+middle of a chunk. The input is a 1 s MP4 (64x36, 30 fps, H.264 and AAC) with a white picture
+and a 1 kHz tone for the first 0.2 s and black and silence after that.
+
+  ffmpeg -hide_banner -nostdin -nostats -loglevel error -stream_loop -1 -i tiny.mp4 \
+    -filter_complex "[0:V:0]setpts=PTS/1,fps=30[v];[0:a:0]aresample=48000:async=1:min_hard_comp=0.005:first_pts=0,aformat=sample_fmts=flt:channel_layouts=stereo[a]" \
+    -map [v] -map [a] -c:v rawvideo -pix_fmt nv12 -c:a pcm_f32le -max_interleave_delta 1000000 \
+    -f avi pipe:1
+
+ffmpeg: n8.1.4-20261203 (the Windows build Bridge pins, `ffmpeg-n8.1.4-win64-gpl-8.1`).
+
+What the start of the stream shows:
+- `RIFF` has the size 0xFFFFFFFF, the `LIST hdrl` has its real size, and `LIST movi` has 0xFFFFFFFF too.
+- The video stream is `NV12`, the sound stream is IEEE float (format tag 3), 2 channels, 48 kHz.
+- A picture chunk is 3456 bytes, a sound chunk 8192 bytes (1024 frames, 21.3 ms).
+- Besides `00dc` (picture) and `01wb` (sound) it has `avih`, `strh`, `strf`, `vprp`, `ISFT` and
+  `JUNK`.

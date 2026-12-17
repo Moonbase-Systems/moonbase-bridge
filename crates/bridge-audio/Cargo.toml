@@ -1,0 +1,26 @@
+[package]
+name = "bridge-audio"
+description = "Program mix of MoonBase Bridge: mix plan, DSP, and the mixer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bridge-contract.workspace = true
+bridge-project.workspace = true
+bridge-platform.workspace = true
+bridge-session.workspace = true
+rtrb.workspace = true
+rubato.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+serde_json.workspace = true

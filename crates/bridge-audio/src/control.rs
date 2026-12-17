@@ -1,0 +1,580 @@
+//! The "audio-control" thread's state: sessions, slots, graph building, source reports, and
+//! everything that logs.
+//!
+//! The mixer thread never waits for it. Every pass looks at the Program view, opens and releases
+//! sessions, builds a new graph when the view changed, and sends the result to the mixer.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use bridge_contract::{SourceError, SourceId, SourceRecovered, source_error_code};
+use bridge_platform::{
+    AudioKey, AudioManager, AudioSubscription, FilmClock, LiveStatus, LoopbackState, scene_video_key,
+};
+use bridge_project::{AssetId, ChannelId, Project, Scene};
+use bridge_session::ProgramView;
+use tokio::sync::mpsc;
+
+use crate::block::MAX_INPUTS;
+use crate::drift::{DriftCompensator, InputStats};
+use crate::engine::{Command, Garbage, MixCounters};
+use crate::graph::{MixGraph, build_graph};
+use crate::meter::MeterBoard;
+use crate::mixer::{AudioSourceEvent, MixStats};
+use crate::pcm::PcmBus;
+use crate::plan::{MixPlan, SourceInput};
+
+/// Why a source cannot be given a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KeyProblem {
+    /// This Bridge cannot play it.
+    Unsupported(&'static str),
+    /// The file of the asset is not in the document or not in the cache.
+    AssetMissing(AssetId),
+    /// A video source that nothing plays now: no visible element shows it in the Program scene, or
+    /// its picture has no file. Not reported here, because the renderer reports the picture.
+    NoPicture,
+}
+
+/// The session key of a source.
+///
+/// `scene` is the Program scene. The key of a video source is the key its picture plays there.
+pub(crate) fn audio_key(input: &SourceInput, project: &Project, scene: Option<&Scene>) -> Result<AudioKey, KeyProblem> {
+    match input {
+        SourceInput::Video(source_id) => scene
+            .and_then(|scene| scene_video_key(project, scene, source_id))
+            .and_then(Result::ok)
+            .map(AudioKey::Video)
+            .ok_or(KeyProblem::NoPicture),
+        SourceInput::Device(id) => Ok(AudioKey::Input { endpoint: id.0.clone() }),
+        SourceInput::System => Ok(AudioKey::System),
+        SourceInput::File(asset) => project
+            .asset(asset)
+            .and_then(|found| found.sha256())
+            .map(|sha256| AudioKey::File {
+                sha256: sha256.to_owned(),
+            })
+            .ok_or_else(|| KeyProblem::AssetMissing(asset.clone())),
+        SourceInput::BrowserTab => Err(KeyProblem::Unsupported(
+            "Bridge does not render browser sources, so their tab audio is silent",
+        )),
+    }
+}
+
+/// Sends each source problem once per cause and document revision, and its recovery (D7, D14).
+#[derive(Debug, Default)]
+pub(crate) struct AudioReports {
+    events: Option<mpsc::UnboundedSender<AudioSourceEvent>>,
+    reported: HashMap<SourceId, (String, u64)>,
+}
+
+impl AudioReports {
+    pub(crate) fn new(events: Option<mpsc::UnboundedSender<AudioSourceEvent>>) -> Self {
+        Self {
+            events,
+            reported: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn failed(&mut self, error: SourceError, revision: u64) {
+        let cause = (error.code.clone(), revision);
+        if self.reported.get(&error.source_id) == Some(&cause) {
+            return;
+        }
+        tracing::warn!(source = %error.source_id, code = %error.code, "{}", error.message);
+        self.reported.insert(error.source_id.clone(), cause);
+        self.send(AudioSourceEvent::Error(error));
+    }
+
+    pub(crate) fn recovered(&mut self, source_id: &SourceId) {
+        if self.reported.remove(source_id).is_some() {
+            tracing::info!(source = %source_id, "audio source plays again");
+            self.send(AudioSourceEvent::Recovered(SourceRecovered {
+                source_id: source_id.clone(),
+            }));
+        }
+    }
+
+    fn send(&self, event: AudioSourceEvent) {
+        if let Some(events) = &self.events {
+            let _ = events.send(event);
+        }
+    }
+}
+
+/// A session the mixer reads, and the slot its compensator sits in.
+struct Hold {
+    slot: usize,
+    subscription: AudioSubscription,
+    stats: Arc<InputStats>,
+}
+
+/// The diagnostic tone: a session in the last slot that no document names.
+struct ToneHold {
+    slot: usize,
+    subscription: AudioSubscription,
+    stats: Arc<InputStats>,
+    logged: bool,
+}
+
+/// One source of the current plan.
+struct SourceRef {
+    source_id: SourceId,
+    /// The asset of a file source: it has no key while the document has no digest, and the
+    /// session of its key may fail too.
+    asset_id: Option<String>,
+    key: Option<AudioKey>,
+    /// A video source: the renderer reports its picture, and the mix reports a failed decoder too,
+    /// for a renderer that sleeps.
+    visual: bool,
+}
+
+pub(crate) struct Control {
+    manager: Arc<AudioManager>,
+    commands: rtrb::Producer<Command>,
+    pending: VecDeque<Command>,
+    garbage: rtrb::Consumer<Garbage>,
+    counters: Arc<MixCounters>,
+    pcm: PcmBus,
+    /// The recorder's bus, trimmed like `pcm` while nobody reads it.
+    record: Option<PcmBus>,
+    holds: HashMap<AudioKey, Hold>,
+    tone: Option<ToneHold>,
+    free_slots: Vec<usize>,
+    sources: Vec<SourceRef>,
+    graph_channels: Vec<ChannelId>,
+    revision: u64,
+    reports: AudioReports,
+    stats: MixStats,
+    logged_slots_full: bool,
+    logged_resampler: HashSet<AudioKey>,
+    issues_logged_for: Option<u64>,
+    seen_panics: u64,
+    /// Where system audio reports a fallback on plain loopback (stage 9, I).
+    loopback: LoopbackState,
+    /// Whether `loopback` named an endpoint at the last pass.
+    on_fallback: bool,
+}
+
+impl std::fmt::Debug for Control {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Control")
+            .field("holds", &self.holds.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Control {
+    pub(crate) fn new(
+        manager: Arc<AudioManager>,
+        commands: rtrb::Producer<Command>,
+        garbage: rtrb::Consumer<Garbage>,
+        counters: Arc<MixCounters>,
+        pcm: PcmBus,
+        reports: AudioReports,
+        stats: MixStats,
+    ) -> Self {
+        Self {
+            manager,
+            commands,
+            pending: VecDeque::new(),
+            garbage,
+            counters,
+            pcm,
+            record: None,
+            holds: HashMap::new(),
+            tone: None,
+            free_slots: (0..MAX_INPUTS).rev().collect(),
+            sources: Vec::new(),
+            graph_channels: Vec::new(),
+            revision: 0,
+            reports,
+            stats,
+            logged_slots_full: false,
+            logged_resampler: HashSet::new(),
+            issues_logged_for: None,
+            seen_panics: 0,
+            loopback: LoopbackState::default(),
+            on_fallback: false,
+        }
+    }
+
+    /// Follows `loopback`: while system audio is captured by plain loopback, the monitor plays
+    /// Bridge's own sound too, so channels with system audio leave the monitor (stage 9, I).
+    pub(crate) fn with_loopback(mut self, loopback: LoopbackState) -> Self {
+        self.loopback = loopback;
+        self
+    }
+
+    /// Trims the recorder's bus too.
+    pub(crate) fn with_record(mut self, record: Option<PcmBus>) -> Self {
+        self.record = record;
+        self
+    }
+
+    /// Plays the diagnostic tone from `key` in the last slot, which no document source gets.
+    pub(crate) fn with_test_tone(mut self, key: Option<AudioKey>) -> Self {
+        if let Some(key) = key {
+            self.free_slots.retain(|&slot| slot != MAX_INPUTS - 1);
+            self.tone = Some(ToneHold {
+                slot: MAX_INPUTS - 1,
+                subscription: self.manager.acquire(key),
+                stats: Arc::new(InputStats::default()),
+                logged: false,
+            });
+        }
+        self
+    }
+
+    /// One pass. The thread calls it every 50 ms and whenever the view changed; tests call it with
+    /// virtual time.
+    pub(crate) fn tick(&mut self, view: &ProgramView, view_changed: bool) {
+        while let Ok(item) = self.garbage.pop() {
+            drop(item);
+        }
+        let panics = self.counters.panics.load(Ordering::Relaxed);
+        if panics > self.seen_panics {
+            self.seen_panics = panics;
+            tracing::error!("the mixer panicked and restarts from the mix plan");
+        }
+        let forced = self.counters.rebuild.swap(false, Ordering::Relaxed);
+        if forced {
+            // The mixer has no graph any more, so nothing is carried over.
+            self.graph_channels.clear();
+        }
+        let fallback = self.loopback.endpoint().is_some();
+        let fallback_changed = fallback != self.on_fallback;
+        if fallback_changed {
+            self.on_fallback = fallback;
+            if fallback {
+                tracing::info!(
+                    "system audio comes from plain loopback, which contains the monitor; channels with system audio \
+                     leave the monitor"
+                );
+            }
+        }
+        if view_changed || forced || fallback_changed {
+            self.rebuild(view);
+        }
+        self.attach_readers();
+        self.report_status();
+        self.flush_commands();
+        self.pcm.trim_idle();
+        if let Some(record) = &self.record {
+            record.trim_idle();
+        }
+        self.publish_stats();
+    }
+
+    /// Whether "too many audio sources" was logged, for tests.
+    #[cfg(test)]
+    pub(crate) fn slots_full_logged(&self) -> bool {
+        self.logged_slots_full
+    }
+
+    fn rebuild(&mut self, view: &ProgramView) {
+        let mut plan = MixPlan::from_view(view);
+        if self.on_fallback
+            && let Some(plan) = &mut plan
+        {
+            keep_system_out_of_the_monitor(plan);
+        }
+        self.revision = view.project.as_ref().map_or(0, |loaded| loaded.revision);
+        if let Some(plan) = &plan {
+            self.log_plan(plan);
+        }
+        let wanted = self.collect_sources(view, plan.as_ref());
+        self.acquire_missing(&wanted);
+        let slot_of: HashMap<SourceId, usize> = self
+            .sources
+            .iter()
+            .filter_map(|source| {
+                let hold = self.holds.get(source.key.as_ref()?)?;
+                Some((source.source_id.clone(), hold.slot))
+            })
+            .collect();
+        let input_of: HashMap<SourceId, Arc<InputStats>> = self
+            .sources
+            .iter()
+            .filter_map(|source| {
+                let hold = self.holds.get(source.key.as_ref()?)?;
+                Some((source.source_id.clone(), Arc::clone(&hold.stats)))
+            })
+            .collect();
+        let film_of: HashMap<SourceId, FilmClock> = self
+            .sources
+            .iter()
+            .filter_map(|source| {
+                let hold = self.holds.get(source.key.as_ref()?)?;
+                matches!(source.key, Some(AudioKey::Video(_)))
+                    .then(|| (source.source_id.clone(), hold.subscription.live().film_clock().clone()))
+            })
+            .collect();
+        let board = plan.as_ref().map(|plan| {
+            let previous = self
+                .stats
+                .meters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut board = MeterBoard::for_plan(plan, previous.as_ref());
+            board.connect_inputs(plan, &input_of, &film_of);
+            board
+        });
+        let graph = plan.map(|plan| {
+            let mut graph = build_graph(&plan, &slot_of, &self.graph_channels);
+            if let Some(board) = &board {
+                graph.connect_meters(board);
+            }
+            Box::new(graph)
+        });
+        *self
+            .stats
+            .meters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = board;
+        self.graph_channels = graph.as_ref().map(|graph| graph.channel_ids()).unwrap_or_default();
+        self.publish_reductions(graph.as_deref());
+        self.pending.push_back(Command::Graph(graph));
+        // Only now release sessions the new graph no longer reads.
+        let stale: Vec<AudioKey> = self.holds.keys().filter(|key| !wanted.contains(key)).cloned().collect();
+        for key in stale {
+            if let Some(hold) = self.holds.remove(&key) {
+                self.pending.push_back(Command::Input {
+                    slot: hold.slot,
+                    input: None,
+                });
+                self.free_slots.push(hold.slot);
+                // Dropping the subscription starts the linger countdown.
+            }
+        }
+    }
+
+    /// Lists the compressors of the new graph for readers. A compressor that was in the old graph
+    /// starts at its last reading, so the number does not flash to 0.
+    fn publish_reductions(&self, graph: Option<&MixGraph>) {
+        let meters = graph.map(MixGraph::reductions).unwrap_or_default();
+        let mut list = self
+            .stats
+            .reductions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for meter in &meters {
+            if let Some(before) = list
+                .iter()
+                .find(|before| before.chain == meter.chain && before.effect_id == meter.effect_id)
+            {
+                meter.cell.store(before.cell.load());
+            }
+        }
+        *list = meters;
+    }
+
+    fn log_plan(&mut self, plan: &MixPlan) {
+        if self.issues_logged_for != Some(self.revision) {
+            self.issues_logged_for = Some(self.revision);
+            for issue in &plan.issues {
+                tracing::warn!(?issue, "the mix plan leaves something out");
+            }
+        }
+    }
+
+    /// Fills `self.sources` from the plan and returns the keys the plan needs, once each.
+    fn collect_sources(&mut self, view: &ProgramView, plan: Option<&MixPlan>) -> Vec<AudioKey> {
+        self.sources.clear();
+        let mut wanted: Vec<AudioKey> = Vec::new();
+        let (Some(plan), Some(loaded)) = (plan, view.project.as_ref()) else {
+            return wanted;
+        };
+        // Ordinary sources take their slots first: a microphone never loses its slot to a video.
+        let (visual, ordinary): (Vec<_>, Vec<_>) = plan
+            .channels
+            .iter()
+            .flat_map(|channel| &channel.sources)
+            .partition(|source| matches!(source.input, SourceInput::Video(_)));
+        for source in ordinary.into_iter().chain(visual) {
+            let is_visual = matches!(source.input, SourceInput::Video(_));
+            match audio_key(&source.input, &loaded.project, view.scene()) {
+                Ok(key) => {
+                    if !wanted.contains(&key) {
+                        wanted.push(key.clone());
+                    }
+                    // A file source names its asset, so a failed session reports it too.
+                    let asset_id = match &source.input {
+                        SourceInput::File(asset) => Some(asset.to_string()),
+                        _ => None,
+                    };
+                    self.sources.push(SourceRef {
+                        source_id: source.source_id.clone(),
+                        asset_id,
+                        key: Some(key),
+                        visual: is_visual,
+                    });
+                }
+                // Silent: nothing plays this source now, or the renderer reports its picture.
+                Err(KeyProblem::NoPicture) => {}
+                Err(problem) => {
+                    let (code, message, asset_id) = match problem {
+                        KeyProblem::NoPicture => continue,
+                        KeyProblem::Unsupported(message) => (source_error_code::UNSUPPORTED, message.to_owned(), None),
+                        KeyProblem::AssetMissing(asset) => (
+                            source_error_code::ASSET_MISSING,
+                            "the audio file of this source is not in the project".to_owned(),
+                            Some(asset.to_string()),
+                        ),
+                    };
+                    self.reports.failed(
+                        SourceError {
+                            source_id: source.source_id.clone(),
+                            element_id: None,
+                            asset_id: asset_id.clone(),
+                            code: code.to_owned(),
+                            message,
+                        },
+                        self.revision,
+                    );
+                    self.sources.push(SourceRef {
+                        source_id: source.source_id.clone(),
+                        asset_id,
+                        key: None,
+                        visual: false,
+                    });
+                }
+            }
+        }
+        wanted
+    }
+
+    fn acquire_missing(&mut self, wanted: &[AudioKey]) {
+        for key in wanted {
+            if self.holds.contains_key(key) {
+                continue;
+            }
+            let Some(slot) = self.free_slots.pop() else {
+                if !self.logged_slots_full {
+                    self.logged_slots_full = true;
+                    tracing::warn!(slots = MAX_INPUTS, "too many audio sources; the rest play silence");
+                }
+                continue;
+            };
+            self.holds.insert(
+                key.clone(),
+                Hold {
+                    slot,
+                    subscription: self.manager.acquire(key.clone()),
+                    stats: Arc::new(InputStats::default()),
+                },
+            );
+        }
+    }
+
+    /// Gives the mixer the compensator of every session that opened since the last pass.
+    fn attach_readers(&mut self) {
+        if let Some(tone) = &self.tone
+            && let Some(reader) = tone.subscription.live().take_reader()
+        {
+            match DriftCompensator::new(reader, Arc::clone(&tone.stats)) {
+                Ok(compensator) => self.pending.push_back(Command::Input {
+                    slot: tone.slot,
+                    input: Some(Box::new(compensator)),
+                }),
+                Err(error) => tracing::warn!(%error, "cannot convert the sample rate of the test tone"),
+            }
+        }
+        for (key, hold) in &self.holds {
+            let Some(reader) = hold.subscription.live().take_reader() else {
+                continue;
+            };
+            match DriftCompensator::new(reader, Arc::clone(&hold.stats)) {
+                Ok(compensator) => self.pending.push_back(Command::Input {
+                    slot: hold.slot,
+                    input: Some(Box::new(compensator)),
+                }),
+                Err(error) => {
+                    if self.logged_resampler.insert(key.clone()) {
+                        tracing::warn!(?key, %error, "cannot convert the sample rate of an audio source; it plays silence");
+                    }
+                }
+            }
+        }
+    }
+
+    fn report_status(&mut self) {
+        if let Some(tone) = self.tone.as_mut()
+            && let LiveStatus::Failed(error) = &*tone.subscription.live().status.borrow()
+            && !tone.logged
+        {
+            tone.logged = true;
+            tracing::warn!("the test tone failed: {}", error.message);
+        }
+        for (key, hold) in &self.holds {
+            let status = hold.subscription.live().status.borrow().clone();
+            for source in self.sources.iter().filter(|source| source.key.as_ref() == Some(key)) {
+                match &status {
+                    // The picture of a film fails in its decoder, which says so on the sound's sink
+                    // too. The mix reports that, so Studio hears of a missing file while the
+                    // renderer sleeps. Other failures of a video's sound are not source errors.
+                    LiveStatus::Failed(error) if source.visual && !is_picture_failure(error.code) => {}
+                    LiveStatus::Failed(error) => self.reports.failed(
+                        SourceError {
+                            source_id: source.source_id.clone(),
+                            element_id: None,
+                            asset_id: source.asset_id.clone(),
+                            code: error.code.to_owned(),
+                            message: error.message.clone(),
+                        },
+                        self.revision,
+                    ),
+                    LiveStatus::Live => self.reports.recovered(&source.source_id),
+                    LiveStatus::Starting => {}
+                }
+            }
+        }
+    }
+
+    fn flush_commands(&mut self) {
+        while let Some(command) = self.pending.pop_front() {
+            if let Err(rtrb::PushError::Full(command)) = self.commands.push(command) {
+                self.pending.push_front(command);
+                return;
+            }
+        }
+    }
+
+    fn publish_stats(&self) {
+        let sources = self
+            .sources
+            .iter()
+            .filter_map(|source| {
+                let hold = self.holds.get(source.key.as_ref()?)?;
+                Some((source.source_id.clone(), Arc::clone(&hold.stats)))
+            })
+            .collect();
+        *self
+            .stats
+            .sources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = sources;
+    }
+}
+
+/// The codes with which a video decoder fails: the file is not there, or it does not decode.
+fn is_picture_failure(code: &str) -> bool {
+    code == source_error_code::ASSET_MISSING || code == source_error_code::DECODE_FAILED
+}
+
+/// Plain loopback captures everything the output plays, the monitor included. Sending that back
+/// to the monitor would be a loop at unity gain, so the channels with system audio get no monitor
+/// send. Program is untouched.
+fn keep_system_out_of_the_monitor(plan: &mut MixPlan) {
+    for channel in &mut plan.channels {
+        if channel
+            .sources
+            .iter()
+            .any(|source| matches!(source.input, SourceInput::System))
+        {
+            channel.monitor_send = 0.0;
+        }
+    }
+}

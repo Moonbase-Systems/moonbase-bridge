@@ -1,0 +1,13 @@
+MoonBase Bridge: third-party notices
+
+MoonBase Bridge is made by Moonbase Systems. It includes software and fonts written by others.
+This file lists them with their licenses. It ships with every package, with and without
+ffmpeg.exe.
+
+Sections:
+  1. FFmpeg (only in a package that contains ffmpeg.exe)
+  2. Chromium (the audio compressor and the filter formulas)
+  3. Fonts (Inter, Roboto, Arimo)
+  4. Rust standard library
+  5. Crates whose package has no license file
+  6. Rust crates (generated; ends this file)
