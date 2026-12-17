@@ -15,9 +15,9 @@ use std::time::Duration;
 
 use bridge_contract::source_error_code;
 use bridge_platform::{
-    AudioFormat, AudioWriter, CapturePath, CpuReason, FilmAction, FilmRun, FilmShared, FramePixels, LiveError,
-    LiveSink, LiveStatus, MediaClock, PixelFormat, Plane, Session, SessionFactory, SessionKey, TickHint, VideoFrame,
-    VideoKey, VideoSounds,
+    AudioFormat, AudioWriter, CapturePath, CpuReason, FilmAction, FilmHold, FilmRun, FilmShared, FramePixels,
+    LiveError, LiveSink, LiveStatus, MediaClock, PixelFormat, Plane, Session, SessionFactory, SessionKey, TickHint,
+    VideoFrame, VideoKey, VideoSounds,
 };
 
 use super::args::{decode_args_for, streams_loop};
@@ -148,6 +148,7 @@ impl VideoSessions {
             sounds: self.sounds.clone(),
             sound_out: Mutex::new(None),
             measurement: Mutex::new(None),
+            covered: AtomicBool::new(false),
         };
         let thread = thread::Builder::new()
             .name("video".to_owned())
@@ -397,6 +398,11 @@ struct Player {
     /// The measurement of the loop period that this session runs, if it does. Dropping it ends
     /// `ffmpeg`, so the measurement never outlives the session.
     measurement: Mutex<Option<Measurement>>,
+    /// The sink already shows the picture where this session starts (the manager seeded it with the
+    /// last picture of the film, and the film starts from its saved place). The first picture of the
+    /// run is then not published when the film is paused: it is that picture again, rounded to
+    /// the clip's pictures, and it would replace one that is on the screen already.
+    covered: AtomicBool,
 }
 
 /// The next step of a wait.
@@ -461,16 +467,15 @@ impl Player {
                 return;
             }
         };
-        let mut position = self
-            .library
-            .position(&self.key)
-            .filter(|_| self.key.autoplay)
-            .unwrap_or_default();
+        let saved = self.library.position(&self.key).filter(|_| self.key.autoplay);
+        let mut position = saved.unwrap_or_default();
         // A stop or a restart of a film nobody had open: it starts at the first frame.
-        if self.film().take_from_start() {
+        let from_start = self.film().take_from_start();
+        if from_start {
             position = Position::default();
             self.save(position);
         }
+        self.covered.store(saved.is_some() && !from_start, Ordering::Release);
         loop {
             self.film().set_ended(position.ended);
             let seek = if position.ended {
@@ -478,7 +483,10 @@ impl Player {
             } else {
                 position.offset
             };
-            match self.decode(&input, seek, &mut position) {
+            let run = self.decode(&input, seek, &mut position);
+            // Whatever ended the run, the next one does not start from what the sink shows.
+            self.covered.store(false, Ordering::Release);
+            match run {
                 Run::Stopped => break,
                 Run::Restart => {
                     lock(&self.control.state).restart = false;
@@ -722,7 +730,13 @@ impl Player {
                 let Some(due) = self.wait_until_due(frames) else {
                     break;
                 };
-                self.publish(output, alpha, std::mem::replace(&mut data, vec![0; length]), due);
+                self.show(
+                    output,
+                    alpha,
+                    std::mem::replace(&mut data, vec![0; length]),
+                    due,
+                    frames,
+                );
                 position.offset = self.offset(input, seek, frames, None);
                 self.save(*position);
                 if !self.key.autoplay {
@@ -955,6 +969,19 @@ impl Player {
         }
     }
 
+    /// Publishes picture `n` of a run, unless it is the first one and the sink shows it already.
+    fn show(&self, output: OutputStream, alpha: bool, data: Vec<u8>, due: u64, n: u64) {
+        let covered = n == 0
+            && self.covered.swap(false, Ordering::AcqRel)
+            && self.film().hold() == Some(FilmHold::Paused)
+            && self.sink.has_frame();
+        if covered {
+            self.sink.set_status(LiveStatus::Live);
+        } else {
+            self.publish(output, alpha, data, due);
+        }
+    }
+
     fn publish(&self, output: OutputStream, alpha: bool, mut data: Vec<u8>, due: u64) {
         let seq = self.library.seq.fetch_add(1, Ordering::Relaxed);
         let (width, height) = (output.width, output.height);
@@ -1150,7 +1177,7 @@ impl Player {
             match due {
                 Due::At(due) => {
                     dropped = 0;
-                    self.publish(decode.output, decode.alpha, data, due);
+                    self.show(decode.output, decode.alpha, data, due, frames);
                 }
                 Due::Drop => dropped += 1,
             }

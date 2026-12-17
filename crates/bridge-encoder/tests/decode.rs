@@ -1635,3 +1635,32 @@ fn a_stop_just_before_the_switch_starts_at_the_first_frame() {
     let decodes = bench.decodes('a');
     assert!(!decodes[2].contains("-ss"), "not from the start: {}", decodes[2]);
 }
+
+#[test]
+fn sound_switched_while_paused_publishes_nothing_until_play() {
+    let bench = bench();
+    bench.store('a', "fake-video 16x16 frames=1000 sound");
+    let off = bench.play(key('a'));
+    let first = next_frame(off.source(), 0);
+    next_frame(off.source(), first.seq + 5);
+    bench.manager.film(&key('a'), FilmAction::Pause);
+    std::thread::sleep(Duration::from_millis(150));
+    let held = newest(off.source()).expect("a frame");
+
+    // The new session has the held picture from the manager, and its own first picture would be
+    // the same one, rounded: it must not replace it.
+    let on = bench.play(sound_key('a'));
+    drop(off);
+    wait_until("a second decode", || bench.decodes('a').len() == 2);
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        newest(on.source()).expect("a frame").seq,
+        held.seq,
+        "a new picture came"
+    );
+    assert_eq!(*on.source().status.borrow(), LiveStatus::Live);
+
+    bench.manager.film(&key('a'), FilmAction::Play);
+    let next = next_frame(on.source(), held.seq);
+    assert_eq!(next.seq, held.seq + 1);
+}
