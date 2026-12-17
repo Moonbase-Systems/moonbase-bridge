@@ -317,6 +317,62 @@ async fn ffmpeg_that_does_not_finish_in_time_is_killed_and_the_file_is_not_final
     rec.process_gone().await;
 }
 
+/// The file stops growing while `ffmpeg` goes on printing progress and taking frames.
+#[tokio::test]
+async fn a_file_that_stops_growing_ends_the_recording_with_write_failed() {
+    let mut rec = Rec::with("frozen", |config| config.stall_timeout = Duration::from_millis(600));
+    rec.start().await;
+    let stalled = std::time::Instant::now();
+    assert_eq!(rec.failed().await, "write_failed");
+    assert!(
+        stalled.elapsed() >= Duration::from_millis(600),
+        "it waited for the limit"
+    );
+    rec.process_gone().await;
+    rec.silent_for(Duration::from_millis(300)).await;
+}
+
+/// `ffmpeg` prints nothing and ignores the request to finish: the grace period runs first.
+#[tokio::test]
+async fn a_silent_ffmpeg_is_ended_after_the_grace_period() {
+    let mut rec = Rec::with("silent", |config| config.stall_timeout = Duration::from_millis(600));
+    rec.start().await;
+    let stalled = std::time::Instant::now();
+    assert_eq!(rec.failed().await, "write_failed");
+    assert!(
+        stalled.elapsed() >= Duration::from_millis(600 + 450),
+        "the stall limit and then the grace period"
+    );
+    rec.process_gone().await;
+}
+
+/// A file that grows all the time never counts as stalled, however long it runs.
+#[tokio::test]
+async fn a_growing_file_stays_quiet_for_three_times_the_limit() {
+    let mut rec = Rec::with("live", |config| config.stall_timeout = Duration::from_millis(500));
+    rec.start().await;
+    rec.silent_for(Duration::from_millis(1500)).await;
+    rec.command(RecorderCommand::Stop);
+    assert_eq!(rec.next().await, RecorderEvent::Stopped);
+}
+
+/// Nothing of a stalled run is kept: the next recording is judged on its own.
+#[tokio::test]
+async fn a_new_start_after_a_stall_records_and_is_not_judged_by_the_old_run() {
+    let mut rec = Rec::with("frozen", |config| config.stall_timeout = Duration::from_millis(500));
+    rec.start().await;
+    assert_eq!(rec.failed().await, "write_failed");
+    rec.process_gone().await;
+
+    let mut next = settings();
+    next.project_name = "ok".to_owned();
+    rec.command(RecorderCommand::Start(next));
+    rec.running().await;
+    rec.silent_for(Duration::from_millis(1200)).await;
+    rec.command(RecorderCommand::Stop);
+    assert_eq!(rec.next().await, RecorderEvent::Stopped);
+}
+
 #[tokio::test]
 async fn a_missing_ffmpeg_fails_the_start() {
     let mut rec = Rec::with("live", |config| config.ffmpeg = PathBuf::from("/nonexistent/ffmpeg"));
