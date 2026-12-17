@@ -69,6 +69,11 @@ Błąd: gdy w warstwie wideo włączono albo wyłączono dźwięk (to inny klucz
 
 `media-control`, `-once`, `-click`, `video-sound-hidden` i `-idle` przeszły. `video-sound-scene` raz nie przeszedł (117 ze 118 sprawdzeń w przebiegu): cięcie trafiło 0,1 s po początku błysku, a błysk jest biały tak jak druga scena, więc test zaliczył do niej resztkę błysku z jego dźwiękiem. Dane nagrania to potwierdzają: dźwięk uciął się z obrazem. Dwa kolejne przebiegi są czyste. Testu nie zmieniono, więc może się to powtórzyć.
 
+**Pełny domyślny `av-check` na połączonej wersji (17 grudnia 2026):** 526 z 528 sprawdzeń. Oba pozostałe są wyjaśnione i nie wynikają z tej poprawki:
+
+- `media-control`, „silent while held”: pauza trafiła w błysk. Wymuszona pauza w błysku daje ten sam wynik (15,1 s i dwa piknięcia), a nagranie pokazuje jedno piknięcie przecięte pauzą: 0,08 s, ponad 11 s ciszy i reszta po Play. Film działa dobrze, myli się ocena. Testu nie zmieniono.
+- `video-sound-idle`, „a decoder runs with no renderer consumer”: dwa dekodery, gdy przypadek idzie po `video-sound-fps`. Wersja sprzed poprawki (238a764) daje to samo. Uśpiony renderer trzyma subskrypcje poprzedniej sceny do następnej klatki. Do poprawy osobno.
+
 **Czego nie sprawdzono.**
 - Pamięci: 1080p NV12 to około 3 MB na zachowany obraz, 4K BGRA około 33 MB, najwyżej cztery filmy (do około 133 MB). Kopia przy zamknięciu sesji dzieje się poza blokadą menedżera, ale nie mierzono jej czasu.
 - Powrotu do pierwszego dźwięku w ciągu 250 ms: stara sesja może jeszcze istnieć i film cofnie się o tyle.
