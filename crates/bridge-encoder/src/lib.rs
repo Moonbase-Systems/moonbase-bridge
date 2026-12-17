@@ -46,6 +46,8 @@ pub use output::{
 pub use probe::{probe_encoders, version};
 pub use process::{AudioTelemetry, Telemetry};
 pub use progress::{EncoderProgress, ProgressParser};
-pub use recorder::{DISK_CHECK, FfmpegRecorder, NamedHook, RECORDER_STOP_GRACE, RecorderConfig, START_TIMEOUT};
+pub use recorder::{
+    DISK_CHECK, FfmpegRecorder, NamedHook, RECORDER_STOP_GRACE, RecorderConfig, STALL_TIMEOUT, START_TIMEOUT,
+};
 pub use recording_file::file_name as recording_file_name;
 pub use target::{Destination, MASK, NotUtf8Path, Target};

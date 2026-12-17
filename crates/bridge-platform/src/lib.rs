@@ -22,6 +22,7 @@ mod audio_thread;
 mod camera;
 mod clock;
 mod film;
+mod folder;
 mod frame;
 mod list;
 mod live;
@@ -54,6 +55,7 @@ pub use audio_thread::{AudioThreadPriority, pro_audio_thread};
 pub use camera::{CameraFormat, CameraMode, CameraRequest, nv12_to_bgra, pick_mode, yuy2_to_bgra};
 pub use clock::{MediaClock, Tick, TickHint};
 pub use film::{FilmAction, FilmHold, FilmShared, FilmState};
+pub use folder::{can_open_folders, open_folder};
 pub use frame::{
     ColorInfo, ColorMatrix, ColorRange, FramePixels, GpuShare, NtHandle, PixelFormat, Plane, SLOTS, SharedFrame,
     SlotGuard, VideoFrame,

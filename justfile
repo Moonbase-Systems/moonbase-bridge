@@ -318,7 +318,7 @@ av-check-win *args: build-win win-ffmpeg-beside
     local_app_data="$(cd /mnt/c && cmd.exe /c 'echo %LOCALAPPDATA%' | tr -d '\r')"
     dir="$(wslpath "$local_app_data")/MoonBase/Bridge/av-check"
     mkdir -p "$dir"
-    cp {{ win_exe }} target/{{ win_target }}/debug/ffmpeg.exe tools/av-check.mjs tools/video-sound.mjs \
+    cp {{ win_exe }} target/{{ win_target }}/debug/ffmpeg.exe tools/av-check.mjs tools/video-sound.mjs tools/recording-checks.mjs \
         crates/bridge-project/tests/fixtures/studio/elements-all.json "$dir/"
     wsl_ip="$(ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1)"
     cd "$dir" && node.exe av-check.mjs --rtmp "rtmp://${wsl_ip}:1935/live" {{ args }}

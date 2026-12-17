@@ -42,6 +42,11 @@
 //! | `stuck` | live, ignores `q` and EOF |
 //! | `nofile` | reports progress but never makes the file; ends cleanly |
 //! | `lostfile` | live, but deletes the file when it ends, and exits 0 |
+//! | `frozen` | live for 300 ms, then `total_size` stops while the blocks go on; ends on `q` and EOF |
+//! | `silent` | live for 300 ms, then prints nothing at all and ignores `q` and EOF |
+//!
+//! A recording whose file name starts with `ok-` runs as `live`, whatever the folder says: a test
+//! can make a second run in the same folder behave.
 //!
 //! `report` writes `fake-ffmpeg-{last segment}.report` into the temporary directory: the frames
 //! read, the longest gap between two frames in milliseconds, and the black frames after the first
@@ -116,7 +121,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const SCENARIOS: [&str; 15] = [
+const SCENARIOS: [&str; 17] = [
     "live",
     "slow",
     "refuse",
@@ -132,6 +137,8 @@ const SCENARIOS: [&str; 15] = [
     "stuck",
     "nofile",
     "lostfile",
+    "frozen",
+    "silent",
 ];
 
 /// What the audio thread saw of the PCM input.
@@ -186,6 +193,15 @@ fn main() -> ExitCode {
         .split(['/', '\\'])
         .find(|segment| SCENARIOS.contains(segment))
         .unwrap_or("live");
+    let scenario = if target
+        .rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|name| name.starts_with("ok-"))
+    {
+        "live"
+    } else {
+        scenario
+    };
     let raw = args
         .iter()
         .any(|arg| arg == "pipe:0")
@@ -850,8 +866,9 @@ fn publish(
     let started = Instant::now();
     let mut frame: u64 = 0;
     let mut stdout = std::io::stdout();
+    let mut frozen_size: Option<u64> = None;
     loop {
-        if quit.load(Ordering::SeqCst) && scenario != "stuck" {
+        if quit.load(Ordering::SeqCst) && scenario != "stuck" && scenario != "silent" {
             if let (Some(file), Some((path, _))) = (file.as_mut(), recording) {
                 end_recording(scenario, file, path);
             }
@@ -871,7 +888,15 @@ fn publish(
         } else {
             frame + 3
         };
-        let size = if scenario == "slow" { 0 } else { frame * 18_000 };
+        let mut size = if scenario == "slow" { 0 } else { frame * 18_000 };
+        if scenario == "frozen" && started.elapsed() > Duration::from_millis(300) {
+            // The disk takes nothing more: the size stays where it was.
+            size = *frozen_size.get_or_insert(size);
+        }
+        if scenario == "silent" && started.elapsed() > Duration::from_millis(300) {
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        }
         if let Some(file) = file.as_mut()
             && size > written
         {

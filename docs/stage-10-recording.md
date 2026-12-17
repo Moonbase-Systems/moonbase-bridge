@@ -28,7 +28,7 @@ Brak wolnej sesji kodera to `encoder_failed`. Bridge nie przechodzi po cichu na 
 
 - `--recording-dir` albo `MOONBASE_BRIDGE_RECORDING_DIR`. Domyślnie `MoonBase` w folderze Wideo użytkownika, a gdy go nie ma, w folderze domowym.
 - Folder powstaje dopiero przy starcie nagrywania. Bridge, który nie nagrywa, niczego nie tworzy. Skrypty `tools/av-check.mjs` i `tools/smoke-win.mjs` same podają folder w swoim katalogu roboczym.
-- Żadna komenda nie niesie ścieżki (ADR-013).
+- Żadna komenda nie niesie ścieżki (ADR-013). `recording.openFolder` (1.13) otwiera ten folder w Eksploratorze: bez danych od klienta, po sprawdzeniu, że to folder, przez `explorer.exe` z katalogu Windows (bez powłoki), z limitem jednego uruchomienia na 2 s dla wszystkich kart. Folder, którego jeszcze nie ma, to `recording_failed` z `folder_unavailable`.
 - Nazwa `{projekt}-{RRRRMMDD}-{GGMMSS}.mkv` w czasie lokalnym użytkownika. Gdzie strefy nie da się odczytać, jest UTC. Nazwa projektu to tekst z dokumentu, więc jest czyszczona. Zajęta nazwa dostaje `-2`, `-3`.
 
 ### D4. Jak rejestrator mówi prawdę
@@ -48,9 +48,10 @@ Brak wolnej sesji kodera to `encoder_failed`. Bridge nie przechodzi po cichu na 
 | mniej niż 5 GiB | `lowDisk: true` |
 | mniej niż 1 GiB w czasie nagrywania | czyste zakończenie pliku, potem `error` z `disk_low` |
 | ENOSPC wcześniej | `disk_full`, plik odtwarza się do tego miejsca |
-| folder zniknął albo dysk nie odpowiada | `folder_unavailable` |
+| folder zniknął albo dysk odpowiada błędem | `folder_unavailable` |
+| dysk nie odpowiada, plik nie rośnie przez 15 s | `write_failed`: rejestrator jest kończony (do ok. 31 s od zatrzymania) |
 
-Miejsce jest sprawdzane co sekundę na osobnym wątku, jedno wywołanie naraz. Dysk sieciowy, który zawisł, blokuje jeden wątek, a nie `recording.stop`.
+Miejsce jest sprawdzane co sekundę na osobnym wątku, jedno wywołanie naraz. Dysk sieciowy, który zawisł, blokuje jeden wątek, a nie `recording.stop`. Zawieszone wywołanie niczego nie zgłasza, więc osobno pilnuje tego czuwak: co sekundę porównuje `total_size` z `ffmpeg`, a gdy nie zmienia się przez 15 s (liczone tykami, nie zegarem, żeby uśpiony komputer nie zabił dobrego nagrania), kończy rejestrator tą samą drogą co `Stop` i zgłasza `write_failed`.
 
 ### D6. Stany końcowe
 
@@ -86,7 +87,7 @@ Studio (osobna sesja):
 
 - [x] R10. Odbiór na Windows: przypadki `record*` w `av-check`. Wyniki niżej.
 
-Dalej: R11 statystyki nagrywania (`runtime.stats.recording`), R12 otwieranie folderu, R13 utwardzanie (zabicie rejestratora bez postępu przez 15 s, sync pliku co 5 s).
+Dalej: ~~R11 statystyki nagrywania (`runtime.stats.recording`, kontrakt 1.13)~~ zrobione, ~~R12 otwieranie folderu (`recording.openFolder`)~~ zrobione, R13 utwardzanie. Czuwak (zabicie rejestratora bez postępu przez 15 s) jest zrobiony; sync pliku co 5 s świadomie pominięty.
 
 ## Co jest sprawdzone
 
@@ -119,10 +120,21 @@ Windows (RX 9070 XT, AMF, MediaMTX), 16 grudnia 2026:
 2. **Rozmiar i jakość prawdziwego obrazu.** Testowa scena jest prawie nieruchoma, więc jej 0,03 GB na godzinę nic nie mówi o grze. Potrzebne nagranie z prawdziwą sceną.
 3. **Przepustowość pamięci przy 1080p60** z transmisją i nagraniem naraz. Samo nagranie 1080p60 nadąża. Jeśli prędkość kodera spadnie poniżej 1, konwersja YUV przechodzi na GPU (jak w `stage-7-render.md`), a jakość transmisji nie jest obniżana.
 4. **Limit sesji kodera** w NVENC (8 w nowych sterownikach, mniej w starych).
-5. **Plik po utracie zasilania.** Matroska bez `fsync` może stracić więcej niż sekundę. Rozważa R13.
+5. **Plik po utracie zasilania.** Matroska bez `fsync` może stracić więcej niż sekundę. Sync pliku co 5 s (R13) pominięto: nie da się go sprawdzić bez odcięcia zasilania, a mógłby spowolnić zapisy `ffmpeg`.
 6. **`time` z `local-offset`** zwraca UTC na Linuksie w programie wielowątkowym, więc nazwa pliku ma tam czas UTC.
 7. **Dysk wirtualny z limitem** (VHD) dla ręcznego sprawdzenia `disk_low` i `disk_full`. Automatyczne testy wstrzykują wolne miejsce.
 8. **Ponad dwie godziny** (`record-long`): pamięć Bridge rośnie o mniej niż 50 MB, uchwyty o mniej niż 20, synchronizacja początek do końca w granicach 5 ms.
+
+## Wyniki na Windows dla R11 do R13 (17 grudnia 2026)
+
+Drugi Bridge, port 9573, AMF i MediaMTX. Przypadki `record`, `record-stream`, `record-rtmp-killed`, `record-killed`, `record-stalled`, `record-bridge-killed`, `record-profile` i `open-folder`: 159 sprawdzeń, wszystkie przeszły.
+
+- **Statystyki bez transmisji:** 17 z 17 próbek ma `recording`, `bytes` rosną, `skippedFrames` to 0, pola transmisji są puste, `freeBytes` zgadza się z systemem plików. Po `idle` nie przychodzi żadna próbka.
+- **Statystyki przy transmisji:** `recording` jest ustawione w czasie każdego z trzech plików i `null` między nimi.
+- **Zawieszony rejestrator:** `write_failed` po 32,0 s (limit 34 s), proces znika, liczniki transmisji się nie zmieniają, a nowe nagranie działa.
+- **Folder:** dwa żądania dały jedno okno Eksploratora. Folder, którego nie ma, daje `folder_unavailable` i nie powstaje.
+
+Nie sprawdzono: prawdziwie zawieszonego dysku (test zawiesza proces, nie dysk), utraty zasilania, tego, czy Eksplorator wychodzi na wierzch, NVENC i Quick Sync.
 
 ## Kamień milowy
 
