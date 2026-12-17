@@ -87,7 +87,7 @@ Studio (osobna sesja):
 
 - [x] R10. Odbiór na Windows: przypadki `record*` w `av-check`. Wyniki niżej.
 
-Dalej: R11 statystyki nagrywania (`runtime.stats.recording`), R12 otwieranie folderu, R13 utwardzanie. Czuwak (zabicie rejestratora bez postępu przez 15 s) jest zrobiony; sync pliku co 5 s świadomie pominięty.
+Dalej: ~~R11 statystyki nagrywania (`runtime.stats.recording`, kontrakt 1.13)~~ zrobione, R12 otwieranie folderu, R13 utwardzanie. Czuwak (zabicie rejestratora bez postępu przez 15 s) jest zrobiony; sync pliku co 5 s świadomie pominięty.
 
 ## Co jest sprawdzone
 

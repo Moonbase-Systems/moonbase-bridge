@@ -1,7 +1,9 @@
 //! `runtime.stats` once a second while the program runs (STU-31).
 //!
-//! FPS, bitrate, speed, and dropped frames come from `ffmpeg -progress`. CPU and memory are
-//! Bridge and `ffmpeg` together. A measurement Bridge does not have is `null`.
+//! FPS, bitrate, speed, and dropped frames come from `ffmpeg -progress` of the stream. CPU and
+//! memory are Bridge and every `ffmpeg` of it together. The recorder's own numbers are in
+//! `recording` and never mix with the stream's. A sample goes out while the stream or a recording
+//! runs. A measurement Bridge does not have is `null`.
 
 use std::time::{Duration, Instant};
 
@@ -10,8 +12,8 @@ use std::sync::Arc;
 
 use bridge_audio::{MixStats, SAMPLE_RATE};
 use bridge_contract::{
-    AudioSourceStats, AudioStats, CapturePath, Measured, PreviewStats, RuntimeStats, ServerFrame, SessionState,
-    SourceId, SourceStats,
+    AudioSourceStats, AudioStats, CapturePath, Measured, PreviewStats, RecordingState, RecordingStats, RuntimeStats,
+    ServerFrame, SessionState, SourceId, SourceStats,
 };
 use bridge_encoder::Telemetry;
 use bridge_platform::{CpuReason, MediaClock};
@@ -24,25 +26,82 @@ use tokio::sync::watch;
 /// How often a sample goes out.
 const PERIOD: Duration = Duration::from_secs(1);
 
-/// Starts the sampler task. `render` is `None` while Program Output does not run.
-pub(crate) fn spawn(
-    publisher: Publisher,
-    session: watch::Receiver<SessionState>,
-    telemetry: watch::Receiver<Telemetry>,
-    render: Option<ProgramStats>,
-    mix: Option<MixStats>,
-    previews: Option<Arc<PreviewMeter>>,
-    clock: Clock,
-) {
+/// What the sampler reads. `render` is `None` while Program Output does not run.
+pub(crate) struct Inputs {
+    pub(crate) publisher: Publisher,
+    pub(crate) session: watch::Receiver<SessionState>,
+    pub(crate) telemetry: watch::Receiver<Telemetry>,
+    pub(crate) render: Option<ProgramStats>,
+    pub(crate) mix: Option<MixStats>,
+    pub(crate) previews: Option<Arc<PreviewMeter>>,
+    pub(crate) clock: Clock,
+    /// `None` when Bridge cannot record.
+    pub(crate) recording: Option<RecordingFeed>,
+}
+
+/// The recorder's side of the numbers.
+pub(crate) struct RecordingFeed {
+    pub(crate) state: watch::Receiver<RecordingState>,
+    pub(crate) telemetry: watch::Receiver<Telemetry>,
+    pub(crate) free: watch::Receiver<Option<u64>>,
+}
+
+/// Whether a recording is starting, running, or ending: it has a process and a file.
+const fn recording_active(state: RecordingState) -> bool {
+    matches!(
+        state,
+        RecordingState::Starting | RecordingState::Recording | RecordingState::Stopping
+    )
+}
+
+/// Whether a sample goes out: the stream runs, or a recording does. `None` is a Bridge that
+/// cannot record.
+const fn wanted(session: SessionState, recording: Option<RecordingState>) -> bool {
+    if matches!(session, SessionState::Running | SessionState::Stopping) {
+        return true;
+    }
+    match recording {
+        Some(state) => recording_active(state),
+        None => false,
+    }
+}
+
+/// The recorder as the sampler sees it in one tick.
+struct RecorderNow {
+    telemetry: Telemetry,
+    free: Option<u64>,
+}
+
+/// Starts the sampler task.
+pub(crate) fn spawn(inputs: Inputs) {
+    let Inputs {
+        publisher,
+        session,
+        telemetry,
+        render,
+        mix,
+        previews,
+        clock,
+        recording,
+    } = inputs;
     tokio::spawn(async move {
         let mut sampler = Sampler::new(render, mix, previews);
         let mut interval = tokio::time::interval(PERIOD);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
-            if !matches!(*session.borrow(), SessionState::Running | SessionState::Stopping) {
+            let recording_state = recording.as_ref().map(|feed| *feed.state.borrow());
+            if !wanted(*session.borrow(), recording_state) {
                 continue;
             }
+            // A late sample of a recording that just ended must not show the old numbers.
+            sampler.recorder = recording
+                .as_ref()
+                .filter(|_| recording_state.is_some_and(recording_active))
+                .map(|feed| RecorderNow {
+                    telemetry: feed.telemetry.borrow().clone(),
+                    free: *feed.free.borrow(),
+                });
             let telemetry = telemetry.borrow().clone();
             let stats = sampler.sample(&telemetry, clock());
             publisher.publish(&ServerFrame::RuntimeStats { payload: stats });
@@ -61,6 +120,8 @@ struct Sampler {
     /// Newest frame number and when it was seen, per source, for frames per second.
     sources: HashMap<SourceId, (Instant, u64)>,
     previews: Option<PreviewSampler>,
+    /// The recorder of this tick. `None` unless a recording is starting, running, or ending.
+    recorder: Option<RecorderNow>,
 }
 
 /// Turns the preview counters into the mean encode time of the last second.
@@ -191,12 +252,19 @@ impl Sampler {
                 last_raw: 0,
                 last_prepare: (0, 0, 0, 0),
             }),
+            recorder: None,
         }
     }
 
     fn sample(&mut self, telemetry: &Telemetry, at: String) -> RuntimeStats {
         let mut pids = vec![self.bridge];
         pids.extend(telemetry.pid.map(Pid::from_u32));
+        pids.extend(
+            self.recorder
+                .as_ref()
+                .and_then(|recorder| recorder.telemetry.pid)
+                .map(Pid::from_u32),
+        );
         let mut cpu = None;
         let mut memory = None;
         if let Some(system) = &mut self.system {
@@ -227,6 +295,11 @@ impl Sampler {
             sources: self.source_stats(),
             previews: Measured(self.previews.as_mut().and_then(PreviewSampler::sample)),
             audio: Measured(self.audio_stats(telemetry)),
+            recording: Measured(
+                self.recorder
+                    .as_ref()
+                    .map(|recorder| Box::new(recording_stats(recorder))),
+            ),
         }
     }
 
@@ -304,6 +377,21 @@ impl Sampler {
     }
 }
 
+/// The recorder's numbers. Everything comes from the recorder's own `ffmpeg`, never from the stream.
+fn recording_stats(recorder: &RecorderNow) -> RecordingStats {
+    let progress = recorder.telemetry.progress.as_ref();
+    let ms = |frames: u64| frames * 1000 / u64::from(SAMPLE_RATE);
+    RecordingStats {
+        bytes: Measured(progress.and_then(|p| p.total_size)),
+        fps: Measured(progress.and_then(|p| p.fps)),
+        speed: Measured(progress.and_then(|p| p.speed)),
+        skipped_frames: Measured(recorder.telemetry.skipped_frames),
+        filled_ms: Measured(recorder.telemetry.audio.map(|audio| ms(audio.filled_frames))),
+        dropped_ms: Measured(recorder.telemetry.audio.map(|audio| ms(audio.dropped_frames))),
+        free_bytes: Measured(recorder.free),
+    }
+}
+
 fn reason_text(reason: CpuReason) -> String {
     reason.as_str().to_owned()
 }
@@ -313,6 +401,97 @@ mod tests {
     use bridge_encoder::{AudioTelemetry, EncoderProgress};
 
     use super::*;
+
+    #[test]
+    fn a_sample_goes_out_while_the_stream_or_a_recording_runs() {
+        use RecordingState::{Error, Idle, Recording, Starting, Stopping};
+        use SessionState::{Error as Failed, Ready, Running};
+        let cases = [
+            (Ready, None, false),
+            (Ready, Some(Idle), false),
+            (Ready, Some(Error), false),
+            (Ready, Some(Starting), true),
+            (Ready, Some(Recording), true),
+            (Ready, Some(Stopping), true),
+            (Running, None, true),
+            (Running, Some(Idle), true),
+            (SessionState::Stopping, Some(Idle), true),
+            (Failed, Some(Idle), false),
+        ];
+        for (session, recording, want) in cases {
+            assert_eq!(wanted(session, recording), want, "{session:?} {recording:?}");
+        }
+    }
+
+    fn recorder_now() -> RecorderNow {
+        RecorderNow {
+            telemetry: Telemetry {
+                pid: None,
+                encoder: Some("libx264".to_owned()),
+                progress: Some(EncoderProgress {
+                    fps: Some(29.5),
+                    speed: Some(1.1),
+                    total_size: Some(4096),
+                    ..EncoderProgress::default()
+                }),
+                skipped_frames: Some(2),
+                audio: Some(AudioTelemetry {
+                    filled_frames: 4_800,
+                    dropped_frames: 48_000,
+                    queued_frames: 0,
+                }),
+            },
+            free: Some(7_000),
+        }
+    }
+
+    #[test]
+    fn the_recorders_numbers_are_in_recording_and_the_streams_stay_null() {
+        let mut sampler = Sampler::new(None, None, None);
+        sampler.recorder = Some(recorder_now());
+        let stats = sampler.sample(&Telemetry::default(), "2026-12-17T12:00:00Z".to_owned());
+        assert_eq!(stats.fps, Measured(None));
+        assert_eq!(stats.speed, Measured(None));
+        assert_eq!(stats.encoder_skipped_frames, Measured(None));
+        assert_eq!(stats.audio, Measured(None));
+        let recording = stats.recording.0.expect("recording");
+        assert_eq!(recording.bytes, Measured(Some(4096)));
+        assert_eq!(recording.fps, Measured(Some(29.5)));
+        assert_eq!(recording.speed, Measured(Some(1.1)));
+        assert_eq!(recording.skipped_frames, Measured(Some(2)));
+        assert_eq!(recording.filled_ms, Measured(Some(100)));
+        assert_eq!(recording.dropped_ms, Measured(Some(1000)));
+        assert_eq!(recording.free_bytes, Measured(Some(7_000)));
+    }
+
+    #[test]
+    fn the_stream_does_not_leak_into_recording_and_recording_is_null_without_a_recorder() {
+        let stream = Telemetry {
+            progress: Some(EncoderProgress {
+                fps: Some(60.0),
+                total_size: Some(1),
+                ..EncoderProgress::default()
+            }),
+            skipped_frames: Some(9),
+            ..Telemetry::default()
+        };
+        let mut sampler = Sampler::new(None, None, None);
+        let stats = sampler.sample(&stream, "2026-12-17T12:00:00Z".to_owned());
+        assert_eq!(stats.recording, Measured(None));
+        assert_eq!(stats.fps, Measured(Some(60.0)));
+        sampler.recorder = Some(RecorderNow {
+            telemetry: Telemetry::default(),
+            free: None,
+        });
+        let recording = sampler
+            .sample(&stream, "2026-12-17T12:00:01Z".to_owned())
+            .recording
+            .0
+            .expect("recording");
+        assert_eq!(recording.bytes, Measured(None));
+        assert_eq!(recording.fps, Measured(None));
+        assert_eq!(recording.skipped_frames, Measured(None));
+    }
 
     #[test]
     fn previews_are_null_until_one_is_open_or_encoded() {

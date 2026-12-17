@@ -448,9 +448,43 @@ impl EncoderUse {
     }
 }
 
+/// The recorder's numbers for the sampler. `None` when Bridge cannot record.
+fn recording_feed(
+    feed: Option<(watch::Receiver<Telemetry>, watch::Receiver<Option<u64>>)>,
+    held: Option<&EncoderUse>,
+) -> Option<stats::RecordingFeed> {
+    let ((telemetry, free), held) = feed.zip(held)?;
+    Some(stats::RecordingFeed {
+        state: held.recording.clone(),
+        telemetry,
+        free,
+    })
+}
+
+/// The voices need the mixer: without it the port stays unset and Studio hears `not_supported`.
+/// The session keeps the desk alive.
+fn set_overlay(session: &Session, mixing: bool, desk: Option<Arc<OverlayDesk>>) {
+    let Some(desk) = desk.filter(|_| mixing) else {
+        return;
+    };
+    match session {
+        Session::Simulated(app) => app.set_overlay(desk),
+        Session::Ffmpeg(app) => app.set_overlay(desk),
+    }
+}
+
 enum Session {
     Simulated(SessionApp<SimulatedOutput>),
     Ffmpeg(SessionApp<FfmpegOutput>),
+}
+
+impl Session {
+    fn state(&self) -> watch::Receiver<SessionState> {
+        match self {
+            Self::Simulated(app) => app.session_state(),
+            Self::Ffmpeg(app) => app.session_state(),
+        }
+    }
 }
 
 impl App {
@@ -466,7 +500,7 @@ impl App {
         let clock: Clock = Arc::new(rfc3339_now);
         let device_list = devices.as_ref().map(DeviceWatcher::devices);
         let monitor_devices = device_list.clone();
-        let (session, program, telemetry, benchmark, encoder_use) = match choice {
+        let (session, program, telemetry, benchmark, encoder_use, recorder_feed) = match choice {
             OutputChoice::Simulated => {
                 let app = SessionApp::new(publisher.clone(), Arc::clone(&clock), |reporter| {
                     SimulatedOutput::new(reporter, SIMULATED_CONNECT)
@@ -474,7 +508,7 @@ impl App {
                 let app = wire(app, device_list);
                 let program = app.program();
                 let (_, telemetry) = watch::channel(Telemetry::default());
-                (Session::Simulated(app), program, telemetry, None, None)
+                (Session::Simulated(app), program, telemetry, None, None, None)
             }
             OutputChoice::Ffmpeg {
                 config,
@@ -484,6 +518,10 @@ impl App {
                 benchmark,
             } => {
                 let receiver = telemetry.subscribe();
+                // Before `set_recorder` consumes the setup.
+                let recorder_feed = recorder
+                    .as_ref()
+                    .map(|setup| (setup.telemetry.subscribe(), setup.config.free.subscribe()));
                 let app = SessionApp::new(publisher.clone(), Arc::clone(&clock), |reporter| {
                     FfmpegOutput::new(config, reporter, telemetry, Some(shutdown))
                 });
@@ -494,7 +532,14 @@ impl App {
                 let benchmark = benchmark.map(|setup| build_benchmark(*setup, &publisher, &clock));
                 let app = wire(app, device_list);
                 let program = app.program();
-                (Session::Ffmpeg(app), program, receiver, benchmark, Some(encoder_use))
+                (
+                    Session::Ffmpeg(app),
+                    program,
+                    receiver,
+                    benchmark,
+                    Some(encoder_use),
+                    recorder_feed,
+                )
             }
         };
         if let Some(hub) = previews {
@@ -516,16 +561,7 @@ impl App {
         if announce && let Some(mixer) = &mixer {
             levels::spawn(publisher.clone(), mixer.stats().clone());
         }
-        // The voices need the mixer: without it the port stays unset and Studio hears
-        // `not_supported`. The session keeps the desk alive.
-        if mixer.is_some()
-            && let Some(desk) = desk
-        {
-            match &session {
-                Session::Simulated(app) => app.set_overlay(desk),
-                Session::Ffmpeg(app) => app.set_overlay(desk),
-            }
-        }
+        set_overlay(&session, mixer.is_some(), desk);
         set_films(&session, render.as_ref());
         let renderer_view = program.clone();
         let renderer = render.and_then(|render| {
@@ -538,21 +574,16 @@ impl App {
                 .inspect_err(|error| tracing::error!(%error, "cannot start the Program Output thread"))
                 .ok()
         });
-        let state = match &session {
-            Session::Simulated(app) => app.session_state(),
-            Session::Ffmpeg(app) => app.session_state(),
-        };
-        let render_stats = renderer.as_ref().map(|renderer| renderer.stats().clone());
-        let mix_stats = mixer.as_ref().map(|mixer| mixer.stats().clone());
-        stats::spawn(
-            publisher.clone(),
-            state,
+        stats::spawn(stats::Inputs {
+            publisher: publisher.clone(),
+            session: session.state(),
             telemetry,
-            render_stats,
-            mix_stats,
-            meter,
+            render: renderer.as_ref().map(|renderer| renderer.stats().clone()),
+            mix: mixer.as_ref().map(|mixer| mixer.stats().clone()),
+            previews: meter,
             clock,
-        );
+            recording: recording_feed(recorder_feed, encoder_use.as_ref()),
+        });
         Self {
             session,
             publisher,

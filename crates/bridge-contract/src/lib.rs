@@ -29,8 +29,8 @@ pub use device::{Device, DeviceKind, VideoMode, WindowInfo};
 pub use error::{ErrorCode, ErrorPayload};
 pub use event::{
     AssetList, AudioLevels, AudioSourceStats, AudioStats, CapturePath, ChannelLevel, DevicesChanged, EffectReduction,
-    LevelReading, Measured, OverlayVoiceEnded, PreviewStats, RuntimeStats, SourceError, SourceRecovered, SourceStats,
-    VoiceEndReason, WindowsListed, capture_path_reason, source_error_code,
+    LevelReading, Measured, OverlayVoiceEnded, PreviewStats, RecordingStats, RuntimeStats, SourceError,
+    SourceRecovered, SourceStats, VoiceEndReason, WindowsListed, capture_path_reason, source_error_code,
 };
 pub use frame::{
     CLIENT_COMMANDS, CLOSE_CONTRACT_MISMATCH, ClientFrame, ClientFrameError, Empty, MAX_FRAME_BYTES, RawFrame,

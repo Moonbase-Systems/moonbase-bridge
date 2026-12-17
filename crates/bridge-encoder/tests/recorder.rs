@@ -45,6 +45,8 @@ struct Rec {
     recorder: FfmpegRecorder,
     reports: mpsc::UnboundedReceiver<RecorderEvent>,
     telemetry: watch::Receiver<Telemetry>,
+    /// Free bytes the recorder last read from its folder's disk.
+    free_seen: watch::Receiver<Option<u64>>,
     dir: PathBuf,
     /// Free bytes the recorder sees.
     free: Arc<AtomicU64>,
@@ -91,11 +93,13 @@ impl Rec {
         tune(&mut config);
         let (reporter, reports) = RecorderReporter::channel();
         let (telemetry_tx, telemetry) = watch::channel(Telemetry::default());
+        let free_seen = config.free.subscribe();
         let recorder = FfmpegRecorder::new(config, reporter, telemetry_tx, shutdown);
         Self {
             recorder,
             reports,
             telemetry,
+            free_seen,
             dir,
             free,
             _root: root,
@@ -371,6 +375,27 @@ async fn a_new_start_after_a_stall_records_and_is_not_judged_by_the_old_run() {
     rec.silent_for(Duration::from_millis(1200)).await;
     rec.command(RecorderCommand::Stop);
     assert_eq!(rec.next().await, RecorderEvent::Stopped);
+}
+
+/// The free space the stats show is the one the injected disk reports, and it is gone with the
+/// recording.
+#[tokio::test]
+async fn the_free_space_follows_the_disk_and_is_none_after_the_end() {
+    let mut rec = Rec::new("live");
+    assert_eq!(*rec.free_seen.borrow(), None, "nothing before a recording");
+    rec.start().await;
+    assert_eq!(*rec.free_seen.borrow(), Some(100 * GIB), "the value read at the start");
+    rec.free.store(50 * GIB, Ordering::SeqCst);
+    timeout(
+        Duration::from_secs(2),
+        rec.free_seen.wait_for(|free| *free == Some(50 * GIB)),
+    )
+    .await
+    .expect("the next check shows it")
+    .expect("watch");
+    rec.command(RecorderCommand::Stop);
+    assert_eq!(rec.next().await, RecorderEvent::Stopped);
+    assert_eq!(*rec.free_seen.borrow(), None, "no recording, no free space");
 }
 
 #[tokio::test]

@@ -84,6 +84,9 @@ pub struct RecorderConfig {
     pub stall_timeout: Duration,
     /// How long `ffmpeg` may take to open Bridge's PCM input after the first frame.
     pub pcm_accept_timeout: Duration,
+    /// Free bytes of the recording folder's disk as the recorder last read them, `None` while no
+    /// recording runs. Bridge reads it for `runtime.stats`.
+    pub free: watch::Sender<Option<u64>>,
     /// Called with the path just chosen, before `ffmpeg` starts. A test puts a file there to
     /// make the race between the name check and the start happen.
     pub on_named: Option<NamedHook>,
@@ -124,6 +127,7 @@ impl RecorderConfig {
             stop_grace: RECORDER_STOP_GRACE,
             stall_timeout: STALL_TIMEOUT,
             pcm_accept_timeout: crate::output::PCM_ACCEPT_TIMEOUT,
+            free: watch::channel(None).0,
             on_named: None,
         }
     }
@@ -300,6 +304,7 @@ impl Actor {
     /// Reports a failure. The recording is over.
     fn fail(&mut self, payload: ErrorPayload) {
         self.settings = None;
+        self.config.free.send_replace(None);
         self.reporter.report(RecorderEvent::Failed(payload));
     }
 
@@ -365,6 +370,7 @@ impl Actor {
         let Prepared { path, file, free } = prepared;
         let folder = self.config.dir.to_string_lossy().into_owned();
         self.reporter.report(RecorderEvent::Opening { folder, file });
+        self.config.free.send_replace(Some(free));
         if self.config.limits.is_low(free) {
             self.low = true;
             self.reporter.report(RecorderEvent::LowDisk(true));
@@ -565,6 +571,7 @@ impl Actor {
             self.fail(payload);
             return;
         }
+        self.config.free.send_replace(Some(free));
         let low = self.config.limits.is_low(free);
         if low != self.low {
             self.low = low;
@@ -577,6 +584,7 @@ impl Actor {
     async fn end(&mut self) -> Ended {
         self.generation += 1;
         self.started = false;
+        self.config.free.send_replace(None);
         let Some(active) = self.current.take() else {
             return Ended::Nothing;
         };
