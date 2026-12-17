@@ -1,0 +1,33 @@
+Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'tiny.mp4':
+  Metadata:
+    major_brand     : isom
+    minor_version   : 512
+    compatible_brands: isomiso2avc1mp41
+    encoder         : Lavf62.12.104
+  Duration: 00:00:01.00, start: 0.000000, bitrate: 47 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(progressive), 64x36 [SAR 1:1 DAR 16:9], 9 kb/s, 30 fps, 30 tbr, 15360 tbn (default)
+    Metadata:
+      handler_name    : VideoHandler
+      encoder         : Lavc62.28.104 libx264
+  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, mono, fltp, 17 kb/s (default)
+    Metadata:
+      handler_name    : SoundHandler
+Stream mapping:
+  Stream #0:0 (h264) -> setpts:default
+  Stream #0:1 (aac) -> aresample:default
+  fps:default -> Stream #0:0 (rawvideo)
+  aformat:default -> Stream #0:1 (pcm_f32le)
+Output #0, avi, to 'pipe:1':
+  Metadata:
+    major_brand     : isom
+    minor_version   : 512
+    compatible_brands: isomiso2avc1mp41
+    ISFT            : Lavf62.12.104
+  Stream #0:0: Video: rawvideo (NV12 / 0x3231564E), nv12(progressive), 64x36 [SAR 1:1 DAR 16:9], q=2-31, 829 kb/s, 30 fps, 30 tbn
+    Metadata:
+      encoder         : Lavc62.28.104 rawvideo
+  Stream #0:1: Audio: pcm_f32le ([3][0][0][0] / 0x0003), 48000 Hz, mono, flt, 1536 kb/s
+    Metadata:
+      encoder         : Lavc62.28.104 pcm_f32le
+[out#0/avi @ 0000028cd8130940] video:101KiB audio:188KiB subtitle:0KiB other streams:0KiB global headers:0KiB muxing overhead: 0.700897%
+frame=   30 fps=0.0 q=-0.0 Lsize=     291KiB time=00:00:01.00 bitrate=2386.1kbits/s speed=41.4x elapsed=0:00:00.02

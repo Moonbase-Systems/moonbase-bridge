@@ -1,0 +1,9 @@
+2. Chromium
+
+The audio compressor of MoonBase Bridge is a port of Chromium's dynamics_compressor.cc. Its
+copyright notice and license follow, as they stand in the source file.
+
+{{COMPRESSOR_HEADER}}
+
+The filter formulas in biquad.rs follow biquad.cc of Chromium, Copyright (C) 2010 Google Inc.,
+under the same terms.

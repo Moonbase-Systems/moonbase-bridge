@@ -1,65 +1,52 @@
-//! Contract between Moonbase Studio and Moonbase Bridge.
+//! Contract between MoonBase Studio and MoonBase Bridge.
 //!
-//! This crate holds the commands, state events, and session identifiers that
-//! travel over the localhost transport. It does not depend on the operating
-//! system, the renderer, or the transport, so Studio-facing logic can be tested
-//! on every platform.
+//! Frames on the wire are JSON objects `{ "type", "id"?, "payload" }`. Studio sends
+//! [`ClientFrame`]. Bridge sends [`ServerFrame`]. A command carries a [`RequestId`] and is
+//! answered by exactly one `ack` or `error` with the same id. `ack` means the command was
+//! accepted. The effect arrives later as an event, and Studio shows the state Bridge reports.
 //!
-//! The command set and the session lifecycle are defined in STU-23. Until then
-//! this crate only exposes the contract version.
+//! The project document rides inside `session.load` and `project.update` as opaque JSON.
+//! Bridge parses it with `bridge-project`. The schema does not describe the document.
+//!
+//! This crate does not open a socket, render, or touch the operating system. The rules for
+//! the conversation are in `docs/contract.md`.
 
-/// Version of the Studio ↔ Bridge contract.
-///
-/// Studio and Bridge exchange it when a session starts. A major version change
-/// means the two sides cannot talk to each other.
-pub const CONTRACT_VERSION: Version = Version { major: 0, minor: 1 };
+mod command;
+mod device;
+mod error;
+mod event;
+mod frame;
+mod hello;
+mod ids;
+mod state;
+mod version;
 
-/// Contract version made of a major and a minor number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Version {
-    /// Incremented on breaking changes.
-    pub major: u16,
-    /// Incremented on backwards-compatible additions.
-    pub minor: u16,
-}
-
-impl Version {
-    /// Returns whether a peer speaking `other` can talk to this side.
-    pub const fn is_compatible_with(self, other: Self) -> bool {
-        self.major == other.major
-    }
-}
-
-impl std::fmt::Display for Version {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}.{}", self.major, self.minor)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn same_major_is_compatible() {
-        let peer = Version {
-            major: CONTRACT_VERSION.major,
-            minor: CONTRACT_VERSION.minor + 1,
-        };
-        assert!(CONTRACT_VERSION.is_compatible_with(peer));
-    }
-
-    #[test]
-    fn different_major_is_not_compatible() {
-        let peer = Version {
-            major: CONTRACT_VERSION.major + 1,
-            minor: 0,
-        };
-        assert!(!CONTRACT_VERSION.is_compatible_with(peer));
-    }
-
-    #[test]
-    fn displays_as_major_dot_minor() {
-        assert_eq!(Version { major: 2, minor: 7 }.to_string(), "2.7");
-    }
-}
+pub use command::{
+    DevicesList, MediaAction, MediaControl, OverlayVoiceGain, OverlayVoiceStart, OverlayVoiceStop, ProgramSetScene,
+    ProjectBlob, ProjectUpdate, SessionLoad,
+};
+pub use device::{Device, DeviceKind, VideoMode, WindowInfo};
+pub use error::{ErrorCode, ErrorPayload};
+pub use event::{
+    AssetList, AudioLevels, AudioSourceStats, AudioStats, CapturePath, ChannelLevel, DevicesChanged, EffectReduction,
+    LevelReading, Measured, OverlayVoiceEnded, PreviewStats, RuntimeStats, SourceError, SourceRecovered, SourceStats,
+    VoiceEndReason, WindowsListed, capture_path_reason, source_error_code,
+};
+pub use frame::{
+    CLIENT_COMMANDS, CLOSE_CONTRACT_MISMATCH, ClientFrame, ClientFrameError, Empty, MAX_FRAME_BYTES, RawFrame,
+    ServerFrame, parse_client_frame,
+};
+pub use hello::{
+    AdapterInfo, BridgeHello, Capabilities, ClientHello, ClientInfo, DevicePlatform, EncoderInfo, FEATURE_ASSET_UPLOAD,
+    FEATURE_AUDIO_MIX, FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_CAMERA_CAPTURE, FEATURE_MEDIA_CONTROL,
+    FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING, FEATURE_SCENE_TRANSITIONS,
+    FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO, FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE,
+    HealthResponse, RendererInfo,
+};
+pub use ids::{DeviceId, RequestId, SceneId, SourceId};
+pub use state::{
+    BenchmarkKind, BenchmarkProgress, BenchmarkResult, BenchmarkState, BenchmarkStatePayload, EncoderSpeed, MediaFilm,
+    MediaFilmState, MediaStatePayload, MonitorState, MonitorStatePayload, RecordingState, RecordingStatePayload,
+    RtmpState, RtmpStatePayload, SessionState, SessionStatePayload, SpeedSample,
+};
+pub use version::{CONTRACT_VERSION, Version};

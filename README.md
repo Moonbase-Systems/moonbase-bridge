@@ -1,8 +1,8 @@
-# Moonbase Bridge
+# MoonBase Bridge
 
-## Local execution engine for Moonbase Studio
+## Local execution engine for MoonBase Studio
 
-Moonbase Bridge is a separate process that the operator downloads and runs next to [Moonbase Studio](https://github.com/Moonbase-Systems/moonbase-studio-web). It has no operator window. Studio edits the project document. Bridge executes it.
+MoonBase Bridge is a separate process that the operator downloads and runs next to [MoonBase Studio](https://github.com/Moonbase-Systems/moonbase-studio-web). It has no operator window. Studio edits the project document. Bridge executes it.
 
 - It opens cameras, microphones, screens, and media files.
 - It renders **one Program Output** in `scene.elements` order.
@@ -11,9 +11,9 @@ Moonbase Bridge is a separate process that the operator downloads and runs next 
 
 Studio works on its own (**Standalone**): edit, undo, and save. With Bridge running it switches to **Connected**, and streaming, the program frame, monitoring, and the director become available. Losing Studio does not stop a running program. Losing Bridge does not stop editing. Losing one source does not stop the program.
 
-Moonbase AI scores camera frames that it gets from Bridge. Its shot recommendation reaches Bridge as a command. AI does not write the project and does not open devices.
+MoonBase AI scores camera frames that it gets from Bridge. Its shot recommendation reaches Bridge as a command. AI does not write the project and does not open devices.
 
-> **Status:** early skeleton. The Studio ↔ Bridge contract (STU-23) comes next. Work is tracked in Linear, project **MoonBase Bridge** (target: 18 December 2026).
+> **Status:** contract 1.0 and the local transport are in. Bridge listens on `127.0.0.1:9473`. The project model comes next. Work is tracked in Linear, project **MoonBase Bridge** (target: 18 December 2026).
 
 ## Supported platforms
 
@@ -40,6 +40,9 @@ Both systems have the same feature set. Device ids are platform-specific, so a p
 
   # Git hooks
   cargo binstall prek
+
+  # Third-party notices (`just notices`), exactly this version
+  cargo install --locked cargo-about --version 0.9.3 --features cli
   ```
 
 ### Running
@@ -53,6 +56,55 @@ just build
 ./target/release/moonbase-bridge --help
 ```
 
+### Studio connection
+
+Bridge listens on `127.0.0.1:9473`. Use that address, not `localhost`: `localhost` can resolve to IPv6, and Bridge does not bind `::1`.
+
+- `GET http://127.0.0.1:9473/health` returns the contract version and the package version. It does not open a session.
+- `GET ws://127.0.0.1:9473/ws` is the WebSocket for commands and events.
+
+### Streaming
+
+Bridge publishes with `ffmpeg` (ADR-003). It looks for `--ffmpeg` / `MOONBASE_BRIDGE_FFMPEG`, then `ffmpeg` next to its own executable, then `PATH`. At start it test-encodes with each H.264 encoder the system may have (NVENC, QSV, AMF on Windows; NVENC, VA-API on Linux; `libx264` everywhere) and reports the ones that work in `capabilities.encoders`. Without a working `ffmpeg`, `stream.start` answers `not_supported`. In this stage the picture is a test pattern with a 1 kHz tone.
+
+- Linux: `sudo apt install ffmpeg` (6.0 or newer).
+- Windows from WSL: `just fetch-ffmpeg-win` downloads a pinned build; `just run-win` copies it next to the `.exe`.
+
+The RTMP address, key, bitrate, and encoder come from the project (`settings.output`, set in Studio under Options → Transmission). The key never appears in logs. While the stream runs, Bridge sends `runtime.stats` once a second.
+
+`--simulate-output` (`MOONBASE_BRIDGE_SIMULATE_OUTPUT`) pretends to publish without `ffmpeg`: `stream.start` goes live after half a second and nothing leaves the machine.
+
+`--port` or `MOONBASE_BRIDGE_PORT` changes the port. A browser may open the socket only when its `Origin` is allowed. The default list is `http://localhost:3000` and `http://127.0.0.1:3000`. An explicit `--origin` (repeat the flag) or a comma-separated `MOONBASE_BRIDGE_ORIGIN` replaces the defaults. Clients that omit `Origin`, such as curl, are accepted. A page in the browser cannot omit it. There is no token: the socket is loopback-only, and the check stops another website, not another process on the machine.
+
+```bash
+curl -s http://127.0.0.1:9473/health
+```
+
+Studio finds Bridge on its own. Start both and open the editor:
+
+```bash
+just run-win
+```
+
+```bash
+pnpm dev   # in moonbase-studio-web
+```
+
+The **Bridge** dot in the Studio top bar turns green after the handshake, and its tooltip names the Bridge version and OS. It goes dark within seconds when Bridge stops, and comes back without a reload when Bridge starts again. Red means another contract major: update Bridge. `PUBLIC_BRIDGE_URL` in Studio changes the address.
+
+### Local RTMP for streaming tests
+
+MediaMTX in Docker receives what Bridge (or FFmpeg) publishes. Full steps in [`docs/rtmp-dev.md`](./docs/rtmp-dev.md).
+
+```bash
+just rtmp-up            # start ingest on 127.0.0.1:1935
+just rtmp-publish-test  # test pattern until Bridge can push
+just rtmp-play          # watch in ffplay
+just rtmp-down          # stop the server
+```
+
+Default publish URL: `rtmp://127.0.0.1:1935/live/moonbase`.
+
 Logs go to stderr and to a daily file:
 
 - Windows: `%LOCALAPPDATA%\MoonBase\Bridge\logs`
@@ -60,12 +112,52 @@ Logs go to stderr and to a daily file:
 
 Use `--log-dir` / `MOONBASE_BRIDGE_LOG_DIR` and `--log-filter` / `MOONBASE_BRIDGE_LOG` to change them. On Linux you can run Bridge as a user service, see [`docs/moonbase-bridge.service`](./docs/moonbase-bridge.service).
 
+### Windows from WSL
+
+WSL cannot see cameras, screens, or WASAPI devices, so device work is tested on Windows. You keep one clone in WSL, cross-compile with [cargo-xwin](https://github.com/rust-cross/cargo-xwin), and start the `.exe` from the WSL shell. WSL interop runs it as a normal Windows process. Pure Rust code needs no clang, no Visual Studio, and no sudo. The first build downloads the MSVC CRT and Windows SDK into `~/.cache/cargo-xwin`, which means you accept the Microsoft license.
+
+```bash
+rustup target add x86_64-pc-windows-msvc
+cargo install --locked cargo-xwin watchexec-cli
+```
+
+| Recipe | What it does |
+| --- | --- |
+| `just watch-win` | rebuilds and restarts Bridge on Windows on every change in `crates/` |
+| `just run-win` | builds and starts Bridge on Windows once, with debug logs |
+| `just stop-win` | kills a Bridge left running on Windows (`taskkill`) |
+| `just test-win` | runs the tests as Windows binaries |
+| `just logs-win` | follows the newest log file in `%LOCALAPPDATA%\MoonBase\Bridge\logs` |
+| `just build-win-release` | Windows release binary |
+
+The same recipes are VS Code tasks (`Terminal → Run Task → Bridge: …`). `Bridge: watch on Windows` is the default build task (`Ctrl+Shift+B`).
+
+Bridge on Windows listens on `127.0.0.1`. A browser on Windows reaches it directly. The Studio dev server in WSL is reachable from Windows at `http://localhost:3000` through WSL2 localhost forwarding.
+
+Windows locks a running `.exe`, so a build fails with "Access is denied" while an old instance runs. `run-win` and `watch-win` stop it first. Otherwise run `just stop-win`.
+
+For a native debugger (breakpoints in Media Foundation code), clone the repository on the Windows drive, for example `C:\dev\moonbase-bridge`, and build there with rustup and the Visual Studio Build Tools. Do not build a clone in `/mnt/c` from WSL. It is very slow.
+
+### Release package
+
+The Windows x64 package (exe, `ffmpeg.exe`, notices, README) is built from WSL. The plan and the open decisions are in [`docs/stage-10-release.md`](./docs/stage-10-release.md). Nothing is published by these recipes.
+
+```bash
+just package-win https://studio.example  # real package: Studio's origin is compiled in
+just package-win                         # -dev package: works only with http://localhost:3000
+just notices                             # write THIRD-PARTY-NOTICES.txt (needs cargo-about)
+```
+
+`MOONBASE_BRIDGE_DEFAULT_ORIGINS` is the build-time variable the recipe sets. It replaces the dev origins inside the exe. `--origin` and `MOONBASE_BRIDGE_ORIGIN` still win at run time. Each origin must be exactly what a browser sends: no trailing slash, no path. The output is in `target/package/`, and `tools/check-package.mjs` checks it. A version tag (`v*`) starts [`release.yaml`](./.github/workflows/release.yaml), which makes a draft release from the repository variable `STUDIO_ORIGIN`.
+
 ### Checks
 
 ```bash
-just lint      # rustfmt, clippy (-D warnings), taplo, typos
+just lint      # rustfmt, clippy (-D warnings), taplo, typos, notices, tool tests
 just test      # nextest + doc tests
 just deny      # licenses, advisories, bans, sources
+just schema    # regenerate schema/*.json from bridge-contract
+just project-fixtures  # regenerate project fixtures from moonbase-studio-web
 just lint-fix  # apply automatic fixes
 ```
 
@@ -91,6 +183,7 @@ prek install
 - Conventional Commits check on pull request commits
 - `cargo deny`
 - tests on Linux and Windows
+- third-party notices regenerated with cargo-about and compared
 
 On `main` it also builds release packages on native runners for `linux-x64`, `linux-arm64`, `windows-x64`, and `windows-arm64`, and uploads them as workflow artifacts.
 
@@ -101,13 +194,18 @@ On `main` it also builds release packages on native runners for `linux-x64`, `li
 ```bash
 crates
 ├── bridge-contract  # Studio ↔ Bridge contract, platform-neutral
+├── bridge-project   # read-only ProjectFile model, fixtures from Studio
+├── bridge-session   # session and RTMP state machines, no I/O
+├── bridge-server    # HTTP and WebSocket on 127.0.0.1
 └── moonbase-bridge  # the executable: CLI, logging, process lifecycle
+schema               # JSON Schema generated from bridge-contract (`just schema`)
 docs
 ├── architecture.md  # crates, platform boundaries, data flow
+├── contract.md      # handshake, commands, events, states
 └── decisions.md     # architecture decision records
 ```
 
-The project document format is owned by Studio (`ProjectFile` v2 in `moonbase-studio-web`). Bridge reads it and never writes it.
+The project document format is owned by Studio (`ProjectFile`, today `formatVersion` 4, in `moonbase-studio-web`). Bridge reads it and never writes it.
 
 ### Stack
 

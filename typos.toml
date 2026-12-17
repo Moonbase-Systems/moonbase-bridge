@@ -1,5 +1,29 @@
 [files]
-extend-exclude = ["/.git", "Cargo.lock", "target/"]
+# Polish documents
+extend-exclude = [
+  "/.git",
+  "Cargo.lock",
+  "target/",
+  "docs/plan.md",
+  "docs/preview-pipeline.md",
+  "docs/rtmp-dev.md",
+  "docs/stage-4-5-project-session.md",
+  "docs/stage-6-encoder.md",
+  "docs/stage-7-render.md",
+  "docs/stage-8-devices.md",
+  "docs/stage-9-audio.md",
+  "docs/stage-10-benchmark.md",
+  "docs/stage-10-recording.md",
+  "docs/stage-10-visual-audio.md",
+  "docs/stage-10-transitions.md",
+  "docs/stage-10-release.md",
+  "packaging/",
+  "THIRD-PARTY-NOTICES.txt",
+  "docs/linux-plan.md",
+]
 ignore-hidden = false
 
 [default.extend-words]
+# Level of detail, in the Direct3D sampler fields (MipLODBias, MinLOD, MaxLOD).
+LOD = "LOD"
+lod = "lod"

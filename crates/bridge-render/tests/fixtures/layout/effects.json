@@ -1,0 +1,41 @@
+{
+  "frame": {
+    "width": 1920,
+    "height": 1080
+  },
+  "scenes": [
+    {
+      "sceneId": "00000000-0000-4000-8000-000000000002",
+      "background": {
+        "kind": "none"
+      },
+      "items": [
+        {
+          "elementId": "00000000-0000-4000-8000-000000000004",
+          "type": "camera",
+          "opacity": 1,
+          "blendMode": "normal",
+          "cornerRadius": 0,
+          "box": [
+            [
+              0,
+              0
+            ],
+            [
+              1920,
+              0
+            ],
+            [
+              1920,
+              1080
+            ],
+            [
+              0,
+              1080
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,4 +1,4 @@
-# Architectural Decisions — Moonbase Bridge
+# Architectural Decisions — MoonBase Bridge
 
 ## ADR-001: Rust process without an operator window, on Windows and Linux
 
@@ -20,12 +20,13 @@
 | Logging | `tracing`, `tracing-subscriber`, `tracing-appender` (session log file) |
 | Errors | `thiserror` in libraries, `anyhow` in the executable |
 | CLI | `clap` |
-| Rendering | `wgpu` (D3D12 / Vulkan), `glyphon` for text |
+| Rendering | `wgpu` (D3D12 / Vulkan), `glyphon` for text, `csscolorparser` for CSS colors, `bytes` for frame buffers |
 | Images and animations | `image` (PNG, GIF, animated WebP, APNG) |
 | Cameras | `windows` (Media Foundation `IMFSourceReader`) / `v4l` (V4L2, without libv4l) |
 | Screen capture | `windows-capture` (Windows.Graphics.Capture) / `ashpd` (ScreenCast portal) + `pipewire` |
-| Audio I/O | `cpal` (WASAPI / ALSA and PipeWire) |
-| Audio DSP | in-house: biquad EQ, compressor, limiter, noise gate |
+| Audio I/O | `windows` (WASAPI) / `pipewire` |
+| Audio resampling and rings | `rubato` (asynchronous resampler, drift), `rtrb` (SPSC rings, graph swap) |
+| Audio DSP | in-house, matching Web Audio: biquad, compressor (port of Chromium's kernel), limiter, noise gate |
 | Runtime numbers | `sysinfo` for CPU and memory, FFmpeg progress for FPS and bitrate |
 
 **Why:**
@@ -34,32 +35,44 @@
 - The same crates are used by large Rust desktop media projects. Cap, for example, uses `windows`, `windows-capture`, `cpal`, and `wgpu`.
 - `nokhwa` was rejected: it is lightly maintained, and Cap had to fork it.
 - `fundsp` was rejected: the four required effects are small and easier to test as plain code.
+- `cpal` was rejected for audio (stage 9): it opens devices by name, not by MMDevice endpoint id, its errors cannot tell busy from denied, and it has no process loopback or QPC timestamps.
 - Crates are added when a Linear task needs them, not ahead of time.
 
 ---
 
 ## ADR-003: FFmpeg as a child process
 
-**Decision:** Bridge starts `ffmpeg` as a child process through `tokio::process`. It writes raw video frames and PCM audio to stdin, and FFmpeg encodes, muxes, and publishes over RTMP. Bridge reads `-progress` output for FPS, bitrate, and speed. FFmpeg also decodes video files and network sources and returns raw frames over a pipe.
+**Decision:** Bridge starts `ffmpeg` as a child process through `tokio::process`. It writes raw video frames to stdin, and the program mix as f32le 48 kHz stereo PCM over one TCP connection on 127.0.0.1 that `ffmpeg` opens as its second input (`tcp://127.0.0.1:{port}`). FFmpeg encodes, muxes, and publishes over RTMP. Bridge reads `-progress` output for FPS, bitrate, and speed. FFmpeg also decodes video files and network sources and returns raw frames over a pipe.
 
 - On Windows, `ffmpeg.exe` ships inside the release package.
 - On Linux, `ffmpeg` comes from the system package manager.
 - Hardware encoders are picked per system and fall back to `libx264`:
   - Windows: NVENC, QSV, or AMF;
   - Linux: NVENC or VAAPI.
+- At start Bridge test-encodes three frames with each candidate and lists only the ones that work. A build lists `h264_nvenc` without an NVIDIA card, so the encoder list alone proves nothing. The probe runs before the port opens; it takes about 0.1 s on Linux and 4 s on Windows when `ffmpeg.exe` loads from a WSL path.
+- Bridge finds `ffmpeg` through `--ffmpeg`, then next to its own executable, then `PATH`.
+- `stream.start` reports `live` once `ffmpeg -progress` shows bytes written to the output. No data within 10 s is `connect_timeout`. `stop` writes `q` to stdin (test pattern) or closes stdin and the audio socket (Program Output) and kills the process after 5 s.
+- The child is tied to Bridge: a Job Object with kill-on-close on Windows, `PR_SET_PDEATHSIG` on Linux. A crashed Bridge does not leave `ffmpeg` publishing on the operator's key. On Windows the child starts with `CREATE_NO_WINDOW`, because a release Bridge has no console.
+- The Windows package ships a GPL build of FFmpeg (BtbN, pinned by SHA-256 in the `justfile`) as a separate program, with its `LICENSE.txt` and a link to the sources.
 
 **Why:**
 
 - STU-31 requires runtime numbers to come from the process and from FFmpeg progress.
 - A crashing encoder ends a child process, not Bridge, so RTMP errors become a state instead of a crash.
 - The build stays a plain `cargo build` on every target.
+- PCM goes over TCP because it is the same code on Windows and Linux, `std::process` passes no extra handles on Windows, and the fake `ffmpeg` connects easily. A named pipe is the fallback if measurements in stage 9 show a problem.
 - Linking libav through `ffmpeg-next` was rejected: it needs per-target FFmpeg development libraries in CI and in every developer setup.
 
 ---
 
 ## ADR-004: Bridge reads the project, Studio owns it
 
-**Decision:** Bridge deserializes `ProjectFile` v2 from Studio and never writes it. Layer order is the index in `scene.elements`. Bridge never keeps a second layer list. Runtime state never enters the document: device sessions, RTMP connection state, FFmpeg progress, and AI scores.
+**Decision:** Bridge deserializes `ProjectFile` from Studio (today `formatVersion` 4) and never writes it. Layer order is the index in `scene.elements`. Bridge never keeps a second layer list. Runtime state never enters the document: device sessions, RTMP connection state, FFmpeg progress, and AI scores.
+
+- Unknown fields are ignored. An unknown `type` of an element, source, effect, or transition is kept as an unknown entry and skipped when drawing.
+- A known `type` with a bad field rejects the whole document. Studio validates with Zod first, so such a document is a Studio bug, and the fixtures generated by Studio should catch it before release.
+- Bridge rejects only what makes the document ambiguous: duplicate ids. A project without scenes is valid, because Studio creates one. A reference to a missing source, asset, or channel is a warning, and the element is drawn as a missing source.
+- `capabilities.projectFormatVersions` names the versions Bridge reads. Studio migrates older files before sending, so only the current version travels.
 
 **Why:** ADR-008 and ADR-010 in `moonbase-studio-web`. Studio must keep working while Bridge is stopped. A second copy of the document would drift.
 
@@ -89,3 +102,134 @@
   - pnpm scripts → just.
 - They follow what large Rust repositories use: axum, uv, ruff, wgpu, rerun, and bevy.
 - prek and committed are single Rust binaries. The repository does not need Node or Python.
+
+---
+
+## ADR-006: Studio ↔ Bridge contract
+
+**Decision:** The wire format lives in `bridge-contract` and is generated to `schema/`. Studio does not hand-write the same types. A frame is a JSON object:
+
+```json
+{ "type": "stream.start", "id": "c-42", "payload": {} }
+```
+
+- `payload` is always present, including `{}`.
+- Type names are dotted and prefixed by area: `session.load`, `stream.start`, `rtmp.state`.
+- Fields are `camelCase`. Enum values are `snake_case` (`connected`, `audio_input`, `contract_mismatch`).
+- Studio assigns `id` (a string such as `c-42`). Each command gets exactly one answer, `ack` or `error`, with the same `id`. An `error` without `id` means the bytes were not a frame.
+- `ack` means accepted. The effect arrives as a later event. Studio shows the state Bridge reports.
+- `session.load` and `project.update` carry the project as opaque JSON in the schema. Bridge parses it with `bridge-project` (ADR-004). The schema does not describe the document, because Studio owns that type in Zod.
+- An unknown `type` is answered with `error` / `unknown_command`. The socket stays open. Studio ignores unknown events and unknown fields.
+- `minor` grows when a release adds an optional field, an event, or a command. `major` grows on a breaking change. `0.x` may break. The rules apply from `1.0`. Do not ship a Bridge package before `1.0`.
+- After `hello` succeeds, Bridge sends a snapshot on its own: `session.state`, `rtmp.state`, `devices.changed`. A reconnect does not need a query beyond the handshake.
+- A frame is at most 16 MiB. The transport enforces that limit.
+
+**Why:** One schema keeps Studio and Bridge from drifting. Reading a raw envelope before the typed command lets Bridge reject an unknown command or a bad payload with the right `id`, instead of dropping the socket. `ack` without the new state keeps the operator UI on what Bridge actually did.
+
+---
+
+## ADR-007: Local transport
+
+**Decision:** Bridge listens only on `127.0.0.1`. The port is `9473` unless `--port` or `MOONBASE_BRIDGE_PORT` sets another one. A port that is already taken ends the process. Bridge does not choose a different port on its own.
+
+Many Studio tabs may hold a socket at once. Each socket runs its own handshake and receives its own snapshot. Events go to every socket that has finished `hello`. Commands share one session and run one at a time. Closing one tab does not stop the program or RTMP.
+
+A browser may open the socket only when its `Origin` is on the allow list. The default list is `http://localhost:3000` and `http://127.0.0.1:3000`. Repeating `--origin`, or setting `MOONBASE_BRIDGE_ORIGIN` to a comma-separated list, replaces that list. There is no wildcard. A client that omits `Origin` is accepted, because a browser always sends it and a page cannot leave it out. There is no token. Another process on the machine can still connect. The check stops another website from driving the stream.
+
+`GET /health` and the WebSocket preflight send `Access-Control-Allow-Private-Network: true` for an allowed origin when the browser asks. Chrome requires that header before a public `https` page may call loopback. The operator still grants Local Network Access in the browser. That prompt is checked on the production Studio origin once the domain is known.
+
+A frame larger than 16 MiB closes the socket with `1009`. A socket that falls more than 64 events behind is closed with `1008`. The next connection receives a fresh snapshot. Shutdown closes open sockets with `1001`.
+
+From contract 1.4 the same listener serves `POST /assets/missing`, `PUT /assets/{sha256}` (ADR-010), and `GET /program.mjpeg` (ADR-011), with the same `Origin` list and preflight. An `<img>` does not send `Origin`, so another page can embed the Program picture. It cannot read the pixels, because Bridge sends no CORS header for it. That is accepted on the operator's machine. A one-time token in the URL from `bridge.hello` is the fix if it is not.
+
+**Why:** The operator runs Studio and Bridge on the same machine. Loopback plus an origin list keeps a random tab from starting a stream, without a pairing code in this stage. Several tabs are normal: a reload overlaps the old socket, and a second window should see the same session. Rejecting the second client would make that reconnect race the close of the first.
+
+---
+
+## ADR-008: Stream key
+
+**Decision:** The RTMP address and stream key live in the project document (`settings.output.destination`), as ADR-010 in `moonbase-studio-web` allows. Bridge never logs the key: addresses in logs and in `details` are masked (`rtmp://host/app/****`), `ffmpeg` output is masked line by line before it is logged or kept, and `StreamSettings` hides the key in `Debug`.
+
+The key is on the `ffmpeg` command line, so another process of the same user can read it. That is accepted on the operator's machine.
+
+**Why:** `ffmpeg` does not read the output address from stdin. A local RTMP relay that keeps the key out of the arguments is more work than the deadline allows, and the threat is a process that already runs as the operator.
+
+---
+
+## ADR-009: No stream pause in Studio
+
+**Decision:** Studio has no Pause button for a stream. Pause stays for local recording. `stream.pause` stays in the contract and in Bridge, so contract 1.x does not break, but Studio does not send it. Resume stays: it retries after an RTMP error.
+
+FR-03 (temporary hold of the broadcast) is met by switching Program to a scene prepared for a break, which keeps the publication up. That is a scene in the project, not a Bridge feature.
+
+**Why:** `stream.pause` disconnects RTMP. Twitch ends the broadcast at once and YouTube soon after, so viewers see the stream end, not a break. A break slate on Program does what an operator means by pause.
+
+---
+
+## ADR-010: Project files: Studio owns them, Bridge keeps a copy
+
+**Decision:** Studio keeps the bytes of imported files (`location.kind = storageKey`, in IndexedDB) and stays their owner. Bridge keeps a content-addressed copy on its own disk and fills it without the operator:
+
+- Studio computes the SHA-256 of a file on import and stores it in `asset.metadata.sha256`. The document format does not change: the field is optional.
+- Studio sends a file with `PUT /assets/{sha256}` on import while Bridge is connected, and after `session.load` and `project.update` for the digests that `POST /assets/missing` reports.
+- Bridge checks the digest while it writes and stores the file in `{data_dir}/assets/{sha256}`. The same file in two projects is stored once. Files unused for 30 days are removed at start.
+- A file Bridge does not have is `source.error` / `asset_missing`. The element is empty on Program until the file arrives, then `source.recovered` follows.
+
+Bridge does not read paths from the document, does not open a file dialog, and does not keep a library of its own. A path on the Bridge machine may come later as a third `location` kind for very large files, chosen in Studio from a listing Bridge serves.
+
+The `browser` source is a separate question. It needs an engine that renders a page off screen (CEF, WebView2, WebKitGTK), not files.
+
+**Why:** Studio is an `https` page: a file picked in the browser has no path. Studio must keep showing images without Bridge (Standalone mode, ADR-010 in `moonbase-studio-web`), and a project package must stay portable between machines. A path stored in the document would break both. Copying over loopback costs seconds even for a large video. The digest makes the copy idempotent and catches a file replaced under the same asset.
+
+---
+
+## ADR-011: Program Output on the GPU
+
+**Decision:** `bridge-render` draws the Program scene with `wgpu` into an off-screen `Rgba8Unorm` texture the size of `settings.outputProfile`, rounded to even numbers. There is no window and no surface.
+
+- Backends: D3D12 on Windows, Vulkan on Linux. A hardware adapter first, then the software one (WARP, lavapipe), which is logged as a warning and reported as `capabilities.renderer.software`. Tests run on lavapipe in CI and in WSL, and on WARP in `just test-win`.
+- Blending follows the Studio preview in Pixi: sRGB values without linearization, premultiplied alpha, `normal`, `add`, `multiply`, and `screen` as fixed-function blend states. A group multiplies the opacity of its members, without an isolated layer.
+- Placement is a port of `composition-geometry.ts` and `composition-scene-sync.ts`: anchor as pivot, flip around the box center, crop as fractions, fit modes, and group members in `group.elementIds` order. A pure `layout()` function produces a draw list without the GPU. Studio exports the same layout for its fixtures (`*.layout.json`), and Bridge must match it within 0.01 px.
+- The renderer runs on its own OS thread and reads frames back through a ring of three mapped buffers, two frames behind. Every frame is published in the order it was drawn (`FrameBus`): the preview takes the newest, and the bus remembers the last four for the frame writer. It sleeps when nobody consumes frames.
+- The encoder reads raw frames from stdin (`-f rawvideo -pix_fmt rgba`). A writer task owns the stream clock: it writes one frame per tick, repeats a frame when the renderer is late, and skips a tick when `ffmpeg` does not take the frame in time. `ffmpeg` therefore gets a constant frame rate, and timestamps follow the frame count. Stop closes stdin. From stage 9 the writer also writes the program mix: per tick `s(n+1) − s(n)` samples, `s(n) = ⌊n·48000·den/num⌋`, audio before the frame. A skipped tick skips its audio, and missing samples are filled with silence. The sound leads: the writer sends the frame that was drawn when the samples of the tick were captured, from a queue of the last 250 ms, so it may repeat or skip a frame when the latency of the mix changes. `--test-pattern` keeps `sine`.
+- A lost device (driver reset) is rebuilt on the renderer thread: at once, then after 1, 2, 5 and 10 s, on hardware first. The bus keeps the last frame meanwhile. `wgpu` is pinned to an exact version, because the detection relies on how it reports the loss: a callback, and a panic in `poll`.
+- `program.setScene` swaps the draw list on the next tick. The process, the pipe, and the clock do not change.
+- Studio keeps its own editor preview in Pixi. Bridge serves the Program picture as MJPEG (`GET /program.mjpeg`, 1–15 fps, up to 1280 px wide), scaled on the GPU and encoded on the CPU, for a Program monitor next to the editor.
+
+A scene can come in with a fade (stage 10). The renderer keeps the last Program frame on the GPU and draws `held * (1 - p) + new * p` over the live new scene, with `p` from the number of the frame on the Program clock. The outgoing picture stands still during the fade, which saves a second set of live sources. `program.setScene` did not change; the fade comes from the document, and everything else cuts.
+
+**Why:**
+
+- Pixi blends in sRGB. Linear blending would make semi-transparent layers and gradients brighter on air than in the editor.
+- Numbers exported from the Studio code are a deterministic check that needs neither a GPU nor a browser. Pixel snapshots only guard the renderer against regressions.
+- A frame clock in the writer keeps the stream at a constant rate whatever the GPU does. An unbounded queue of frames would only turn a slow encoder into growing delay; the one that lines the picture up with the sound holds 250 ms at most, whatever the encoder does.
+- An editor that waits for Bridge for every drag would lag by a render, an encode, and a decode, and Studio must work without Bridge anyway. Professional mixers also pair an editing preview with a separate Program monitor. MJPEG into an `<img>` needs no decoder code and stays out of the WebSocket event queue. H.264 with WebCodecs can replace it behind the same panel if a full-rate monitor is needed.
+- Rendering a video file, cameras, blur, and text outline and shadow came in stage 8, the fade in stage 10. Other transitions still cut.
+
+## ADR-012: The stream is BT.709, limited range, and says so
+
+**Decision:** Every `ffmpeg` job that turns Program RGBA into H.264 gets `-vf scale=out_color_matrix=bt709:out_range=tv` and `-colorspace bt709 -color_primaries bt709 -color_trc bt709`. For VA-API the scale is the first part of the same `-vf` (`scale=…,format=nv12,hwupload`); there is one `-vf`. The recorder files of stage 10 use the same arguments.
+
+**Why:**
+
+- Without them `ffmpeg` converts RGB to YUV with the BT.601 matrix and leaves the stream untagged. Players read untagged HD video as BT.709, so colors shift: MoonBase green (33, 255, 136) reached a viewer as (14, 225, 133), and pure red picked up 23 of green. With the arguments it arrives as (32, 254, 135).
+- The e2e test `publishes_colors_in_bt709` decodes with an explicit BT.709 matrix and checks the tag, so it holds whichever way a player treats a tag.
+- RTMP arguments are therefore not byte-identical to those before this change; they are stable from here on, and the golden tests pin them.
+
+## ADR-013: Recording is a second ffmpeg, picked by Bridge, independent of the stream
+
+**Decision:** Bridge records Program (picture and the mixed sound) to a Matroska file with its own `ffmpeg` process (`FfmpegRecorder` in `bridge-encoder`). The recorder has its own subscription to the frame bus, its own `PcmBus` (a second output of the mixer), its own frame writer and its own encode at constant quality. It shares no queue, clock or pipe with the stream. Recording is a third state machine next to the session and RTMP (`recording.state`: `idle`, `starting`, `recording`, `stopping`, `error`), and with only a recording the session stays `ready`.
+
+- **Only Bridge picks the folder.** `--recording-dir` or `MOONBASE_BRIDGE_RECORDING_DIR`, default `MoonBase` in the user's Videos folder (the home folder when there is none). No command carries a path, so a page on an allowed origin, or a client without an `Origin` (ADR-007), cannot write video anywhere else, probe paths, or reach a network share. This follows ADR-010: no paths in the document, no file dialog. The folder is made when a recording starts.
+- **File name** `{project}-{YYYYMMDD}-{HHMMSS}.mkv` in the user's local time. The project name is untrusted text and is cleaned. A name that exists gets `-2`, `-3`. `ffmpeg -n` is the last guard, and Bridge never overwrites.
+- **Matroska with 1 s clusters,** because a hard kill is a normal way for Bridge to end (the child guard kills `ffmpeg` with Bridge, and the Windows release has no console). A plain MP4 would lose everything. A kill loses about the last second.
+- **One recording at a time, one project.** While one is active, `session.load` and `project.update` with another `project.id` are `invalid_state`. A change of the output size or rate of the same project restarts the recording into a new file: the renderer changes size at once, and the writer would otherwise repeat a frame of the old size.
+- **The recorder reports facts, not hopes.** `ffmpeg -n` exits with status 0 when the file exists. A recording counts as started only when this run's file holds data, and it ends cleanly only when `ffmpeg` finished with success and the file still holds data. Only an empty file that this run made is ever deleted.
+- **Disk:** refused below 2 GiB at the start, `lowDisk` below 5 GiB, finished cleanly below 1 GiB (`disk_low`, the file is complete), `disk_full` when `ffmpeg` hits ENOSPC. Free space is read every second on a helper thread, one call at a time, so a hung drive blocks one thread and never a `recording.stop`.
+- **Own encode, no `tee`.** Outputs cannot be added to a running `ffmpeg`, a blocked disk would block the stream, and one exit would end both. If the encoder does not open (for example the GPU has no free session), the recording fails with `encoder_failed`; it does not fall back to `libx264` during a live stream.
+
+**Why:**
+
+- Every independence requirement (a failed stream does not end the file, a slow disk does not skip stream frames, either can run alone) follows from the structure instead of from care in shared code.
+- The price is a second raw RGBA pipe (about 250 MB/s at 1080p30), a second RGB to YUV conversion, and one more hardware encoder session. Frames are shared `Arc<Frame>`, so Bridge makes no extra copies. The mixer pushes the same block into both buses without a lock or an allocation.
+- The stream's synchronisation state (`PictureQueue`, alignment, reserve) belongs to one frame writer, so a second writer with its own bus follows the sound on its own. `avsync.rs` is not changed.

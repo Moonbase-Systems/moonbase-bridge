@@ -1,0 +1,6 @@
+4. Rust standard library
+
+The program is written in Rust and links the Rust standard library, which is under MIT or
+Apache-2.0 and includes code with other licenses. The package contains licenses/Rust-COPYRIGHT-library.html,
+the list the Rust project ships with its toolchain. For a build without that file, see
+https://github.com/rust-lang/rust (COPYRIGHT and the license files in the repository root).

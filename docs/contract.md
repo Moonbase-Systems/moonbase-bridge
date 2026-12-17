@@ -1,0 +1,390 @@
+# Studio ↔ Bridge contract
+
+The types live in `bridge-contract`. `schema/` is generated from them (`just schema`) and is what Studio turns into TypeScript. This document is the conversation those types describe. The decisions are in [ADR-006](./decisions.md).
+
+`CONTRACT_VERSION` is `1.12`. The rules below are binding from `1.0` on. `1.1` added `capabilities.projectFormatVersions` and `session.state.programSceneId`. `1.2` added the error codes `stream_not_configured` and `output_failed` and fills `capabilities.encoders`. A new error code is a minor change: Studio treats a code it does not know as a generic failure. `1.3` added `session.state.projectId` and `projectName`. `1.4` added `capabilities.renderer`, the features `program_preview` and `asset_upload`, `source.error.assetId`, the `runtime.stats` fields `renderFps`, `renderLateFrames`, and `encoderSkippedFrames`, and the HTTP endpoints `/assets` and `/program.mjpeg`. `1.5` added `Device.video` and `Device.formats`, the command `windows.list` with the event `windows.listed`, the `source.error` codes `device_busy`, `permission_denied`, and `window_ambiguous`, `capabilities.renderer.adapters`, the features `screen_capture`, `window_capture`, `camera_capture`, and `source_preview`, the `runtime.stats` fields `sources` and `previews`, and the HTTP endpoint `/sources/{sourceId}.mjpeg`. `1.6` added the features `audio_mix`, `audio_monitor`, `system_audio`, and `overlay_sounds`, the event `audio.levels`, the commands `overlay.voice.start`, `overlay.voice.stop`, `overlay.voice.gain` with the event `overlay.voice.ended`, and the `runtime.stats` field `audio`. `1.7` added the event `monitor.state`. `1.8` added the feature `scene_transitions`. `1.9` added the feature `recording`, the commands `recording.start` and `recording.stop`, the event `recording.state`, and the error code `recording_failed`. `1.10` added the feature `benchmark`, the commands `benchmark.start` and `benchmark.cancel`, and the event `benchmark.state`. `1.11` added the feature `visual_audio`. `1.12` added the feature `media_control`, the command `media.control`, the event `media.state`, and `audio.levels.channels[].live` and `positionMs`.
+
+## Frame
+
+Every message is one JSON object:
+
+```json
+{ "type": "stream.start", "id": "c-42", "payload": {} }
+```
+
+- `type` is a dotted name with an area prefix: `session.load`, `stream.start`, `rtmp.state`.
+- `payload` is always present. A command with no parameters sends `{}`.
+- Fields are `camelCase`. Enum values are `snake_case`.
+- Studio assigns `id` (a string, for example `c-42`) on every command. Bridge copies it onto the one `ack` or `error` that answers that command.
+- Events have no `id`.
+- An `error` without `id` means the bytes were not a frame, so there is no command to answer.
+- Unknown fields are ignored. A minor version may add an optional field, an event, or a command without breaking the other side.
+
+Bridge reads the envelope (`type`, `id`, `payload`) before it parses the payload. A bad or missing payload, or an unknown command, becomes an `error` with the request id. The socket stays open.
+
+`ack` means the command was accepted. It does not carry the new state. The effect arrives as a later event. Studio shows the state Bridge reports, not the effect of the click.
+
+A frame is at most 16 MiB (`MAX_FRAME_BYTES`). Anything larger closes the socket with `1009`.
+
+## Versioning
+
+The two sides exchange `{ "major", "minor" }`.
+
+| Change | Version |
+| --- | --- |
+| Add an optional field, an event, or a command | minor |
+| Remove or rename a field, change a type, make an optional field required, change what a state means | major |
+
+During `0.x` a change may break compatibility. From `1.0` the table above is binding.
+
+Same major, any minor: the sides talk. Studio ignores events and fields it does not know. Bridge answers an unknown command with `unknown_command` and does not close the socket.
+
+Different major: they do not talk. See below.
+
+## Handshake
+
+```mermaid
+sequenceDiagram
+    participant Studio
+    participant Bridge
+    Bridge->>Studio: bridge.hello
+    alt major differs
+        Studio->>Studio: tell the operator to update Bridge, then close
+    else major matches
+        Studio->>Bridge: hello
+        alt Bridge rejects the contract
+            Bridge->>Studio: error contract_mismatch
+            Bridge->>Studio: close WebSocket 4001
+        else
+            Bridge->>Studio: ack
+            Bridge->>Studio: session.state
+            Bridge->>Studio: rtmp.state
+            Bridge->>Studio: devices.changed
+        end
+    end
+```
+
+1. Bridge sends `bridge.hello` as soon as the socket opens. It has no `id`. The payload carries the contract version, the Bridge package version, `os`, `arch`, and `capabilities`.
+2. Studio compares `major`. On a mismatch it does not send `hello`. It closes the socket and tells the operator to update Bridge, naming `bridgeVersion` and the contract major Bridge speaks. The operator-facing text is “Zaktualizuj Bridge do wersji …”.
+3. Studio sends `hello` with its own contract version.
+4. Bridge answers `ack`, or `error` with `contract_mismatch` and then closes the socket with code `4001` (`CLOSE_CONTRACT_MISMATCH`).
+5. Bridge sends a snapshot, in order: `session.state`, `rtmp.state`, `devices.changed`.
+
+Bridge does not accept any other command before `hello`. The answer is `error` with `handshake_required` and the command's `id`.
+
+`os` and `arch` are the strings from `std::env::consts` (`windows`, `linux`, `x86_64`, `aarch64`). `capabilities.devicePlatform` is `media_foundation`, `v4l2`, or `none`. `encoders` lists the H.264 encoders that passed a test encode on this machine, most preferred first. It is empty when `ffmpeg` is missing. `features` lists flags added in a minor version: `program_preview` (`GET /program.mjpeg` works), `asset_upload` (`/assets` works), `screen_capture` (a `screen` source with `captureTarget: display` draws), `window_capture` (`windows.list` answers and a `screen` source with `captureTarget: window` draws), `camera_capture` (a `camera` source draws), `source_preview` (`GET /sources/{sourceId}.mjpeg` works), `audio_mix` (the program carries Bridge's mix and `audio.levels` is sent), `audio_monitor` (Bridge plays the monitor output), `system_audio` (an `audio` source with `deviceId: "system"` plays: everything the machine plays except Bridge itself, or, on a Windows without process loopback, everything the default output plays), `overlay_sounds` (the `overlay.voice.*` commands play overlay sounds), `scene_transitions` (a Program change to a scene whose default transition is a `fade` fades in), and `recording` (`recording.start` writes Program and the mix to a file in a folder Bridge chooses, and `recording.state` is sent). Bridge advertises each flag only once the code behind it runs. Studio uses an endpoint only when its flag is present. `simulated_output` means Bridge runs with `--simulate-output`: `stream.start` goes through every RTMP state, but nothing is published. `projectFormatVersions` lists the project `formatVersion` values Bridge reads, for example `[4]`. A 1.0 Bridge omits it. `renderer` is `{ adapter, backend, software }` for the GPU adapter that draws the Program Output, or `null` when Bridge has none. `software: true` means WARP or lavapipe, which may not keep up with the frame rate. A 1.3 Bridge omits it. `renderer.adapters` lists every adapter Bridge sees as `{ name, backend, software, selected }`; the one drawing the Program Output has `selected: true`. The `--gpu` flag picks another. A 1.4 Bridge omits it, which reads as an empty list.
+
+`GET /health` returns `contract`, `bridgeVersion`, `os`, and `arch` (the `HealthResponse` type). It does not open a session.
+
+## Reconnect
+
+A new socket runs the same handshake. Bridge sends the snapshot on its own. Studio does not send a query to learn the current state.
+
+`session.state` may include `revision`, the project revision Bridge has loaded. It is absent when nothing is loaded. Studio compares that number with its document and sends `session.load` when they differ. See [Project revisions](#project-revisions).
+
+Losing the socket does not stop the program or RTMP. The snapshot is how Studio catches up.
+
+## Commands
+
+Studio to Bridge. Each row is one `type`. The payload is the object inside `payload`.
+
+| `type` | Payload | Notes |
+| --- | --- | --- |
+| `hello` | `{ contract, client: { name, version } }` | First command. Studio sends `name: "studio"`. |
+| `session.load` | `{ revision, project }` | Whole project file (`ProjectFile`, today `formatVersion` 4). Answered after Bridge has parsed it. |
+| `project.update` | `{ revision, baseRevision, project }` | Whole document after a committed edit. Undo does not travel. `baseRevision` must be the revision Bridge has loaded, or the answer is `revision_conflict` and Studio sends `session.load`. |
+| `program.setScene` | `{ sceneId }` | Switch Program. A cut, or a fade with `scene_transitions` (see Program scene). Does not drop RTMP or restart `ffmpeg`. An id that is not in the loaded project is `invalid_payload`. |
+| `stream.start` | `{}` | Start the program and the publication. Stream settings come from the loaded document (`settings.output`, `settings.outputProfile`, `settings.audio`) and are frozen until `stream.stop`. A document without a usable RTMP address is `stream_not_configured`. A Bridge without an output answers `not_supported`. A Bridge without a renderer answers `not_supported` with `details.reason = "render_unavailable"`. |
+| `stream.stop` | `{}` | Stop the program. The loaded project stays. |
+| `stream.pause` | `{}` | Disconnect RTMP. The process and the project stay. Studio does not send it: a disconnected RTMP ends the broadcast for viewers. Kept for compatibility. |
+| `stream.resume` | `{}` | Publish again after pause, or retry after an RTMP error, with the settings frozen at `stream.start`. |
+| `devices.list` | `{ kinds? }` | `ack`, then a `devices.changed` event. Omitted `kinds` means every kind. |
+| `windows.list` | `{}` | `ack`, then a `windows.listed` event. Studio sends it when the operator opens the window picker. Windows change too often for `devices.changed`. |
+| `overlay.voice.start` | `{ instanceId, assetId, volumeDb, muted, loop, playbackRate, startTimeSec, endTimeSec? }` | Play an overlay sound on the overlay bus. An `assetId` that is not in the loaded document is `invalid_payload`. A file that is not in the Bridge cache is `ack`, then `overlay.voice.ended` with `failed` and `asset_missing`. A second start with the same `instanceId` ends the old voice with `stopped`. Without `overlay_sounds` the answer is `not_supported`. Bridge plays up to 64 voices; one more ends with `failed` and `unsupported`. `overlay.voice.stop` and `overlay.voice.gain` for an unknown `instanceId` are `ack` and change nothing. Added in 1.6. |
+| `overlay.voice.stop` | `{ instanceId }` | Stop a voice. An unknown instance is `ack` and changes nothing. Added in 1.6. |
+| `overlay.voice.gain` | `{ instanceId, volumeDb, muted }` | Change the gain of a voice. An unknown instance is `ack` and changes nothing. Added in 1.6. |
+| `recording.start` | `{}` | Record Program and Bridge's mix to a Matroska file (H.264 and AAC) in Bridge's own folder. No command carries a path: the folder is `--recording-dir`, or `Videos/MoonBase`. Needs a loaded document and session `ready`, `running`, or `stopping`, and recording `idle` or `error`; anything else is `invalid_state`. A document whose output profile cannot be recorded is `recording_failed` with `details.reason = "profile_invalid"`. Without the `recording` feature the answer is `not_supported`. `ack` means accepted: a full disk or a missing folder arrive as `recording.state` `error`. The recording does not need a stream and does not change the session or RTMP. Added in 1.9. |
+| `recording.stop` | `{}` | Finish the file. Valid in recording `starting` and `recording`. Added in 1.9. |
+| `benchmark.start` | `{}` | Measure the renderer and each working encoder with generated frames, for the configuration wizard. The command carries no numbers: Bridge decides the sizes, the bitrates and the time (see `benchmark.state`). `ack` means accepted; progress and the result arrive as `benchmark.state`. Refused with `invalid_state` and `details.reason` `stream_active` (session `running` or `stopping`), `recording_active` (recording `starting`, `recording` or `stopping`), or `benchmark_active` (one already runs). A recording in `idle` or `error` does not block it. Without the `benchmark` feature the answer is `not_supported`. Added in 1.10. |
+| `benchmark.cancel` | `{}` | End a running benchmark. Bridge answers `ack` after the encoder process is gone (at most 1 s). `benchmark.state` `cancelled` with `reason` `user` is sent at that moment; it may reach Studio before or after the `ack`, so Studio waits for the state, not for the order. `ack` and no event when none runs. Added in 1.10. |
+| `media.control` | `{ sourceId, action }` | `action` is `play`, `pause`, `stop`, or `restart`. Acts on the film of one `animation` source whose `mediaKind` is `video` and that has a file digest; any other source (`video`, a GIF, a source that is not in the document) is `invalid_payload`. `not_supported` without the feature, `invalid_state` while no document is loaded. `play`, `pause`, and `stop` are idempotent, each `restart` starts again. A source that is not in Program is `ack`: the hold is stored and applied when the film opens. `play` on an ended film starts it again. Studio does not resend after a reconnect. Added in 1.12. |
+
+## Answers
+
+```json
+{ "type": "ack", "id": "c-42", "payload": {} }
+{ "type": "error", "id": "c-42", "payload": { "code": "invalid_state", "message": "stream.start requires state ready" } }
+```
+
+`message` is for logs. Studio builds the operator-facing text from `code`. `details` is an optional object for logs and is omitted when empty.
+
+| `code` | When |
+| --- | --- |
+| `contract_mismatch` | `hello` reports a different major. Bridge then closes the socket with `4001`. |
+| `handshake_required` | Any command before a successful `hello`. |
+| `invalid_frame` | The bytes are not a frame. This `error` has no `id`. |
+| `unknown_command` | `type` is not a command this Bridge knows. The socket stays open. |
+| `invalid_payload` | `type` is known, but `payload` does not match it. |
+| `invalid_state` | The command is not valid in the current session or RTMP state. |
+| `revision_conflict` | `baseRevision` does not match the loaded project. |
+| `invalid_project` | `project` is not a project file this Bridge reads. `details.path` points at the first bad field. An unsupported `formatVersion` sets `details.formatVersion` and `details.supported`. |
+| `not_supported` | The command is known, but this Bridge does not implement it yet. |
+| `internal` | Bridge failed for another reason. |
+| `stream_not_configured` | `stream.start` found no RTMP destination, an empty address, an address that is not `rtmp://` or `rtmps://`, or a bitrate that is not positive. `details.field` names the setting, for example `settings.output.destination.url`. Added in 1.2. |
+| `output_failed` | Only in `rtmp.state.error` and `OutputEvent`: the output process could not start, connect, or keep publishing. Added in 1.2. |
+| `recording_failed` | In `recording.state.error`, and as the answer to `recording.start` for a profile that cannot be recorded. `details.reason` is a stable string, see `recording.state`. Added in 1.9. |
+
+## Events
+
+Bridge to Studio. No `id`.
+
+| `type` | Payload |
+| --- | --- |
+| `bridge.hello` | `{ contract, bridgeVersion, os, arch, capabilities }` |
+| `session.state` | `{ state, revision?, programSceneId?, projectId?, projectName?, error? }` |
+| `rtmp.state` | `{ state, since, error? }` |
+| `devices.changed` | `{ devices }` |
+| `runtime.stats` | `{ at, fps, bitrateKbps, speed, droppedFrames, cpuPercent, memoryBytes, renderFps, renderLateFrames, encoderSkippedFrames, sources, previews, audio }` |
+| `source.error` | `{ sourceId, elementId?, assetId?, code, message }` |
+| `source.recovered` | `{ sourceId }` |
+| `windows.listed` | `{ windows }` |
+| `audio.levels` | `{ channels, master, overlay, reductions }` |
+| `overlay.voice.ended` | `{ instanceId, reason, code? }` |
+| `monitor.state` | `{ state, deviceId?, code?, message?, echoRisk }` |
+| `recording.state` | `{ state, since, folder?, file?, lowDisk, error? }` |
+| `benchmark.state` | `{ state, progress?, reason?, result? }` |
+| `media.state` | `{ films: [{ sourceId, state }] }` |
+
+`since` and `at` are RFC 3339 strings.
+
+`rtmp.state.error` with `output_failed` carries `details`:
+
+| Field | Meaning |
+| --- | --- |
+| `reason` | Stable string: `ffmpeg_missing`, `spawn_failed`, `connect_timeout`, `host_not_found`, `connection_refused`, `auth_failed`, `encoder_failed`, `exited`. A newer Bridge may add more. |
+| `exitCode` | `ffmpeg` exit code, when it exited. |
+| `encoder` | Encoder of the failed run. |
+| `url` | Address with the key masked (`rtmp://host/app/****`). |
+| `stderr` | Last lines of `ffmpeg` output, key masked. For logs. |
+
+`runtime.stats` is sent once a second while the session is `running` or `stopping`. It is not part of the snapshot. `cpuPercent` and `memoryBytes` cover Bridge and `ffmpeg` together; `cpuPercent` is a share of the whole machine (0–100). While paused or after an RTMP error the `ffmpeg` fields are `null`. `renderFps` is the rate the Program Output drew in the last second, `renderLateFrames` counts render ticks the GPU missed since the renderer started, and `encoderSkippedFrames` counts frames `ffmpeg` did not take in time since `stream.start`. A 1.3 Bridge omits the three fields, which Studio reads as `null`.
+
+`sources` lists the live sources Bridge captures now, one `{ sourceId, path, reason?, fps, ageMs }` each, and is empty when there are none. `path` is `gpu` when the frame stays on the GPU in a texture shared with the renderer, or `cpu` when it is copied through memory. `reason` says why it is `cpu`: `other_adapter` (the display is on another card than the renderer), `not_dx12`, `share_failed`, `gpu_path_disabled`, or `device_memory` (the device delivers through memory anyway, as USB cameras do). A newer Bridge may add reasons. `fps` is what the source delivered in the last second. `ageMs` is the age of its newest frame, so a growing value means the device stopped. `previews` is `{ open, encodeMs, droppedFrames, requestedFps, actualFps, sourceFps, frameDeliveryMs, previewWidth, previewStatus }` for the source previews, or `null` while none is open. The four rates and the width are `null` until there is something to measure. `previewStatus` is `streaming`, `starved`, or `behind`. A 1.5 Bridge omits the newer fields. Program Output never waits for a preview: a slow encoder drops preview frames, counted in `droppedFrames`. A 1.4 Bridge omits both fields, which Studio reads as an empty list and `null`.
+
+`audio.levels` carries the meters of the program mix. Bridge sends it only with `audio_mix`, up to 15 times a second, only while a document is loaded, and never in the snapshot. It is lossy: Bridge skips it when the queue of a socket is half full, so a slow tab never loses `rtmp.state`. A reading is `{ peakDb, rmsDb }`. It is taken after mute on `(L+R)/2`. RMS covers the last 2048 samples. Peak is the maximum since the previous event. The floor is −60 dB. The test tone of `--audio-test-tone` is added after the master and is not metered. `overlay` reads the floor while no voice plays, and without `overlay_sounds` always, so a Studio that plays overlay sounds itself keeps its own overlay meter then. `channels` is `{ channelId, peakDb, rmsDb, live }` in mixer order, `master` and `overlay` are readings, and `reductions` is `{ effectId, db }` for each compressor, with `db` at most 0. `live` (added in 1.12, `false` when absent) says that the input of the channel delivered real packets in the last 200 ms: a paused, stopped, ended, hidden, missing, or failed film is not live, a film that plays a quiet passage is live, and so is one whose track holds samples that are zero. Studio hands the sound of a film over to Bridge only while `live` is true. A channel of one live film may also carry `positionMs` (added in 1.12): the position in the film of the sound that leaves the monitor now, so Studio can show its muted copy of the film in step with it. It is absent when Bridge does not know the position. Added in 1.6.
+
+`overlay_sounds` also says that Bridge plays audio file sources of the document (an `audioMixer` source with an audio `assetId`), from the Bridge cache and decoded by `ffmpeg`. Without it Studio plays them itself. A file source whose file is missing or cannot be decoded reports `source.error` with `assetId`. A voice of a loop ends with `stopped` while no Studio is connected.
+
+`visual_audio` says that a channel of `audioMixer` may list a `video` source, or an `animation` source whose `mediaKind` is `video`, and that Bridge plays its sound together with its picture: one decoder, so the sound loops, pauses and starts with the picture. The sound plays while a visible element of the Program scene shows the source, and a visible element also turns the channel on, like an `audioVisual` element. Two elements of one source are one input, and the first visible one decides. Without the feature Bridge ignores such sources and Studio plays the sound itself, if at all. Bridge advertises it only with `audio_mix`, a renderer, an open asset store and an `ffmpeg`. A video whose file cannot be decoded reports `source.error` for the picture as before; the sound adds no `source.error` and no `source.recovered`. `video.settings.volume`, `video.settings.muted` and `animation.volume` are not read: volume and mute are the channel's. Images and picture sequences (GIF, WebP, APNG) are still not audio sources.
+
+`overlay.voice.ended` says why a voice stopped. `reason` is `ended` (the end was reached), `stopped` (`overlay.voice.stop`, a second start with the same `instanceId`, or the document was unloaded), or `failed`. A `failed` voice carries `code`, a `source.error` code such as `asset_missing` or `decode_failed`. Added in 1.6.
+
+`monitor.state` says what the headphone monitor that Bridge plays is doing. Bridge sends it only with `audio_monitor`. `state` is `idle` (no document is loaded, or no Studio has been connected for 10 s), `starting`, `playing`, or `failed`. `deviceId` is the endpoint that plays, or the one that failed; it is absent while the default output is not known. A `failed` monitor carries `code`, a `source.error` code such as `device_lost`, `device_busy`, or `unsupported`, and a `message`. A missing output that Studio chose stays silent: Bridge never falls back to the default output, which could be speakers next to an open microphone. Program is not affected by any state. `echoRisk` is `true` when system audio is captured from the output the monitor plays on, so monitored sound returns to Program. That happens only when Bridge cannot use process loopback, which leaves its own sound out, and falls back on the loopback of the default output; it is always `false` without `system_audio`. Bridge sends the event on every change and repeats the newest one after each handshake, like `source.error`. Added in 1.7.
+
+`recording.state` says what the recording is doing. Bridge sends it only with `recording`. `state` is `idle`, `starting` (the file opens, also after a change of the output profile), `recording`, `stopping`, or `error`. `since` is the time of the transition. `folder` is the folder Bridge writes to and `file` the name of the file, without the folder; both are absent until a recording has opened its file, and after `stopping` `file` still names the last file, so Studio can show what was recorded. `lowDisk` is `true` while little space is left on the disk (below 5 GiB): the recording goes on, and Bridge stops it cleanly, with a complete file, when less than 1 GiB is left, and refuses to start below 2 GiB. An `error` state carries `error` with the code `recording_failed` and `details.reason`: `disk_low` (too little space, at the start or while recording; the file is complete), `disk_full` (the disk filled before that; the file plays up to there), `folder_unavailable` (the folder cannot be created or written, or vanished), `file_exists` (a file of that name appeared first and nothing was overwritten), `write_failed` (the file stopped growing or could not be written), `not_finalized` (`ffmpeg` had to be killed or failed while finishing, so the file may lack its index but plays), `encoder_failed` (the encoder did not open; Bridge does not fall back to another one), `ffmpeg_missing`, `spawn_failed`, `start_timeout` (no data reached the file in time), `profile_invalid`, and `exited` (`ffmpeg` ended on its own). A newer Bridge may add reasons; Studio shows an unknown one as a general failure. `details` may carry `file`, `encoder`, `exitCode`, `freeBytes`, and `stderr` for logs.
+
+The recording is a third machine, independent of the other two. A recording never changes `session.state` (with only a recording the session stays `ready`) or `rtmp.state`, and `stream.*` commands, a lost RTMP connection, and closing Studio never change the recording. While a recording is `starting`, `recording`, or `stopping`, a `session.load` or `project.update` with another `project.id` is `invalid_state`; the same project is accepted. A change of the output profile (size or frame rate) during a recording closes the file and opens a new one: the state goes through `starting`, and there is a short gap between the two files. When a recording ends (to `idle` or `error`) Bridge also sends the unchanged `session.state` again, so a tab that waited for the end of a recording on air retries at once. Bridge repeats the newest `recording.state` after each handshake, after the snapshot, like `monitor.state` (the repeat reaches every connected tab, and is the same state again); without the feature there is none.
+
+`media.state` lists every film that does not play: `state` is `paused` or `stopped` (the operator said so with `media.control`), or `ended` (the film reached its end by itself and holds its last frame). A source that is not listed plays. It carries no position. Sources that point at one file with equal settings share one film in Bridge, so they pause and end together and `media.state` lists all of them. Bridge sends it only with `media_control`, on every change, after every `session.load`, and again after each handshake, after the snapshot, like `recording.state`; a second Studio gets it too. Studio applies it on arrival, never on `ack` (the `ack` comes first), and the canvas follows it, so a film that has ended is not shown playing again after a reload. A hold survives scene changes, the linger of a source that left Program, a decoder retry, and turning the sound on or off. It ends on `play` or `restart`, a new file, a removed source, or another project. `play` on an ended film starts it again, and so does `restart`, also when the session of the film is closed.
+
+`media_control` says that `media.control` and `media.state` work. Bridge advertises it with a renderer, an open asset store, and `ffmpeg`. It does not need `audio_mix`.
+
+`benchmark.state` says what the benchmark is doing. Bridge sends it only with `benchmark`, on every change, and repeats the newest one after each handshake, after the snapshot, like `monitor.state`. The repeat goes to every connected Studio, so one that is connected already may get the same state twice. Until the first run the newest one is `{ "state": "idle" }`. After a finished run it is `completed` with its `result` until the next run starts, so a Studio that reconnects during or after a run sees where it is. `state` is `idle`, `running`, `completed`, `cancelled`, or `failed`.
+
+A run measures in this order and reports each step before it starts, with `progress` `{ index, total, kind, encoder?, width, height }` (`index` from 1, `kind` `render` or `encode`):
+
+1. The renderer at 1920×1080, then at 2560×1440, about 1 s each.
+2. Each working encoder at 1920×1080, in the order of `capabilities.encoders`, about 4.5 s each.
+3. Each encoder that reached at least 90 fps at 1920×1080 at 2560×1440. Every other encoder that worked at 1920×1080 at 1280×720. Bridge runs the 2560×1440 group first.
+
+`total` is `2 + 2 × encoders` and is known at the first event. An encoder that failed at 1920×1080 has no second step: `index` jumps over it, so the last step has `index` equal to `total`. Bridge encodes with the arguments of a stream (same filter, options, keyframes), at 60 fps and a bitrate of 4500 kb/s at 720p, 6000 at 1080p and 12000 at 1440p, writes the frames as fast as `ffmpeg` takes them, and throws the output away. The speed is the frames between two progress reports of `ffmpeg` over a 3 s window that opens after 1 s and 30 frames of warm-up. The renderer is measured with a fixed synthetic scene on a second compositor on the adapter the renderer uses, with the frame read back. Both numbers are upper bounds: a real scene adds capture uploads, and a game running at the same time takes the GPU and the CPU.
+
+The run ends in one of these ways:
+
+| `state` | `reason` | When |
+| --- | --- | --- |
+| `completed` | none | Finished. `result` is present. |
+| `cancelled` | `user` | `benchmark.cancel`. |
+| `cancelled` | `stream_started` | `stream.start` or `stream.resume` arrived. Bridge ended the run and waited for the encoder process to exit, at most 1 s, before it passed the command on. The command is never refused or delayed longer because of a benchmark, and an invalid one still gets its own error. |
+| `cancelled` | `recording_started` | `recording.start` arrived, handled the same way. |
+| `cancelled` | `no_clients` | No Studio was connected for 1 s, or Bridge is shutting down. |
+| `failed` | `timed_out` | The whole run took more than 60 s. |
+| `failed` | `render_failed` | The renderer gave no number at any size. |
+| `failed` | `encoders_failed` | No encoder gave a number at any size. |
+
+A newer Bridge may add reasons; Studio shows an unknown one as a general failure. `cancelled` and `failed` carry no `result`, and neither does `running`.
+
+`result` is `{ measuredAt, adapter, render, encoders }`. `render` is a list of `{ width, height, fps }`, one for each size that worked, and never empty. `encoders` is `{ id, samples, error? }` for every working encoder, in Bridge's order, and at least one has a sample. `samples` has the same shape as `render` and holds the sizes that worked; every `fps` is finite and above 0. `error` is set when a run of that encoder failed or ran out of time (8 s), as text for logs, and `samples` then holds what did work: possibly one sample, possibly none. `render` and `encoders[].samples` are the `BenchmarkInput` of Studio's recommendation, without conversion. A software renderer (`capabilities.renderer.software`) is measured like any other. One failing encoder does not end the run.
+
+`runtime.stats.audio` is `{ filledMs, droppedMs, programDelayMs, sources }`. `filledMs` is the silence the writer added because the mix was late, and `droppedMs` the audio it dropped because the mix ran ahead. Both count from the moment the publication is `live`, for each `ffmpeg` run, like `encoderSkippedFrames`: a reconnect starts them at 0. `programDelayMs` is how far the mix runs behind real time. `sources` lists `{ sourceId, driftPpm, bufferMs }` for each audio source. The field is `null` while Bridge does not mix. A 1.5 Bridge omits it. Added in 1.6.
+
+`projectId` and `projectName` name the loaded project. A tab with another project open does not send it while the session is `running` or `stopping`: it waits for the stream to stop, so a reload or a second tab never replaces a program on air.
+
+`programSceneId` is the scene on Program. It is present whenever the loaded project has a scene. Studio marks Program from this field, not from its own `program.setScene`.
+
+`Device` is `{ id, kind, name, isDefault, video?, formats? }`. `kind` is `camera`, `audio_input`, `audio_output`, or `display`. `devices.changed` replaces the previous list. Bridge sends it when the list changes, at most every 2 seconds.
+
+- A display `id` is the monitor device path, stable across restarts. `name` is the monitor name with its size. `video` is `{ width, height, frameRate }`, the native mode and refresh rate. Studio writes the size to `ScreenSource.width` and `height` when the operator picks the display.
+- A camera `id` is the Media Foundation symbolic link on Windows and the `/dev/v4l/by-id/` path on Linux. A browser device id is not one of them: Studio matches a camera picked without Bridge by name once it connects. `formats` lists `{ width, height, frameRate }` the camera captures, largest first, and `video` is the first of them.
+- Audio devices have neither field.
+
+`windows.listed` carries `{ id, title, app, width, height }` for each visible, titled window that is not minimized and not Bridge's own. `width` and `height` are the whole window in physical pixels as Bridge captures it (the frame without its shadow), not the client area. `id` is `window:{exe}:{class}:{hwnd}`. Studio stores it in `ScreenSource.displayId` with `captureTarget: window`, and the title in `ScreenSource.settings.windowTitle`. The handle does not survive a restart of the application, so Bridge finds the window again by `exe`, class, and title. When several windows match and none has the saved title, Bridge shows nothing and reports `window_ambiguous`: a guess could put the wrong window on air. On Linux the system portal picks the window, and the list is empty.
+
+`runtime.stats` is one sample. Every measurement is present. A missing sample is `null`, not `0` and not an omitted field. `source.error` does not stop the rest of the program. The element stays empty on Program. Its `code` is a short string, not an `ErrorCode`:
+
+| `code` | When |
+| --- | --- |
+| `asset_missing` | The file of `assetId` is not in the Bridge cache. Studio sends it with `PUT /assets/{sha256}`. |
+| `decode_failed` | The file is there, but Bridge cannot decode it. |
+| `unsupported` | This Bridge does not draw the source or element type yet. Also a `moonbase:browser-tab` audio source. |
+| `device_lost` | A device the source uses disappeared: a display, camera, window, or microphone. The element stays empty (a channel stays silent) until it returns. |
+| `device_busy` | Another program holds the camera, or holds the microphone in exclusive mode. |
+| `permission_denied` | The operating system does not let Bridge use the device, for example the Windows camera or microphone privacy setting. |
+| `window_ambiguous` | Several windows match the saved one and none is certain. Studio asks the operator to pick again. |
+
+A newer Bridge may add codes. Studio shows an unknown code as a generic source failure. Bridge sends `source.error` once per source and cause, not every frame. `source.recovered` follows when the source draws again, for example after the missing file arrives. The snapshot carries no errors, so after it Bridge repeats every open `source.error` whose source is in the loaded document, and a Studio that reconnects sees a source that is still broken. A repeat is not a new failure: Studio replaces what it has for that source.
+
+## Project document
+
+Bridge reads `ProjectFile` and never writes it. The model is `bridge-project`.
+
+- Unknown fields are ignored at every level. Studio adds fields faster than Bridge.
+- An unknown `type` of an element, source, effect, or transition, or an unknown background `kind`, is kept as an unknown entry. Bridge skips it when drawing and logs it once. The document is accepted.
+- A known `type` with a bad field rejects the whole document with `invalid_project`, in every session state. Studio validates with Zod before sending, so this is a Studio bug.
+- Bridge reads `settings.audio.monitorDeviceId` and `audioMixer.overlay` (fader, mute, solo, monitoring, effects, sounds). Studio decides when a sound plays: it no longer writes triggers, instance limits, a cooldown or a scene policy, and Bridge ignores them in an old document.
+- Bridge also rejects a duplicate scene, source, asset, or element id. A project without scenes is valid: a new Studio project has none. A reference to a missing source, asset, or channel is a warning in the log. The element is drawn as a missing source.
+
+A rejected document is a rejected command. The session and the loaded project stay as they were. When Bridge accepts a document and later fails to open what it needs (an asset, a device), the answer is `ack`, the session stays as it is, and the failure arrives as `source.error` for that source.
+
+## Project revisions
+
+| Command | Condition | Answer | Effect |
+| --- | --- | --- | --- |
+| `session.load` | session `running` or `stopping` | `invalid_state` | none |
+| `session.load` | the document is rejected | `invalid_project` | none |
+| `session.load` | the document is accepted | `ack` | `session.state` `ready` with `revision` and `programSceneId` |
+| `project.update` | session not `ready`, `running`, or `stopping` | `invalid_state` | none |
+| `project.update` | `baseRevision` is not the loaded revision | `revision_conflict` | none |
+| `project.update` | `revision` is not greater than `baseRevision` | `invalid_payload` | none |
+| `project.update` | the document is rejected | `invalid_project` | none, the revision stays |
+| `project.update` | the document is accepted | `ack` | `session.state` with the new `revision`, same state |
+
+Studio picks revisions. They grow monotonically and start from the current time in microseconds when Studio opens or creates a project, so a reloaded tab does not reuse the revision of the previous document.
+
+Studio sends `session.load` after the handshake when the snapshot `revision` differs from its own, after it opens or creates a project, and after `revision_conflict` on its own `project.update`. A `session.state` event with a revision Studio did not send does not trigger `session.load`.
+
+Editing one Bridge from two Studio tabs is not supported. Bridge does not enforce it: two tabs that both edit overwrite each other. A second tab may watch.
+
+## Program scene
+
+- After `session.load` the Program scene is the one that was on Program, if the new document still has it. Otherwise it is the first scene, or none when the document has no scenes.
+- `project.update` that removes the Program scene moves Program to the first scene (or none) and sends `session.state` with the new `programSceneId`.
+- `program.setScene` is valid in `ready` and `running`.
+- A Program change is a cut on the next frame, unless the new scene's `defaultTransitionId` names a `fade` and Bridge has `scene_transitions`. Then the picture crossfades from the last Program frame to the new scene over the transition's `durationMs` (at most 10 s), following `curve`. Every other type (`cut`, `dissolve`, `slide`, `zoom`, unknown) is a cut, and so is a change to a scene of another project or from a scene that is gone. A change in the middle of a fade starts a new fade from the mixed picture. Audio follows the new scene at once. The publication, the `ffmpeg` process, and the frame clock do not change.
+
+## HTTP endpoints
+
+All endpoints listen on the same address as `/ws` and accept the same `Origin` list (ADR-007). An endpoint behind a feature flag answers `404` when the flag is not in `capabilities.features`.
+
+| Endpoint | Flag | Body | Answer |
+| --- | --- | --- | --- |
+| `GET /health` | — | — | `HealthResponse` |
+| `POST /assets/missing` | `asset_upload` | `AssetList`: SHA-256 of every file the document uses | `AssetList`: the ones Bridge does not have |
+| `PUT /assets/{sha256}` | `asset_upload` | the file, at most 1 GiB | `204`. `400` when the body does not hash to `{sha256}`, `413` when it is too large |
+| `GET /program.mjpeg?fps=&width=` | `program_preview` | — | `multipart/x-mixed-replace` JPEG frames of the Program Output |
+| `GET /sources/{sourceId}.mjpeg?fps=&width=` | `source_preview` | — | `multipart/x-mixed-replace` JPEG frames of one live source. `404` for a source that is not in the loaded project or not live, `503` with `Retry-After` above the preview limit |
+| `GET /sources/{sourceId}.rgba?fps=&width=` | `source_preview` | — | Same stream with raw parts (`application/x-moonbase-rgba`) instead of JPEG. A Bridge without it answers `404`, and Studio falls back to `.mjpeg` |
+
+Files are addressed by content. Studio keeps the digest in `asset.metadata.sha256`, and Bridge looks the file up by that digest. The same file used by two projects is stored once. Studio sends files on import while Bridge is connected, and after `session.load` and `project.update` for the digests `POST /assets/missing` returns. An error body is `ErrorPayload`.
+
+`/program.mjpeg` takes `fps` from 1 to 15 (default 5) and `width` from 160 to 1280 (default 640). Values out of range are clamped. The height follows the output frame. The stream runs while the client reads it. An `<img>` does not send `Origin`, so another page can show the picture but cannot read its pixels.
+
+`/sources/{sourceId}.mjpeg` takes `fps` from 1 to 60 (default 30) and `width` from 160 to 1280 (default 640). Studio asks for 960 wide and for 15, 30, or 60. A value above 60 is clamped. The stream sends a JPEG only when the source has a new frame, and never faster than `fps`, so a slower source is not padded with copies. Each part may carry `X-Moonbase-Seq`, `X-Moonbase-Captured-Ns`, `X-Moonbase-Ready-Ns`, and `X-Moonbase-Path` (`gpu` or `cpu`). Those headers are on the bridge media clock. Encoding runs off the Program Output thread. Preview joins the display session Program already opened instead of capturing the monitor again. In Connected mode the Studio editor decodes the JPEG and uploads it to Pixi. Opening it keeps the source captured; closing it lets Bridge close the device 10 seconds after its last user. Bridge serves at most 8 previews at once.
+
+`/sources/{sourceId}.rgba` takes the same `fps` and `width` and sends the same headers, plus `X-Moonbase-Width` and `X-Moonbase-Height`. A part is `Content-Type: application/x-moonbase-rgba` with tight RGBA rows, top to bottom, alpha 255, `Content-Length = width × height × 4` (about 2 MB at 960×540). Nothing is encoded, so it is meant for a Studio on the same computer. It counts toward the same limit of 8 previews. It needs no new feature flag: Studio tries it and falls back to `.mjpeg` on `404`, which is what an older Bridge answers.
+
+## States
+
+Session and RTMP are separate machines. A session error does not change RTMP. An RTMP error does not change the session. A command rejected with `invalid_state` changes neither and sends no event. Every transition sends one event. An RTMP transition sets a new `since`.
+
+Session, after `hello`. `stream.start` is the only way into `running`.
+
+| From | Cause | To |
+| --- | --- | --- |
+| `connected` | `session.load` accepted | `initializing` |
+| `ready` | `session.load` accepted | `initializing` |
+| `error` | `session.load` accepted | `initializing` |
+| `initializing` | project accepted | `ready` |
+| `initializing` | project rejected | `error` |
+| `ready` | `stream.start` | `running` |
+| `running` | `stream.stop` | `stopping` |
+| `stopping` | stop finished | `ready` |
+| `stopping` | stop failed | `error` |
+
+Today Bridge parses the document before it answers, so `initializing` passes without an event: `ack`, then `session.state` `ready`.
+
+Valid commands per session state:
+
+| Command | Valid in |
+| --- | --- |
+| `session.load` | `connected`, `ready`, `error` |
+| `project.update` | `ready`, `running`, `stopping` |
+| `program.setScene` | `ready`, `running` |
+| `stream.start` | `ready`, with RTMP `idle` |
+| `stream.stop` | `running` |
+| `stream.pause`, `stream.resume` | `running` |
+| `devices.list` | every state |
+| `windows.list` | every state |
+| `overlay.voice.start`, `overlay.voice.stop`, `overlay.voice.gain` | `ready`, `running`, `stopping` (a document is loaded) |
+| `benchmark.start` | `connected`, `ready`, `error`, with no recording `starting`, `recording` or `stopping`, and no benchmark running |
+| `benchmark.cancel` | every state |
+| `media.control` | `ready`, `running`, `stopping` (a document is loaded) |
+
+| `recording.start` | `ready`, `running`, `stopping` (a document is loaded), with recording `idle` or `error` |
+| `recording.stop` | any session state, with recording `starting` or `recording` |
+
+Anything else is `invalid_state`. `stream.pause`, `stream.resume`, and `program.setScene` do not change the session.
+
+RTMP:
+
+| From | Cause | To |
+| --- | --- | --- |
+| `idle` | `stream.start` | `connecting` |
+| `connecting` | publication is up | `live` |
+| `connecting` | publication failed | `error` |
+| `connecting` | `stream.stop` | `idle` |
+| `live` | publication lost | `error` |
+| `live` | `stream.pause` | `paused` |
+| `live` | `stream.stop` | `idle` |
+| `paused` | `stream.resume` | `connecting` |
+| `paused` | `stream.stop` | `idle` |
+| `error` | `stream.resume` | `connecting` |
+| `error` | `stream.stop` | `idle` |
+
+`stream.pause` is valid only in `live`. `stream.resume` is valid only in `paused` and `error`. Any other pair is `invalid_state`.
+
+`stream.start` moves the session from `ready` to `running` and RTMP from `idle` to `connecting` together. `stream.stop` moves the session to `stopping` and RTMP to `idle` together. A later RTMP failure leaves the session in `running`. A report from the output that arrives after `stream.stop` (for example “publication is up”) changes nothing.
+
+Recording, after `hello`, for a Bridge with the `recording` feature. It has no effect on the two machines above.
+
+| From | Cause | To |
+| --- | --- | --- |
+| `idle`, `error` | `recording.start` | `starting` |
+| `starting` | the file is open and data flows | `recording` |
+| `starting`, `recording` | `recording.stop` | `stopping` |
+| `recording` | the output profile changed | `starting` (a new file) |
+| `stopping` | the file is finished | `idle` |
+| `starting`, `recording`, `stopping` | the recording failed | `error` |
+
+Benchmark, after `hello`, for a Bridge with the `benchmark` feature. It runs beside the other machines and yields to them.
+
+| From | Cause | To |
+| --- | --- | --- |
+| `idle`, `completed`, `cancelled`, `failed` | `benchmark.start` | `running` |
+| `running` | all steps done, an encoder has a number | `completed` |
+| `running` | `benchmark.cancel`, `stream.start`, `stream.resume`, `recording.start`, no Studio connected | `cancelled` |
+| `running` | over 60 s, no renderer number, no encoder number | `failed` |
+
+`stream.start`, `stream.resume` and `recording.start` end a running benchmark first: they are passed on only after the encoder process of the benchmark has exited (at most 1 s). Nothing else moves the benchmark: `session.*`, `project.*`, `program.*` and `stream.stop` leave it alone.
+
+A report from the recorder that no longer fits the state (for example "started" after `recording.stop`) changes nothing. `recording.start` in any other state, and `recording.stop` in `idle`, `stopping`, and `error`, is `invalid_state`.
