@@ -5,7 +5,7 @@
 //! [`Subscription`]. A session stays open for [`LINGER`] after its last subscription is gone, so
 //! switching Program to a scene without the source and back does not reopen the device.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::camera::CameraRequest;
 use crate::film::{FilmAction, FilmHold, FilmState};
+use crate::frame::VideoFrame;
 use crate::live::{LiveError, LiveSink, LiveSource, LiveStatus};
 use crate::video::VideoKey;
 
@@ -30,6 +31,9 @@ pub const RECOVERY_DELAYS: [Duration; 4] = [
     Duration::from_secs(5),
     Duration::from_secs(10),
 ];
+
+/// Films whose last picture is kept after their session closed.
+const KEPT_FILMS: usize = 4;
 
 /// What a session captures. Two consumers with equal keys share one session.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -156,6 +160,9 @@ struct Inner {
     entries: Mutex<HashMap<SessionKey, Entry>>,
     /// Always locked after `entries`.
     films: Mutex<HashMap<VideoKey, FilmRecord>>,
+    /// The last picture of films whose session closed, the oldest first, so that the next session of
+    /// the film shows it until it has a picture of its own. Always locked after `entries`.
+    kept: Mutex<Vec<(VideoKey, Arc<VideoFrame>)>>,
     /// What was last reported to `on_films_changed`.
     reported: Mutex<HashMap<VideoKey, FilmState>>,
     /// Told on the manager thread, without a lock, that the films that do not play changed.
@@ -170,6 +177,40 @@ struct Inner {
 impl Inner {
     fn lock(&self) -> MutexGuard<'_, HashMap<SessionKey, Entry>> {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn kept_lock(&self) -> MutexGuard<'_, Vec<(VideoKey, Arc<VideoFrame>)>> {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The picture a new session of `film` starts with: the newest of the sessions that are open,
+    /// or else the one kept from a session that closed. Takes it out of the kept ones.
+    fn seed_for(&self, entries: &HashMap<SessionKey, Entry>, film: &VideoKey) -> Option<Arc<VideoFrame>> {
+        let mut kept = self.kept_lock();
+        let position = kept.iter().position(|(key, _)| key == film);
+        let kept = position.map(|position| kept.remove(position).1);
+        entries
+            .iter()
+            .filter(|(key, _)| matches!(key, SessionKey::Video(video) if video.film() == *film))
+            .filter_map(|(_, entry)| entry.sink.frame())
+            .chain(kept)
+            .max_by_key(|frame| frame.seq)
+    }
+
+    /// Keeps the picture of a film whose session closed, the newest last. It is stamped 0, which no
+    /// frame of a decoder has: the session that gets it as its first picture is a new one, and the
+    /// picture is older than anything it will publish.
+    fn keep(&self, film: VideoKey, frame: &VideoFrame) {
+        let frame = Arc::new(VideoFrame {
+            seq: 0,
+            ..frame.clone()
+        });
+        let mut kept = self.kept_lock();
+        kept.retain(|(key, _)| *key != film);
+        if kept.len() >= KEPT_FILMS {
+            kept.remove(0);
+        }
+        kept.push((film, frame));
     }
 
     fn films_lock(&self) -> MutexGuard<'_, HashMap<VideoKey, FilmRecord>> {
@@ -274,6 +315,7 @@ impl SourceManager {
             inner: Arc::new(Inner {
                 entries: Mutex::new(HashMap::new()),
                 films: Mutex::new(HashMap::new()),
+                kept: Mutex::new(Vec::new()),
                 reported: Mutex::new(HashMap::new()),
                 films_changed: OnceLock::new(),
                 factory,
@@ -303,6 +345,15 @@ impl SourceManager {
                     }
                 }
             }
+            // A new session of a film shows the last picture of the film until it has its own: the
+            // renderer lets go of the old session at the same moment, and the scene behind would
+            // show for as long as `ffmpeg` takes to start.
+            let seed = match &key {
+                SessionKey::Video(video) if !video.restart_on_activate && !entries.contains_key(&key) => {
+                    self.inner.seed_for(&entries, &video.film())
+                }
+                _ => None,
+            };
             let entry = entries.entry(key.clone()).or_insert_with(|| {
                 let (sink, source) = LiveSink::new();
                 if let SessionKey::Video(video) = &key
@@ -312,6 +363,9 @@ impl SourceManager {
                     film.set_hold(record.hold);
                     film.set_ended(record.ended);
                     film.set_from_start(record.from_start);
+                }
+                if let Some(frame) = seed {
+                    sink.seed_frame(frame);
                 }
                 Entry {
                     refs: 0,
@@ -490,11 +544,20 @@ impl SourceManager {
             };
             record.hold = hold;
             let mut open = false;
+            let shares_frames = !film.restart_on_activate;
+            if restart && shares_frames {
+                // The film starts over: its old picture must not come back as the first one of a
+                // session that opens while nobody shows the film.
+                self.inner.kept_lock().retain(|(key, _)| *key != film);
+            }
             for entry in film_entries(&mut entries, &film) {
                 let cell = entry.sink.film();
                 cell.set_hold(hold);
                 if restart {
                     cell.set_ended(false);
+                    if entry.refs == 0 && shares_frames {
+                        entry.sink.clear_frame();
+                    }
                 }
                 match (&entry.session, restart) {
                     (Some(session), true) => {
@@ -584,24 +647,60 @@ impl Drop for SourceManager {
     }
 }
 
+/// Removes the sessions nobody uses: the ones idle for the linger, and the ones whose film another
+/// session shows. Their sessions go to `closing`, to be dropped without the lock, and the last
+/// picture of a film that closes after the linger to `to_keep`.
+fn close_unused(
+    inner: &Inner,
+    entries: &mut HashMap<SessionKey, Entry>,
+    now: Instant,
+    closing: &mut Vec<Box<dyn Session>>,
+    to_keep: &mut Vec<(VideoKey, Arc<VideoFrame>)>,
+) {
+    // A film that is shown through another session (the other sound of it) has no use for an idle
+    // one: that one would only wait out the linger.
+    let shown: HashSet<VideoKey> = entries
+        .iter()
+        .filter(|(_, entry)| entry.refs > 0)
+        .filter_map(|(key, _)| match key {
+            SessionKey::Video(video) if !video.restart_on_activate => Some(video.film()),
+            _ => None,
+        })
+        .collect();
+    entries.retain(|key, entry| {
+        let idle = entry.refs == 0 && !entry.opening;
+        let video = match key {
+            SessionKey::Video(video) if !video.restart_on_activate => Some(video),
+            _ => None,
+        };
+        let replaced = idle && video.is_some_and(|video| shown.contains(&video.film()));
+        let idle_too_long = idle
+            && entry
+                .idle_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= inner.linger);
+        if idle_too_long && let Some(video) = video {
+            // What the film showed last comes back with its next session. A failed session has
+            // cleared its picture, so nothing stale is kept.
+            if let Some(frame) = entry.sink.frame() {
+                to_keep.push((video.film(), frame));
+            }
+        }
+        if idle_too_long || replaced {
+            closing.extend(entry.session.take());
+        }
+        !(idle_too_long || replaced)
+    });
+}
+
 fn sweep(inner: &Inner, now: Instant) {
     let mut closing: Vec<Box<dyn Session>> = Vec::new();
+    let mut to_keep: Vec<(VideoKey, Arc<VideoFrame>)> = Vec::new();
     let mut opening: Vec<(SessionKey, LiveSink, u64)> = Vec::new();
     {
         let mut entries = inner.lock();
         // The end of a film is copied before its session can close.
         sync_films(&entries, &mut inner.films_lock());
-        entries.retain(|_, entry| {
-            let idle_too_long = entry.refs == 0
-                && !entry.opening
-                && entry
-                    .idle_since
-                    .is_some_and(|since| now.saturating_duration_since(since) >= inner.linger);
-            if idle_too_long {
-                closing.extend(entry.session.take());
-            }
-            !idle_too_long
-        });
+        close_unused(inner, &mut entries, now, &mut closing, &mut to_keep);
         for (key, entry) in entries.iter_mut() {
             if entry.refs == 0 || entry.opening {
                 continue;
@@ -633,6 +732,10 @@ fn sweep(inner: &Inner, now: Instant) {
         }
     }
     drop(closing);
+    // Copied outside the lock: a picture is megabytes.
+    for (film, frame) in to_keep {
+        inner.keep(film, &frame);
+    }
     for (key, sink, generation) in opening {
         let result = inner.factory.open(&key, sink.clone());
         let mut stale = None;
@@ -751,7 +854,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
-    use crate::frame::VideoFrame;
+    use crate::frame::FramePixels;
 
     /// Runs inside `open`, as if something happened while the device was opening.
     type OnOpen = Box<dyn FnMut() + Send>;
@@ -1378,5 +1481,173 @@ mod tests {
             "the document no longer names the film"
         );
         assert_eq!(log.sinks.lock().expect("sinks")[0].film().hold(), None);
+    }
+    /// A 1x1 picture with this number, which is also its `seq`.
+    fn picture(number: u8) -> VideoFrame {
+        VideoFrame::bgra(u64::from(number), 0, 1, 1, 4, vec![number, 0, 0, 255])
+    }
+
+    /// The number of the picture a source shows, if any.
+    fn shown(subscription: &Subscription) -> Option<u8> {
+        let frame = subscription.source().frames.borrow().clone()?;
+        let FramePixels::Cpu { data, .. } = &frame.pixels else {
+            panic!("a frame in memory");
+        };
+        Some(data[0])
+    }
+
+    /// Opens a film, lets it show `seq`, and lets go of it after the linger time, so that its
+    /// session closes.
+    fn show_and_close(manager: &SourceManager, log: &FilmLog, key: VideoKey, number: u8) {
+        let subscription = manager.acquire(SessionKey::Video(key));
+        manager.sweep(Instant::now());
+        log.sinks
+            .lock()
+            .expect("sinks")
+            .last()
+            .expect("a sink")
+            .publish(picture(number));
+        drop(subscription);
+        manager.sweep(Instant::now() + Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_film_that_comes_back_after_the_linger_starts_with_its_last_frame() {
+        let (manager, log) = films();
+        show_and_close(&manager, &log, film_key(false), 7);
+        assert!(manager.sessions().is_empty(), "the session closed");
+
+        // The other sound of the same film: a new session, which shows the old picture until its own.
+        let again = manager.acquire(SessionKey::Video(film_key(true)));
+        assert_eq!(shown(&again), Some(7));
+        // Older than anything the new session publishes.
+        assert_eq!(again.source().frames.borrow().as_ref().map(|frame| frame.seq), Some(0));
+        assert_eq!(*again.source().status.borrow(), LiveStatus::Starting);
+    }
+
+    #[test]
+    fn a_new_session_starts_with_the_newest_frame_of_the_film_that_is_open() {
+        let (manager, log) = films();
+        let first = manager.acquire(SessionKey::Video(film_key(false)));
+        manager.sweep(Instant::now());
+        log.sinks.lock().expect("sinks")[0].publish(picture(4));
+        log.sinks.lock().expect("sinks")[0].publish(picture(9));
+        let second = manager.acquire(SessionKey::Video(film_key(true)));
+        assert_eq!(shown(&second), Some(9));
+        assert_eq!(shown(&first), Some(9));
+        // Another film gets nothing.
+        let other = manager.acquire(SessionKey::Video(VideoKey {
+            sha256: "cd".repeat(32),
+            ..film_key(false)
+        }));
+        assert_eq!(shown(&other), None);
+    }
+
+    #[test]
+    fn a_session_replaced_by_the_other_sound_closes_at_once() {
+        let (manager, log) = films();
+        let silent = manager.acquire(SessionKey::Video(film_key(false)));
+        manager.sweep(Instant::now());
+        let loud = manager.acquire(SessionKey::Video(film_key(true)));
+        manager.sweep(Instant::now());
+        assert_eq!(manager.sessions().len(), 2, "both are in use");
+        calls(&log);
+
+        drop(silent);
+        manager.sweep(Instant::now());
+        let sessions = manager.sessions();
+        assert_eq!(sessions.len(), 1, "the idle one closed without the linger");
+        assert_eq!(sessions[0].0, SessionKey::Video(film_key(true)));
+
+        // With nobody using either, the linger applies as ever.
+        drop(loud);
+        manager.sweep(Instant::now());
+        assert_eq!(manager.sessions().len(), 1);
+        let silent_again = manager.acquire(SessionKey::Video(film_key(false)));
+        let loud_again = manager.acquire(SessionKey::Video(film_key(true)));
+        manager.sweep(Instant::now());
+        drop(silent_again);
+        drop(loud_again);
+        manager.sweep(Instant::now());
+        assert_eq!(manager.sessions().len(), 2, "both idle: both linger");
+    }
+
+    #[test]
+    fn a_failed_film_hands_over_no_frame() {
+        let (manager, log) = films();
+        let subscription = manager.acquire(SessionKey::Video(film_key(false)));
+        manager.sweep(Instant::now());
+        let sink = log.sinks.lock().expect("sinks")[0].clone();
+        sink.publish(picture(3));
+        // What the decoder does when ffmpeg fails.
+        sink.clear_frame();
+        sink.set_status(LiveStatus::Failed(LiveError {
+            code: "decode_failed",
+            message: "no".to_owned(),
+        }));
+        let sibling = manager.acquire(SessionKey::Video(film_key(true)));
+        assert_eq!(shown(&sibling), None, "not from a failed film that is open");
+        drop(sibling);
+        drop(subscription);
+        manager.sweep(Instant::now() + Duration::from_secs(60));
+        assert!(manager.sessions().is_empty());
+        let later = manager.acquire(SessionKey::Video(film_key(true)));
+        assert_eq!(shown(&later), None, "nor from one that closed");
+    }
+
+    #[test]
+    fn a_stop_off_air_forgets_the_old_frame() {
+        // The session still lingers.
+        let (manager, log) = films();
+        let subscription = manager.acquire(SessionKey::Video(film_key(false)));
+        manager.sweep(Instant::now());
+        log.sinks.lock().expect("sinks")[0].publish(picture(5));
+        drop(subscription);
+        manager.film(&film_key(false), FilmAction::Stop);
+        let lingering = manager.acquire(SessionKey::Video(film_key(true)));
+        assert_eq!(shown(&lingering), None, "a lingering session forgot its picture");
+
+        // The session closed.
+        let (manager, log) = films();
+        show_and_close(&manager, &log, film_key(false), 5);
+        manager.film(&film_key(false), FilmAction::Stop);
+        let closed = manager.acquire(SessionKey::Video(film_key(true)));
+        assert_eq!(shown(&closed), None, "a closed session kept nothing");
+
+        // A restart is the same.
+        let (manager, log) = films();
+        show_and_close(&manager, &log, film_key(false), 5);
+        manager.film(&film_key(false), FilmAction::Restart);
+        let restarted = manager.acquire(SessionKey::Video(film_key(true)));
+        assert_eq!(shown(&restarted), None);
+
+        // A pause keeps the picture, because the film stands where it is.
+        let (manager, log) = films();
+        show_and_close(&manager, &log, film_key(false), 5);
+        manager.film(&film_key(false), FilmAction::Pause);
+        let paused = manager.acquire(SessionKey::Video(film_key(true)));
+        assert_eq!(shown(&paused), Some(5));
+    }
+
+    #[test]
+    fn only_four_films_keep_a_frame() {
+        let (manager, log) = films();
+        let film = |number: usize| VideoKey {
+            sha256: format!("{number:02}").repeat(32),
+            ..film_key(false)
+        };
+        for number in 0..5 {
+            show_and_close(&manager, &log, film(number), 10 + u8::try_from(number).expect("small"));
+        }
+        let shows = |number: usize| {
+            shown(&manager.acquire(SessionKey::Video(VideoKey {
+                sound: true,
+                ..film(number)
+            })))
+        };
+        assert_eq!(shows(0), None, "the oldest was forgotten");
+        for number in 1..5 {
+            assert_eq!(shows(number), Some(10 + u8::try_from(number).expect("small")));
+        }
     }
 }

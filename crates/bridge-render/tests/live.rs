@@ -771,6 +771,56 @@ fn an_animation_video_plays_through_the_video_decoder() {
     }
 }
 
+/// Red as a decoder writes it: NV12, BT.709, limited range.
+fn red_video_frame(seq: u64) -> VideoFrame {
+    let mut data = vec![63; 16];
+    data.extend([102, 240].repeat(4));
+    VideoFrame {
+        seq,
+        captured_ns: 0,
+        width: 4,
+        height: 4,
+        color: ColorInfo {
+            matrix: ColorMatrix::Bt709,
+            range: ColorRange::Limited,
+        },
+        pixels: FramePixels::Cpu {
+            format: PixelFormat::Nv12,
+            data,
+            planes: vec![Plane { offset: 0, stride: 4 }, Plane { offset: 16, stride: 4 }],
+        },
+    }
+}
+
+#[test]
+fn turning_the_sound_on_keeps_the_picture() {
+    let Some(mut bench) = bench() else { return };
+    let silent = project_with_animation("video", "loop", true);
+    bench.settle(&silent);
+    let silent_key = only_key(&bench.sinks);
+    let sink = bench.sinks.0.lock().expect("sinks")[&silent_key].clone();
+    sink.publish(red_video_frame(1));
+    assert_pixel(&bench.render(&silent), 100, 50, [255, 0, 0, 255]);
+
+    // A channel of the mixer lists the source: the key has sound, so the element is another
+    // session of the same film.
+    let mut loud = silent.clone();
+    loud.audio_mixer.channels[0]
+        .source_ids
+        .push(bridge_contract::SourceId::from(ANIMATION_SOURCE));
+    // The manager thread has not opened the new session. The picture must not go in between.
+    let frame = bench.render(&loud);
+    assert_eq!(
+        bench.sinks.0.lock().expect("sinks").len(),
+        1,
+        "no new session was opened yet"
+    );
+    assert_pixel(&frame, 100, 50, [255, 0, 0, 255]);
+    bench.manager.sweep(Instant::now());
+    assert_eq!(bench.sinks.0.lock().expect("sinks").len(), 2, "the new session opened");
+    assert_pixel(&bench.render(&loud), 100, 50, [255, 0, 0, 255]);
+}
+
 #[test]
 fn an_animation_video_that_does_not_decode_is_reported_on_its_source() {
     let project = project_with_animation("video", "once", true);

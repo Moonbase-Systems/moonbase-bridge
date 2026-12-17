@@ -1553,10 +1553,10 @@ fn sound_switched_while_playing_goes_on_from_the_place() {
     // The renderer asks for the other sound, and lets go of the old one after.
     let _on = bench.play(sound_key('a'));
     drop(off);
-    next_frame(on.source(), 0);
+    // The manager shows the old picture at once: the new decode is what is waited for.
+    wait_until("a second decode", || bench.decodes('a').len() == 2);
 
     let decodes = bench.decodes('a');
-    assert_eq!(decodes.len(), 2, "{decodes:?}");
     let seek = seek_of(&decodes[1]);
     assert!(seek >= place - 0.001, "the film went back to {seek} s from {place} s");
     assert!(seek < place + 1.0, "the film went on to {seek} s from {place} s");
@@ -1623,13 +1623,15 @@ fn a_stop_just_before_the_switch_starts_at_the_first_frame() {
     let first = next_frame(off.source(), 0);
     next_frame(off.source(), first.seq + 5);
 
+    // Nobody shows the film when it is stopped, so the new run waits and publishes nothing: the
+    // place of the stop is only in what the decoder saved when it took the restart.
+    drop(off);
     bench.manager.film(&key('a'), FilmAction::Stop);
     wait_until("the stop started the film again", || bench.decodes('a').len() == 2);
     let on = bench.play(sound_key('a'));
-    drop(off);
+    wait_until("a third decode", || bench.decodes('a').len() == 3);
     next_frame(on.source(), 0);
 
     let decodes = bench.decodes('a');
-    assert_eq!(decodes.len(), 3, "{decodes:?}");
     assert!(!decodes[2].contains("-ss"), "not from the start: {}", decodes[2]);
 }
