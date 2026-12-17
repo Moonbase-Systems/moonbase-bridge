@@ -201,6 +201,22 @@ impl LiveSink {
         });
     }
 
+    /// Shows `frame` before the session has a picture of its own, for a session that takes over a
+    /// film from another one. The status stays as it is: the frame is not this session's.
+    pub fn seed_frame(&self, frame: Arc<VideoFrame>) {
+        self.frames.send_replace(Some(frame));
+    }
+
+    /// The newest frame, if there is one.
+    pub fn frame(&self) -> Option<Arc<VideoFrame>> {
+        self.frames.borrow().clone()
+    }
+
+    /// Whether a frame is on the source.
+    pub fn has_frame(&self) -> bool {
+        self.frames.borrow().is_some()
+    }
+
     /// Forgets the last frame, so a source that lost its device draws nothing.
     pub fn clear_frame(&self) {
         self.frames.send_replace(None);

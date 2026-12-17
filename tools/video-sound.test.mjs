@@ -29,6 +29,7 @@ import {
   judgeMuted,
   judgeRhythm,
   judgeSilence,
+  judgeSwitch,
   pairOffsets,
   usesSound,
   whiteRuns,
@@ -370,4 +371,21 @@ test('media.state lists a film that does not play', () => {
   assert.deepEqual(failed(judgeMediaState('x', films, 'a', null)), ['x: media.state']);
   assert.deepEqual(failed(judgeMediaState('x', films, 'b', null)), []);
   assert.deepEqual(failed(judgeMediaState('x', films, 'a', 'ended')), ['x: media.state']);
+});
+
+test('a switch of the sound must not add a flash or send the film back', () => {
+  const steady = [0, 2, 4, 6, 8, 10, 12];
+  assert.deepEqual(failed(judgeSwitch('x', steady, 2, 30, 6)), []);
+  // A slow start after the switch lengthens one gap, which passes.
+  assert.deepEqual(failed(judgeSwitch('x', [0, 2, 4, 6.4, 8.4, 10.4], 2, 30, 6)), []);
+  // A blank layer on a white scene is an edge between two flashes.
+  assert.deepEqual(failed(judgeSwitch('x', [0, 2, 4, 4.1, 6, 8, 10], 2, 30, 6)), ['x: no flash closer than a loop']);
+  // The film went back to its start: the next flash comes early.
+  assert.deepEqual(failed(judgeSwitch('x', [0, 2, 4, 5, 7, 9, 11], 2, 30, 6)), ['x: no flash closer than a loop']);
+  // Two frames short of the loop pass, three do not (30 fps: 1.9333 s and 1.9 s).
+  assert.deepEqual(failed(judgeSwitch('x', [0, 2, 3.934, 5.934, 7.934, 9.934], 2, 30, 5)), []);
+  assert.deepEqual(failed(judgeSwitch('x', [0, 2, 3.9, 5.9, 7.9, 9.9], 2, 30, 5)), ['x: no flash closer than a loop']);
+  // Too few flashes: a layer that stayed dark.
+  assert.deepEqual(failed(judgeSwitch('x', [0, 2], 2, 30, 6)), ['x: flashes of the clip']);
+  assert.deepEqual(failed(judgeSwitch('x', [], 2, 30, 6)), ['x: flashes of the clip']);
 });

@@ -64,6 +64,7 @@
 //! | `color=C` | `red`, `green`, or `blue` |
 //! | `alpha` | a `WebM` with an alpha channel, half transparent |
 //! | `crash-after=N` | after `N` frames, an error on stderr and exit 1 |
+//! | `empty=seek\|all` | a decode with `-ss`, or every decode, gets no picture: exit 1 without an output |
 //!
 //! | `sound` | the file has a sound track; with `-f avi … pipe:1` the picture and the sound come as an AVI |
 //! | `sound-channels=1\|2` | channels of that sound, 1 by default |
@@ -310,6 +311,14 @@ fn decode(args: &[String], file: &str) -> ExitCode {
             eprintln!("  Stream #0:1: Audio: opus, 48000 Hz, stereo, fltp");
         }
         eprintln!("At least one output file must be specified");
+        return ExitCode::FAILURE;
+    }
+    let seeks = args.iter().any(|arg| arg == "-ss");
+    if value("empty=").is_some_and(|which| which == "all" || (which == "seek" && seeks)) {
+        eprintln!(
+            "[out#0/avi @ 0x1] Nothing was written into output file, because at least one of its streams received no packets."
+        );
+        eprintln!("Conversion failed!");
         return ExitCode::FAILURE;
     }
     // BT.709 limited range for NV12.

@@ -1517,3 +1517,182 @@ fn a_film_resumed_from_a_seek_reports_the_position_in_the_file() {
     // It starts at the seek, and the run has played for a moment only.
     assert!(position > 600.0 && position < 1500.0, "{position}");
 }
+
+// --- Switching the sound of a film --------------------------------------------------------------
+
+/// Where in the file a decode starts, from its `-ss`. Zero without one.
+fn seek_of(decode: &str) -> f64 {
+    let mut words = decode.split_whitespace();
+    while let Some(word) = words.next() {
+        if word == "-ss" {
+            return words
+                .next()
+                .and_then(|value| value.parse().ok())
+                .expect("a number after -ss");
+        }
+    }
+    0.0
+}
+
+/// The place in the file of a picture of the first run of a film of 25 pictures per second: the
+/// frame numbers of a bench start at 1.
+#[expect(clippy::cast_precision_loss, reason = "a few hundred frames")]
+fn place_of(frame: &VideoFrame) -> f64 {
+    (frame.seq - 1) as f64 * 0.04
+}
+
+#[test]
+fn sound_switched_while_playing_goes_on_from_the_place() {
+    let bench = bench();
+    bench.store('a', "fake-video 16x16 frames=1000 sound");
+    let off = bench.play(key('a'));
+    let first = next_frame(off.source(), 0);
+    let shown = next_frame(off.source(), first.seq + 5);
+    let place = place_of(&shown);
+
+    // The renderer asks for the other sound, and lets go of the old one after.
+    let _on = bench.play(sound_key('a'));
+    drop(off);
+    // The manager shows the old picture at once: the new decode is what is waited for.
+    wait_until("a second decode", || bench.decodes('a').len() == 2);
+
+    let decodes = bench.decodes('a');
+    let seek = seek_of(&decodes[1]);
+    assert!(seek >= place - 0.001, "the film went back to {seek} s from {place} s");
+    assert!(seek < place + 1.0, "the film went on to {seek} s from {place} s");
+}
+
+#[test]
+fn an_old_session_that_closes_late_does_not_move_the_film_back() {
+    let bench = bench();
+    bench.store('a', "fake-video 16x16 frames=1000 sound");
+    let off = bench.play(key('a'));
+    let first = next_frame(off.source(), 0);
+    next_frame(off.source(), first.seq + 3);
+
+    let on = bench.manager.acquire(SessionKey::Video(sound_key('a')));
+    bench.manager.sweep(Instant::now());
+    drop(off);
+    let begun = next_frame(on.source(), 0);
+    let shown = next_frame(on.source(), begun.seq + 15);
+    // Where the second session is: where it began and the pictures since. A first picture handed
+    // over by the manager makes this one picture too high, which is why there is a picture's leeway.
+    #[expect(clippy::cast_precision_loss, reason = "a few frames")]
+    let place = seek_of(&bench.decodes('a')[1]) + (shown.seq - begun.seq) as f64 * 0.04 - 0.04;
+
+    // The idle session closes only now, long after the new one went past its place.
+    bench.manager.sweep(Instant::now() + Duration::from_secs(11));
+    let _again = bench.play(key('a'));
+    wait_until("a third decode", || bench.decodes('a').len() == 3);
+    let seek = seek_of(&bench.decodes('a')[2]);
+    assert!(seek >= place - 0.001, "the film went back to {seek} s from {place} s");
+}
+
+#[test]
+fn sound_switched_on_an_ended_film_stays_ended() {
+    let bench = bench();
+    bench.store('a', "fake-video 16x16 frames=5 sound");
+    let off = bench.play(key('a'));
+    let frames = all_frames(off.source());
+    let last = frames.last().expect("frames").seq;
+    wait_until("the end is reported", || {
+        bench.manager.film_states() == [(key('a'), FilmState::Ended)]
+    });
+
+    let on = bench.play(sound_key('a'));
+    drop(off);
+    // A replay would show five pictures of 40 ms: the catching up shows one.
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(
+        newest(on.source()).expect("a frame").seq,
+        last + 1,
+        "the film played again"
+    );
+    assert_eq!(
+        bench.manager.film_states(),
+        [(key('a'), FilmState::Ended)],
+        "it is still ended"
+    );
+}
+
+#[test]
+fn a_stop_just_before_the_switch_starts_at_the_first_frame() {
+    let bench = bench();
+    bench.store('a', "fake-video 16x16 frames=1000 sound");
+    let off = bench.play(key('a'));
+    let first = next_frame(off.source(), 0);
+    next_frame(off.source(), first.seq + 5);
+
+    // Nobody shows the film when it is stopped, so the new run waits and publishes nothing: the
+    // place of the stop is only in what the decoder saved when it took the restart.
+    drop(off);
+    bench.manager.film(&key('a'), FilmAction::Stop);
+    wait_until("the stop started the film again", || bench.decodes('a').len() == 2);
+    let on = bench.play(sound_key('a'));
+    wait_until("a third decode", || bench.decodes('a').len() == 3);
+    next_frame(on.source(), 0);
+
+    let decodes = bench.decodes('a');
+    assert!(!decodes[2].contains("-ss"), "not from the start: {}", decodes[2]);
+}
+
+#[test]
+fn sound_switched_while_paused_publishes_nothing_until_play() {
+    let bench = bench();
+    bench.store('a', "fake-video 16x16 frames=1000 sound");
+    let off = bench.play(key('a'));
+    let first = next_frame(off.source(), 0);
+    next_frame(off.source(), first.seq + 5);
+    bench.manager.film(&key('a'), FilmAction::Pause);
+    std::thread::sleep(Duration::from_millis(150));
+    let held = newest(off.source()).expect("a frame");
+
+    // The new session has the held picture from the manager, and its own first picture would be
+    // the same one, rounded: it must not replace it.
+    let on = bench.play(sound_key('a'));
+    drop(off);
+    wait_until("a second decode", || bench.decodes('a').len() == 2);
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        newest(on.source()).expect("a frame").seq,
+        held.seq,
+        "a new picture came"
+    );
+    assert_eq!(*on.source().status.borrow(), LiveStatus::Live);
+
+    bench.manager.film(&key('a'), FilmAction::Play);
+    let next = next_frame(on.source(), held.seq);
+    assert_eq!(next.seq, held.seq + 1);
+}
+
+/// `ffmpeg` 8 ends with an error when a start after the last picture leaves a stream empty. The
+/// place is saved, so without the second run the film would fail there on every attempt.
+#[test]
+fn a_film_that_goes_on_after_its_last_picture_starts_over() {
+    let bench = bench();
+    bench.store('a', "fake-video 16x16 frames=1000 sound empty=seek");
+    let off = bench.play(key('a'));
+    let first = next_frame(off.source(), 0);
+    next_frame(off.source(), first.seq + 5);
+
+    let on = bench.play(sound_key('a'));
+    drop(off);
+    wait_until("a third decode", || bench.decodes('a').len() == 3);
+    wait_until("live", || *on.source().status.borrow() == LiveStatus::Live);
+    let decodes = bench.decodes('a');
+    assert!(decodes[1].contains("-ss 0."), "{}", decodes[1]);
+    assert!(!decodes[2].contains("-ss"), "not from the start: {}", decodes[2]);
+    assert!(failure(on.source()).is_none());
+}
+
+#[test]
+fn a_file_without_any_picture_fails_and_is_not_tried_in_a_loop() {
+    let bench = bench();
+    bench.store('a', "fake-video 16x16 frames=1000 sound empty=all");
+    let video = bench.play(sound_key('a'));
+    wait_until("decode_failed", || failure(video.source()).is_some());
+    let error = failure(video.source()).expect("failed");
+    assert_eq!(error.code, "decode_failed");
+    assert!(error.message.contains("received no packets"), "{}", error.message);
+    assert_eq!(bench.decodes('a').len(), 1);
+}
