@@ -72,6 +72,15 @@ struct RecorderNow {
     free: Option<u64>,
 }
 
+/// The recorder's numbers, but only while a recording is starting, running, or ending. After it,
+/// `recording` is `null` and the old numbers are not shown.
+fn recorder_now(feed: &RecordingFeed) -> Option<RecorderNow> {
+    recording_active(*feed.state.borrow()).then(|| RecorderNow {
+        telemetry: feed.telemetry.borrow().clone(),
+        free: *feed.free.borrow(),
+    })
+}
+
 /// Starts the sampler task.
 pub(crate) fn spawn(inputs: Inputs) {
     let Inputs {
@@ -95,13 +104,7 @@ pub(crate) fn spawn(inputs: Inputs) {
                 continue;
             }
             // A late sample of a recording that just ended must not show the old numbers.
-            sampler.recorder = recording
-                .as_ref()
-                .filter(|_| recording_state.is_some_and(recording_active))
-                .map(|feed| RecorderNow {
-                    telemetry: feed.telemetry.borrow().clone(),
-                    free: *feed.free.borrow(),
-                });
+            sampler.recorder = recording.as_ref().and_then(recorder_now);
             let telemetry = telemetry.borrow().clone();
             let stats = sampler.sample(&telemetry, clock());
             publisher.publish(&ServerFrame::RuntimeStats { payload: stats });
@@ -423,7 +426,34 @@ mod tests {
         }
     }
 
-    fn recorder_now() -> RecorderNow {
+    #[test]
+    fn the_recorder_is_read_only_while_a_recording_is_active() {
+        let (state, state_rx) = watch::channel(RecordingState::Idle);
+        let (telemetry, telemetry_rx) = watch::channel(Telemetry::default());
+        let (free, free_rx) = watch::channel(Some(9_u64));
+        let feed = RecordingFeed {
+            state: state_rx,
+            telemetry: telemetry_rx,
+            free: free_rx,
+        };
+        for idle in [RecordingState::Idle, RecordingState::Error] {
+            state.send_replace(idle);
+            assert!(recorder_now(&feed).is_none(), "{idle:?}");
+        }
+        for busy in [
+            RecordingState::Starting,
+            RecordingState::Recording,
+            RecordingState::Stopping,
+        ] {
+            state.send_replace(busy);
+            assert_eq!(recorder_now(&feed).expect("active").free, Some(9), "{busy:?}");
+        }
+        free.send_replace(None);
+        telemetry.send_replace(Telemetry::default());
+        assert_eq!(recorder_now(&feed).expect("active").free, None);
+    }
+
+    fn sample_recorder() -> RecorderNow {
         RecorderNow {
             telemetry: Telemetry {
                 pid: None,
@@ -448,7 +478,7 @@ mod tests {
     #[test]
     fn the_recorders_numbers_are_in_recording_and_the_streams_stay_null() {
         let mut sampler = Sampler::new(None, None, None);
-        sampler.recorder = Some(recorder_now());
+        sampler.recorder = Some(sample_recorder());
         let stats = sampler.sample(&Telemetry::default(), "2026-12-17T12:00:00Z".to_owned());
         assert_eq!(stats.fps, Measured(None));
         assert_eq!(stats.speed, Measured(None));
