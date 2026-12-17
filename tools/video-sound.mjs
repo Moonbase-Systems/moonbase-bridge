@@ -27,6 +27,8 @@ export const LIMITS = {
   stopPlayMs: 100, // stop, then play: the same
   heldSlackSec: 1, // a held film shows no flash for the time it was held, less this
   liveReadings: 5, // `live` is judged on at least this many audio.levels readings
+  // `media-control-switch`: the sound of a playing film switched on and off.
+  switchFrames: 2, // two flashes are at least a loop apart, less this many frames
 };
 
 const sum = (values) => values.reduce((a, b) => a + b, 0);
@@ -356,4 +358,27 @@ export function judgePids(label, before, after) {
 export function judgeMediaState(label, films, sourceId, state) {
   const listed = films.find((film) => film.sourceId === sourceId)?.state ?? null;
   return [item(`${label}: media.state`, listed ?? 'not listed (plays)', state ?? 'not listed (plays)', listed === state)];
+}
+
+// `media-control-switch`: a film that loops with `periodSec` between its flashes, while its sound is
+// switched on and off. A switch must not blank the layer (the white scene behind it adds a rising
+// edge) and must not send the film back to its start (the next flash comes early). Both shorten a
+// gap, so no gap may be shorter than the loop less `switchFrames` frames. A start that is slow only
+// lengthens a gap, which is not judged here: `longest` is only reported.
+export function judgeSwitch(label, flashes, periodSec, fps, minFlashes, limits = LIMITS) {
+  const gaps = flashes.slice(1).map((time, i) => time - flashes[i]);
+  const out = [item(`${label}: flashes of the clip`, `${flashes.length}`, `at least ${minFlashes}`, flashes.length >= minFlashes)];
+  if (gaps.length === 0) return out;
+  const allowed = periodSec - limits.switchFrames / fps;
+  const shortest = Math.min(...gaps);
+  const longest = Math.max(...gaps);
+  out.push(
+    item(
+      `${label}: no flash closer than a loop`,
+      `shortest gap ${f1(shortest * 1000)} ms (longest ${f1(longest * 1000)} ms)`,
+      `at least ${f1(allowed * 1000)} ms`,
+      shortest >= allowed,
+    ),
+  );
+  return out;
 }

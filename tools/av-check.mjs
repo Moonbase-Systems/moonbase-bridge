@@ -46,13 +46,15 @@
 //   video-sound.mjs (beside this file), which has tests that run without Windows. Each says FAIL when
 //   Bridge does not advertise `visual_audio`.
 //
-//   `media.control` (stage 10) has four cases that run without names, in about 5 minutes:
+//   `media.control` (stage 10) has five cases that run without names, in about 6 minutes:
 //   media-control (pause, play, restart, stop and play of a film: the picture and the sound stop and go on
 //   together, the same decoder, `live` in audio.levels, the latency of restart and of stop then play),
 //   media-control-click (a steady tone: no step of a sample beyond the tone's own, in raw samples),
 //   media-control-once (a film that plays once: listed as ended, and play and restart start it again) and
 //   media-control-hold (a paused film stays paused through a fader change, the sound off and on, and 15 s
-//   in another scene). Each says FAIL when Bridge does not advertise `media_control`. Their limits are
+//   in another scene), and media-control-switch (the sound of a playing film switched off and on, at 5 s
+//   and at 15 s: the layer does not go blank and the film does not go back, judged by the gaps between the
+//   flashes). Each says FAIL when Bridge does not advertise `media_control`. Their limits are
 //   starting values (video-sound.mjs). `video-sound-twice` is not changed: two sources with one file
 //   still share one decoder, and are controlled together.
 //
@@ -105,6 +107,7 @@ import {
   judgePids,
   judgeSilence,
   judgeSteps,
+  judgeSwitch,
   longestGap,
   median as videoMedian,
   pairOffsets,
@@ -3100,6 +3103,34 @@ async function caseMediaControlHold(env) {
   });
 }
 
+// A film that plays, with its sound switched off and on, once after 5 s and once after 15 s of the
+// run (past the linger of 10 s of the first switch, so the second finds no session of the film).
+// The layer must not go blank and the film must not go back to its start.
+async function caseMediaControlSwitch(env) {
+  if (!needVisualAudio(env) || !needMediaControl(env)) return;
+  const clip = await makeVideoClip('media-control-switch', uuid(216));
+  await uploadAsset(clip);
+  const make = (channels) =>
+    buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0 }], channels: channels ? [{ sources: [0] }] : [], film: 'loop' });
+  await videoStream(env, 'media-control-switch', make(true), 40, async (client, recorder) => {
+    await sleep(5000);
+    await updateProject(client, make(false));
+    await sleep(3000);
+    await updateProject(client, make(true));
+    // 8 s into the run: the next switch is 15 s in.
+    await sleep(7000);
+    await updateProject(client, make(false));
+    await sleep(3000);
+    await updateProject(client, make(true));
+    await sleep(8000);
+    await recorder.stop();
+    checkNoSourceError(client, 'media-control-switch');
+    const measured = await measureVideoSound(recorder.file, 'media-control-switch');
+    // The recording is about 26 s of the film after the stream is live: 10 flashes of a 2 s loop.
+    report(judgeSwitch('sound switched', measured.flashes, 2, FRAME_RATE, 8));
+  });
+}
+
 // `once` is the mode a new Animation layer has. The film plays to its end, is listed as ended, and
 // both `play` and `restart` start it again, each with sound.
 async function caseMediaControlOnce(env) {
@@ -3161,6 +3192,7 @@ const CASES = {
   'media-control-click': { run: caseMediaControlClick, default: true },
   'media-control-once': { run: caseMediaControlOnce, default: true },
   'media-control-hold': { run: caseMediaControlHold, default: true },
+  'media-control-switch': { run: caseMediaControlSwitch, default: true },
   bench: { run: caseBench, default: true },
   'bench-preempt': { run: caseBenchPreempt, default: true, sync: true },
   'bench-refuse': { run: caseBenchRefuse, default: true, sync: true },
