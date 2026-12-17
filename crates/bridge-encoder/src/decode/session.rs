@@ -691,7 +691,7 @@ impl Player {
         };
         let Described { output, channels } = match output.recv_timeout(START_TIMEOUT) {
             Ok(described) => described,
-            Err(RecvTimeoutError::Disconnected) => return finish(0, false),
+            Err(RecvTimeoutError::Disconnected) => return without_output(finish(0, false), seek),
             Err(RecvTimeoutError::Timeout) => {
                 lock(&tail).push_back("no picture within 5 s".to_owned());
                 return finish(0, true);
@@ -1436,6 +1436,19 @@ fn read_stream(
         }
     }
     shared.ended.store(true, Ordering::Release);
+}
+
+/// How a decode that never described its output ended. `ffmpeg` 8 fails when a stream of the output
+/// got nothing, which is how a start after the last picture ends: the film then goes on from its
+/// start. A file that is really broken fails there too.
+fn without_output(run: Run, seek: Duration) -> Run {
+    match run {
+        Run::Failed(message) if !seek.is_zero() => {
+            tracing::debug!(?seek, %message, "nothing to show after the seek");
+            Run::Ended { frames: 0 }
+        }
+        run => run,
+    }
 }
 
 /// Keeps the last lines of `ffmpeg`'s errors and sends the description of its output: the picture,

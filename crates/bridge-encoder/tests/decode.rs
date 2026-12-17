@@ -1664,3 +1664,35 @@ fn sound_switched_while_paused_publishes_nothing_until_play() {
     let next = next_frame(on.source(), held.seq);
     assert_eq!(next.seq, held.seq + 1);
 }
+
+/// `ffmpeg` 8 ends with an error when a start after the last picture leaves a stream empty. The
+/// place is saved, so without the second run the film would fail there on every attempt.
+#[test]
+fn a_film_that_goes_on_after_its_last_picture_starts_over() {
+    let bench = bench();
+    bench.store('a', "fake-video 16x16 frames=1000 sound empty=seek");
+    let off = bench.play(key('a'));
+    let first = next_frame(off.source(), 0);
+    next_frame(off.source(), first.seq + 5);
+
+    let on = bench.play(sound_key('a'));
+    drop(off);
+    wait_until("a third decode", || bench.decodes('a').len() == 3);
+    wait_until("live", || *on.source().status.borrow() == LiveStatus::Live);
+    let decodes = bench.decodes('a');
+    assert!(decodes[1].contains("-ss 0."), "{}", decodes[1]);
+    assert!(!decodes[2].contains("-ss"), "not from the start: {}", decodes[2]);
+    assert!(failure(on.source()).is_none());
+}
+
+#[test]
+fn a_file_without_any_picture_fails_and_is_not_tried_in_a_loop() {
+    let bench = bench();
+    bench.store('a', "fake-video 16x16 frames=1000 sound empty=all");
+    let video = bench.play(sound_key('a'));
+    wait_until("decode_failed", || failure(video.source()).is_some());
+    let error = failure(video.source()).expect("failed");
+    assert_eq!(error.code, "decode_failed");
+    assert!(error.message.contains("received no packets"), "{}", error.message);
+    assert_eq!(bench.decodes('a').len(), 1);
+}
