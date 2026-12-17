@@ -9,7 +9,8 @@
 //   Without a name these cases run, in about 11 minutes: file, file-missing, overlay,
 //   overlay-policy, routing, ffmpeg-killed, sync, sync-effects, sync-offset, fade, and then, in
 //   about 5 more, the recordings of step R10: record, record-stream, record-rtmp-killed,
-//   record-killed, record-bridge-killed, record-profile. By name only: sync-long and record-long.
+//   record-killed, record-stalled, record-bridge-killed, record-profile. By name only: sync-long,
+//   record-long and open-folder.
 //   The sync cases and the record cases start Bridge with `--av-sync-test`, also for the cases
 //   before them: its devices open only when a document names them. `--minutes` is the length of
 //   `file` (1) and of `sync-long` and `record-long` (3 or more), `--fps` runs one frame rate of the
@@ -55,6 +56,16 @@
 //   in another scene). Each says FAIL when Bridge does not advertise `media_control`. Their limits are
 //   starting values (video-sound.mjs). `video-sound-twice` is not changed: two sources with one file
 //   still share one decoder, and are controlled together.
+//
+//   `record` and `record-stream` also read `runtime.stats.recording` (contract 1.13): the numbers of the
+//   recorder during each file, null between files, bytes that grow, no skipped frames, free space within
+//   1 GiB of the file system, and no sample 2 s after the end. `record-stalled` suspends the recorder's
+//   ffmpeg (by its PID only, with NtSuspendProcess) and expects `write_failed` within 34 s, the process
+//   gone, the stream's counters flat and a new recording that works. `open-folder` opens a window on the
+//   desktop, so it runs by name only: two `recording.openFolder` give one new Explorer window at our
+//   folder (read through Shell.Application, and only that window is closed), and a Bridge with a folder
+//   that does not exist refuses it. A suspended process is not a hung disk, and none of this covers a
+//   power cut, whether Explorer comes to the front, or NVENC and Quick Sync.
 //
 //   The record cases need the feature `recording`; without it they say FAIL and nothing else does.
 //   Bridge writes into `recordings` beside this script (`--recording-dir`), and every file that
@@ -112,6 +123,18 @@ import {
   withoutRunStarts,
   within,
 } from './video-sound.mjs';
+import {
+  judgeOpened,
+  judgeQuietAfter,
+  judgeRecordSamples,
+  judgeRecordingWindow,
+  judgeRefusal,
+  judgeStall,
+  newWindowsAt,
+  parseShellWindows,
+  suspendCommand,
+  suspendWorked,
+} from './recording-checks.mjs';
 
 // ---------------------------------------------------------------------------------------------
 // Settings
@@ -460,6 +483,7 @@ class Client {
     this.counter = 0;
     this.stats = null;
     this.statsAt = -Infinity;
+    this.statsLog = []; // every runtime.stats: { at, payload }
     this.levels = null; // [{ at, masterDb }]
     this.liveAt = null; // when `rtmp.state` said live
     this.liveMark = 0; // events from here on belong to the run that is live
@@ -524,6 +548,7 @@ class Client {
     if (type === 'runtime.stats') {
       this.stats = payload;
       this.statsAt = at;
+      this.statsLog.push({ at, payload });
       return;
     }
     if ((type === 'ack' || type === 'error') && id && this.pending.has(id)) {
@@ -2023,6 +2048,11 @@ async function caseRecord(env) {
     check('recording ended', ended.state.state, 'idle', ended.state.state === 'idle');
     check('recording.state on the way', recording.states().join(', '), 'starting, recording, stopping, idle', /^(starting, )*recording, stopping, idle$/.test(recording.states().join(', ')));
     checkSession(client, sessionMark, 'ready');
+    // runtime.stats.recording (contract 1.13): numbers of the recorder while the session is `ready`, and
+    // no sample once the recording has ended.
+    report(judgeRecordSamples('stats', client.statsLog, recording.at + 1500, ended.at - ended.ms, freeBytesOf(RECORDING_DIR)));
+    await sleepUntil(ended.at + 3500);
+    report(judgeQuietAfter('stats', client.statsLog, ended.at, now()));
     const bytes = fs.statSync(recording.file).size;
     const probe = await probeFile(recording.file);
     checkPicture('file', probe, { width, height, fps });
@@ -2053,6 +2083,12 @@ async function caseRecord(env) {
     }
   });
   await recordFolderError(env);
+}
+
+// Free bytes of the disk of `dir`, as the file system says.
+function freeBytesOf(dir) {
+  const stat = fs.statfsSync(dir);
+  return Number(stat.bavail) * Number(stat.bsize);
 }
 
 // The recording folder cannot be made: a file stands where the folder should go. Bridge is started
@@ -2097,7 +2133,10 @@ async function caseRecordStream(env) {
       await sleepUntil(recording.asked + CYCLE_SECONDS * 1000);
       const ended = await stopRecording(client, recording);
       check(`recording ${i + 1} ended`, ended.state.state, 'idle', ended.state.state === 'idle');
-      await sleep(1000);
+      // `recording` is set in the file and null between the files, while the stream's samples go on.
+      report(judgeRecordingWindow(`recording ${i + 1}: runtime.stats.recording set`, client.statsLog, recording.at + 1500, ended.at - ended.ms, true));
+      await sleep(3500);
+      report(judgeRecordingWindow(`after recording ${i + 1}: runtime.stats.recording null`, client.statsLog, ended.at + 2000, now(), false));
     }
     const to = counters(client);
     checkSession(client, sessionMark, 'running', 'session while recording');
@@ -2150,6 +2189,102 @@ async function caseRecordRtmpKilled(env) {
     checkSkipped('file', measured.luma, fps, measured.matched);
     checkSync('file', measured, { fps, seconds: 20 });
   });
+}
+
+// The recorder's ffmpeg is suspended (by its PID, and nothing else): the file stops growing while the
+// process stays alive, as with a drive that does not answer. Bridge ends the recording with
+// `write_failed` (15 s without growth, then the stop with its 15 s grace), the stream does not notice,
+// the process is gone, and a new recording works. A suspended process is not a hung disk: this checks
+// the watchdog, not the drive.
+async function caseRecordStalled(env) {
+  if (!needRecording(env)) return;
+  const doc = recordingDocument(env);
+  await withStream(env, 'record-stalled', doc, { record: false, sceneId: SYNC_SCENE }, async (client) => {
+    const from = await startCounters(client);
+    const recording = await startRecording(client);
+    await sleepUntil(recording.at + 6000);
+    const pid = await findRecorder(env, recording.file); // searched before the suspend is timed
+    const marked = client.mark();
+    const suspendedAt = now();
+    let suspended = false;
+    try {
+      suspended = suspendWorked(await powershell(suspendCommand(pid)));
+      check('the recorder is suspended', `PID ${pid}`, 'NtSuspendProcess answered 0', suspended);
+      if (!suspended) return;
+      info('suspended', `ffmpeg PID ${pid} of the recording, child of Bridge ${env.bridgePid}`);
+      const failed = await client.waitFor(isRecordingState('error'), 45000, 'recording.state error', marked).catch(() => null);
+      report(judgeStall('stalled recorder', failed, suspendedAt));
+      await sleep(2000);
+      const left = await stillRunning([pid]);
+      check('the suspended recorder is gone', left.length ? 'still running' : 'gone', 'gone', left.length === 0);
+    } finally {
+      // Never leave it suspended: a Bridge that failed to end it would hold the file.
+      if (suspended && (await stillRunning([pid]).catch(() => [pid])).length) await powershell(suspendCommand(pid, true)).catch(() => {});
+    }
+    checkGrowth('stream while the recorder was stalled', from, counters(client));
+    const again = await startRecording(client);
+    await sleepUntil(again.at + 4000);
+    const ended = await stopRecording(client, again);
+    check('a new recording after the stall', `${ended.state.state}, ${again.name}`, 'idle, another file', ended.state.state === 'idle' && again.name !== recording.name);
+  });
+}
+
+// The open Explorer windows: `HWND path` lines, the path being the folder each one shows.
+function explorerWindows() {
+  return powershell(
+    `$shell = New-Object -ComObject Shell.Application; ` +
+      `foreach ($w in $shell.Windows()) { try { [Console]::Out.WriteLine('{0} {1}', $w.HWND, $w.Document.Folder.Self.Path) } catch {} }; ` +
+      `[Console]::Out.WriteLine('end')`,
+  ).then(parseShellWindows);
+}
+
+// Closes the Explorer windows with these HWNDs and no others.
+function closeExplorerWindows(hwnds) {
+  if (!hwnds.length || !hwnds.every(Number.isInteger)) return Promise.resolve();
+  return powershell(
+    `$want = @(${hwnds.join(',')}); $shell = New-Object -ComObject Shell.Application; ` +
+      `foreach ($w in $shell.Windows()) { try { if ($want -contains [int]$w.HWND) { $w.Quit() } } catch {} }; [Console]::Out.WriteLine('end')`,
+  ).catch(() => {});
+}
+
+// By name only: it opens a window on the desktop of the person running this. Two requests give ONE new
+// Explorer window at our folder, and only that window is closed. Then Bridge is started with a folder
+// that does not exist: the command is refused, nothing is made and nothing opens.
+async function caseOpenFolder(env) {
+  if (!needRecording(env)) return;
+  const advertised = env.features.includes('recording_open_folder');
+  if (!check('feature recording_open_folder', advertised ? 'advertised' : 'missing', 'advertised on Windows', advertised)) return;
+  // The folder must exist: a short recording makes it.
+  await withSession(env, 'open-folder', recordingDocument(env), {}, async (client) => {
+    const recording = await startRecording(client);
+    await sleepUntil(recording.at + 2000);
+    await stopRecording(client, recording);
+    const before = await explorerWindows();
+    await client.request('recording.openFolder', {});
+    await client.request('recording.openFolder', {}); // within 2 s: acknowledged, nothing opens
+    await sleep(3000);
+    const after = await explorerWindows();
+    const opened = newWindowsAt(before, after, RECORDING_DIR);
+    report(judgeOpened('open folder', opened, 2));
+    await closeExplorerWindows(opened.map((window) => window.hwnd));
+  });
+  // A folder that does not exist yet: refused, not made, nothing opens.
+  const missing = path.join(WORK_DIR, 'no-such-folder', 'recordings');
+  await restartBridge(env, missing);
+  try {
+    await withSession(env, 'open-folder-missing', recordingDocument(env), {}, async (client) => {
+      const before = await explorerWindows();
+      const refused = await client.request('recording.openFolder', {}).then(() => null, (error) => error.message);
+      report(judgeRefusal('folder that does not exist: recording.openFolder', refused, 'recording_failed', 'folder_unavailable'));
+      check('nothing was made', fs.existsSync(missing) ? 'the folder is there' : 'no folder', 'no folder', !fs.existsSync(missing));
+      await sleep(1500);
+      const opened = newWindowsAt(before, await explorerWindows(), missing);
+      check('no window opened', `${opened.length}`, '0', opened.length === 0);
+      await closeExplorerWindows(opened.map((window) => window.hwnd));
+    });
+  } finally {
+    await restartBridge(env);
+  }
 }
 
 // The recorder's ffmpeg is killed: its state is `error` quickly, the stream does not notice, and the
@@ -3144,6 +3279,8 @@ const CASES = {
   'record-stream': { run: caseRecordStream, default: true, sync: true },
   'record-rtmp-killed': { run: caseRecordRtmpKilled, default: true, sync: true },
   'record-killed': { run: caseRecordKilled, default: true, sync: true },
+  'record-stalled': { run: caseRecordStalled, default: true, sync: true },
+  'open-folder': { run: caseOpenFolder, default: false, sync: true },
   'record-bridge-killed': { run: caseRecordBridgeKilled, default: true, sync: true },
   'record-profile': { run: caseRecordProfile, default: true, sync: true },
   'record-long': { run: caseRecordLong, default: false, sync: true },
