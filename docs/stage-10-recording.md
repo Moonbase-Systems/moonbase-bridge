@@ -125,16 +125,16 @@ Windows (RX 9070 XT, AMF, MediaMTX), 16 grudnia 2026:
 7. **Dysk wirtualny z limitem** (VHD) dla ręcznego sprawdzenia `disk_low` i `disk_full`. Automatyczne testy wstrzykują wolne miejsce.
 8. **Ponad dwie godziny** (`record-long`): pamięć Bridge rośnie o mniej niż 50 MB, uchwyty o mniej niż 20, synchronizacja początek do końca w granicach 5 ms.
 
-## Sprawdzenia na Windows dla R11 do R13 (do uruchomienia przez właściciela)
+## Wyniki na Windows dla R11 do R13 (17 grudnia 2026)
 
-`av-check` ma nowe punkty, których nie uruchomiono na Linuksie (Windows sprawdza właściciel):
+Drugi Bridge, port 9573, AMF i MediaMTX. Przypadki `record`, `record-stream`, `record-rtmp-killed`, `record-killed`, `record-stalled`, `record-bridge-killed`, `record-profile` i `open-folder`: 159 sprawdzeń, wszystkie przeszły.
 
-- `record` (rozszerzony): próbki `runtime.stats.recording` przy sesji `ready`, `bytes` rosną, `skippedFrames` to 0, `freeBytes` w granicach 1 GiB od `fs.statfsSync`, po `idle` 2 s bez nowej próbki.
-- `record-stream` (rozszerzony): `recording` ustawione w czasie każdego pliku i `null` między plikami.
-- `record-stalled` (nowy, domyślny): zawieszenie `ffmpeg` rejestratora przez `NtSuspendProcess` (tylko po PID), oczekiwane `write_failed` w 34 s, brak procesu, liczniki transmisji bez zmian i nowe nagranie, które działa.
-- `open-folder` (nowy, tylko po nazwie, bo otwiera okno na pulpicie): dwa żądania dają jedno nowe okno Eksploratora z naszym folderem (odczyt przez `Shell.Application`, zamykane tylko to okno), potem Bridge z folderem, którego nie ma, odmawia z `recording_failed`.
+- **Statystyki bez transmisji:** 17 z 17 próbek ma `recording`, `bytes` rosną, `skippedFrames` to 0, pola transmisji są puste, `freeBytes` zgadza się z systemem plików. Po `idle` nie przychodzi żadna próbka.
+- **Statystyki przy transmisji:** `recording` jest ustawione w czasie każdego z trzech plików i `null` między nimi.
+- **Zawieszony rejestrator:** `write_failed` po 32,0 s (limit 34 s), proces znika, liczniki transmisji się nie zmieniają, a nowe nagranie działa.
+- **Folder:** dwa żądania dały jedno okno Eksploratora. Folder, którego nie ma, daje `folder_unavailable` i nie powstaje.
 
-Granice: zawieszony proces to nie zawieszony dysk. Nie sprawdzono utraty zasilania, tego, czy Eksplorator wychodzi na wierzch, ani NVENC i Quick Sync.
+Nie sprawdzono: prawdziwie zawieszonego dysku (test zawiesza proces, nie dysk), utraty zasilania, tego, czy Eksplorator wychodzi na wierzch, NVENC i Quick Sync.
 
 ## Kamień milowy
 
