@@ -469,6 +469,7 @@ impl Player {
         // A stop or a restart of a film nobody had open: it starts at the first frame.
         if self.film().take_from_start() {
             position = Position::default();
+            self.save(position);
         }
         loop {
             self.film().set_ended(position.ended);
@@ -482,6 +483,7 @@ impl Player {
                 Run::Restart => {
                     lock(&self.control.state).restart = false;
                     position = Position::default();
+                    self.save(position);
                     self.film().set_ended(false);
                 }
                 // Nothing left after the seek: the range starts past the end of the file.
@@ -494,15 +496,18 @@ impl Player {
                         offset: Duration::ZERO,
                         ended: !self.key.looping,
                     };
+                    self.save(position);
                 }
                 Run::Ended { .. } => {
                     position.ended = true;
+                    self.save(position);
                     // Reported without a lock or a wait: the manager reads it.
                     self.film().set_ended(true);
                     if !self.hold() {
                         break;
                     }
                     position = Position::default();
+                    self.save(position);
                     self.film().set_ended(false);
                 }
                 Run::Held => {
@@ -516,8 +521,23 @@ impl Player {
                 }
             }
         }
-        let forget = self.key.restart_on_activate && lock(&self.control.state).idle;
-        self.library.remember(&self.key, (!forget).then_some(position));
+        // The place is saved as the film plays, so that a session that opens meanwhile goes on
+        // from it, and one that closes late does not move the film back. A film that restarts on
+        // activation is not shared between sessions: it is saved when its session closes.
+        if self.key.restart_on_activate {
+            let forget = lock(&self.control.state).idle;
+            self.library.remember(&self.key, (!forget).then_some(position));
+        } else if lock(&self.control.state).restart {
+            // A restart nobody took before the session closed: the film starts over.
+            self.save(Position::default());
+        }
+    }
+
+    /// Saves where the film is, as the newest news of it. The last writer wins.
+    fn save(&self, position: Position) {
+        if !self.key.restart_on_activate {
+            self.library.remember(&self.key, Some(position));
+        }
     }
 
     /// What the operator did to this film.
@@ -704,6 +724,7 @@ impl Player {
                 };
                 self.publish(output, alpha, std::mem::replace(&mut data, vec![0; length]), due);
                 position.offset = self.offset(input, seek, frames, None);
+                self.save(*position);
                 if !self.key.autoplay {
                     // The picture is here: `ffmpeg` has nothing more to do.
                     finish(1, true);
@@ -715,6 +736,7 @@ impl Player {
         if catching_up && frames > 0 && !lock(&self.control.state).interrupted() {
             self.publish(output, alpha, last, MediaClock::now_ns());
             position.offset = self.offset(input, seek, frames - 1, None);
+            self.save(*position);
         }
         // The pipe is closed or nobody wants more. A partial frame counts as the end.
         let interrupted = lock(&self.control.state).interrupted();
@@ -1133,6 +1155,7 @@ impl Player {
                 Due::Drop => dropped += 1,
             }
             position.offset = self.offset(decode.input, decode.seek, frames, self.measured_period());
+            self.save(*position);
             frames += 1;
         }
         frames
