@@ -66,10 +66,19 @@ Kroki 1 do 8 zrobione na Linuksie (cross-build przez cargo-xwin). Nic nie urucho
 
 - Na Windowsie: podwójne kliknięcie, `stop-bridge.cmd`, SmartScreen dla plików ze zipa, czysty komputer bez narzędzi programisty, Bridge na runnerze GitHuba bez GPU.
 - Czy każdy z 91 wpisów `scripts.d` BtbN przypina swoje źródło. Przeczytano tylko x264.
-- Nagłówków produkcyjnych Studio (`nuxt-security`: `img-src 'self' data:`, `camera: []`) w działaniu. Z konfiguracji wynika, że `/program.mjpeg` i kamery przeglądarki byłyby zablokowane. To osobne zadanie przed wydaniem.
 - Tego, jak przeglądarki pytają dziś o dostęp do sieci lokalnej.
 - Punkty GPL pochodzą z licencji, FSF FAQ i ffmpeg.org. To nie jest porada prawna.
 - Workflow `release.yaml` nigdy nie był uruchomiony.
+
+## Nagłówki produkcyjne Studio (19 grudnia 2026)
+
+Poprawione w Studio na `dev` 16 grudnia (`config/security.ts`). Sprawdzone 19 grudnia na buildzie produkcyjnym zbudowanym jak w Dockerfile (warstwa `moonbase-core` z GitHuba), uruchomionym lokalnie na porcie 3100:
+
+- `Permissions-Policy`: `camera=(self), display-capture=(self), fullscreen=(self), microphone=(self)`.
+- `Content-Security-Policy`: `img-src 'self' data: blob: https: http://127.0.0.1:9473`, bez `connect-src`, więc `fetch` i WebSocket do Bridge nie są ograniczone.
+- **`upgrade-insecure-requests` nie dotyka Bridge.** W Chromium 160 (headless) `fetch` do `/health`, obraz `/program.mjpeg` i WebSocket `/ws` na `127.0.0.1:9473` zostały na `http`/`ws`. Obraz z innego hosta (`http://example.test`) poszedł na `https`, więc dyrektywa działała.
+
+Nie sprawdzono: Firefoksa i Safari, prawdziwej strony HTTPS (strona testowa była na `http`, a przeglądarka może traktować adres lokalny inaczej ze strony HTTPS) i pytania przeglądarki o dostęp do sieci lokalnej, połączenia z Bridge, który wpuszcza adres produkcyjny.
 
 ## Poza etapem
 
