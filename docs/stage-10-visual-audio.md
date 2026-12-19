@@ -147,7 +147,17 @@ Wszystkie pary mieszczą się w 40 ms i nic nie rośnie od pierwszej pętli do o
 
 ## Czego nie sprawdzono
 
-- Dwugodzinnego `video-sound-long` i słuchania odsłuchu (`--monitor`).
+- Słuchania odsłuchu (`--monitor`). Dwugodzinny `video-sound-long` jest sprawdzony (niżej).
 - Plików układu od właściciela (dwa prawdziwe projekty) jeszcze nie ma.
 - Testu `flash_and_beep_stay_together_when_the_sound_is_shorter_than_the_picture` nie uruchomiono na `ffmpeg` 8: lokalnie jest 6.1.1 i test się pomija z komunikatem. Na Windows z przypiętym `ffmpeg.exe` powinien się wykonać.
 - Bridge ogłasza `visual_audio` tylko z miksem, rendererem, otwartym magazynem assetów i `ffmpeg` (testy w `main.rs`), a na Linuksie miks się nie ogłasza, więc cechy nie widać poza Windows.
+
+## Dwie godziny na Windows (19 grudnia 2026)
+
+`just av-check-win video-sound-long --minutes 120 --allow-running`, wersja z `dev` (7f03dcd), osobny Bridge: **38 z 38.** Film z dźwiękiem w pętli na transmisji przez 120 minut.
+
+- Na początku, w środku i na końcu po 29 błysków z piknięciem. Średnia dźwięk minus obraz −1,3, −0,7 i −1,8 ms, najgorsza para 15,2 ms (limit 40 ms). Średnie początek do środka 0,6 ms, początek do końca −0,5 ms.
+- Pamięć prywatna Bridge 576,9 do 577,2 MB, uchwyty 469 do 471. `filledMs`, `droppedMs` i pominięte klatki: 0. Transmisja bez błędu RTMP.
+- Rdzenie: Bridge 0,07, `ffmpeg` 0,04. Prędkość kodera od 0,871 do 1, dryf zegara od −2,7 do 0,4 ppm.
+
+Log: `plans-stage10/win-logs/long-video.log` poza repozytorium.

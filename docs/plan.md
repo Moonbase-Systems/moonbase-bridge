@@ -120,11 +120,11 @@ Zamknięty na Windows 14 grudnia 2026: kamień milowy sprawdzony (RX 9070 XT), 2
 
 ## 10. Później w tym samym terminie
 
-Zamknięty 19 grudnia 2026 (po terminie 18 grudnia o jeden dzień, przez przebiegi dwugodzinne). Kod jest na `dev`, kontrakt 1.13. Pełny domyślny `av-check` na Windows: 526 z 528 sprawdzeń, oba odstępstwa wyjaśnione w [stage-10-visual-audio.md](./stage-10-visual-audio.md). Punkty, które nie weszły, są w rozdziale 11.
+Zamknięty 20 grudnia 2026, po terminie 18 grudnia, przez przebiegi dwugodzinne. Kod jest na `dev`, kontrakt 1.13. Pełny domyślny `av-check` na Windows: 526 z 528 sprawdzeń, oba odstępstwa wyjaśnione w [stage-10-visual-audio.md](./stage-10-visual-audio.md). Punkty, które nie weszły, są w rozdziale 11.
 
 - [x] Przejścia między scenami na programie ([stage-10-transitions.md](./stage-10-transitions.md)).
-- [x] Nagrywanie na maszynie Bridge: katalog, `mkv`, koder sprzętowy, statystyki nagrania, otwieranie folderu, czuwak zawieszonego zapisu ([stage-10-recording.md](./stage-10-recording.md)). Dwugodzinne nagranie: WYNIK_RECORD. Nie sprawdzono NVENC i QSV.
-- [x] Dźwięk warstw wideo i animacji w miksie Program, sterowanie filmem, zgodność obrazu w edytorze z dźwiękiem i film bez migania przy zmianie dźwięku ([stage-10-visual-audio.md](./stage-10-visual-audio.md)). Dwugodzinny przebieg: WYNIK_VIDEO.
+- [x] Nagrywanie na maszynie Bridge: katalog, `mkv`, koder sprzętowy, statystyki nagrania, otwieranie folderu, czuwak zawieszonego zapisu ([stage-10-recording.md](./stage-10-recording.md)). Dwugodzinne nagranie 1080p30 z transmisją 19 i 20 grudnia: 52 z 52, plik 7196,8 s bez brakujących klatek, synchronizacja początek do końca 0,6 ms, pamięć +0,5 MB. Nie sprawdzono NVENC i QSV.
+- [x] Dźwięk warstw wideo i animacji w miksie Program, sterowanie filmem, zgodność obrazu w edytorze z dźwiękiem i film bez migania przy zmianie dźwięku ([stage-10-visual-audio.md](./stage-10-visual-audio.md)). Dwugodzinny przebieg `video-sound-long` 19 grudnia: 38 z 38, średnia początek do końca −0,5 ms, pamięć +0,3 MB, uchwyty +2.
 - [x] Kreator konfiguracji w Studio: pomiar renderera i koderów, propozycja rozdzielczości, klatkażu i kodera, cofanie zmian ([stage-10-benchmark.md](./stage-10-benchmark.md)). Wybór karty renderera i test łącza z Twitchem przeniesione do rozdziału 11.
 - [x] Paczka `windows-x64` z CI i `release.yaml` (szkic wydania po tagu), sprawdzona na Windows z rozpakowanego zipa ([stage-10-release.md](./stage-10-release.md)). Nic nie jest opublikowane.
 - [ ] Paczki `windows-arm64`, `linux-x64`, `linux-arm64` i link „Pobierz Bridge” w Studio: rozdział 11.
