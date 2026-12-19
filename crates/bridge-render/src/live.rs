@@ -239,17 +239,7 @@ impl LiveTextures {
         wanted: &[(SourceId, Wanted)],
     ) {
         self.used.clear();
-        let gone: Vec<SourceId> = self
-            .sources
-            .keys()
-            .filter(|id| !wanted.iter().any(|(wanted_id, _)| wanted_id == *id))
-            .cloned()
-            .collect();
-        for id in gone {
-            if let Some(mut live) = self.sources.remove(&id) {
-                self.releasing.extend(live.held.take());
-            }
-        }
+        self.retain_wanted(wanted);
         for (id, request) in wanted {
             let live = self.sources.entry(id.clone()).or_insert_with(|| Live {
                 subscription: None,
@@ -262,23 +252,9 @@ impl LiveTextures {
             });
             live.unavailable = None;
             match request {
-                Wanted::Unavailable(error) => {
-                    live.subscription = None;
-                    live.asked = None;
-                    live.uploaded = None;
-                    live.yuv = None;
-                    self.releasing.extend(live.held.take());
-                    live.unavailable = Some(error.clone());
-                }
+                // `retain_wanted` already reset what a changed key or an unavailable source holds.
+                Wanted::Unavailable(error) => live.unavailable = Some(error.clone()),
                 Wanted::Session(key) => {
-                    // A key that changed (another display, the cursor toggled, another camera mode)
-                    // is another session.
-                    if live.asked.as_ref().is_some_and(|asked| asked != key) {
-                        live.subscription = None;
-                        live.uploaded = None;
-                        live.yuv = None;
-                        self.releasing.extend(live.held.take());
-                    }
                     if live.subscription.is_none()
                         && let Some(manager) = &self.manager
                     {
@@ -299,6 +275,48 @@ impl LiveTextures {
                 converter: &mut self.converter,
             };
             live.upload(device, queue, layout, &mut shared);
+        }
+    }
+
+    /// Lets go of what `wanted` no longer asks for, and of the session of a source whose key
+    /// changed or that cannot have one. It never acquires: a sleeping renderer calls this alone, so
+    /// the sessions of an old document can close while nobody draws. Sources `wanted` still names
+    /// keep their subscription and picture.
+    pub(crate) fn retain_wanted(&mut self, wanted: &[(SourceId, Wanted)]) {
+        let gone: Vec<SourceId> = self
+            .sources
+            .keys()
+            .filter(|id| !wanted.iter().any(|(wanted_id, _)| wanted_id == *id))
+            .cloned()
+            .collect();
+        for id in gone {
+            if let Some(mut live) = self.sources.remove(&id) {
+                self.releasing.extend(live.held.take());
+            }
+        }
+        for (id, request) in wanted {
+            let Some(live) = self.sources.get_mut(id) else {
+                continue;
+            };
+            match request {
+                Wanted::Unavailable(_) => {
+                    live.subscription = None;
+                    live.asked = None;
+                    live.uploaded = None;
+                    live.yuv = None;
+                    self.releasing.extend(live.held.take());
+                }
+                // A key that changed (another display, the cursor toggled, another camera mode)
+                // is another session.
+                Wanted::Session(key) => {
+                    if live.asked.as_ref().is_some_and(|asked| asked != key) {
+                        live.subscription = None;
+                        live.uploaded = None;
+                        live.yuv = None;
+                        self.releasing.extend(live.held.take());
+                    }
+                }
+            }
         }
     }
 

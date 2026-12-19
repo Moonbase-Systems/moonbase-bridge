@@ -862,6 +862,14 @@ impl Compositor {
         }
     }
 
+    /// Lets go of the live sources `scene` no longer shows, like [`Compositor::update_live`] but
+    /// without subscribing to anything or uploading. A sleeping renderer calls it so the sessions
+    /// of an old document can close.
+    pub fn prune_live(&mut self, project: &Project, scene: Option<&Scene>) {
+        let wanted = scene.map(|scene| live::wanted(project, scene)).unwrap_or_default();
+        self.live.retain_wanted(&wanted);
+    }
+
     /// Says when the tick drawn next was due and how long a tick is. The next `update_live` hands it
     /// to the video decoders instead of the time the draw began, so a slow draw does not move their
     /// phase.

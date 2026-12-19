@@ -36,6 +36,9 @@ const FINE_WAIT: Duration = Duration::from_millis(20);
 /// How long that part sleeps before it looks at the demand again.
 const FINE_SLICE: Duration = Duration::from_millis(2);
 
+/// How often a sleeping renderer looks at the document for sources the scene no longer shows.
+const PRUNE_POLL: Duration = Duration::from_millis(250);
+
 /// How many publications the bus remembers. The GPU often gives two frames back at once, so at
 /// 60 fps this covers a consumer that wakes 33 ms late.
 const RECENT_FRAMES: usize = 4;
@@ -847,10 +850,53 @@ impl Loop {
             state = demand.lock();
         }
         let slept = state.consumers == 0;
+        if slept && !state.shutdown {
+            // Let go of what the scene shown now no longer needs, so its sessions can close.
+            drop(state);
+            self.prune_live();
+            state = demand.lock();
+        }
         while state.consumers == 0 && !state.shutdown {
-            state = demand.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+            state = demand
+                .changed
+                .wait_timeout(state, PRUNE_POLL)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+            // A document or scene sent while asleep: its old sources close without a draw.
+            if state.consumers == 0 && !state.shutdown && self.view.has_changed().unwrap_or(false) {
+                drop(state);
+                self.prune_live();
+                state = demand.lock();
+            }
         }
         (!state.shutdown).then_some(slept)
+    }
+
+    /// While asleep: releases the live sources the current scene does not show. It never subscribes
+    /// to anything, and leaves a lost device and its recovery alone.
+    fn prune_live(&mut self) {
+        // Marks the view seen: the loop only reads it with `borrow`.
+        let view = self.view.borrow_and_update().clone();
+        let Some(project) = view.project.clone() else {
+            return;
+        };
+        if self.recovery.is_some() {
+            return;
+        }
+        let Some(compositor) = self.compositor.as_deref_mut() else {
+            return;
+        };
+        match catch_unwind(AssertUnwindSafe(|| {
+            if compositor.device_problem().is_some() {
+                return None;
+            }
+            compositor.prune_live(&project.project, view.scene());
+            Some(compositor.live_sources())
+        })) {
+            Ok(Some(live)) => *self.stats.live.lock().unwrap_or_else(PoisonError::into_inner) = live,
+            Ok(None) => {}
+            Err(panic) => self.pending_loss = Some(self.loss_after_panic(panic)),
+        }
     }
 
     /// Waits for the frames in flight, unless the device is gone.

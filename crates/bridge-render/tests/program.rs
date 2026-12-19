@@ -2,15 +2,18 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bridge_contract::SceneId;
-use bridge_platform::{MediaClock, TickHint};
+use bridge_platform::{
+    LiveError, LiveSink, MediaClock, Session, SessionFactory, SessionKey, SourceManager, TickHint, VideoFrame,
+};
 use bridge_project::Project;
 use bridge_render::{Compositor, Frame, FrameBus, ProgramRenderer, Size};
 use bridge_session::{LoadedProject, ProgramView};
-use common::{HEIGHT, WIDTH, gpu, project_with, scene};
+use common::{HEIGHT, WIDTH, document_with, gpu, parse, project_with, scene, transform};
 use serde_json::json;
 use tokio::sync::watch;
 
@@ -674,4 +677,213 @@ fn a_missing_mask_is_reported_on_its_source_and_hides_the_element() {
     );
     std::thread::sleep(Duration::from_millis(300));
     assert!(events.try_recv().is_err(), "the error went out more than once");
+}
+
+// ---- A sleeping renderer and the sources of the document it left ----
+
+const SCREEN_SOURCE: &str = "00000000-0000-4000-8000-000000000007";
+
+#[derive(Default)]
+struct Sinks(Mutex<HashMap<SessionKey, LiveSink>>);
+
+struct Factory(Arc<Sinks>);
+
+struct Open;
+
+impl Session for Open {}
+
+impl SessionFactory for Factory {
+    fn open(&self, key: &SessionKey, sink: LiveSink) -> Result<Box<dyn Session>, LiveError> {
+        self.0.0.lock().expect("sinks").insert(key.clone(), sink);
+        Ok(Box::new(Open))
+    }
+}
+
+fn display(id: &str) -> SessionKey {
+    SessionKey::Display {
+        id: id.to_owned(),
+        cursor: true,
+    }
+}
+
+/// A document whose first scene (`RED`) shows the screen source on `display_id`, and whose second
+/// scene (`BLUE`) shows `blue_shows_screen`'s choice: the same screen or nothing.
+fn screen_project(display_id: &str, revision: u64, blue_shows_screen: bool) -> Arc<LoadedProject> {
+    let screen = |number: u32| {
+        json!({
+            "id": format!("00000000-0000-4000-8000-{number:012}"),
+            "name": "Screen",
+            "parentGroupId": null,
+            "transform": transform(0.0, 0.0, 200.0, 100.0),
+            "crop": { "left": 0, "right": 0, "top": 0, "bottom": 0 },
+            "appearance": { "opacity": 1 },
+            "effects": [],
+            "visibility": true,
+            "locked": false,
+            "type": "screen",
+            "sourceId": SCREEN_SOURCE,
+            "settings": { "fitMode": "fill", "cornerRadius": 0, "maskSourceId": null, "showCursor": true }
+        })
+    };
+    let background = json!({ "kind": "color", "color": "#000000" });
+    let mut document = document_with(vec![
+        scene(RED, background.clone(), vec![screen(10)], &[]),
+        scene(
+            BLUE,
+            background,
+            if blue_shows_screen { vec![screen(11)] } else { vec![] },
+            &[],
+        ),
+    ]);
+    for source in document["project"]["sources"].as_array_mut().expect("sources") {
+        if source["id"] == SCREEN_SOURCE {
+            source["displayId"] = json!(display_id);
+        }
+    }
+    Arc::new(LoadedProject {
+        revision,
+        project: parse(document),
+        issues: Vec::new(),
+    })
+}
+
+struct Asleep {
+    running: Running,
+    manager: Arc<SourceManager>,
+    sinks: Arc<Sinks>,
+}
+
+/// Draws `initial` once with a consumer, then drops the consumer and waits until the renderer sleeps.
+fn put_to_sleep(initial: &Arc<LoadedProject>) -> Option<Asleep> {
+    let sinks = Arc::new(Sinks::default());
+    let manager = Arc::new(SourceManager::manual(
+        Box::new(Factory(Arc::clone(&sinks))),
+        Duration::from_secs(10),
+        Duration::from_secs(1),
+    ));
+    let mut compositor = Compositor::new(gpu()?, Size::new(WIDTH, HEIGHT));
+    compositor.set_sources(Arc::clone(&manager));
+    let (view_sender, receiver) = watch::channel(view(initial, RED));
+    let bus = FrameBus::new();
+    let renderer = ProgramRenderer::spawn(compositor, receiver, bus.clone()).expect("thread");
+    let running = Running {
+        renderer,
+        bus,
+        view: view_sender,
+    };
+    let subscription = running.bus.subscribe();
+    wait_for(&running.bus, Duration::from_secs(5), |_| true).expect("a frame");
+    assert!(
+        manager.sessions().iter().any(|(key, _)| *key == display("display-1")),
+        "the renderer subscribed to the screen"
+    );
+    drop(subscription);
+    let until = Instant::now() + Duration::from_secs(5);
+    while running.bus.latest().is_some() {
+        assert!(Instant::now() < until, "the renderer did not go to sleep");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Some(Asleep {
+        running,
+        manager,
+        sinks,
+    })
+}
+
+/// Sweeps the manager as if the linger time had passed, for up to `limit`, until `done` holds.
+fn sweep_until(manager: &SourceManager, limit: Duration, done: impl Fn(&SourceManager) -> bool) -> bool {
+    let until = Instant::now() + limit;
+    while Instant::now() < until {
+        manager.sweep(Instant::now() + Duration::from_secs(11));
+        if done(manager) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+fn has_session(manager: &SourceManager, key: &SessionKey) -> bool {
+    manager.sessions().iter().any(|(open, _)| open == key)
+}
+
+#[test]
+fn a_source_of_an_old_document_is_let_go_while_program_sleeps() {
+    let Some(asleep) = put_to_sleep(&screen_project("display-1", 1, false)) else {
+        return;
+    };
+    // The scene changes while nobody watches, to one that does not show the screen.
+    asleep
+        .running
+        .view
+        .send_replace(view(&screen_project("display-1", 1, false), BLUE));
+    assert!(
+        sweep_until(&asleep.manager, Duration::from_secs(1), |manager| !has_session(
+            manager,
+            &display("display-1")
+        )),
+        "the sleeping renderer still holds a screen the scene does not show"
+    );
+    assert!(asleep.running.bus.latest().is_none(), "it drew while asleep");
+}
+
+#[test]
+fn a_source_still_shown_stays_while_program_sleeps() {
+    let Some(asleep) = put_to_sleep(&screen_project("display-1", 1, true)) else {
+        return;
+    };
+    // The next scene shows the same screen.
+    asleep
+        .running
+        .view
+        .send_replace(view(&screen_project("display-1", 1, true), BLUE));
+    std::thread::sleep(Duration::from_millis(700));
+    asleep.manager.sweep(Instant::now() + Duration::from_secs(11));
+    assert!(
+        has_session(&asleep.manager, &display("display-1")),
+        "the sleeping renderer let go of a screen the scene still shows"
+    );
+}
+
+#[test]
+fn a_sleeping_program_opens_nothing_and_wakes_with_the_new_source() {
+    let Some(asleep) = put_to_sleep(&screen_project("display-1", 1, false)) else {
+        return;
+    };
+    // Another document: the same source id now captures another display.
+    asleep
+        .running
+        .view
+        .send_replace(view(&screen_project("display-2", 2, false), RED));
+    assert!(
+        sweep_until(&asleep.manager, Duration::from_secs(1), |manager| !has_session(
+            manager,
+            &display("display-1")
+        )),
+        "the old display stayed open"
+    );
+    std::thread::sleep(Duration::from_millis(600));
+    asleep.manager.sweep(Instant::now());
+    assert!(
+        !has_session(&asleep.manager, &display("display-2")),
+        "the sleeping renderer opened a source"
+    );
+
+    let _subscription = asleep.running.bus.subscribe();
+    let until = Instant::now() + Duration::from_secs(5);
+    while !has_session(&asleep.manager, &display("display-2")) {
+        assert!(
+            Instant::now() < until,
+            "the woken renderer did not ask for the new display"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    asleep.manager.sweep(Instant::now());
+    let sinks = asleep.sinks.0.lock().expect("sinks");
+    sinks[&display("display-2")].publish(VideoFrame::bgra(1, 0, 1, 1, 4, vec![0, 0, 255, 255]));
+    drop(sinks);
+    let drawn = wait_for(&asleep.running.bus, Duration::from_secs(5), |frame| {
+        frame.pixel(100, 50) == [255, 0, 0, 255]
+    });
+    assert!(drawn.is_some(), "the new display is not drawn");
 }
