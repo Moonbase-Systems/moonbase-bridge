@@ -101,6 +101,7 @@ import { fileURLToPath } from 'node:url';
 import {
   LIMITS as VIDEO_LIMITS,
   beepPeaks,
+  changeInRun,
   decoderLines,
   decoderPids,
   judgeBeepsInLevels,
@@ -2716,10 +2717,11 @@ async function makeVideoClip(name, assetId, { seconds = 2, soundSeconds = second
 
 // The base document with a `Video` scene: a white background and one full-screen layer for each of
 // `layers` (`{ source, visible }`), over `sources` (the clip of each source, by index in `clips`).
+// `otherColor`: the colour of the other scene (WHITE), when a change to it must differ from a flash of the clip.
 // `channels` (`{ sources, faderDb, muted }`) list sources by index. `fadeMs`: the Video scene is
 // entered with a fade. `film`: `loop` or `once` makes the sources and layers animations, the kind
 // that `media.control` accepts and Studio's "Animation" layer writes.
-function buildVideoDocument(env, { clips, sources, layers, channels, fadeMs = null, frameRate = FRAME_RATE, size = FRAME_SIZE, film = null }) {
+function buildVideoDocument(env, { clips, sources, layers, channels, fadeMs = null, frameRate = FRAME_RATE, size = FRAME_SIZE, film = null, otherColor = null }) {
   const doc = buildDocument({ rtmpUrl: env.rtmp, fadeMs, frameRate, size });
   const project = doc.project;
   const settings = loadFixture().project.scenes[0].elements.find((element) => element.type === 'video').settings;
@@ -2747,6 +2749,7 @@ function buildVideoDocument(env, { clips, sources, layers, channels, fadeMs = nu
     visibility: visible,
   }));
   project.scenes.push(scene);
+  if (otherColor !== null) project.scenes.find((other) => other.id === WHITE).background.color = otherColor;
   if (fadeMs !== null) {
     scene.settings.defaultTransitionId = FADE; // the white scene has it already: both ways fade
   }
@@ -2909,7 +2912,8 @@ async function caseVideoSoundScene(env) {
   await uploadAsset(clip);
   for (const how of ['cut', 'fade']) {
     if (how === 'fade' && !check('feature scene_transitions', env.features.includes('scene_transitions') ? 'advertised' : 'missing: no fade can be tested', 'advertised', env.features.includes('scene_transitions'))) continue;
-    const doc = buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0 }], channels: [{ sources: [0] }], fadeMs: how === 'fade' ? FADE_MS : null });
+    // A cut can land inside a flash, and a white scene looks like one: the grey scene tells them apart (luma about 188 against 235).
+    const doc = buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0 }], channels: [{ sources: [0] }], fadeMs: how === 'fade' ? FADE_MS : null, otherColor: how === 'cut' ? '#c8c8c8' : null });
     const tag = `video-sound-scene-${how}`;
     await videoStream(env, tag, doc, 120, async (client, recorder) => {
       await sleep(VIDEO_PART_SECONDS * 1000);
@@ -2923,7 +2927,7 @@ async function caseVideoSoundScene(env) {
       if (!check(`${how}: the other scene is a white picture`, `${measured.runs.length} white stretches`, '1', measured.runs.length === 1)) return;
       const [run] = measured.runs;
       // A fade into the Video scene mixes the white scene out over FADE_MS, and the sound starts with it.
-      report(judgeSilence(`${how}: silence in the other scene`, measured.sound, run, { withinMs: VIDEO_LIMITS.sceneMs, tailMs: how === 'fade' ? FADE_MS + 100 : 0 }));
+      report(judgeSilence(`${how}: silence in the other scene`, measured.sound, run, { withinMs: VIDEO_LIMITS.sceneMs, tailMs: how === 'fade' ? FADE_MS + 100 : 0, changedAt: how === 'cut' ? changeInRun(measured.luma, run) : run.start }));
       judgeParts(measured, [
         [`${how}: before`, 0, run.start - 0.5],
         [`${how}: after`, run.end + (how === 'fade' ? FADE_MS / 1000 + 0.3 : 0.5), Infinity],
@@ -3168,7 +3172,7 @@ async function caseMediaControl(env) {
     await recorder.stop();
     checkNoSourceError(client, 'media-control');
     const measured = await measureVideoSound(recorder.file, 'media-control');
-    report(judgeHeld('pause', measured.flashes, measured.beeps, 10));
+    report(judgeHeld('pause', measured.flashes, measured.beeps, 10, { sound: measured.sound }));
     // After the first Play the flashes and the beeps come together again, also after the restart.
     const gap = longestGap(measured.flashes);
     const after = within(measured.flashes, (gap?.end ?? 0) + 2, Infinity);
@@ -3234,7 +3238,7 @@ async function caseMediaControlHold(env) {
     checkNoSourceError(client, 'media-control-hold');
     const measured = await measureVideoSound(recorder.file, 'media-control-hold');
     // 4 + 4 + 4 + 4 + 15 + 6 s of hold.
-    report(judgeHeld('hold', measured.flashes, measured.beeps, 37));
+    report(judgeHeld('hold', measured.flashes, measured.beeps, 37, { sound: measured.sound }));
   });
 }
 

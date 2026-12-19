@@ -29,6 +29,8 @@ export const LIMITS = {
   liveReadings: 5, // `live` is judged on at least this many audio.levels readings
   // `media-control-switch`: the sound of a playing film switched on and off.
   switchFrames: 2, // two flashes are at least a loop apart, less this many frames
+  // A pause that cuts a beep: its two parts add up to the whole beep within this.
+  cutBeepMs: 20,
 };
 
 const sum = (values) => values.reduce((a, b) => a + b, 0);
@@ -135,9 +137,10 @@ export function whiteRuns({ times, values }, high = 126, minSeconds = 1) {
   return runs;
 }
 
-// The sound under `silentDb` from `withinMs` after the run starts until `tailMs` before it ends.
-export function judgeSilence(label, sound, run, { withinMs, tailMs = 0 }, limits = LIMITS) {
-  const part = slice(sound, run.start + withinMs / 1000, run.end - tailMs / 1000);
+// The sound under `silentDb` from `withinMs` after the picture changed until `tailMs` before it ends.
+// `changedAt` is when the picture changed, `run.start` unless the run began inside a flash (`changeInRun`).
+export function judgeSilence(label, sound, run, { withinMs, tailMs = 0, changedAt = run.start }, limits = LIMITS) {
+  const part = slice(sound, changedAt + withinMs / 1000, run.end - tailMs / 1000);
   const loudest = part.reduce((a, b) => Math.max(a, b), -Infinity);
   return [
     item(
@@ -147,6 +150,34 @@ export function judgeSilence(label, sound, run, { withinMs, tailMs = 0 }, limits
       part.length >= limits.minSilentMs && loudest < limits.silentDb,
     ),
   ];
+}
+
+// How long the beep that starts at `start` lasts, in seconds: the samples above `floorDb` from its
+// first one, found within 20 ms before to 50 ms after `start`. 0 when the sound has no beep there.
+export function beepLength({ times, values }, start, floorDb = -40) {
+  let i = times.findIndex((time) => time >= start - 0.02);
+  if (i < 0) return 0;
+  while (i < times.length && times[i] <= start + 0.05 && values[i] <= floorDb) i++;
+  if (i >= times.length || times[i] > start + 0.05) return 0;
+  let end = i;
+  while (end < times.length && values[end] > floorDb) end++;
+  return (times[Math.min(end, times.length - 1)] - times[i]);
+}
+
+// Where the picture of a white run turns into something else, when the run begins with a flash of
+// the clip. A flash is brighter than the scene it is cut away to (235 against 188 for the grey
+// scene of `video-sound-scene`'s cut), so the cut is the first sample at or below `flashAbove`, at
+// most 0.2 s and two frames after the start. A run that does not begin with a flash, or whose
+// brightness does not drop in that time, changes at its start.
+export function changeInRun({ times, values }, run, flashAbove = 212) {
+  const first = times.findIndex((time) => time >= run.start);
+  if (first < 0 || values[first] <= flashAbove) return run.start;
+  const step = times.length > 1 ? times[1] - times[0] : 0;
+  const latest = run.start + 0.2 + 2 * step + 1e-9;
+  for (let i = first + 1; i < times.length && times[i] <= latest; i++) {
+    if (values[i] <= flashAbove) return times[i];
+  }
+  return run.start;
 }
 
 // The loudest 1 ms window of the sound within 0.2 s of each beep: the level of the clip. `beeps` that
@@ -284,14 +315,47 @@ export function longestGap(flashes) {
 // A film held for `holdSeconds`: the picture shows no flash for that long and no beep starts in it
 // (the beep of a flash that came with the pause may last `hiddenMs` into it). A beep that starts
 // without a flash is sound that went on after the pause.
-export function judgeHeld(label, flashes, beeps, holdSeconds, limits = LIMITS) {
+//
+// A pause in the middle of a flash cuts its beep: the film froze `la` seconds into it and the rest
+// sounds after Play. The flash begins a white run, so `withoutRunStarts` took it away and the gap
+// starts a period early. With `sound`, two beeps `a` and `b` in the gap are the two parts of one cut
+// beep when: `a` sits where the frozen flash was (a period after the gap starts); `a` is shorter than
+// a whole beep; the two add up to a whole beep within `cutBeepMs`; and `b` sits where the film that
+// resumed puts it (a period less `la` before the gap ends), so the film did not start again.
+export function judgeHeld(label, flashes, beeps, holdSeconds, { sound = null } = {}, limits = LIMITS) {
   const gap = longestGap(flashes);
   const need = holdSeconds - limits.heldSlackSec;
   const length = gap ? gap.end - gap.start : 0;
   const out = [item(`${label}: picture frozen`, `${f1(length)} s without a flash`, `at least ${f1(need)} s`, length >= need)];
   if (!gap) return out;
-  const inside = beeps.filter((beep) => beep > gap.start + limits.hiddenMs / 1000 && beep < gap.end - 0.05);
-  out.push(item(`${label}: silent while held`, `${inside.length} beeps in the gap`, `none from ${limits.hiddenMs} ms after the pause`, inside.length === 0));
+  const inGap = (beep) => beep > gap.start + limits.hiddenMs / 1000 && beep < gap.end - 0.05;
+  const inside = beeps.filter(inGap);
+  let measured = `${inside.length} beeps in the gap`;
+  let silent = inside.length === 0;
+  if (sound && inside.length === 2) {
+    const [a, b] = inside;
+    const periods = flashes.slice(1).map((time, i) => time - flashes[i]);
+    periods.splice(periods.indexOf(gap.end - gap.start), 1);
+    const wholes = beeps.filter((beep) => !inGap(beep)).map((beep) => beepLength(sound, beep)).filter((long) => long > 0);
+    if (periods.length > 0 && wholes.length > 0) {
+      const period = median(periods);
+      const full = median(wholes);
+      const la = beepLength(sound, a);
+      const lb = beepLength(sound, b);
+      const pairMs = limits.pairMs / 1000;
+      const cutMs = limits.cutBeepMs / 1000;
+      const cut =
+        Math.abs(a - (gap.start + period)) <= pairMs &&
+        la < full - cutMs &&
+        Math.abs(la + lb - full) <= cutMs &&
+        Math.abs(gap.end - b - (period - la)) <= pairMs;
+      if (cut) {
+        silent = true;
+        measured = `0 beeps in the gap, one beep cut by the pause (${f1(la * 1000)} ms, then ${f1(lb * 1000)} ms after Play)`;
+      }
+    }
+  }
+  out.push(item(`${label}: silent while held`, measured, `none from ${limits.hiddenMs} ms after the pause`, silent));
   return out;
 }
 

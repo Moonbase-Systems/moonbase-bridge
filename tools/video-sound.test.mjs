@@ -5,6 +5,8 @@ import test from 'node:test';
 import {
   LIMITS,
   beepLatency,
+  beepLength,
+  changeInRun,
   judgeClick,
   judgeHeld,
   judgeLatency,
@@ -161,6 +163,29 @@ test('silence inside a hidden stretch is judged from 200 ms after it starts', ()
   assert.deepEqual(failed(judgeSilence('s', early, run, { withinMs: 200, tailMs: 600 })), []);
 });
 
+test('a cut inside a flash is where the picture turns grey', () => {
+  const picture = (greyFrom) => series((t) => (t >= 10 && t < 10.2 && t < greyFrom ? 235 : t >= 10 ? 188 : 16), 0, 20, 1 / 30);
+  const run = { start: 10, end: 20 };
+  assert.ok(Math.abs(changeInRun(picture(10.1), run) - 10.1) < 0.04);
+  // The run is grey from its start: nothing to wait for.
+  assert.equal(changeInRun(series((t) => (t >= 10 ? 188 : 16), 0, 20, 1 / 30), run), 10);
+  // A flash that goes on past 0.2 s and 2 frames is not waited for.
+  assert.equal(changeInRun(series((t) => (t >= 10 ? 235 : 16), 0, 20, 1 / 30), run), 10);
+  const judged = (luma, sound) => failed(judgeSilence('s', sound, run, { withinMs: 100, changedAt: changeInRun(luma, run) }));
+  // The beep of the flash, 10.0 to 10.18, ends before 100 ms after the grey.
+  const beepTo = (end) => series((t) => (t < end ? -10 : -100), 0, 40, 0.001);
+  assert.deepEqual(judged(picture(10.1), beepTo(10.18)), []);
+  assert.deepEqual(failed(judgeSilence('s', beepTo(10.18), run, { withinMs: 100 })), ['s']);
+  assert.deepEqual(judged(picture(10.1), beepTo(10.25)), ['s']);
+  // Grey from the second frame: the beep to 10.18 is too late.
+  assert.deepEqual(judged(picture(10.03), beepTo(10.18)), ['s']);
+  // A beep far into the run.
+  assert.deepEqual(judged(picture(10.1), series((t) => (t < 10.18 || (t >= 12 && t < 12.2) ? -10 : -100), 0, 40, 0.001)), ['s']);
+  // Grey from the start, sound 150 ms later.
+  const grey = series((t) => (t >= 10 ? 188 : 16), 0, 20, 1 / 30);
+  assert.deepEqual(judged(grey, series((t) => (t < 10.15 ? -100 : t < 10.3 ? -10 : -100), 0, 40, 0.001)), ['s']);
+});
+
 test('a silence on too little sound fails', () => {
   assert.equal(everyOk(judgeSilence('s', series(() => -100, 0, 1, 0.001), { start: 0, end: 1 }, { withinMs: 0 })), false);
   assert.equal(everyOk(judgeMuted('m', series(() => -100, 0, 1, 0.001), 0, 1)), false);
@@ -290,6 +315,48 @@ test('a held film is a long gap without a flash and without a new beep', () => {
   // The beep of the last flash may reach into the gap by `hiddenMs`.
   assert.deepEqual(failed(judgeHeld('pause', flashes, [0, 2, 4.1, 16, 18], 10)), []);
   assert.deepEqual(failed(judgeHeld('pause', [3], [], 10)), ['pause: picture frozen']);
+});
+
+// A pause cuts a beep: the film froze 0.081 s into it, and the rest sounds after Play. The flash of
+// the cut beep began a white run, so the flash list lacks it and the gap starts 2 s early.
+const beepsAt = (list) => series((t) => (list.some(([start, length]) => t >= start && t < start + length) ? -10 : -100), 0, 40, 0.001);
+const FULL = 0.217;
+const cutPair = ({ a = 8, la = 0.081, b = 19.1, lb = 0.13, extra = [] } = {}) => {
+  const whole = [0, 2, 4, 6, 21.019, 23.019, ...extra];
+  return {
+    flashes: [0, 2, 4, 6, 21.019, 23.019],
+    beeps: [...whole, a, b].sort((x, y) => x - y),
+    sound: beepsAt([...whole.map((at) => [at, FULL]), [a, la], [b, lb]]),
+  };
+};
+const heldCut = (options, withSound = true) => {
+  const { flashes, beeps, sound } = cutPair(options);
+  return failed(judgeHeld('pause', flashes, beeps, 10, withSound ? { sound } : {}));
+};
+
+test('a beep cut by the pause and finished after Play is one beep', () => {
+  assert.equal(Math.round(beepLength(beepsAt([[8, 0.081]]), 8) * 1000), 81);
+  assert.equal(beepLength(beepsAt([[8, 0.081]]), 9), 0);
+  assert.deepEqual(heldCut({}), []);
+  // Without the sound the two beeps are sound that went on after the pause, as before.
+  assert.deepEqual(heldCut({}, false), ['pause: silent while held']);
+});
+
+test('each condition of a cut beep is needed', () => {
+  // A full beep in the gap too.
+  assert.deepEqual(heldCut({ extra: [10] }), ['pause: silent while held']);
+  // The first part is not where the frozen flash was.
+  assert.deepEqual(heldCut({ a: 8.5 }), ['pause: silent while held']);
+  // The rest does not sit where the resumed film puts it: it would be a restart.
+  assert.deepEqual(heldCut({ b: 13 }), ['pause: silent while held']);
+  // The first part is not cut: a whole beep in the gap.
+  assert.deepEqual(heldCut({ la: 0.2, lb: 0.017, b: 19.219 }), ['pause: silent while held']);
+  // The two parts do not add up to one beep.
+  assert.deepEqual(heldCut({ lb: 0.17 }), ['pause: silent while held']);
+  assert.deepEqual(heldCut({ lb: FULL }), ['pause: silent while held']);
+  assert.deepEqual(heldCut({ la: FULL }), ['pause: silent while held']);
+  // Within the limit of 20 ms they do.
+  assert.deepEqual(heldCut({ lb: 0.14 }), []);
 });
 
 test('the held time may be one second short and not more', () => {
