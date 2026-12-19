@@ -74,6 +74,19 @@ Błąd: gdy w warstwie wideo włączono albo wyłączono dźwięk (to inny klucz
 - `media-control`, „silent while held”: pauza trafiła w błysk. Wymuszona pauza w błysku daje ten sam wynik (15,1 s i dwa piknięcia), a nagranie pokazuje jedno piknięcie przecięte pauzą: 0,08 s, ponad 11 s ciszy i reszta po Play. Film działa dobrze, myli się ocena. Testu nie zmieniono.
 - `video-sound-idle`, „a decoder runs with no renderer consumer”: dwa dekodery, gdy przypadek idzie po `video-sound-fps`. Wersja sprzed poprawki (238a764) daje to samo. Uśpiony renderer trzyma subskrypcje poprzedniej sceny do następnej klatki. Do poprawy osobno.
 
+**Oba wyjaśnione przypadki są poprawione (zmiany w kodzie, nie w limitach):**
+
+- `video-sound-idle` po `video-sound-fps`: uśpiony renderer Program puszcza teraz źródła, których bieżąca scena już nie pokazuje (`LiveTextures::retain_wanted`, `Compositor::prune_live`). Woła to `Loop::wait_for_demand` przy zasypianiu i co 250 ms, gdy zmienił się dokument lub scena. Nigdy nic nie otwiera, a źródła nadal pokazane zostają. Odzyskiwanie po utracie urządzenia (`held`, `abandon`, `recovery`) bez zmian. Testy GPU w `bridge-render/tests/program.rs`: trzy nowe, uruchomione lokalnie.
+- `media-control`, „silent while held”: `judgeHeld` dostaje dźwięk (`{ sound }`) i dwa piknięcia w przerwie liczy za jedno przecięte pauzą, gdy spełnione są wszystkie cztery warunki: pierwsze jest o okres po początku przerwy, jest krótsze niż całe, razem dają całe z dokładnością nowego limitu `cutBeepMs` (20 ms), a drugie leży tam, gdzie postawi je wznowiony film. Bez dźwięku wynik jak dawniej.
+- `video-sound-scene`, cięcie w środku błysku: dokument `cut` ma szarą drugą scenę (`#c8c8c8`, luma około 188 wobec 235 błysku). `changeInRun` znajduje pierwszą próbkę poniżej 212 po początku pasa, najwyżej 0,2 s i dwie klatki dalej, a `judgeSilence` liczy okno od tego momentu (`changedAt`). Limity bez zmian. `video-sound-hidden` ma ten sam ukryty problem (tło `Video` jest białe), jeszcze nietknięty.
+
+**Do sprawdzenia na Windows (uruchamia właściciel):** nic z tego nie uruchomiono na Windows ani z prawdziwym strumieniem.
+
+- `just av-check-win video-sound-fps video-sound-idle --allow-running`
+- `just av-check-win video-sound-idle video-sound-hidden video-sound-scene media-control-hold --allow-running`
+- `just av-check-win video-sound-scene media-control media-control-hold --allow-running`, kilka razy, a potem pełny domyślny przebieg
+- `cargo test -p bridge-render` na Windows, gdzie testy GPU działają na prawdziwej karcie
+
 **Czego nie sprawdzono.**
 - Pamięci: 1080p NV12 to około 3 MB na zachowany obraz, 4K BGRA około 33 MB, najwyżej cztery filmy (do około 133 MB). Kopia przy zamknięciu sesji dzieje się poza blokadą menedżera, ale nie mierzono jej czasu.
 - Powrotu do pierwszego dźwięku w ciągu 250 ms: stara sesja może jeszcze istnieć i film cofnie się o tyle.
