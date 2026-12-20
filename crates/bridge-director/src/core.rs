@@ -8,7 +8,7 @@ use bridge_contract::{
 use crate::analyzer::{Analyzer, AnalyzerInput, CameraFrame};
 use crate::decide::{Timing, decide};
 use crate::occlusion::OcclusionAnalyzer;
-use crate::rules::{PriorityRule, Rule, Score, ShotRule, SpeakerRule, score_scenes};
+use crate::rules::{OcclusionRule, PriorityRule, RULE_OCCLUSION, Rule, Score, ShotRule, SpeakerRule, score_scenes};
 use crate::signal::SignalBoard;
 use crate::speaker::SpeakerAnalyzer;
 use crate::stage::Stage;
@@ -60,7 +60,12 @@ impl Director {
                 Box::new(SpeakerAnalyzer::default()),
                 Box::new(OcclusionAnalyzer::default()),
             ],
-            vec![Box::new(SpeakerRule), Box::new(ShotRule), Box::new(PriorityRule)],
+            vec![
+                Box::new(SpeakerRule),
+                Box::new(ShotRule),
+                Box::new(PriorityRule),
+                Box::new(OcclusionRule),
+            ],
         )
     }
 
@@ -196,10 +201,51 @@ impl Director {
 
     /// The session accepted the switch.
     pub fn switched(&mut self, scene: SceneId, now_ms: u64) {
-        self.program = Some(scene.clone());
+        let left = self.program.replace(scene.clone());
         self.seen_program = true;
         self.last_change_ms = Some(now_ms);
-        self.decision = Some(self.decision_for(scene, now_ms));
+        // Leaving a scene with a covered camera for one without says so.
+        let covered = match (
+            self.occluded_camera_of(left.as_ref(), now_ms),
+            self.occluded_camera_of(Some(&scene), now_ms),
+        ) {
+            (Some(camera_id), None) => Some(camera_id),
+            _ => None,
+        };
+        self.decision = Some(match covered {
+            Some(camera_id) => Decision {
+                scene_id: scene,
+                at_ms: now_ms,
+                reason: DecisionReason {
+                    code: director_reason::CAMERA_OCCLUDED.to_owned(),
+                    person_id: None,
+                    camera_id: Some(camera_id),
+                },
+            },
+            None => self.decision_for(scene, now_ms),
+        });
+    }
+
+    /// First covered camera of `scene` in studio order, if the director evaluates the scene.
+    fn occluded_camera_of(&self, scene: Option<&SceneId>, now_ms: u64) -> Option<String> {
+        // A rule with weight 0 does not count in the score, so it gives no reason either.
+        if !self
+            .stage
+            .weights
+            .get(RULE_OCCLUSION)
+            .is_some_and(|weight| *weight > 0.0)
+        {
+            return None;
+        }
+        let covered = self.board.occluded_cameras(now_ms);
+        self.stage
+            .scenes
+            .iter()
+            .find(|candidate| Some(&candidate.scene_id) == scene)?
+            .cameras
+            .iter()
+            .find(|camera| covered.contains(&camera.camera_id))
+            .map(|camera| camera.camera_id.clone())
     }
 
     /// The session refused it. Try again in 1 s at the earliest.
@@ -531,5 +577,107 @@ mod tests {
         let mut d = director(DirectorMode::Auto, "break");
         feed(&mut d, 0, QUIET, QUIET);
         assert_eq!(d.evaluate(0), Some(id("scene-wide")));
+    }
+
+    /// Small grey frames of the three cameras of `stage_two_people`; `camera-1` is black while
+    /// `dark(now)`.
+    fn feed_frames(d: &mut Director, now: u64, dark: bool) {
+        let checker = |x: u32, y: u32| if (x / 8 + y / 8).is_multiple_of(2) { 40 } else { 200 };
+        for camera in ["camera-1", "camera-2", "camera-3"] {
+            let black = dark && camera == "camera-1";
+            let luma = (0..36_u32)
+                .flat_map(|y| (0..64_u32).map(move |x| (x, y)))
+                .map(|(x, y)| if black { 0 } else { checker(x, y) })
+                .collect();
+            d.on_frame(
+                &CameraFrame {
+                    camera_id: camera.to_owned(),
+                    width: 64,
+                    height: 36,
+                    luma,
+                },
+                now,
+            );
+        }
+    }
+
+    /// Anna speaks the whole time; `camera-1` is covered from 10 s to 20 s.
+    fn run_cover(d: &mut Director) -> Vec<(u64, SceneId, DecisionReason)> {
+        let mut changes = Vec::new();
+        for now in (0..=24_000).step_by(50) {
+            feed(d, now, LOUD, QUIET);
+            if now % 250 == 0 {
+                feed_frames(d, now, (10_000..20_000).contains(&now));
+            }
+            if let Some(target) = tick(d, now) {
+                changes.push((now, target, d.summary().1.expect("decision").reason));
+            }
+        }
+        changes
+    }
+
+    #[test]
+    fn a_covered_lens_takes_program_away_and_gives_it_back() {
+        let mut d = director(DirectorMode::Auto, "scene-anna");
+        let changes = run_cover(&mut d);
+        let [(away_at, away, why_away), (back_at, back, why_back)] = &changes[..] else {
+            panic!("two switches: {changes:?}")
+        };
+        assert!((11_000..=12_000).contains(away_at), "{away_at}");
+        assert_eq!(*away, id("scene-wide"));
+        assert_eq!(why_away.code, director_reason::CAMERA_OCCLUDED);
+        assert_eq!(why_away.camera_id.as_deref(), Some("camera-1"));
+        assert_eq!(why_away.person_id, None);
+        assert!((22_000..=23_000).contains(back_at), "{back_at}");
+        assert_eq!(*back, id("scene-anna"));
+        assert_eq!(why_back.code, director_reason::SPEAKER);
+        assert_eq!(why_back.person_id.as_deref(), Some("anna"));
+        assert_eq!(why_back.camera_id.as_deref(), Some("camera-1"));
+    }
+
+    #[test]
+    fn one_dark_frame_does_not_switch() {
+        let mut d = director(DirectorMode::Auto, "scene-anna");
+        for now in (0..=8000).step_by(50) {
+            feed(&mut d, now, LOUD, QUIET);
+            if now % 250 == 0 {
+                feed_frames(&mut d, now, now == 4000);
+            }
+            assert_eq!(tick(&mut d, now), None, "{now}");
+        }
+    }
+
+    #[test]
+    fn a_light_penalty_does_not_switch() {
+        let mut d = director(DirectorMode::Auto, "scene-anna");
+        let mut stage = stage_two_people();
+        stage.weights.insert("occlusion".to_owned(), 1.0);
+        d.set_stage(stage, false);
+        assert!(run_cover(&mut d).is_empty());
+        assert_eq!(d.program, Some(id("scene-anna")));
+    }
+
+    #[test]
+    fn manual_mode_scores_the_penalty_but_never_switches() {
+        let mut d = director(DirectorMode::Manual, "scene-anna");
+        for now in (0..=12_000).step_by(50) {
+            feed(&mut d, now, LOUD, QUIET);
+            if now % 250 == 0 {
+                feed_frames(&mut d, now, now >= 5000);
+            }
+            assert_eq!(tick(&mut d, now), None);
+        }
+        let anna = d
+            .payload(12_000, &at)
+            .scores
+            .into_iter()
+            .find(|s| s.scene_id == id("scene-anna"))
+            .expect("score");
+        assert!(anna.score.abs() < 1e-9);
+        assert!(
+            anna.contributions
+                .iter()
+                .any(|c| c.rule == "occlusion" && c.value < 0.0)
+        );
     }
 }

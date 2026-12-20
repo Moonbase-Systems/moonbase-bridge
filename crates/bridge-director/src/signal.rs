@@ -80,6 +80,18 @@ impl SignalBoard {
             .collect()
     }
 
+    /// Cameras with a live `occluded` of 0.5 or more.
+    pub fn occluded_cameras(&self, now_ms: u64) -> BTreeSet<String> {
+        self.alive(now_ms)
+            .filter(|observation| {
+                observation.kind == signal_kind::OCCLUDED
+                    && observation.subject.subject_type == SignalSubjectType::Camera
+                    && observation.value >= 0.5
+            })
+            .map(|observation| observation.subject.id.clone())
+            .collect()
+    }
+
     /// Keep only the people that are still in the studio. Cameras stay.
     pub fn retain_people(&mut self, people: &BTreeSet<String>) {
         self.items.retain(|(_, subject, _), _| {

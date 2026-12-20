@@ -26,7 +26,8 @@ pub use occlusion::{
     FRAME_FPS, FRAME_WIDTH, FrameStats, OCCLUDED_TTL_MS, OCCLUSION, OcclusionAnalyzer, looks_covered, measure,
 };
 pub use rules::{
-    PriorityRule, RULE_PRIORITY, RULE_SHOT, RULE_SPEAKER, Rule, Score, ShotRule, SpeakerRule, score_scenes,
+    OcclusionRule, PriorityRule, RULE_OCCLUSION, RULE_PRIORITY, RULE_SHOT, RULE_SPEAKER, Rule, Score, ShotRule,
+    SpeakerRule, score_scenes,
 };
 pub use runner::{
     Delivery, Handle, LEVELS_QUEUE, Ports, PublishState, STATE_PERIOD_MS, SwitchScene, TICK, spawn, spawn_with,
