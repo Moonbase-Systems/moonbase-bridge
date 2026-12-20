@@ -285,7 +285,7 @@ Editing one Bridge from two Studio tabs is not supported. Bridge does not enforc
 
 ## HTTP endpoints
 
-All endpoints listen on the same address as `/ws` and accept the same `Origin` list (ADR-007). An endpoint behind a feature flag answers `404` when the flag is not in `capabilities.features`.
+All endpoints listen on the same address as `/ws` and accept the same `Origin` list (ADR-007). They also answer `403` to a `Host` (or request address) that is not `localhost`, an IPv4 literal, or an IPv6 literal in brackets, on any port. A request without `Host` is served. An endpoint behind a feature flag answers `404` when the flag is not in `capabilities.features`.
 
 | Endpoint | Flag | Body | Answer |
 | --- | --- | --- | --- |
