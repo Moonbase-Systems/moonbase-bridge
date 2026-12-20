@@ -3528,9 +3528,9 @@ async function caseBrowser(env) {
   info('page', `server on 127.0.0.1:${server.port}, Program ${BROWSER_SIZE.width}x${BROWSER_SIZE.height} at ${fps} fps${env.mutation ? `, MUTATION ${env.mutation}` : ''}`);
   try {
     await withStream(env, 'browser', buildBrowserDocument(env, address, { fps, refreshOnActivate: false }), { record: false, sceneId: BROWSER_SCENE, checkLive: false }, async (client) => {
-      const started = now();
+      const started = client.liveAt;
       const seen = await waitUntil(() => server.beacons.length > 0, 30000);
-      if (!check('the page loaded and runs', seen ? `first beacon after ${f1((server.beacons[0].at - started) / 1000)} s` : 'no beacon in 30 s', 'a beacon', seen)) return;
+      if (!check('the page loaded and runs', seen ? `first beacon at ${f1((server.beacons[0].at - started) / 1000)} s from the stream going live` : 'no beacon in 30 s', 'a beacon', seen)) return;
       await sleep(2000);
 
       // The stream: ten seconds of the recording.
