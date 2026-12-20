@@ -29,11 +29,11 @@ use bridge_audio::{
 };
 use bridge_contract::{
     CONTRACT_VERSION, Capabilities, Device, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_AUDIO_MIX,
-    FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_CAMERA_CAPTURE, FEATURE_DIRECTOR, FEATURE_MEDIA_CONTROL,
-    FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING, FEATURE_RECORDING_OPEN_FOLDER,
-    FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO,
-    FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE, MonitorStatePayload, OverlayVoiceEnded, RecordingState, RendererInfo,
-    SceneId, ServerFrame, SessionState, SourceId,
+    FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_CAMERA_CAPTURE, FEATURE_DIRECTOR, FEATURE_DIRECTOR_MODULES,
+    FEATURE_MEDIA_CONTROL, FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING,
+    FEATURE_RECORDING_OPEN_FOLDER, FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW,
+    FEATURE_SYSTEM_AUDIO, FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE, MonitorStatePayload, OverlayVoiceEnded,
+    RecordingState, RendererInfo, SceneId, ServerFrame, SessionState, SourceId,
 };
 use bridge_encoder::{
     AudioClips, AudioFileSessions, FfmpegConfig, FfmpegOutput, FfmpegRecorder, Input, RecorderConfig, ShutdownTrigger,
@@ -56,6 +56,8 @@ use clap::Parser;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::sync::{mpsc, watch};
+
+use bridge_modules::Installer;
 
 use crate::benchmark::{Benchmark, FfmpegSpeeds, Speeds};
 use crate::cli::{CapturePathChoice, Cli};
@@ -445,6 +447,8 @@ struct App {
     _renderer: Option<ProgramRenderer>,
     /// Dropping it stops the mixer threads.
     _mixer: Option<Mixer>,
+    /// The downloadable packages. `None` when Bridge does not advertise `director_modules`.
+    modules: Option<bridge_modules::ModulesHandle>,
     /// The automatic scene choice. `None` when Bridge does not advertise `director`.
     director: Option<bridge_director::Handle>,
     /// Dropping it stops the device polling thread.
@@ -543,8 +547,10 @@ impl App {
         clippy::too_many_lines,
         reason = "the start of every part of Bridge, in the order it needs"
     )]
+    #[expect(clippy::too_many_arguments, reason = "the parts `run` made, handed over once")]
     fn new(
         publisher: Publisher,
+        modules: Option<Installer>,
         choice: OutputChoice,
         render: Option<Render>,
         devices: Option<DeviceWatcher>,
@@ -553,6 +559,7 @@ impl App {
         audio: AudioSetup,
     ) -> Self {
         let clock: Clock = Arc::new(rfc3339_now);
+        let modules = modules.and_then(|installer| start_modules(installer, &publisher));
         let device_list = devices.as_ref().map(DeviceWatcher::devices);
         let monitor_devices = device_list.clone();
         let (session, program, telemetry, benchmark, encoder_use, recorder_feed, folder) = match choice {
@@ -654,6 +661,7 @@ impl App {
             recording_folder: folder.map(|dir| RecordingFolder::new(dir, Arc::new(bridge_platform::open_folder))),
             _renderer: renderer,
             _mixer: mixer,
+            modules,
             director,
             _devices: devices,
         }
@@ -691,6 +699,9 @@ impl bridge_server::Application for App {
         if let Some(director) = &self.director {
             director.repeat();
         }
+        if let Some(modules) = &self.modules {
+            modules.repeat();
+        }
         if let Some(benchmark) = &self.benchmark {
             benchmark.repeat();
         }
@@ -698,6 +709,13 @@ impl bridge_server::Application for App {
     }
 
     async fn handle(&self, command: bridge_contract::ClientFrame) -> Result<(), bridge_contract::ErrorPayload> {
+        // The packages are Bridge's own and do not depend on the director. Without them the command
+        // goes on to the session, which answers `not_supported`.
+        if let bridge_contract::ClientFrame::DirectorModulesInstall { payload, .. } = &command
+            && let Some(modules) = &self.modules
+        {
+            return modules.install(&payload.id);
+        }
         // The director first: `director.setMode` is Bridge's own, and an accepted `program.setScene`
         // from Studio turns the director to manual under the director's lock. Without the
         // director both go on to the session as before (`director.setMode` is `not_supported`).
@@ -986,6 +1004,58 @@ fn open_folders(cli: &Cli) -> Result<(PathBuf, PathBuf, Option<Arc<AssetStore>>)
     Ok((asset_dir, recording_dir, assets))
 }
 
+/// The installer of the downloadable packages, when this platform has one and the folder opens.
+/// The check of the files on disk and the thread are started later, in [`App::new`], where the
+/// publisher exists.
+fn open_modules(dir: &Path) -> Option<Installer> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let fetcher = Arc::new(bridge_modules::HttpsFetcher::new(env!("CARGO_PKG_VERSION")));
+        open_modules_with(dir, fetcher)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+fn open_modules_with(dir: &Path, fetcher: Arc<dyn bridge_modules::Fetcher>) -> Option<Installer> {
+    let platform = bridge_modules::Platform::current()?;
+    Installer::open(dir.to_path_buf(), bridge_modules::face_package(platform), fetcher)
+        .inspect_err(|error| {
+            tracing::error!(%error, dir = %dir.display(), "cannot open the modules folder; packages are off");
+        })
+        .ok()
+}
+
+/// The installer of the packages and the folder it uses. Adds `director_modules` to the features
+/// when the packages work. Independent of the director: it also runs without the mixer.
+fn announce_modules(cli: &Cli, features: &mut Vec<String>) -> Result<(Option<Installer>, PathBuf)> {
+    let dir = cli.modules_dir.clone().map_or_else(logging::default_modules_dir, Ok)?;
+    let installer = open_modules(&dir);
+    if installer.is_some() {
+        features.push(FEATURE_DIRECTOR_MODULES.to_owned());
+    }
+    Ok((installer, dir))
+}
+
+/// Starts the modules thread. A failure turns the packages off: the command then lands in the
+/// session, which answers `not_supported`. The feature was announced by then (a thread that cannot
+/// start is rare, and it is logged).
+fn start_modules(installer: Installer, publisher: &Publisher) -> Option<bridge_modules::ModulesHandle> {
+    let publisher = publisher.clone();
+    let publish: bridge_modules::PublishModules = Arc::new(move |payload| {
+        publisher.publish(&bridge_contract::ServerFrame::DirectorModulesState {
+            payload: payload.clone(),
+        });
+    });
+    bridge_modules::spawn(installer, publish)
+        .inspect_err(|error| tracing::error!(%error, "cannot start the modules thread; packages are off"))
+        .ok()
+}
+
 /// The output Bridge runs, the encoders that work with it, and what finishes their files at exit.
 struct Chosen {
     output: OutputChoice,
@@ -1105,6 +1175,8 @@ async fn run(cli: Cli, log_dir: &Path) -> Result<()> {
         benchmark,
     } = choose_output(&cli, render.as_ref(), &audio, &recording_dir, &mut features).await;
 
+    let (modules, modules_dir) = announce_modules(&cli, &mut features)?;
+
     let devices = DeviceWatcher::spawn(bridge_platform::system_backend(), bridge_platform::POLL_INTERVAL)
         .inspect_err(|error| tracing::error!(%error, "cannot start the device list; Studio sees no devices"))
         .ok();
@@ -1125,7 +1197,18 @@ async fn run(cli: Cli, log_dir: &Path) -> Result<()> {
                 renderer: renderer_info.clone(),
             },
         },
-        move |publisher| App::new(publisher, choice, render, devices, hub.as_ref(), Some(meter), audio),
+        move |publisher| {
+            App::new(
+                publisher,
+                modules,
+                choice,
+                render,
+                devices,
+                hub.as_ref(),
+                Some(meter),
+                audio,
+            )
+        },
     )
     .await?;
     let addr = server.local_addr();
@@ -1144,6 +1227,7 @@ async fn run(cli: Cli, log_dir: &Path) -> Result<()> {
         log_dir = %log_dir.display(),
         asset_dir = %asset_dir.display(),
         recording_dir = %recording_dir.display(),
+        modules_dir = %modules_dir.display(),
         "bridge started",
     );
 
@@ -1516,5 +1600,43 @@ mod tests {
         let mut features = Vec::new();
         let _audio = AudioSetup::new(&cli, true, &mut features, files(true, true));
         assert!(!has(&features), "a test pattern carries no mix");
+    }
+
+    struct NoFetch;
+
+    impl bridge_modules::Fetcher for NoFetch {
+        fn fetch(
+            &self,
+            url: &str,
+            _max_bytes: u64,
+            _sink: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+        ) -> Result<(), bridge_modules::FetchError> {
+            Err(bridge_modules::FetchError::Refused(url.to_owned()))
+        }
+    }
+
+    #[test]
+    fn director_modules_is_announced_only_on_supported_platforms() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = open_modules_with(&dir.path().join("modules"), Arc::new(NoFetch));
+        assert_eq!(installer.is_some(), bridge_modules::Platform::current().is_some());
+
+        // A file where the folder should be: the packages are off.
+        let file = dir.path().join("not-a-folder");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(open_modules_with(&file, Arc::new(NoFetch)).is_none());
+    }
+
+    #[test]
+    fn the_feature_follows_the_installer() {
+        let dir = tempfile::tempdir().unwrap();
+        let modules = dir.path().join("modules");
+        let cli = Cli::try_parse_from(["moonbase-bridge", "--modules-dir", modules.to_str().unwrap()]).unwrap();
+        let mut features = Vec::new();
+        let (installer, used) = announce_modules(&cli, &mut features).unwrap();
+        assert_eq!(used, modules);
+        let announced = features.iter().any(|f| f == FEATURE_DIRECTOR_MODULES);
+        assert_eq!(announced, installer.is_some());
+        assert_eq!(announced, bridge_modules::Platform::current().is_some());
     }
 }

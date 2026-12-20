@@ -34,6 +34,19 @@ pub(crate) fn default_asset_dir() -> Result<PathBuf> {
     })
 }
 
+/// Per-user directory for the downloaded director packages (stage 11, part H).
+///
+/// - Windows: `%LOCALAPPDATA%\MoonBase\Bridge\modules`
+/// - Elsewhere: `$XDG_DATA_HOME/moonbase/bridge/modules` (`~/.local/share/...`)
+pub(crate) fn default_modules_dir() -> Result<PathBuf> {
+    let dirs = BaseDirs::new().context("cannot determine the user's home directory")?;
+    Ok(if cfg!(windows) {
+        dirs.data_local_dir().join("MoonBase").join("Bridge").join("modules")
+    } else {
+        dirs.data_local_dir().join("moonbase").join("bridge").join("modules")
+    })
+}
+
 /// Where recordings go: `MoonBase` in the user's Videos folder, or in the home folder when the
 /// system names no Videos folder. The folder is made when a recording starts.
 pub(crate) fn default_recording_dir() -> Result<PathBuf> {

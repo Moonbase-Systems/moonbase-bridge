@@ -51,6 +51,10 @@ pub(crate) struct Cli {
     #[arg(long, env = "MOONBASE_BRIDGE_ASSET_DIR")]
     pub(crate) asset_dir: Option<PathBuf>,
 
+    /// Where the downloaded director packages go. Defaults to the per-user data directory.
+    #[arg(long, env = "MOONBASE_BRIDGE_MODULES_DIR")]
+    pub(crate) modules_dir: Option<PathBuf>,
+
     /// Where recordings go. Defaults to `MoonBase` in the user's Videos folder, or in the home
     /// folder when there is none.
     ///
@@ -146,6 +150,13 @@ mod tests {
     fn explicit_origin_replaces_the_dev_defaults() {
         let cli = Cli::try_parse_from(["moonbase-bridge", "--origin", "https://studio.example"]).unwrap();
         assert_eq!(cli.origins, vec!["https://studio.example".to_owned()]);
+    }
+
+    #[test]
+    fn the_modules_dir_is_an_option() {
+        let cli = Cli::try_parse_from(["moonbase-bridge", "--modules-dir", "/tmp/m"]).unwrap();
+        assert_eq!(cli.modules_dir, Some(PathBuf::from("/tmp/m")));
+        assert_eq!(Cli::try_parse_from(["moonbase-bridge"]).unwrap().modules_dir, None);
     }
 
     #[test]
