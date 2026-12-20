@@ -28,10 +28,11 @@ use bridge_audio::{
 };
 use bridge_contract::{
     CONTRACT_VERSION, Capabilities, Device, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_AUDIO_MIX,
-    FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_CAMERA_CAPTURE, FEATURE_MEDIA_CONTROL, FEATURE_OVERLAY_SOUNDS,
-    FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING, FEATURE_RECORDING_OPEN_FOLDER, FEATURE_SCENE_TRANSITIONS,
-    FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO, FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE,
-    MonitorStatePayload, OverlayVoiceEnded, RecordingState, RendererInfo, ServerFrame, SessionState, SourceId,
+    FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_BROWSER_SOURCE, FEATURE_CAMERA_CAPTURE, FEATURE_MEDIA_CONTROL,
+    FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING, FEATURE_RECORDING_OPEN_FOLDER,
+    FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO,
+    FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE, MonitorStatePayload, OverlayVoiceEnded, RecordingState, RendererInfo,
+    ServerFrame, SessionState, SourceId,
 };
 use bridge_encoder::{
     AudioClips, AudioFileSessions, FfmpegConfig, FfmpegOutput, FfmpegRecorder, Input, RecorderConfig, ShutdownTrigger,
@@ -789,7 +790,11 @@ fn open_renderer(
     let (assets_open, decoder_found) = (assets.is_some(), ffmpeg.is_some());
     let slot = GpuShareSlot::resetting();
     let tick_hint = Arc::new(TickHint::new());
-    let mut sessions = bridge_platform::system_sessions_with(slot.clone());
+    let browser = browser_settings(cli);
+    let mut sessions = match &browser {
+        Some(settings) => bridge_platform::system_sessions_with_browser(slot.clone(), settings.clone()),
+        None => bridge_platform::system_sessions_with(slot.clone()),
+    };
     if cli.av_sync_test {
         // The camera `moonbase:sync-test` flashes; the audio side is wired in `AudioSetup`.
         sessions = Box::new(SyncTestSessions::new(sessions));
@@ -817,6 +822,9 @@ fn open_renderer(
     setup.sources.clone_from(&sources);
     setup.share = Some(slot);
     setup.tick_hint = Some(tick_hint);
+    setup.browser_engine = browser.map(|settings| bridge_render::BrowserEngine {
+        bridge_port: settings.bridge_port,
+    });
     // The loop resizes to the loaded profile; this is only the first target.
     match setup.open(Size::new(1920.0, 1080.0), SoftwareAdapter::Allow) {
         Ok(compositor) => {
@@ -837,6 +845,22 @@ fn open_renderer(
             None
         }
     }
+}
+
+/// The browser engine's settings, or `None` when the `WebView2` runtime is not installed (or no data
+/// folder can be found). Without them a browser source is reported once as `unsupported`.
+fn browser_settings(cli: &Cli) -> Option<bridge_platform::BrowserSettings> {
+    if !bridge_platform::browser_runtime_installed() {
+        tracing::info!("no WebView2 runtime; browser sources are unsupported");
+        return None;
+    }
+    let data_folder = logging::browser_data_dir(cli.port)
+        .inspect_err(|error| tracing::warn!(%error, "no folder for the browser; browser sources are unsupported"))
+        .ok()?;
+    Some(bridge_platform::BrowserSettings {
+        data_folder,
+        bridge_port: cli.port,
+    })
 }
 
 /// The asset directory as the renderer reads it.
@@ -1122,6 +1146,9 @@ fn preview_and_features(render: Option<&Render>, assets: bool) -> (Vec<String>, 
         features.push(FEATURE_WINDOW_CAPTURE.to_owned());
         features.push(FEATURE_CAMERA_CAPTURE.to_owned());
     }
+    if render.is_some_and(|render| render.setup.browser_engine.is_some()) {
+        features.push(FEATURE_BROWSER_SOURCE.to_owned());
+    }
     (features, preview)
 }
 
@@ -1299,6 +1326,27 @@ mod tests {
             films: false,
         };
         assert!(has(&preview_and_features(Some(&render), false).0));
+    }
+
+    #[test]
+    fn browser_source_needs_a_renderer_and_the_runtime() {
+        let has = |features: &[String]| features.iter().any(|name| name == FEATURE_BROWSER_SOURCE);
+        // No renderer: nothing to draw a page on.
+        assert!(!has(&preview_and_features(None, true).0));
+        let Ok(gpu) = bridge_render::Gpu::new() else {
+            return;
+        };
+        let mut render = Render {
+            compositor: Compositor::new(gpu, bridge_render::Size::new(200.0, 100.0)),
+            bus: FrameBus::new(),
+            sources: None,
+            setup: RendererSetup::new(None, false),
+            films: false,
+        };
+        // A renderer, but no engine (no WebView2 runtime): the feature stays off.
+        assert!(!has(&preview_and_features(Some(&render), true).0));
+        render.setup.browser_engine = Some(bridge_render::BrowserEngine { bridge_port: 9473 });
+        assert!(has(&preview_and_features(Some(&render), true).0));
     }
 
     fn files(ffmpeg: bool, assets: bool) -> AudioFiles {

@@ -388,6 +388,11 @@ pub mod source_error_code {
     /// Several windows match the saved one and none is certain. Bridge shows nothing and Studio
     /// asks the operator to pick again. Added in 1.5.
     pub const WINDOW_AMBIGUOUS: &str = "window_ambiguous";
+    /// A browser page could not open or load: a refused address, no `DOMContentLoaded` in time,
+    /// or an error page. The message never holds the address. Added in 1.14.
+    pub const PAGE_FAILED: &str = "page_failed";
+    /// The browser process or the process of the page was lost. Added in 1.14.
+    pub const BROWSER_CRASHED: &str = "browser_crashed";
 }
 
 /// Body of `source.error`.
