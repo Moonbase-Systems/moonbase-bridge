@@ -1447,6 +1447,7 @@ dependencies = [
  "anyhow",
  "bridge-audio",
  "bridge-contract",
+ "bridge-director",
  "bridge-encoder",
  "bridge-platform",
  "bridge-project",

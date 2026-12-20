@@ -28,10 +28,11 @@ use bridge_audio::{
 };
 use bridge_contract::{
     CONTRACT_VERSION, Capabilities, Device, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_AUDIO_MIX,
-    FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_CAMERA_CAPTURE, FEATURE_MEDIA_CONTROL, FEATURE_OVERLAY_SOUNDS,
-    FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING, FEATURE_RECORDING_OPEN_FOLDER, FEATURE_SCENE_TRANSITIONS,
-    FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO, FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE,
-    MonitorStatePayload, OverlayVoiceEnded, RecordingState, RendererInfo, ServerFrame, SessionState, SourceId,
+    FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_CAMERA_CAPTURE, FEATURE_DIRECTOR, FEATURE_MEDIA_CONTROL,
+    FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING, FEATURE_RECORDING_OPEN_FOLDER,
+    FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO,
+    FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE, MonitorStatePayload, OverlayVoiceEnded, RecordingState, RendererInfo,
+    SceneId, ServerFrame, SessionState, SourceId,
 };
 use bridge_encoder::{
     AudioClips, AudioFileSessions, FfmpegConfig, FfmpegOutput, FfmpegRecorder, Input, RecorderConfig, ShutdownTrigger,
@@ -343,6 +344,11 @@ const fn overlay_announced(announce: bool, assets: bool, decoder: bool) -> bool 
     announce && assets && decoder
 }
 
+/// Whether Bridge advertises `director`: it reads the meters of `audio.levels`, so it needs the mix.
+const fn director_announced(audio_announced: bool) -> bool {
+    audio_announced
+}
+
 impl AudioSetup {
     /// Starts the sessions now, because `audio_mix` is decided before the server binds.
     ///
@@ -385,6 +391,9 @@ impl AudioSetup {
         }
         if monitor {
             features.push(FEATURE_AUDIO_MONITOR.to_owned());
+        }
+        if director_announced(announce) {
+            features.push(FEATURE_DIRECTOR.to_owned());
         }
         // Not tied to the monitor or to an output: without process loopback the capture falls back
         // on the loopback of the default output, and with no output it reports `source.error`.
@@ -435,6 +444,8 @@ struct App {
     _renderer: Option<ProgramRenderer>,
     /// Dropping it stops the mixer threads.
     _mixer: Option<Mixer>,
+    /// The automatic scene choice. `None` when Bridge does not advertise `director`.
+    director: Option<bridge_director::Handle>,
     /// Dropping it stops the device polling thread.
     _devices: Option<DeviceWatcher>,
 }
@@ -503,12 +514,21 @@ fn set_overlay(session: &Session, mixing: bool, desk: Option<Arc<OverlayDesk>>) 
     }
 }
 
+#[derive(Clone)]
 enum Session {
     Simulated(SessionApp<SimulatedOutput>),
     Ffmpeg(SessionApp<FfmpegOutput>),
 }
 
 impl Session {
+    /// Switch Program as `program.setScene` does, without Bridge's own handling of the command.
+    fn set_program_scene(&self, scene: SceneId) -> Result<(), bridge_contract::ErrorPayload> {
+        match self {
+            Self::Simulated(app) => app.set_program_scene(scene),
+            Self::Ffmpeg(app) => app.set_program_scene(scene),
+        }
+    }
+
     fn state(&self) -> watch::Receiver<SessionState> {
         match self {
             Self::Simulated(app) => app.session_state(),
@@ -581,15 +601,15 @@ impl App {
             .monitor
             .then(|| monitor_config(&publisher, &last_monitor, monitor_devices));
         let announce = audio.announce;
+        // Read before `audio` moves into the mixer.
+        let director_on = director_announced(announce);
         let (desk, voices) = audio
             .clips
             .clone()
             .and_then(|clips| spawn_overlay(&publisher, program.clone(), clips))
             .unzip();
         let mixer = start_mixer(program.clone(), audio, audio_events, monitor, voices);
-        if announce && let Some(mixer) = &mixer {
-            levels::spawn(publisher.clone(), mixer.stats().clone());
-        }
+        let director = start_levels(announce, director_on, mixer.as_ref(), &session, &program, &publisher);
         set_overlay(&session, mixer.is_some(), desk);
         set_films(&session, render.as_ref());
         let renderer_view = program.clone();
@@ -624,6 +644,7 @@ impl App {
             recording_folder: folder.map(|dir| RecordingFolder::new(dir, Arc::new(bridge_platform::open_folder))),
             _renderer: renderer,
             _mixer: mixer,
+            director,
             _devices: devices,
         }
     }
@@ -657,6 +678,9 @@ impl bridge_server::Application for App {
         let view = self.program.borrow().clone();
         self.open_errors.repeat(&self.publisher, &view);
         self.last_monitor.repeat(&self.publisher);
+        if let Some(director) = &self.director {
+            director.repeat();
+        }
         if let Some(benchmark) = &self.benchmark {
             benchmark.repeat();
         }
@@ -664,6 +688,20 @@ impl bridge_server::Application for App {
     }
 
     async fn handle(&self, command: bridge_contract::ClientFrame) -> Result<(), bridge_contract::ErrorPayload> {
+        // The director first: `director.setMode` is Bridge's own, and an accepted `program.setScene`
+        // from Studio turns the director to manual under the director's lock. Without the
+        // director both go on to the session as before (`director.setMode` is `not_supported`).
+        if let bridge_contract::ClientFrame::DirectorSetMode { payload, .. } = &command
+            && let Some(director) = &self.director
+        {
+            return director.set_mode(payload.mode);
+        }
+        if let bridge_contract::ClientFrame::ProgramSetScene { payload, .. } = &command
+            && let Some(director) = &self.director
+        {
+            let scene = payload.scene_id.clone();
+            return director.operator_scene(|| self.session.set_program_scene(scene));
+        }
         // Bridge's own folder, nothing from the command. Without the feature the session answers
         // `not_supported`.
         if let bridge_contract::ClientFrame::RecordingOpenFolder { .. } = command
@@ -680,6 +718,55 @@ impl bridge_server::Application for App {
             .handle(command, || self.encoder_busy(), |command| self.pass_on(command))
             .await
     }
+}
+
+/// The `audio.levels` task, which also feeds the director. The director runs whenever it is
+/// advertised, also if the mixer did not start: it then gets no readings, and `director.setMode`
+/// still answers.
+fn start_levels(
+    announce: bool,
+    director_on: bool,
+    mixer: Option<&Mixer>,
+    session: &Session,
+    program: &watch::Receiver<ProgramView>,
+    publisher: &Publisher,
+) -> Option<bridge_director::Handle> {
+    let director = director_on
+        .then(|| start_director(session, program, publisher))
+        .flatten();
+    if announce && let Some(mixer) = mixer {
+        levels::spawn(publisher.clone(), mixer.stats().clone(), director.clone());
+    }
+    director
+}
+
+/// Starts the director thread. A failure leaves Bridge without automatic choice.
+fn start_director(
+    session: &Session,
+    program: &watch::Receiver<ProgramView>,
+    publisher: &Publisher,
+) -> Option<bridge_director::Handle> {
+    let switch_session = session.clone();
+    let publisher = publisher.clone();
+    bridge_director::spawn(bridge_director::Ports {
+        program: program.clone(),
+        session: session.state(),
+        switch: Box::new(move |scene| {
+            tracing::info!(scene = %scene, "the director switches Program");
+            switch_session.set_program_scene(scene.clone())
+        }),
+        publish: Arc::new(move |payload, delivery| {
+            let frame = ServerFrame::DirectorState {
+                payload: payload.clone(),
+            };
+            match delivery {
+                bridge_director::Delivery::Reliable => publisher.publish(&frame),
+                bridge_director::Delivery::Lossy => publisher.publish_lossy(&frame),
+            }
+        }),
+    })
+    .inspect_err(|error| tracing::error!(%error, "cannot start the director; the automatic choice is off"))
+    .ok()
 }
 
 /// The program mix (stage 9). It runs with or without audio sources; the frame writer of each
@@ -1322,12 +1409,27 @@ mod tests {
     }
 
     #[test]
+    fn director_is_announced_with_audio_mix_only() {
+        assert!(director_announced(true));
+        assert!(!director_announced(false));
+        let windows = cfg!(windows);
+        let features = advertised(&["moonbase-bridge", "--simulate-output"]);
+        assert_eq!(features.iter().any(|name| name == FEATURE_DIRECTOR), windows);
+        assert_eq!(
+            features.iter().any(|name| name == FEATURE_DIRECTOR),
+            features.iter().any(|name| name == FEATURE_AUDIO_MIX)
+        );
+        let pattern = advertised(&["moonbase-bridge", "--simulate-output", "--test-pattern"]);
+        assert!(!pattern.iter().any(|name| name == FEATURE_DIRECTOR));
+    }
+
+    #[test]
     fn nothing_audio_is_advertised_for_a_test_pattern() {
         let features = advertised(&["moonbase-bridge", "--simulate-output", "--test-pattern"]);
         assert!(
             !features
                 .iter()
-                .any(|name| name == FEATURE_SYSTEM_AUDIO || name == FEATURE_AUDIO_MIX)
+                .any(|name| name == FEATURE_SYSTEM_AUDIO || name == FEATURE_AUDIO_MIX || name == FEATURE_DIRECTOR)
         );
     }
 
