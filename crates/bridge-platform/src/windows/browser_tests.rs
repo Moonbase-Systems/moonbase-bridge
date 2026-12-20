@@ -1,8 +1,8 @@
 //! Tests of the browser engine against small pages served from 127.0.0.1 by the test itself.
 //!
-//! The pages are drawn in a window that is never shown, and none of them has sound. Run them one at
-//! a time (`--test-threads 1`): they count the processes of this test program. Every test makes its
-//! own user data folder under `%LOCALAPPDATA%` and removes it.
+//! The pages are drawn in a window that is never shown, and none of them has sound. The tests run one
+//! at a time by themselves, with the lock of the page rules' tests: they count the processes of this
+//! test program. Every test makes its own user data folder under `%LOCALAPPDATA%` and removes it.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HMODULE};
@@ -157,6 +157,9 @@ struct Rig {
     host: Option<BrowserHost>,
     server: Server,
     folder: PathBuf,
+    /// Last, so that the next test starts after this one is gone: tests count the processes of
+    /// this program.
+    _serial: MutexGuard<'static, ()>,
 }
 
 struct Opened {
@@ -166,6 +169,9 @@ struct Opened {
 
 impl Rig {
     fn new(timing: Timing) -> Self {
+        let serial = super::browser_guard_tests::SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let folder = PathBuf::from(std::env::var("LOCALAPPDATA").expect("LOCALAPPDATA"))
             .join("MoonBase")
             .join("Bridge")
@@ -196,6 +202,7 @@ impl Rig {
             host: Some(host),
             server,
             folder,
+            _serial: serial,
         }
     }
 

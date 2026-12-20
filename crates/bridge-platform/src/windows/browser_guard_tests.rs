@@ -8,7 +8,8 @@
 //! event (`handled_before`, `cancel_before`), then does the same itself, so the attempt is harmless
 //! and a missing rule shows as a failed assertion.
 //!
-//! Run them one at a time (`--test-threads 1`); they share one hook and one program-wide lock.
+//! They run one at a time by themselves: they share one hook and one program-wide lock, which the
+//! engine's tests take too.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -174,8 +175,9 @@ fn fake_bridge() -> Server {
 
 // ---- the rig
 
-/// One test at a time: the backstop is one hook for the program.
-static SERIAL: Mutex<()> = Mutex::new(());
+/// One test at a time, here and in `browser_tests`: the backstop is one hook for the program, and the
+/// tests count the browser processes of the program.
+pub(super) static SERIAL: Mutex<()> = Mutex::new(());
 /// Protocol calls the backstop makes when a page has loaded: `(method, parameters)`. Navigations that
 /// a page cannot start itself (`file:`) come this way, as they would from a fault of the browser.
 static ON_LOAD: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
