@@ -817,3 +817,52 @@ fn scene_people_follow_visible_cameras() {
     let plain = parse(&blob(load("elements-all.json"))).expect("parses").project;
     assert!(plain.scene_people(&plain.scenes[0].id).is_empty());
 }
+
+#[test]
+fn scene_people_match_the_studio_fixture() {
+    let project = parse(&blob(load("studio-room.json"))).expect("parses").project;
+    let people = |name: &str| -> Vec<String> {
+        let scene = project.scenes.iter().find(|scene| scene.name == name).expect("scene");
+        project
+            .scene_people(&scene.id)
+            .iter()
+            .map(|person| person.name.clone())
+            .collect()
+    };
+    assert_eq!(people("Wide"), ["Host", "Guest"]);
+    assert_eq!(people("Host"), ["Host"]);
+    assert_eq!(people("Guest"), ["Guest"]);
+    assert!(people("Board").is_empty());
+    assert!(people("Hidden camera").is_empty());
+
+    let enabled = |name: &str| {
+        project
+            .scenes
+            .iter()
+            .find(|scene| scene.name == name)
+            .expect("scene")
+            .settings
+            .director
+            .enabled
+    };
+    assert!(enabled("Wide") && enabled("Host") && enabled("Guest") && enabled("Hidden camera"));
+    assert!(!enabled("Board"));
+
+    let director = &project.settings.director;
+    assert!((director.min_shot_ms - 4000.0).abs() < 1e-9);
+    assert!(!director.analyses["occlusion"].enabled);
+    assert!(director.analyses["speaker"].enabled);
+
+    let studio = project.studio.as_ref().expect("studio");
+    assert_eq!(studio.cameras.len(), 3);
+    assert_eq!(studio.people.len(), 2);
+    assert_eq!(studio.microphones.len(), 2);
+    for point in studio
+        .people
+        .iter()
+        .map(|person| person.position)
+        .chain(studio.cameras.iter().map(|camera| camera.position))
+    {
+        assert!((0.0..=studio.room.width).contains(&point.x) && (0.0..=studio.room.depth).contains(&point.z));
+    }
+}
