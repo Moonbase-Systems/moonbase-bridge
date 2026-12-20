@@ -1280,3 +1280,135 @@ async fn meters_wait_for_hello() {
     running.publisher.publish_lossy(&levels);
     assert_eq!(expect_frame(&mut socket).await, levels);
 }
+
+/// Sends a request head exactly as given (no `Host` is added) and returns the status code.
+async fn raw_status(addr: SocketAddr, head: &str) -> u16 {
+    let mut stream = TcpStream::connect(addr).await.expect("tcp");
+    stream.write_all(head.as_bytes()).await.expect("write");
+    let mut raw = Vec::new();
+    let _ = timeout(Duration::from_secs(2), async {
+        // A websocket upgrade keeps the socket open, so stop at the end of the head.
+        let mut chunk = [0u8; 512];
+        loop {
+            let read = stream.read(&mut chunk).await.expect("read");
+            if read == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..read]);
+            if raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+    })
+    .await;
+    let text = String::from_utf8_lossy(&raw);
+    text.split_whitespace()
+        .nth(1)
+        .unwrap_or_else(|| panic!("no status line: {text}"))
+        .parse()
+        .expect("status code")
+}
+
+fn request_head(method: &str, target: &str, hosts: &[&str]) -> String {
+    let mut head = format!("{method} {target} HTTP/1.1\r\n");
+    if target != "/ws" {
+        head.push_str("Connection: close\r\n");
+    }
+    for host in hosts {
+        head.push_str("Host: ");
+        head.push_str(host);
+        head.push_str("\r\n");
+    }
+    if method == "POST" {
+        head.push_str("Content-Type: application/json\r\nContent-Length: 2\r\n");
+    }
+    if target == "/ws" {
+        head.push_str("Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n");
+        head.push_str("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nConnection: Upgrade\r\n");
+    }
+    head.push_str("\r\n");
+    if method == "POST" {
+        head.push_str("{}");
+    }
+    head
+}
+
+#[tokio::test]
+async fn a_foreign_host_name_is_refused() {
+    let running = start().await;
+    let requests = [
+        ("GET", "/health"),
+        ("GET", "/ws"),
+        ("POST", "/assets/missing"),
+        ("GET", "/assets/missing"),
+        ("GET", "/program.mjpeg"),
+        ("GET", "/sources/x.mjpeg"),
+        ("OPTIONS", "/health"),
+    ];
+    let hosts = [
+        "bridge.example",
+        "bridge.example:9473",
+        "app.localhost",
+        "127.0.0.1.example",
+        "localhost.example",
+        "notlocalhost",
+        "localhost.",
+        "127.1",
+        "::1",
+        "0x7f.0.0.1",
+        "127.0.0.1@bridge.example",
+        "",
+    ];
+    for host in hosts {
+        for (method, path) in requests {
+            let status = raw_status(running.addr, &request_head(method, path, &[host])).await;
+            assert_eq!(status, 403, "{method} {path} with Host `{host}`");
+        }
+    }
+    assert_eq!(running.connections.open(), 0);
+}
+
+#[tokio::test]
+async fn a_foreign_host_is_refused_when_any_value_or_the_request_address_is_foreign() {
+    let running = start().await;
+    let two = request_head("GET", "/health", &["127.0.0.1", "bridge.example"]);
+    assert_eq!(raw_status(running.addr, &two).await, 403, "second Host value");
+    let two = request_head("GET", "/health", &["bridge.example", "127.0.0.1"]);
+    assert_eq!(raw_status(running.addr, &two).await, 403, "first Host value");
+    let absolute = "GET http://bridge.example/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    assert_eq!(raw_status(running.addr, absolute).await, 403, "request address");
+    let absolute = "GET http://127.0.0.1:1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    assert_eq!(raw_status(running.addr, absolute).await, 200, "local request address");
+}
+
+#[tokio::test]
+async fn local_hosts_are_served() {
+    let running = start().await;
+    for host in [
+        "127.0.0.1",
+        "127.0.0.1:9473",
+        "localhost",
+        "localhost:9473",
+        "LOCALHOST",
+        "LocalHost:3000",
+        "[::1]",
+        "[::1]:9473",
+        "172.20.0.1",
+        "172.20.0.1:9473",
+        "192.168.1.5:1",
+        "127.0.0.1:1",
+    ] {
+        let status = raw_status(running.addr, &request_head("GET", "/health", &[host])).await;
+        assert_eq!(status, 200, "GET /health with Host `{host}`");
+        let status = raw_status(running.addr, &request_head("GET", "/ws", &[host])).await;
+        assert_eq!(status, 101, "GET /ws with Host `{host}`");
+    }
+}
+
+#[tokio::test]
+async fn a_request_without_a_host_is_served() {
+    let running = start().await;
+    // HTTP/1.0 does not need a `Host`, and the check must not turn that into a refusal.
+    let head = "GET /health HTTP/1.0\r\n\r\n";
+    assert_eq!(raw_status(running.addr, head).await, 200);
+}
