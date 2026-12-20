@@ -114,7 +114,7 @@ Use `--log-dir` / `MOONBASE_BRIDGE_LOG_DIR` and `--log-filter` / `MOONBASE_BRIDG
 
 ### Windows from WSL
 
-WSL cannot see cameras, screens, or WASAPI devices, so device work is tested on Windows. You keep one clone in WSL, cross-compile with [cargo-xwin](https://github.com/rust-cross/cargo-xwin), and start the `.exe` from the WSL shell. WSL interop runs it as a normal Windows process. Pure Rust code needs no clang, no Visual Studio, and no sudo. The first build downloads the MSVC CRT and Windows SDK into `~/.cache/cargo-xwin`, which means you accept the Microsoft license.
+WSL cannot see cameras, screens, or WASAPI devices, so device work is tested on Windows. You keep one clone in WSL, cross-compile with [cargo-xwin](https://github.com/rust-cross/cargo-xwin), and start the `.exe` from the WSL shell. WSL interop runs it as a normal Windows process. Until stage 11 no clang was needed. Since stage 11 `ring` (the TLS of the package download) compiles C, so `cargo xwin` needs `clang` and `llvm` on `PATH` (once: `sudo apt install clang llvm`). Not verified yet: that `just build-win` passes with them, and whether a separate `clang-cl` is needed. The first build downloads the MSVC CRT and Windows SDK into `~/.cache/cargo-xwin`, which means you accept the Microsoft license.
 
 ```bash
 rustup target add x86_64-pc-windows-msvc

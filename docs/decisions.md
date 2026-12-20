@@ -244,6 +244,6 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 
 - Bridge reads `project.studio`, `scene.settings.director` and `project.settings.director` (format 5). It never computes geometry: Studio writes the people a camera shows into `target.personIds`.
 - A panic or an error in the director thread sets the mode to `manual` and reports it. Program Output, the mix and RTMP keep running.
-- A face detector comes later as a downloadable package behind the feature `director_modules`.
+- A face detector comes later as a downloadable package behind the feature `director_modules`. Stage 11, part H1 adds the mechanism (contract 1.15): the package is downloaded over HTTPS from addresses fixed in Bridge and every file is checked against a SHA-256 fixed in Bridge. Part H2 loads ONNX Runtime at run time from the package folder, so Bridge builds and runs without it.
 
 **Why:** The earlier plan had a separate `moonbase-ai` process reading frames from Bridge. Bridge already has the frames, the levels, the clock and the Program switch, so a second process would add a transport and a failure mode and gain nothing for the first rules. Keeping the rules in a crate without devices lets them run on a virtual clock in tests, as the mixer does.

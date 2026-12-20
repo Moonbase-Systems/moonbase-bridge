@@ -11,6 +11,9 @@ Suma `target.personIds` kamer studia, których `sourceId` rysuje widoczny elemen
 ## Kontrakt 1.14
 Flaga `director` (tylko z `audio_mix`), polecenie `director.setMode { mode: auto | manual }` i zdarzenie `director.state { mode, failed, decision, signals, scores }`. Pełny opis: `docs/contract.md` (po `media_control`). Typy: `crates/bridge-contract/src/director.rs`, przykłady: `tests/examples/director-*.json`.
 
+
+## Kontrakt 1.15
+Cecha `director_modules`, polecenie `director.modules.install { id }` i zdarzenie `director.modules.state { modules }` (część H). Opis: `docs/contract.md`, a pobierany pakiet: sekcja „Pakiet twarzy (część H)” niżej.
 ## Realizator na dźwięku (część E)
 Crate `crates/bridge-director`. Przepływ:
 
@@ -67,6 +70,30 @@ SourceManager -> wątek director-frames (4/s, luma 64 px) -> Handle::push_frame 
 - Powód decyzji `camera_occluded` z `cameraId`: gdy opuszczana scena ma zasłoniętą kamerę, a docelowa nie ma żadnej.
 - Decyzje: tylko `auto` (w `manual` kamery spoza Programu nie są otwierane, sygnały wygasają); nazwa reguły `occlusion` (nie `camera_health`); kara mnożąca, domyślnie włączona z wagą 5; kamera bez klatek nie karze (osobny sygnał później).
 - Znane ograniczenie: gdy w `auto` zmieni się tryb kamery (rozdzielczość, fps) w dokumencie, a kamerę trzyma też renderer, oba zostają na starej sesji do wyjścia z `auto` (`SourceManager::camera_key` dołącza do otwartej sesji). Tak samo działa dziś otwarty podgląd źródła. Naprawa poza częścią G.
+
+## Pakiet twarzy (część H)
+Bridge pobiera na polecenie Studia (`director.modules.install { id: "face" }`, kontrakt 1.15, cecha `director_modules`) pakiet z biblioteką ONNX Runtime 1.31.0 (Microsoft, MIT) i modelem UltraFace RFB-320 (MIT). Cecha działa też bez realizatora (Linux); sama analiza twarzy działa tylko tam, gdzie jest realizator (Windows). Platformy pakietu: Windows x64 i Linux x64. Gdzie indziej Bridge nie ogłasza `director_modules`.
+
+| Plik | Adres | SHA-256 | Rozmiar | Licencja |
+|---|---|---|---|---|
+| archiwum Windows | `github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-win-x64-1.31.0.zip` | `3958d8a4...82195` | 82 887 349 B | MIT |
+| archiwum Linux | `.../onnxruntime-linux-x64-1.31.0.tgz` | `cc5c72ba...03a57` | 11 408 003 B | MIT |
+| model | `raw.githubusercontent.com/Linzaer/Ultra-Light-Fast-Generic-Face-Detector-1MB/dffdddda.../models/onnx/version-RFB-320.onnx` | `34cd7e60...f88017` | 1 270 727 B | MIT |
+| licencja modelu | ten sam commit, `LICENSE` | `21f0df2b...b44c` | 1 063 B | MIT |
+
+Pełne sumy i sumy wyciąganych plików (`onnxruntime.dll` 17 253 176 B, `libonnxruntime.so.1.31.0` 29 345 384 B, dwa pliki licencji) są w `crates/bridge-modules/src/catalog.rs`. Sumy archiwów zgadzają się z polem `digest` API wydań GitHuba. Sumy modelu i jego licencji policzył wykonawca części H z pobranych plików (21 grudnia 2026); model i licencja leżą pod stałym commitem, a ich skróty bloków git (`a5e23096986e29ffbd2e113288050b1a91d76551`, `794483de9578a726c7f0df601373aa20236d0459`) zgadzają się z API zawartości GitHuba. Z archiwum Windows Bridge bierze tylko `onnxruntime.dll` oraz licencję i uwagi stron trzecich (nie `onnxruntime_providers_shared.dll`), z Linuksa te same pliki: `libonnxruntime.so.1.31.0` (`.so` i `.so.1` to dowiązania), licencję i uwagi stron trzecich.
+
+- Bezpieczeństwo: tylko HTTPS (także przekierowania), tylko adresy z katalogu w kodzie, pierwszy host `github.com` albo `raw.githubusercontent.com`. Każdy plik ma przypięty rozmiar i SHA-256; dłuższa treść jest odrzucana od razu. Limity: łączenie 15 s, odpowiedź 30 s, całość 20 min, 5 przekierowań. Certyfikaty z magazynu systemu (`rustls-platform-verifier`), TLS `rustls` z `ring`.
+- Miejsce: `%LOCALAPPDATA%\MoonBase\Bridge\modules\face\1.0.0\` (Linux `~/.local/share/moonbase/bridge/modules/face/1.0.0/`), opcja `--modules-dir` / `MOONBASE_BRIDGE_MODULES_DIR`.
+- Zapis atomowy: pobieranie do `modules/tmp/face-<czas>/`, po sprawdzeniu wszystkich sum `manifest.json`, potem jeden `rename` na miejsce. `tmp/` jest czyszczony przy starcie, inne wersje usuwane, a bieżąca sprawdzana ponownie po rozmiarze i SHA-256 każdego pliku (dokładnie ten zbiór plików; nadmiarowy albo zmieniony plik usuwa pakiet).
+- Stan: `director.modules.state` (`missing`, `downloading` z `progress`, `ready`, `failed` z kodem). Postęp najwyżej 2 razy na sekundę. Bez wznawiania: błąd sieci to pobieranie od zera.
+- Brak polecenia `remove`: na Windows nie da się usunąć załadowanej biblioteki. Ręcznie: zatrzymaj Bridge i usuń `%LOCALAPPDATA%\MoonBase\Bridge\modules\face`.
+- Windows: biblioteka ONNX Runtime wymaga Microsoft Visual C++ Redistributable 2019 lub nowszego. Bridge sam go nie doinstalowuje; Studio ma pokazać podpowiedź przy błędzie wczytania (`load_failed`); samo wczytywanie biblioteki to część H2.
+- Budowanie: `ring` (TLS pobierania) kompiluje C, więc `just build-win` w WSL potrzebuje `clang` (opis w README; nie sprawdzone, czy samo `clang` wystarcza ani czy build przechodzi: w części H1 nie było clanga w WSL). Wyłącznie na x86_64: `ureq`, `rustls` i `ring` nie wchodzą na arm64. `deny.toml` sprawdza te same cztery cele co `about.toml`.
+- Sprawdzone w WSL: prawdziwe pobranie obu pakietów (84 MB Windows, 12,7 MB Linux; 1,6 s w sieci domowej) i zgodność wszystkich przypiętych sum: `cargo nextest run -p bridge-modules --run-ignored only`. Nie sprawdzone: pobieranie przez Bridge na Windows, certyfikaty Windows, proxy.
+
+## Analiza twarzy (część H2)
+W przygotowaniu.
 
 ## Reguły i progi
 Wartości liczbowe (sekcja „Realizator na dźwięku”) to punkt startu; strojenie w części I.
