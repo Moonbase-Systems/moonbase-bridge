@@ -7,7 +7,7 @@ Przygotowanie pakietu `moonbase-bridge-<wersja>-windows-x64.zip`. **Nic nie jest
 - **Wersja z `autobuild-2026-12-03-12-48` zniknie.** BtbN trzyma 14 ostatnich dziennych buildów i ostatni build każdego miesiąca. Ten tag jest dziś czternasty. Następny build (około 12:45 UTC 17 grudnia) usuwa jego wydanie, a `just fetch-ffmpeg-win` przestaje działać w świeżym checkoucie i w CI. Zip trzeba pobrać wcześniej i trzymać poza repozytoriami.
 - **Exe z buildu debug nie ruszy na czystym Windowsie.** Importuje `VCRUNTIME140.dll`, która jest częścią Visual C++ Redistributable, a nie Windowsa. Pakiet linkuje CRT statycznie (`+crt-static`).
 - **Czcionki.** Inter, Roboto i Arimo mają licencję OFL 1.1 (tabele nazw wszystkich 12 plików). Żadna nie deklaruje Reserved Font Name. Dawne zdanie w `docs/stage-7-render.md` jest już poprawione w tym samym pliku.
-- **Repozytorium jest publiczne i nie ma licencji.** Artefakty workflowu publicznego repozytorium może pobrać każdy użytkownik GitHuba. Po scaleniu do `main` zadanie `build` wydawałoby kompresor i czcionki bez informacji o licencjach, więc dostają teraz `THIRD-PARTY-NOTICES.txt`.
+- **Repozytorium jest publiczne i nie miało licencji** (od 21 grudnia 2026 ma `MIT OR Apache-2.0`, decyzja 6 niżej). Artefakty workflowu publicznego repozytorium może pobrać każdy użytkownik GitHuba. Po scaleniu do `main` zadanie `build` wydawałoby kompresor i czcionki bez informacji o licencjach, więc dostają teraz `THIRD-PARTY-NOTICES.txt`.
 
 ## Decyzje
 
