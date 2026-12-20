@@ -1,0 +1,514 @@
+//! The director without thread and clock.
+
+use bridge_contract::{
+    AudioLevels, DecisionReason, DirectorDecision, DirectorMode, DirectorStatePayload, RuleContribution, SceneId,
+    SceneScore, Signal, director_reason,
+};
+
+use crate::analyzer::{Analyzer, AnalyzerInput};
+use crate::decide::{Timing, decide};
+use crate::rules::{PriorityRule, Rule, Score, ShotRule, SpeakerRule, score_scenes};
+use crate::signal::SignalBoard;
+use crate::speaker::SpeakerAnalyzer;
+use crate::stage::Stage;
+
+/// How long to wait after the session refused a switch.
+const RETRY_MS: u64 = 1000;
+
+/// The scene on Program and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decision {
+    /// The scene on Program.
+    pub scene_id: SceneId,
+    /// When it was chosen, in the director's time.
+    pub at_ms: u64,
+    /// Why.
+    pub reason: DecisionReason,
+}
+
+/// Analyses, rules and the state of the choice.
+pub struct Director {
+    analyzers: Vec<Box<dyn Analyzer>>,
+    rules: Vec<Box<dyn Rule>>,
+    board: SignalBoard,
+    stage: Stage,
+    mode: DirectorMode,
+    program: Option<SceneId>,
+    seen_program: bool,
+    last_change_ms: Option<u64>,
+    decision: Option<Decision>,
+    scores: Vec<Score>,
+    retry_at_ms: u64,
+}
+
+impl std::fmt::Debug for Director {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Director")
+            .field("mode", &self.mode)
+            .field("program", &self.program)
+            .field("decision", &self.decision)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Director {
+    /// The speaker analysis and the three rules.
+    pub fn standard() -> Self {
+        Self::new(
+            vec![Box::new(SpeakerAnalyzer::default())],
+            vec![Box::new(SpeakerRule), Box::new(ShotRule), Box::new(PriorityRule)],
+        )
+    }
+
+    /// A director with the given analyses and rules, in manual mode, without a document.
+    pub fn new(analyzers: Vec<Box<dyn Analyzer>>, rules: Vec<Box<dyn Rule>>) -> Self {
+        Self {
+            analyzers,
+            rules,
+            board: SignalBoard::default(),
+            stage: Stage::default(),
+            mode: DirectorMode::Manual,
+            program: None,
+            seen_program: false,
+            last_change_ms: None,
+            decision: None,
+            scores: Vec::new(),
+            retry_at_ms: 0,
+        }
+    }
+
+    /// The document changed. With `new_project` it is another project: forget signals, the
+    /// analyses' state and the timing. Otherwise (an edit of the same project) only the stage is
+    /// replaced and the state of people that are gone is dropped.
+    pub fn set_stage(&mut self, stage: Stage, new_project: bool) {
+        self.stage = stage;
+        if new_project {
+            for analyzer in &mut self.analyzers {
+                analyzer.reset();
+            }
+            self.board.clear();
+            self.seen_program = false;
+            self.program = None;
+            self.last_change_ms = None;
+            self.decision = None;
+            self.scores.clear();
+        } else {
+            for analyzer in &mut self.analyzers {
+                analyzer.stage_changed(&self.stage);
+            }
+            self.board.retain_people(&self.stage.people);
+        }
+    }
+
+    /// The Program scene as the session reports it.
+    pub fn observe_program(&mut self, scene: Option<SceneId>, now_ms: u64) {
+        let first = !self.seen_program;
+        if !first && scene == self.program {
+            return;
+        }
+        self.seen_program = true;
+        if !first {
+            self.last_change_ms = Some(now_ms);
+        }
+        self.program = scene;
+        self.decision = match (&self.mode, &self.program) {
+            (DirectorMode::Manual, Some(scene_id)) => Some(operator_decision(scene_id, now_ms)),
+            _ => None,
+        };
+    }
+
+    /// Returns `true` when the mode changed.
+    pub fn set_mode(&mut self, mode: DirectorMode, now_ms: u64) -> bool {
+        if mode == self.mode {
+            return false;
+        }
+        self.mode = mode;
+        self.decision = match (mode, &self.program) {
+            (DirectorMode::Manual, Some(scene_id)) => Some(operator_decision(scene_id, now_ms)),
+            _ => None,
+        };
+        true
+    }
+
+    /// Feed one `audio.levels` reading to the analyses that read levels.
+    pub fn on_levels(&mut self, levels: &AudioLevels, now_ms: u64) {
+        let mut out = Vec::new();
+        for analyzer in &mut self.analyzers {
+            if analyzer.inputs().contains(&AnalyzerInput::Levels) {
+                analyzer.on_levels(levels, &self.stage, now_ms, &mut out);
+            }
+        }
+        for observation in out {
+            self.board.put(observation);
+        }
+    }
+
+    /// Prune signals, score the scenes, and in auto mode say where to switch.
+    pub fn evaluate(&mut self, now_ms: u64) -> Option<SceneId> {
+        self.board.prune(now_ms);
+        self.scores = score_scenes(&self.stage, &self.rules, &self.board, now_ms);
+        if self.mode != DirectorMode::Auto {
+            return None;
+        }
+        if self
+            .decision
+            .as_ref()
+            .is_none_or(|d| d.reason.code == director_reason::OPERATOR)
+            && let Some(program) = self.program.clone()
+        {
+            self.decision = Some(self.decision_for(program, now_ms));
+        }
+        // Every analysis off: nothing to choose by.
+        if self.scores.iter().all(|score| score.contributions.is_empty()) || now_ms < self.retry_at_ms {
+            return None;
+        }
+        decide(
+            &self.scores,
+            self.program.as_ref(),
+            Timing {
+                now_ms,
+                last_change_ms: self.last_change_ms,
+            },
+            &self.stage.limits,
+        )
+    }
+
+    /// The session accepted the switch.
+    pub fn switched(&mut self, scene: SceneId, now_ms: u64) {
+        self.program = Some(scene.clone());
+        self.seen_program = true;
+        self.last_change_ms = Some(now_ms);
+        self.decision = Some(self.decision_for(scene, now_ms));
+    }
+
+    /// The session refused it. Try again in 1 s at the earliest.
+    pub fn switch_failed(&mut self, now_ms: u64) {
+        self.retry_at_ms = now_ms.saturating_add(RETRY_MS);
+    }
+
+    /// The state as `director.state` carries it. `at` turns the director's time into RFC 3339.
+    pub fn payload(&self, now_ms: u64, at: &dyn Fn(u64) -> String) -> DirectorStatePayload {
+        let mut signals: Vec<(&str, &str, Signal)> = self
+            .board
+            .alive(now_ms)
+            .map(|observation| {
+                (
+                    observation.subject.id.as_str(),
+                    observation.kind,
+                    observation.to_contract(at),
+                )
+            })
+            .collect();
+        signals.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        DirectorStatePayload {
+            mode: self.mode,
+            failed: false,
+            decision: self.decision.as_ref().map(|decision| DirectorDecision {
+                scene_id: decision.scene_id.clone(),
+                at: at(decision.at_ms),
+                reason: decision.reason.clone(),
+            }),
+            signals: signals.into_iter().map(|(_, _, signal)| signal).collect(),
+            scores: self
+                .scores
+                .iter()
+                .map(|score| SceneScore {
+                    scene_id: score.scene_id.clone(),
+                    score: score.score,
+                    contributions: score
+                        .contributions
+                        .iter()
+                        .map(|&(rule, value)| RuleContribution {
+                            rule: rule.to_owned(),
+                            value,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Mode and decision, to tell when a reliable `director.state` is due.
+    pub fn summary(&self) -> (DirectorMode, Option<Decision>) {
+        (self.mode, self.decision.clone())
+    }
+
+    fn decision_for(&self, scene_id: SceneId, now_ms: u64) -> Decision {
+        let reason = self.reason_for(&scene_id, now_ms);
+        Decision {
+            scene_id,
+            at_ms: now_ms,
+            reason,
+        }
+    }
+
+    fn reason_for(&self, scene_id: &SceneId, now_ms: u64) -> DecisionReason {
+        let speakers = self.board.speakers(now_ms);
+        let plain = |code: &str| DecisionReason {
+            code: code.to_owned(),
+            person_id: None,
+            camera_id: None,
+        };
+        if speakers.is_empty() {
+            return plain(director_reason::SILENCE_WIDE);
+        }
+        let Some(scene) = self.stage.scenes.iter().find(|scene| &scene.scene_id == scene_id) else {
+            return plain(director_reason::SCORE);
+        };
+        let shown: Vec<&String> = speakers
+            .iter()
+            .filter(|person| scene.people.contains(*person))
+            .collect();
+        match shown.as_slice() {
+            [] => plain(director_reason::SCORE),
+            [person] => DecisionReason {
+                code: director_reason::SPEAKER.to_owned(),
+                person_id: Some((*person).clone()),
+                camera_id: scene
+                    .cameras
+                    .iter()
+                    .find(|camera| camera.people.contains(*person))
+                    .map(|camera| camera.camera_id.clone()),
+            },
+            _ => plain(director_reason::SPEAKER),
+        }
+    }
+}
+
+fn operator_decision(scene_id: &SceneId, now_ms: u64) -> Decision {
+    Decision {
+        scene_id: scene_id.clone(),
+        at_ms: now_ms,
+        reason: DecisionReason {
+            code: director_reason::OPERATOR.to_owned(),
+            person_id: None,
+            camera_id: None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{levels, stage_two_people};
+
+    const LOUD: f64 = -20.0;
+    const QUIET: f64 = -60.0;
+
+    fn id(name: &str) -> SceneId {
+        SceneId::from(name)
+    }
+
+    fn director(mode: DirectorMode, program: &str) -> Director {
+        let mut director = Director::standard();
+        director.set_stage(stage_two_people(), true);
+        director.set_mode(mode, 0);
+        director.observe_program(Some(id(program)), 0);
+        director
+    }
+
+    fn feed(director: &mut Director, now: u64, anna: f64, marek: f64) {
+        director.on_levels(&levels(&[("ch-anna", anna), ("ch-marek", marek)]), now);
+    }
+
+    fn at(ms: u64) -> String {
+        format!("t{ms}")
+    }
+
+    /// Run one tick and apply a switch like the runner does.
+    fn tick(director: &mut Director, now: u64) -> Option<SceneId> {
+        let target = director.evaluate(now);
+        if let Some(target) = &target {
+            director.switched(target.clone(), now);
+        }
+        target
+    }
+
+    #[test]
+    fn manual_mode_scores_but_never_switches() {
+        let mut d = director(DirectorMode::Manual, "scene-wide");
+        feed(&mut d, 100, LOUD, QUIET);
+        assert_eq!(d.evaluate(100), None);
+        assert_eq!(d.payload(100, &at).scores.len(), 3);
+    }
+
+    #[test]
+    fn first_program_seen_does_not_start_min_shot() {
+        let mut d = director(DirectorMode::Auto, "scene-wide");
+        feed(&mut d, 0, LOUD, QUIET);
+        assert_eq!(d.evaluate(0), Some(id("scene-anna")));
+    }
+
+    #[test]
+    fn a_later_program_change_does_start_it() {
+        let mut d = director(DirectorMode::Auto, "scene-wide");
+        d.observe_program(Some(id("scene-marek")), 1000);
+        feed(&mut d, 1100, LOUD, QUIET);
+        assert_eq!(d.evaluate(1100), None);
+        feed(&mut d, 4000, LOUD, QUIET);
+        assert_eq!(d.evaluate(4000), Some(id("scene-anna")));
+    }
+
+    #[test]
+    fn an_operator_change_in_manual_sets_reason_operator() {
+        let mut d = director(DirectorMode::Manual, "scene-wide");
+        d.observe_program(Some(id("scene-anna")), 500);
+        let state = d.payload(500, &at);
+        let decision = state.decision.expect("decision");
+        assert_eq!(decision.scene_id, id("scene-anna"));
+        assert_eq!(decision.reason.code, director_reason::OPERATOR);
+        assert_eq!(decision.at, "t500");
+    }
+
+    #[test]
+    fn a_refused_switch_waits_a_second() {
+        let mut d = director(DirectorMode::Auto, "scene-wide");
+        feed(&mut d, 0, LOUD, QUIET);
+        assert!(d.evaluate(0).is_some());
+        d.switch_failed(0);
+        feed(&mut d, 500, LOUD, QUIET);
+        assert_eq!(d.evaluate(500), None);
+        feed(&mut d, 1000, LOUD, QUIET);
+        assert!(d.evaluate(1000).is_some());
+    }
+
+    #[test]
+    fn payload_lists_live_signals_sorted_and_scores_in_document_order() {
+        let mut d = director(DirectorMode::Auto, "scene-anna");
+        feed(&mut d, 100, LOUD, -50.0);
+        d.evaluate(100);
+        let state = d.payload(100, &at);
+        let keys: Vec<(String, String)> = state
+            .signals
+            .iter()
+            .map(|s| (s.subject.id.clone(), s.kind.clone()))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                ("anna", "audio_level"),
+                ("anna", "speaking"),
+                ("marek", "audio_level"),
+                ("marek", "speaking")
+            ]
+            .map(|(a, b)| (a.to_owned(), b.to_owned()))
+        );
+        let ids: Vec<&str> = state.scores.iter().map(|s| s.scene_id.0.as_str()).collect();
+        assert_eq!(ids, ["scene-anna", "scene-marek", "scene-wide"]);
+        // Expired signals are not listed.
+        assert!(d.payload(700, &at).signals.is_empty());
+    }
+
+    #[test]
+    fn two_microphones_drive_the_program() {
+        let mut d = director(DirectorMode::Auto, "scene-wide");
+        let mut changes: Vec<(u64, SceneId)> = Vec::new();
+        let mut reasons: Vec<(u64, DecisionReason)> = Vec::new();
+        for now in (0..=12_000).step_by(100) {
+            let (anna, marek) = match now {
+                0..=4900 => (LOUD, QUIET),
+                6000..=11_900 => (QUIET, LOUD),
+                _ => (QUIET, QUIET),
+            };
+            feed(&mut d, now, anna, marek);
+            if let Some(target) = tick(&mut d, now) {
+                changes.push((now, target));
+                reasons.push((now, d.summary().1.expect("decision").reason));
+            }
+        }
+        assert_eq!(changes[0], (0, id("scene-anna")));
+        assert_eq!(reasons[0].1.code, director_reason::SPEAKER);
+        assert_eq!(reasons[0].1.person_id.as_deref(), Some("anna"));
+        assert_eq!(reasons[0].1.camera_id.as_deref(), Some("camera-1"));
+        // Anna's hold keeps her on Program through the pause.
+        assert_eq!(changes[1], (6000, id("scene-marek")));
+        assert_eq!(reasons[1].1.person_id.as_deref(), Some("marek"));
+        // Marek's hold ends at 12900: silence, wide.
+        for now in (12_100..=13_000).step_by(100) {
+            feed(&mut d, now, QUIET, QUIET);
+            if let Some(target) = tick(&mut d, now) {
+                changes.push((now, target));
+                reasons.push((now, d.summary().1.expect("decision").reason));
+            }
+        }
+        assert_eq!(changes[2], (13_000, id("scene-wide")));
+        assert_eq!(reasons[2].1.code, director_reason::SILENCE_WIDE);
+        assert_eq!(changes.len(), 3);
+        // The operator takes over.
+        assert!(d.set_mode(DirectorMode::Manual, 14_000));
+        d.observe_program(Some(id("scene-anna")), 14_000);
+        let decision = d.summary().1.expect("decision");
+        assert_eq!(
+            (decision.scene_id, decision.reason.code.as_str()),
+            (id("scene-anna"), director_reason::OPERATOR)
+        );
+        for now in (15_000..=17_000).step_by(100) {
+            feed(&mut d, now, QUIET, LOUD);
+            assert_eq!(d.evaluate(now), None);
+        }
+        let marek = d
+            .payload(17_000, &at)
+            .scores
+            .into_iter()
+            .find(|s| s.scene_id == id("scene-marek"))
+            .expect("score");
+        assert!(marek.score > 0.9);
+    }
+
+    #[test]
+    fn alternating_speakers_switch_at_most_once_per_min_shot() {
+        for turn_ms in [1000, 2000] {
+            let mut d = director(DirectorMode::Auto, "scene-wide");
+            let mut change_times = Vec::new();
+            for now in (0..20_000).step_by(100) {
+                let anna_turn = (now / turn_ms) % 2 == 0;
+                let (anna, marek) = if anna_turn { (LOUD, QUIET) } else { (QUIET, LOUD) };
+                feed(&mut d, now, anna, marek);
+                if tick(&mut d, now).is_some() {
+                    change_times.push(now);
+                }
+            }
+            assert!(!change_times.is_empty(), "turn {turn_ms}");
+            for pair in change_times.windows(2) {
+                assert!(pair[1] - pair[0] >= 3000, "turn {turn_ms}: {change_times:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn both_speaking_prefers_the_wide_scene() {
+        let mut d = director(DirectorMode::Auto, "scene-anna");
+        d.observe_program(Some(id("scene-anna")), 0);
+        feed(&mut d, 5000, -22.0, -25.0);
+        assert_eq!(d.evaluate(5000), Some(id("scene-wide")));
+    }
+
+    #[test]
+    fn a_project_edit_keeps_the_timing_and_the_speaker() {
+        let mut d = director(DirectorMode::Auto, "scene-wide");
+        d.observe_program(Some(id("scene-marek")), 1000);
+        feed(&mut d, 1100, LOUD, QUIET);
+        d.set_stage(stage_two_people(), false);
+        // The edit changed nothing the director keeps: no early switch, the speaker stays.
+        assert_eq!(d.evaluate(1200), None);
+        assert!(d.board.speakers(1200).contains("anna"));
+        d.set_stage(stage_two_people(), true);
+        assert!(d.board.speakers(1200).is_empty());
+    }
+
+    #[test]
+    fn with_every_rule_off_the_director_stays_put() {
+        let mut d = director(DirectorMode::Auto, "break");
+        let mut stage = stage_two_people();
+        stage.weights.clear();
+        d.set_stage(stage, false);
+        assert_eq!(d.evaluate(0), None);
+    }
+
+    #[test]
+    fn a_program_that_is_not_evaluated_is_left_at_once() {
+        let mut d = director(DirectorMode::Auto, "break");
+        feed(&mut d, 0, QUIET, QUIET);
+        assert_eq!(d.evaluate(0), Some(id("scene-wide")));
+    }
+}

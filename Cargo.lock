@@ -312,6 +312,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "bridge-director"
+version = "0.1.0"
+dependencies = [
+ "bridge-contract",
+ "bridge-project",
+ "bridge-server",
+ "bridge-session",
+ "pretty_assertions",
+ "serde_json",
+ "time",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "bridge-encoder"
 version = "0.1.0"
 dependencies = [
