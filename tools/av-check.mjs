@@ -34,14 +34,14 @@
 //   They print the measured numbers as INFO. `bench-preempt` and `bench-refuse` need `recording` as well;
 //   every one says FAIL when Bridge does not advertise `benchmark`.
 //
-//   `browser` (stage 10, browser source, step S7; by name only until S8 and S9 exist) shows a page of its own
+//   `browser` (stage 10, browser source) shows a page of its own
 //   little server on 127.0.0.1 (a random token in the address, no sound, nothing from outside) on Program and
 //   on RTMP, over a scene of a known colour: opaque patches (+/-12 levels), a half transparent one, an empty
 //   place, and a counter in black and white cells whose changes are the different pictures a second (at least
 //   95 % of the Program rate; `/program.mjpeg` gives 15 at most). Then away and back without a reload, the
-//   token in Bridge's logs (none), a reload on return with `refreshOnActivate` and a killed page process
-//   (both judged, and marked "waits for S8" or "waits for S9" in their line while they fail), and the
-//   browser processes below our Bridge after it was ended (none). The judging is in browser-check.mjs, with
+//   token in Bridge's logs (none), a reload on return with `refreshOnActivate` (one reload, no frame of the
+//   old document) and a killed page process (the layer is empty, the page is back within 10 s, no gap in
+//   the stream, `browser_crashed`), and the browser processes below our Bridge after it was ended (none). The judging is in browser-check.mjs, with
 //   tests. `--mutation opaque-page` makes the page background white and must fail the patch checks. It
 //   writes a picture of Program and of the stream into `evidence` beside the script.
 //
@@ -3482,12 +3482,6 @@ async function processRows() {
   );
 }
 
-// A check that waits for a later step (S8 or S9): it runs and is judged like the others, and its line
-// says why a FAIL is expected. Nothing here counts it as passed.
-function reportPending(step, why, items) {
-  for (const entry of items) check(`${entry.what}${entry.ok ? '' : ` [waits for ${step}: ${why}]`}`, entry.measured, entry.limit, entry.ok);
-}
-
 async function waitUntil(test, ms) {
   const end = now() + ms;
   while (now() < end) {
@@ -3578,7 +3572,7 @@ async function caseBrowser(env) {
       origin = now();
       await client.request('program.setScene', { sceneId: BROWSER_SCENE });
       const returned = await mjpegFrames(await readMjpeg(4), 'browser-refresh', origin);
-      reportPending('S8', 'reload on return', judgeReload('refreshOnActivate', before, server.docs.length, oldDoc, returned));
+      report(judgeReload('refreshOnActivate', before, server.docs.length, oldDoc, returned));
       await updateProject(client, buildBrowserDocument(env, address, { fps, refreshOnActivate: false }));
       await waitUntil(() => server.beacons.at(-1) && now() - server.beacons.at(-1).at < 1000, 15000);
       await sleep(2000);
@@ -3604,12 +3598,12 @@ async function caseBrowser(env) {
         await crashRecorder.finished();
         const samples = (await mjpegFrames(watched, 'browser-crash', origin)).map((f) => ({ at: f.at, state: classify(f), doc: f.doc, count: f.count }));
         const killAt = (killedAt - origin) / 1000;
-        reportPending('S9', 'a lost page comes back', judgeCrash('page killed', samples, killAt));
+        report(judgeCrash('page killed', samples, killAt));
         const crashed = client.events.slice(errors).filter((e) => e.type === 'source.error').map((e) => e.payload.code);
-        reportPending('S9', 'browser_crashed report', [{ what: 'page killed: source.error browser_crashed', measured: crashed.join(', ') || 'none', limit: 'browser_crashed', ok: crashed.includes('browser_crashed') }]);
-        reportPending('S9', 'reopening', [{ what: 'page killed: documents served again', measured: `${server.docs.length - docsBefore}`, limit: 'at least 1', ok: server.docs.length > docsBefore }]);
+        report([{ what: 'page killed: source.error browser_crashed', measured: crashed.join(', ') || 'none', limit: 'browser_crashed', ok: crashed.includes('browser_crashed') }]);
+        report([{ what: 'page killed: documents served again', measured: `${server.docs.length - docsBefore}`, limit: 'at least 1', ok: server.docs.length > docsBefore }]);
         const stream = await recordingFrames(crashRecorder.file, 'browser-crash-rtmp');
-        reportPending('S9', 'a stream without a gap', judgeGaps('page killed, stream', stream.map((f) => f.at), fps));
+        report(judgeGaps('page killed, stream', stream.map((f) => f.at), fps));
         await waitUntil(() => server.beacons.at(-1) && now() - server.beacons.at(-1).at < 1000, 10000);
       }
 
@@ -3674,8 +3668,7 @@ const CASES = {
   bench: { run: caseBench, default: true },
   'bench-preempt': { run: caseBenchPreempt, default: true, sync: true },
   'bench-refuse': { run: caseBenchRefuse, default: true, sync: true },
-  // By name until S8 (reload on return) and S9 (a crashed page) exist: their checks fail until then.
-  browser: { run: caseBrowser, default: false },
+  browser: { run: caseBrowser, default: true },
 };
 
 // ---------------------------------------------------------------------------------------------

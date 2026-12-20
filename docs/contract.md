@@ -193,6 +193,9 @@ The recording is a third machine, independent of the other two. A recording neve
 `browser_source` (1.14) says that a `browser` source shows its page on Program. Bridge advertises it only with a renderer and an installed WebView2 runtime (Windows). Without the feature a browser source is reported once as `unsupported` and nothing is retried, and so is a page with a side over 4096 pixels. Notes for this first version:
 
 - A page that stands still sends no new frame, so the last frame stays on air and `ageMs` of the source in `runtime.stats` grows. That is not a fault.
+- A page with `refreshOnActivate` reloads when it comes back on Program, not on its first open, and shows no picture of the old document: the layer is empty until the new one is drawn. With `intervalMs` (at least 1 s) a shown page reloads by itself, not while nobody shows it, and keeps its old picture until the new document is drawn. With stage 11's director cutting often, such pages reload often.
+- Up to 8 pages are shown at once and together at most 33 177 600 pixels (four 3840 by 2160 pages). A page beyond that is reported `unsupported` and tried again every 2 s. Pages that nobody shows count for nothing, and at most 8 of them stay open for their 10 s.
+- A page that fails (`page_failed`, `browser_crashed`) leaves the air, is reported once, and opens again after 2 s, then 4, 8, 16, 32 and 60 s while it keeps failing; a page that ran for 60 s starts again at 2 s. Meanwhile its status is `Starting`. A page whose script never returns is failed as `browser_crashed` after 10 s without an answer, while it has consumers.
 - The page has no sound. A later `browser_audio` feature is planned; Studio does not offer one now.
 - Do not lock the computer or let the display sleep while Program is live with a browser layer. This is not tested yet, and the picture may stop.
 - The page is shown inside Bridge's process with WebView2 (ADR-014). Pages may not open Bridge's own port.

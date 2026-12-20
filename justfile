@@ -305,7 +305,7 @@ win-ffmpeg-beside: fetch-ffmpeg-win
 # video-sound-twice, video-sound-mixer, video-sound-off) runs without names too, in about 11 minutes; each
 # says FAIL when Bridge does not advertise `visual_audio`. `--monitor` lets Bridge play its monitor (on the PC's default output; for `video-sound-idle`).
 # `media.control` (media-control, media-control-click, media-control-hold) runs without names too, in about 4 minutes; each says FAIL when Bridge does not advertise `media_control`.
-# `browser` (a web page on Program and on RTMP, by name only until the reload on return and the crash handling exist;
+# `browser` (a web page on Program and on RTMP, a reload on return and a killed page process;
 # `--mutation opaque-page` must make it fail) says FAIL when Bridge does not advertise `browser_source`.
 # `video-sound-long` only by name:
 #   just av-check-win video-sound-long --minutes 120 --fps 30 --size 1920x1080
