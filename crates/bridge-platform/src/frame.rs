@@ -232,6 +232,66 @@ impl VideoFrame {
         Some((u32::try_from(out_width).ok()?, u32::try_from(out_height).ok()?, out))
     }
 
+    /// A memory frame scaled down to `width` pixels (never up) as luma, one byte per pixel, full
+    /// range 0..255, rows tight. Each output pixel is the mean of the source pixels it covers. Reads
+    /// the Y bytes of NV12 and YUY2 directly; BGRA becomes luma with BT.709 weights. `None` for
+    /// frames that stay on the GPU, and for frames whose bytes are short.
+    pub fn luma_grid(&self, width: u32) -> Option<(u32, u32, Vec<u8>)> {
+        let FramePixels::Cpu { format, data, planes } = &self.pixels else {
+            return None;
+        };
+        if !self.is_consistent() || width == 0 {
+            return None;
+        }
+        let plane = planes.first()?;
+        let (source_width, source_height) = (self.width as usize, self.height as usize);
+        let out_width = (width as usize).min(source_width);
+        let out_height = (source_height * out_width / source_width).max(1);
+        // Limited range stretches 16..235 to 0..255. RGB sources are already full range.
+        let stretch = self.color.matrix != ColorMatrix::Rgb && self.color.range == ColorRange::Limited;
+        let mut out = Vec::with_capacity(out_width * out_height);
+        for y in 0..out_height {
+            let (y0, y1) = (
+                y * source_height / out_height,
+                ((y + 1) * source_height / out_height).max(y * source_height / out_height + 1),
+            );
+            for x in 0..out_width {
+                let (x0, x1) = (
+                    x * source_width / out_width,
+                    ((x + 1) * source_width / out_width).max(x * source_width / out_width + 1),
+                );
+                let mut sum = 0_u32;
+                for row in y0..y1 {
+                    let start = plane.offset + row * plane.stride;
+                    sum += match format {
+                        PixelFormat::Nv12 => data[start + x0..start + x1]
+                            .iter()
+                            .map(|&luma| u32::from(luma))
+                            .sum::<u32>(),
+                        PixelFormat::Yuy2 => data[start + x0 * 2..start + x1 * 2]
+                            .iter()
+                            .step_by(2)
+                            .map(|&luma| u32::from(luma))
+                            .sum::<u32>(),
+                        PixelFormat::Bgra8 => data[start + x0 * 4..start + x1 * 4]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|p| (54 * u32::from(p[2]) + 183 * u32::from(p[1]) + 19 * u32::from(p[0]) + 128) >> 8)
+                            .sum::<u32>(),
+                    };
+                }
+                let count = u32::try_from((y1 - y0) * (x1 - x0)).ok()?;
+                let mut luma = sum / count;
+                if stretch {
+                    luma = ((luma.saturating_sub(16) * 255 + 109) / 219).min(255);
+                }
+                out.push(u8::try_from(luma).ok()?);
+            }
+        }
+        Some((u32::try_from(out_width).ok()?, u32::try_from(out_height).ok()?, out))
+    }
+
     /// Scales tight RGBA down to `width` pixels (never up). `None` when `rgba` is short.
     pub fn scale_rgba(width: u32, height: u32, rgba: &[u8], target_width: u32) -> Option<(u32, u32, Vec<u8>)> {
         if width == 0 || height == 0 || target_width == 0 || rgba.len() < (width as usize) * (height as usize) * 4 {
@@ -351,6 +411,98 @@ mod tests {
         // A stride shorter than the row is a driver bug.
         assert!(!VideoFrame::bgra(1, 0, 3, 2, 8, vec![0; 64]).is_consistent());
         assert!(!VideoFrame::bgra(1, 0, 0, 2, 8, vec![0; 64]).is_consistent());
+    }
+
+    fn bgra_pixels(pixels: &[[u8; 3]]) -> Vec<u8> {
+        pixels.iter().flat_map(|&[b, g, r]| [b, g, r, 255]).collect()
+    }
+
+    #[test]
+    fn luma_grid_of_bgra_uses_bt709_weights() {
+        let grid = |bgr: [u8; 3]| {
+            VideoFrame::bgra(1, 0, 2, 2, 8, bgra_pixels(&[bgr; 4]))
+                .luma_grid(2)
+                .expect("luma")
+                .2
+        };
+        assert_eq!(grid([255, 255, 255]), vec![255; 4]);
+        assert_eq!(grid([0, 0, 255]), vec![54; 4]);
+        // (183 * 255 + 128) >> 8 is 182.
+        assert_eq!(grid([0, 255, 0]), vec![182; 4]);
+    }
+
+    /// An NV12 frame of `width` x 2 pixels with rows `stride` bytes apart, every Y byte `luma`.
+    fn nv12_of(luma: u8, width: usize, stride: usize, color: ColorInfo) -> VideoFrame {
+        let mut data = Vec::new();
+        for _ in 0..2 {
+            data.extend((0..stride).map(|x| if x < width { luma } else { 77 }));
+        }
+        data.extend(std::iter::repeat_n(128, stride));
+        VideoFrame::nv12(
+            1,
+            0,
+            (u32::try_from(width).unwrap(), 2),
+            color,
+            stride,
+            stride * 2,
+            data,
+        )
+    }
+
+    #[test]
+    fn luma_grid_of_limited_nv12_maps_16_to_0_and_235_to_255() {
+        let limited = ColorInfo {
+            matrix: ColorMatrix::Bt709,
+            range: ColorRange::Limited,
+        };
+        let full = ColorInfo {
+            matrix: ColorMatrix::Bt709,
+            range: ColorRange::Full,
+        };
+        assert_eq!(nv12_of(16, 4, 4, limited).luma_grid(4).expect("luma").2, vec![0; 8]);
+        assert_eq!(nv12_of(235, 4, 4, limited).luma_grid(4).expect("luma").2, vec![255; 8]);
+        assert_eq!(nv12_of(100, 4, 4, full).luma_grid(4).expect("luma").2, vec![100; 8]);
+    }
+
+    #[test]
+    fn luma_grid_of_nv12_skips_row_padding() {
+        // The padding bytes (77) must never reach the mean: 4 pixels of 200 in rows of 8 bytes.
+        let (width, height, luma) = nv12_of(200, 4, 8, ColorInfo::RGB).luma_grid(2).expect("luma");
+        assert_eq!((width, height, luma), (2, 1, vec![200, 200]));
+    }
+
+    #[test]
+    fn luma_grid_of_yuy2_reads_every_other_byte() {
+        // Y0 U Y1 V per pair of pixels.
+        let data = vec![10, 128, 20, 128, 30, 128, 40, 128];
+        let frame = VideoFrame {
+            seq: 1,
+            captured_ns: 0,
+            width: 4,
+            height: 1,
+            color: ColorInfo::RGB,
+            pixels: FramePixels::Cpu {
+                format: PixelFormat::Yuy2,
+                data,
+                planes: vec![Plane { offset: 0, stride: 8 }],
+            },
+        };
+        assert_eq!(frame.luma_grid(4).expect("luma").2, vec![10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn luma_grid_averages_blocks() {
+        // Checkerboard of luma 0 and 200 (grey 200 is luma 200 under BT.709 weights).
+        let (black, grey) = ([0, 0, 0], [200, 200, 200]);
+        let data = bgra_pixels(&[black, grey, black, grey, grey, black, grey, black]);
+        let frame = VideoFrame::bgra(1, 0, 4, 2, 16, data);
+        assert_eq!(frame.luma_grid(2).expect("luma"), (2, 1, vec![100, 100]));
+    }
+
+    #[test]
+    fn luma_grid_refuses_short_data_and_zero_width() {
+        assert_eq!(VideoFrame::bgra(1, 0, 4, 2, 16, vec![0; 10]).luma_grid(2), None);
+        assert_eq!(halves().luma_grid(0), None);
     }
 
     #[test]
