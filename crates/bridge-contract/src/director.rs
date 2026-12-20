@@ -131,6 +131,92 @@ pub struct DirectorStatePayload {
     pub scores: Vec<SceneScore>,
 }
 
+/// Body of `director.modules.install`. Added in 1.15.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectorModulesInstall {
+    /// Package id, see [`director_module`].
+    pub id: String,
+}
+
+/// Where a package is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModuleState {
+    /// Not on this machine.
+    Missing,
+    /// Bridge downloads and checks it.
+    Downloading,
+    /// Installed and checked.
+    Ready,
+    /// The last install, or loading it, failed. `error` says why.
+    Failed,
+}
+
+/// Why a package failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModuleError {
+    /// Stable string, see [`module_error`]. Studio builds the text.
+    pub code: String,
+    /// Log text. Not shown to the operator as-is.
+    pub message: String,
+}
+
+/// One downloadable analysis package.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectorModule {
+    /// Package id, for example `face`.
+    pub id: String,
+    /// Version of the package Bridge installs.
+    pub version: String,
+    /// Where it is.
+    pub state: ModuleState,
+    /// 0..1 while `downloading`, otherwise absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<f64>,
+    /// Bytes Bridge downloads for it.
+    pub size_bytes: u64,
+    /// Set when `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ModuleError>,
+    /// `Signal.kind` values the package sends in this Bridge now. Empty until it runs.
+    pub signals: Vec<String>,
+}
+
+/// Body of `director.modules.state`. Added in 1.15.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectorModulesStatePayload {
+    /// Every package this Bridge offers, in a fixed order.
+    pub modules: Vec<DirectorModule>,
+}
+
+/// `DirectorModule.id` values.
+pub mod director_module {
+    /// Face detection: ONNX Runtime and the `UltraFace` model.
+    pub const FACE: &str = "face";
+}
+
+/// `ModuleError.code` values.
+pub mod module_error {
+    /// The download did not connect, timed out, or the server answered with an error.
+    pub const NETWORK: &str = "network";
+    /// A file does not match its pinned SHA-256 or size.
+    pub const CHECKSUM_MISMATCH: &str = "checksum_mismatch";
+    /// Bridge could not write the files.
+    pub const DISK: &str = "disk";
+    /// The archive does not hold the expected file.
+    pub const ARCHIVE: &str = "archive";
+    /// The library or the model does not load.
+    pub const LOAD_FAILED: &str = "load_failed";
+    /// The model stopped working while it ran.
+    pub const MODEL_FAILED: &str = "model_failed";
+    /// A fault in Bridge itself.
+    pub const INTERNAL: &str = "internal";
+}
+
 /// `DecisionReason.code` values.
 pub mod director_reason {
     /// The scene shows who speaks.
@@ -196,5 +282,38 @@ mod tests {
         let ok =
             parse_client_frame(br#"{"type":"director.setMode","id":"c-1","payload":{"mode":"auto"}}"#).expect("parses");
         assert!(matches!(ok, ClientFrame::DirectorSetMode { .. }));
+    }
+
+    #[test]
+    fn modules_state_omits_progress_and_error_when_absent() {
+        let module = DirectorModule {
+            id: "face".to_owned(),
+            version: "1.0.0".to_owned(),
+            state: ModuleState::Ready,
+            progress: None,
+            size_bytes: 10,
+            error: None,
+            signals: Vec::new(),
+        };
+        let value = serde_json::to_value(&module).expect("serializes");
+        assert!(value.get("progress").is_none());
+        assert!(value.get("error").is_none());
+        assert_eq!(value["state"], "ready");
+        assert_eq!(value["sizeBytes"], 10);
+    }
+
+    #[test]
+    fn install_needs_an_id() {
+        let error =
+            parse_client_frame(br#"{"type":"director.modules.install","id":"c-1","payload":{}}"#).expect_err("no id");
+        assert_eq!(error.code(), ErrorCode::InvalidPayload);
+    }
+
+    #[test]
+    fn an_unknown_module_state_is_refused() {
+        let parsed = serde_json::from_value::<DirectorModule>(
+            json!({ "id": "face", "version": "1", "state": "paused", "sizeBytes": 1, "signals": [] }),
+        );
+        assert!(parsed.is_err());
     }
 }

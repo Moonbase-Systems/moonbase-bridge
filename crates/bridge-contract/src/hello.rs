@@ -84,6 +84,10 @@ pub const FEATURE_MEDIA_CONTROL: &str = "media_control";
 /// Added in 1.14.
 pub const FEATURE_DIRECTOR: &str = "director";
 
+/// `capabilities.features` value: `director.modules.install` works and `director.modules.state`
+/// is sent. Bridge downloads analysis packages for the director. Added in 1.15.
+pub const FEATURE_DIRECTOR_MODULES: &str = "director_modules";
+
 /// A GPU adapter Bridge can render with. Added in 1.5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

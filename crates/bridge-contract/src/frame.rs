@@ -12,7 +12,7 @@ use crate::command::{
     DevicesList, MediaControl, OverlayVoiceGain, OverlayVoiceStart, OverlayVoiceStop, ProgramSetScene, ProjectUpdate,
     SessionLoad,
 };
-use crate::director::{DirectorSetMode, DirectorStatePayload};
+use crate::director::{DirectorModulesInstall, DirectorModulesStatePayload, DirectorSetMode, DirectorStatePayload};
 use crate::error::{ErrorCode, ErrorPayload};
 use crate::event::{
     AudioLevels, DevicesChanged, OverlayVoiceEnded, RuntimeStats, SourceError, SourceRecovered, WindowsListed,
@@ -58,6 +58,7 @@ pub const CLIENT_COMMANDS: &[&str] = &[
     "benchmark.cancel",
     "media.control",
     "director.setMode",
+    "director.modules.install",
 ];
 
 /// Payload of a command that takes no parameters.
@@ -152,6 +153,12 @@ pub enum ClientFrame {
     /// Switch the director between auto and manual. Added in 1.14.
     #[serde(rename = "director.setMode")]
     DirectorSetMode { id: RequestId, payload: DirectorSetMode },
+    /// Download and install a director package. Sent with `director_modules` only. Added in 1.15.
+    #[serde(rename = "director.modules.install")]
+    DirectorModulesInstall {
+        id: RequestId,
+        payload: DirectorModulesInstall,
+    },
 }
 
 /// A frame Bridge sends.
@@ -217,6 +224,10 @@ pub enum ServerFrame {
     /// What the director does. Sent with `director` only. Added in 1.14.
     #[serde(rename = "director.state")]
     DirectorState { payload: DirectorStatePayload },
+    /// The director packages Bridge offers and where each is. Sent with `director_modules` only.
+    /// Added in 1.15.
+    #[serde(rename = "director.modules.state")]
+    DirectorModulesState { payload: DirectorModulesStatePayload },
 }
 
 /// Failure of [`parse_client_frame`].

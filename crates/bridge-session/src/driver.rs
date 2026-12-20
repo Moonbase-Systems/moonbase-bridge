@@ -442,6 +442,14 @@ impl<O: Output> Shared<O> {
                 details: None,
             });
         }
+        if let ClientFrame::DirectorModulesInstall { .. } = frame {
+            // Bridge's executable answers this when it has packages; without them it lands here.
+            return Err(ErrorPayload {
+                code: ErrorCode::NotSupported,
+                message: "this Bridge does not download packages".to_owned(),
+                details: None,
+            });
+        }
         if let ClientFrame::RecordingOpenFolder { .. } = frame {
             // Bridge's executable answers this before it gets here: it owns the folder.
             return Err(ErrorPayload {
