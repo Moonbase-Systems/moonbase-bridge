@@ -717,6 +717,11 @@ fn sweep(inner: &Inner, now: Instant) {
             // A session that reported a failure is closed and opened again after the delay.
             if entry.session.is_some() && matches!(status, LiveStatus::Failed(_)) {
                 closing.extend(entry.session.take());
+                if matches!(key, SessionKey::Browser(_)) {
+                    // A dead page must not stay on the air. Its session blocks its own frames before
+                    // it fails; this catches one that failed without clearing.
+                    entry.sink.clear_frame();
+                }
                 let reset = entry.sink.take_device_reset() || std::mem::take(&mut entry.restart_now);
                 entry.next_open = Some(if reset {
                     // The GPU device went away: the first try is at once (D12).
@@ -1309,6 +1314,35 @@ mod tests {
         assert!(
             key.shares_with_renderer(),
             "a page is captured on the renderer's device"
+        );
+    }
+
+    #[test]
+    fn a_failed_browser_page_leaves_the_air() {
+        let address = crate::check_address("https://example.com/overlay", 9473).expect("address");
+        let key = SessionKey::Browser(BrowserKey {
+            url: address,
+            width: 64,
+            height: 64,
+            refresh_on_activate: false,
+            interval_ms: None,
+            bypass_cache: false,
+        });
+        let (manager, counts) = manager();
+        let subscription = manager.acquire(key);
+        manager.sweep(Instant::now());
+        let sink = counts.sinks.lock().expect("sinks")[0].clone();
+        sink.publish(VideoFrame::bgra(1, 0, 1, 1, 4, vec![255; 4]));
+        // A page that fails says so and leaves its last picture where it was.
+        sink.set_status(LiveStatus::Failed(LiveError {
+            code: "browser_crashed",
+            message: "gone".to_owned(),
+        }));
+        manager.sweep(Instant::now());
+        assert_eq!(closed(&counts), 1, "the failed session was closed");
+        assert!(
+            subscription.source().frames.borrow().is_none(),
+            "the dead page is still on the air"
         );
     }
 
