@@ -7,7 +7,7 @@ use bridge_contract::{Signal, SignalSubject, SignalSubjectType, signal_kind};
 /// One observation of one analysis, in the director's own time.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Observation {
-    /// `speaking`, `audio_level`.
+    /// `speaking`, `audio_level`, `occluded`.
     pub kind: &'static str,
     /// What it is about.
     pub subject: SignalSubject,

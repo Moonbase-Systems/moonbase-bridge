@@ -48,7 +48,7 @@ pub struct SignalSubject {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Signal {
-    /// `speaking`, `audio_level`; later `occluded`, `face_visible`.
+    /// `speaking`, `audio_level`, `occluded`; later `face_visible`.
     pub kind: String,
     /// What it is about.
     pub subject: SignalSubject,
@@ -94,9 +94,10 @@ pub struct DirectorDecision {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RuleContribution {
-    /// `speaker`, `shot`, `priority`.
+    /// `speaker`, `shot`, `priority`, `occlusion`.
     pub rule: String,
-    /// Weighted share of the score. The contributions of a scene add up to its score.
+    /// Weighted share of the score. The contributions of a scene add up to its score. Negative
+    /// for `occlusion`, which is listed only when it lowers the score.
     pub value: f64,
 }
 
@@ -140,7 +141,7 @@ pub mod director_reason {
     pub const OPERATOR: &str = "operator";
     /// Someone speaks, but no evaluated scene shows them.
     pub const SCORE: &str = "score";
-    /// Reserved for the occlusion analysis (stage 11, part G). Not sent yet.
+    /// The director left a scene because a camera of it is covered. `cameraId` names the camera.
     pub const CAMERA_OCCLUDED: &str = "camera_occluded";
 }
 
@@ -150,6 +151,8 @@ pub mod signal_kind {
     pub const SPEAKING: &str = "speaking";
     /// Level of the person's loudest microphone, 0..1.
     pub const AUDIO_LEVEL: &str = "audio_level";
+    /// 1 when the lens of the camera is covered, otherwise 0. Added with the occlusion analysis.
+    pub const OCCLUDED: &str = "occluded";
 }
 
 #[cfg(test)]

@@ -10,6 +10,7 @@
 mod analyzer;
 mod core;
 mod decide;
+mod occlusion;
 mod rules;
 mod runner;
 mod signal;
@@ -18,9 +19,12 @@ mod stage;
 #[cfg(test)]
 mod testing;
 
-pub use analyzer::{Analyzer, AnalyzerInput};
+pub use analyzer::{Analyzer, AnalyzerInput, CameraFrame};
 pub use core::{Decision, Director};
 pub use decide::{Timing, decide};
+pub use occlusion::{
+    FRAME_FPS, FRAME_WIDTH, FrameStats, OCCLUDED_TTL_MS, OCCLUSION, OcclusionAnalyzer, looks_covered, measure,
+};
 pub use rules::{
     PriorityRule, RULE_PRIORITY, RULE_SHOT, RULE_SPEAKER, Rule, Score, ShotRule, SpeakerRule, score_scenes,
 };
@@ -29,4 +33,4 @@ pub use runner::{
 };
 pub use signal::{Observation, SignalBoard};
 pub use speaker::{CROSSTALK_DB, SIGNAL_TTL_MS, SPEAKER, SpeakerAnalyzer};
-pub use stage::{CandidateScene, Limits, Microphone, Shot, Stage, StageCamera};
+pub use stage::{CandidateScene, Limits, MAX_WATCHED_CAMERAS, Microphone, Shot, Stage, StageCamera, WatchedCamera};

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bridge_contract::SceneId;
 use bridge_project::{CameraShot, Project};
 
+use crate::occlusion::OCCLUSION;
 use crate::rules::{RULE_PRIORITY, RULE_SHOT, RULE_SPEAKER};
 
 /// Kind of shot of a camera.
@@ -26,6 +27,8 @@ pub enum Shot {
 pub struct StageCamera {
     /// Studio camera id.
     pub camera_id: String,
+    /// Id of the source the camera draws from.
+    pub source_id: String,
     /// Kind of shot.
     pub shot: Shot,
     /// 1..=5.
@@ -78,8 +81,26 @@ impl Default for Limits {
     }
 }
 
-const DEFAULT_WEIGHTS: [(&str, f64); 3] = [(RULE_SPEAKER, 5.0), (RULE_SHOT, 3.0), (RULE_PRIORITY, 1.0)];
-const MAX_WEIGHT: f64 = 5.0;
+const DEFAULT_WEIGHTS: [(&str, f64); 4] = [
+    (RULE_SPEAKER, 5.0),
+    (RULE_SHOT, 3.0),
+    (RULE_PRIORITY, 1.0),
+    (OCCLUSION, 5.0),
+];
+/// The heaviest weight of a rule.
+pub(crate) const MAX_WEIGHT: f64 = 5.0;
+
+/// Most cameras the director watches at once.
+pub const MAX_WATCHED_CAMERAS: usize = 6;
+
+/// A camera whose frames the occlusion analysis reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchedCamera {
+    /// Studio camera id.
+    pub camera_id: String,
+    /// Source the camera draws from.
+    pub source_id: String,
+}
 
 /// Clamp to `lo..=hi`; a number that is not finite becomes `default`.
 fn clamp(value: f64, lo: f64, hi: f64, default: f64) -> f64 {
@@ -116,6 +137,8 @@ pub struct Stage {
     pub microphones: Vec<Microphone>,
     /// Every person of the studio.
     pub people: BTreeSet<String>,
+    /// Ids of all studio cameras, in `studio.cameras` order.
+    pub camera_order: Vec<String>,
 }
 
 impl Default for Stage {
@@ -130,6 +153,7 @@ impl Default for Stage {
             scenes: Vec::new(),
             microphones: Vec::new(),
             people: BTreeSet::new(),
+            camera_order: Vec::new(),
         }
     }
 }
@@ -165,6 +189,7 @@ impl Stage {
         let Some(studio) = &project.studio else {
             return stage;
         };
+        stage.camera_order = studio.cameras.iter().map(|camera| camera.id.0.clone()).collect();
         stage.people = studio.people.iter().map(|person| person.id.0.clone()).collect();
         stage.microphones = studio
             .microphones
@@ -194,6 +219,7 @@ impl Stage {
                 }
                 cameras.push(StageCamera {
                     camera_id: camera.id.0.clone(),
+                    source_id: camera.source_id.to_string(),
                     shot: match camera.shot {
                         CameraShot::Close => Shot::Close,
                         CameraShot::Medium => Shot::Medium,
@@ -229,6 +255,35 @@ impl Stage {
     /// The rule counts in the score (it is not disabled).
     pub fn rule_enabled(&self, rule: &str) -> bool {
         self.weights.contains_key(rule)
+    }
+
+    /// The studio camera `camera_id` is one of those `watched_cameras` lists.
+    pub fn watches_camera(&self, camera_id: &str) -> bool {
+        self.watched_cameras()
+            .iter()
+            .any(|camera| camera.camera_id == camera_id)
+    }
+
+    /// Cameras of the evaluated scenes, once each, in `studio.cameras` order, at most
+    /// `MAX_WATCHED_CAMERAS`. Empty when `occlusion` is off.
+    pub fn watched_cameras(&self) -> Vec<WatchedCamera> {
+        if !self.rule_enabled(OCCLUSION) {
+            return Vec::new();
+        }
+        self.camera_order
+            .iter()
+            .filter_map(|id| {
+                self.scenes
+                    .iter()
+                    .flat_map(|scene| &scene.cameras)
+                    .find(|camera| &camera.camera_id == id)
+            })
+            .take(MAX_WATCHED_CAMERAS)
+            .map(|camera| WatchedCamera {
+                camera_id: camera.camera_id.clone(),
+                source_id: camera.source_id.clone(),
+            })
+            .collect()
     }
 }
 
@@ -328,6 +383,7 @@ mod tests {
         assert_eq!(stage.weights.get("speaker"), Some(&5.0));
         assert_eq!(stage.weights.get("shot"), Some(&3.0));
         assert_eq!(stage.weights.get("priority"), Some(&1.0));
+        assert_eq!(stage.weights.get("occlusion"), Some(&5.0));
         assert_eq!(Stage::default().limits, stage.limits);
     }
 
@@ -337,6 +393,38 @@ mod tests {
         assert_eq!(stage.limits.min_shot_ms, 4000);
         assert_eq!(stage.weights.get("speaker"), Some(&1.0));
         assert!(!stage.weights.contains_key("occlusion"));
+    }
+
+    #[test]
+    fn watched_cameras_follow_the_evaluated_scenes() {
+        let mut value = fixture();
+        value["project"]["settings"]["director"]["analyses"]["occlusion"] = json!({ "enabled": true, "weight": 5 });
+        let watched = stage(value.clone()).watched_cameras();
+        let seen: Vec<_> = watched
+            .iter()
+            .map(|camera| (camera.camera_id.as_str(), camera.source_id.as_str()))
+            .collect();
+        // The "Hidden camera" scene is not a candidate and adds nothing.
+        assert_eq!(
+            seen,
+            [
+                (
+                    "00000000-0000-4000-8000-000000000024",
+                    "00000000-0000-4000-8000-000000000007"
+                ),
+                (
+                    "00000000-0000-4000-8000-000000000025",
+                    "00000000-0000-4000-8000-000000000008"
+                ),
+                (
+                    "00000000-0000-4000-8000-000000000026",
+                    "00000000-0000-4000-8000-000000000009"
+                ),
+            ]
+        );
+        assert!(stage(value.clone()).watches_camera("00000000-0000-4000-8000-000000000025"));
+        value["project"]["settings"]["director"]["analyses"]["occlusion"] = json!({ "enabled": false, "weight": 5 });
+        assert!(stage(value).watched_cameras().is_empty());
     }
 
     #[test]

@@ -5,8 +5,9 @@ use bridge_contract::{
     SceneScore, Signal, director_reason,
 };
 
-use crate::analyzer::{Analyzer, AnalyzerInput};
+use crate::analyzer::{Analyzer, AnalyzerInput, CameraFrame};
 use crate::decide::{Timing, decide};
+use crate::occlusion::OcclusionAnalyzer;
 use crate::rules::{PriorityRule, Rule, Score, ShotRule, SpeakerRule, score_scenes};
 use crate::signal::SignalBoard;
 use crate::speaker::SpeakerAnalyzer;
@@ -55,7 +56,10 @@ impl Director {
     /// The speaker analysis and the three rules.
     pub fn standard() -> Self {
         Self::new(
-            vec![Box::new(SpeakerAnalyzer::default())],
+            vec![
+                Box::new(SpeakerAnalyzer::default()),
+                Box::new(OcclusionAnalyzer::default()),
+            ],
             vec![Box::new(SpeakerRule), Box::new(ShotRule), Box::new(PriorityRule)],
         )
     }
@@ -136,6 +140,23 @@ impl Director {
         for analyzer in &mut self.analyzers {
             if analyzer.inputs().contains(&AnalyzerInput::Levels) {
                 analyzer.on_levels(levels, &self.stage, now_ms, &mut out);
+            }
+        }
+        for observation in out {
+            self.board.put(observation);
+        }
+    }
+
+    /// Feed one small camera frame to the analyses that read frames.
+    pub fn on_frame(&mut self, frame: &CameraFrame, now_ms: u64) {
+        let mut out = Vec::new();
+        for analyzer in &mut self.analyzers {
+            if analyzer
+                .inputs()
+                .iter()
+                .any(|input| matches!(input, AnalyzerInput::Frames { .. }))
+            {
+                analyzer.on_frame(frame, &self.stage, now_ms, &mut out);
             }
         }
         for observation in out {

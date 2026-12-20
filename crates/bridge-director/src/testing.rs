@@ -34,6 +34,7 @@ pub(crate) fn levels(channels: &[(&str, f64)]) -> AudioLevels {
 pub(crate) fn camera(id: &str, shot: Shot, priority: u8, people: &[&str]) -> StageCamera {
     StageCamera {
         camera_id: id.to_owned(),
+        source_id: format!("source-{id}"),
         shot,
         priority,
         people: people.iter().map(|&person| person.to_owned()).collect(),
@@ -73,6 +74,7 @@ pub(crate) fn stage_two_people() -> Stage {
             },
         ],
         people: BTreeSet::from(["anna".to_owned(), "marek".to_owned()]),
+        camera_order: ["camera-1", "camera-2", "camera-3"].map(str::to_owned).to_vec(),
         ..Stage::default()
     }
 }
