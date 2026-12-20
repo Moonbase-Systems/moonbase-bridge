@@ -102,6 +102,8 @@ import {
   LIMITS as VIDEO_LIMITS,
   beepPeaks,
   changeInRun,
+  fadeStartInRun,
+  returnInRun,
   decoderLines,
   decoderPids,
   judgeBeepsInLevels,
@@ -2783,11 +2785,11 @@ async function updateProject(client, doc) {
 const videoStream = (env, tag, doc, seconds, body) => withStream(env, tag, doc, { recordSeconds: seconds, sceneId: VIDEO_SCENE }, body);
 
 // The flashes, the beeps and what they say about each other. `flashes` are the rising edges of the picture,
-// and the start of a white stretch is none.
-async function measureVideoSound(recording, tag, window = null) {
+// and the start of a white stretch is none. `runHigh`: the brightness above which a stretch counts.
+async function measureVideoSound(recording, tag, window = null, { runHigh = 126 } = {}) {
   const luma = await videoLuma(recording, tag, window);
   const sound = await audioWindows(recording, tag, window);
-  const runs = whiteRuns(luma);
+  const runs = whiteRuns(luma, runHigh);
   const flashes = withoutRunStarts(risingEdges(luma, 126, 126), runs);
   const beeps = risingEdges(sound, -40, -20);
   return { luma, sound, runs, flashes, beeps, ...pairOffsets(flashes, beeps) };
@@ -2912,8 +2914,9 @@ async function caseVideoSoundScene(env) {
   await uploadAsset(clip);
   for (const how of ['cut', 'fade']) {
     if (how === 'fade' && !check('feature scene_transitions', env.features.includes('scene_transitions') ? 'advertised' : 'missing: no fade can be tested', 'advertised', env.features.includes('scene_transitions'))) continue;
-    // A cut can land inside a flash, and a white scene looks like one: the grey scene tells them apart (luma about 188 against 235).
-    const doc = buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0 }], channels: [{ sources: [0] }], fadeMs: how === 'fade' ? FADE_MS : null, otherColor: how === 'cut' ? '#c8c8c8' : null });
+    // A change can land inside a flash, and a white scene looks like one: the grey scene tells them apart (luma 188
+    // against 235). A fade holds the flash it starts in, and the held flash dims to the grey.
+    const doc = buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0 }], channels: [{ sources: [0] }], fadeMs: how === 'fade' ? FADE_MS : null, otherColor: '#c8c8c8' });
     const tag = `video-sound-scene-${how}`;
     await videoStream(env, tag, doc, 120, async (client, recorder) => {
       await sleep(VIDEO_PART_SECONDS * 1000);
@@ -2923,11 +2926,13 @@ async function caseVideoSoundScene(env) {
       await sleep(VIDEO_PART_SECONDS * 1000);
       checkNoSourceError(client, tag);
       await recorder.stop();
-      const measured = await measureVideoSound(recorder.file, tag);
-      if (!check(`${how}: the other scene is a white picture`, `${measured.runs.length} white stretches`, '1', measured.runs.length === 1)) return;
+      // Half way from black (16) to the grey (188): a fade into the grey crosses it half way through, as a fade into
+      // white crosses 126.
+      const measured = await measureVideoSound(recorder.file, tag, null, { runHigh: 102 });
+      if (!check(`${how}: the other scene is a bright picture`, `${measured.runs.length} white stretches`, '1', measured.runs.length === 1)) return;
       const [run] = measured.runs;
       // A fade into the Video scene mixes the white scene out over FADE_MS, and the sound starts with it.
-      report(judgeSilence(`${how}: silence in the other scene`, measured.sound, run, { withinMs: VIDEO_LIMITS.sceneMs, tailMs: how === 'fade' ? FADE_MS + 100 : 0, changedAt: how === 'cut' ? changeInRun(measured.luma, run) : run.start }));
+      report(judgeSilence(`${how}: silence in the other scene`, measured.sound, run, { withinMs: VIDEO_LIMITS.sceneMs, tailMs: how === 'fade' ? FADE_MS + 100 : 0, changedAt: how === 'cut' ? changeInRun(measured.luma, run) : fadeStartInRun(measured.luma, run, FADE_MS), returnedAt: how === 'cut' ? returnInRun(measured.luma, run) : run.end }));
       judgeParts(measured, [
         [`${how}: before`, 0, run.start - 0.5],
         [`${how}: after`, run.end + (how === 'fade' ? FADE_MS / 1000 + 0.3 : 0.5), Infinity],

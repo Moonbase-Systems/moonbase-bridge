@@ -139,8 +139,9 @@ export function whiteRuns({ times, values }, high = 126, minSeconds = 1) {
 
 // The sound under `silentDb` from `withinMs` after the picture changed until `tailMs` before it ends.
 // `changedAt` is when the picture changed, `run.start` unless the run began inside a flash (`changeInRun`).
-export function judgeSilence(label, sound, run, { withinMs, tailMs = 0, changedAt = run.start }, limits = LIMITS) {
-  const part = slice(sound, changedAt + withinMs / 1000, run.end - tailMs / 1000);
+// `returnedAt` is when the film came back, `run.end` unless a flash came back with it (`returnInRun`).
+export function judgeSilence(label, sound, run, { withinMs, tailMs = 0, changedAt = run.start, returnedAt = run.end }, limits = LIMITS) {
+  const part = slice(sound, changedAt + withinMs / 1000, returnedAt - tailMs / 1000);
   const loudest = part.reduce((a, b) => Math.max(a, b), -Infinity);
   return [
     item(
@@ -176,6 +177,39 @@ export function changeInRun({ times, values }, run, flashAbove = 212) {
   const latest = run.start + 0.2 + 2 * step + 1e-9;
   for (let i = first + 1; i < times.length && times[i] <= latest; i++) {
     if (values[i] <= flashAbove) return times[i];
+  }
+  return run.start;
+}
+
+// Where the film comes back at the end of a white run, when it comes back with a flash: the run then
+// goes on through the flash, brighter than the grey scene, and the flash's beep is the film's. The
+// return is the first sample of that bright end, when it lasts at most 0.2 s and two frames. A run that
+// does not end bright, or ends bright for longer, ends at its end.
+export function returnInRun({ times, values }, run, flashAbove = 212) {
+  const inside = [];
+  for (let i = 0; i < times.length; i++) if (times[i] >= run.start && times[i] < run.end) inside.push(i);
+  if (!inside.length || values[inside.at(-1)] <= flashAbove) return run.end;
+  const step = times.length > 1 ? times[1] - times[0] : 0;
+  let k = inside.length - 1;
+  while (k > 0 && values[inside[k - 1]] > flashAbove) k--;
+  if (k === 0) return run.end;
+  const back = times[inside[k]];
+  return run.end - back <= 0.2 + 2 * step + 1e-9 ? back : run.end;
+}
+
+// When to judge the silence of a fade into the grey scene from. A fade from black crosses the middle
+// of the grey half way through, and the run starts there. A fade that starts inside a flash holds the
+// flash, and the white run starts with the flash, earlier than the fade: then the fade starts a frame
+// before the held flash dims by more than `dropBy`, and the silence is judged from half way through
+// the fade after that, as for a fade from black. A flash that does not dim within 0.2 s, two frames and
+// the fade gives the start of the run.
+export function fadeStartInRun({ times, values }, run, fadeMs, flashAbove = 212, dropBy = 2) {
+  const first = times.findIndex((time) => time >= run.start);
+  if (first < 0 || values[first] <= flashAbove) return run.start;
+  const step = times.length > 1 ? times[1] - times[0] : 0;
+  const latest = run.start + 0.2 + 2 * step + fadeMs / 1000 + 1e-9;
+  for (let i = first + 1; i < times.length && times[i] <= latest && times[i] < run.end; i++) {
+    if (values[i] < values[first] - dropBy) return Math.max(run.start, times[i] - step) + fadeMs / 2000;
   }
   return run.start;
 }

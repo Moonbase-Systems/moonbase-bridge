@@ -7,6 +7,8 @@ import {
   beepLatency,
   beepLength,
   changeInRun,
+  fadeStartInRun,
+  returnInRun,
   judgeClick,
   judgeHeld,
   judgeLatency,
@@ -184,6 +186,48 @@ test('a cut inside a flash is where the picture turns grey', () => {
   // Grey from the start, sound 150 ms later.
   const grey = series((t) => (t >= 10 ? 188 : 16), 0, 20, 1 / 30);
   assert.deepEqual(judged(grey, series((t) => (t < 10.15 ? -100 : t < 10.3 ? -10 : -100), 0, 40, 0.001)), ['s']);
+});
+
+test('a return to the film inside a flash ends the grey where the flash begins', () => {
+  // Grey from 10, the film is back at 18 with a flash of 0.2 s: the white run goes on to 18.2.
+  const picture = series((t) => (t >= 10 && t < 18 ? 188 : t >= 18 && t < 18.2 ? 235 : 16), 0, 25, 1 / 30);
+  const run = { start: 10, end: 18.2 };
+  const back = returnInRun(picture, run);
+  assert.ok(back <= 18 + 1e-9 && back > 18 - 0.04, `returned at ${back}`);
+  // A grey that lasts to the end of the run, and a bright end too long for a flash, end with the run.
+  assert.equal(returnInRun(series((t) => (t >= 10 && t < 18 ? 188 : 16), 0, 25, 1 / 30), { start: 10, end: 18 }), 18);
+  assert.equal(returnInRun(series((t) => (t >= 10 && t < 17 ? 188 : t >= 17 && t < 18.2 ? 235 : 16), 0, 25, 1 / 30), run), 18.2);
+  const judged = (sound, returnedAt) => failed(judgeSilence('s', sound, run, { withinMs: 100, returnedAt }));
+  // The beep of the flash that comes back with the film belongs to the film.
+  const beep = (from, to) => series((t) => (t >= from && t < to ? -10 : -100), 0, 25, 0.001);
+  assert.deepEqual(judged(beep(18.0, 18.2), back), []);
+  assert.deepEqual(judged(beep(18.0, 18.2)), ['s']);
+  // Sound that starts before the film is back is still sound in the other scene.
+  assert.deepEqual(judged(beep(17.9, 18.1), back), ['s']);
+  assert.deepEqual(judged(beep(14, 14.2), back), ['s']);
+});
+
+test('a fade that starts inside a flash is judged from where the frozen flash dims', () => {
+  // The flash shows from 10. The fade starts at 10.1 and holds the flash: 235 dims to 188 over 0.5 s.
+  const frozen = (from) => series((t) => (t < 10 ? 16 : t < from ? 235 : t < from + 0.5 ? 235 - (47 * (t - from)) / 0.5 : 188), 0, 20, 1 / 30);
+  const run = { start: 10, end: 20 };
+  const at = fadeStartInRun(frozen(10.1), run, 500);
+  // Never later than the start of the fade plus half of it, as a fade from black crosses the middle.
+  assert.ok(at <= 10.1 + 0.25 + 1e-9 && at > 10.1 + 0.25 - 0.07, `judged from ${at}`);
+  // A fade from black: the run starts in the middle of it, and that stays.
+  const fromBlack = series((t) => (t < 10 ? 16 : t < 10.5 ? 16 + (172 * (t - 10)) / 0.5 : 188), 0, 20, 1 / 30);
+  const blackRun = { start: 10.267, end: 20 };
+  assert.equal(fadeStartInRun(fromBlack, blackRun, 500), 10.267);
+  // A flash that never dims (a white scene) gives the start of the run.
+  assert.equal(fadeStartInRun(series((t) => (t >= 10 ? 235 : 16), 0, 20, 1 / 30), run, 500), 10);
+  const judged = (sound) => failed(judgeSilence('s', sound, run, { withinMs: 100, changedAt: at }));
+  const until = (end) => series((t) => (t >= 10 && t < end ? -10 : -100), 0, 20, 0.001);
+  // The beep stops when the fade starts: fine. Today the run start fails it.
+  assert.deepEqual(judged(until(10.14)), []);
+  assert.deepEqual(failed(judgeSilence('s', until(10.14), run, { withinMs: 100 })), ['s']);
+  // Sound 0.4 s into the fade fails, as it does in a fade from black.
+  assert.deepEqual(judged(until(10.5)), ['s']);
+  assert.deepEqual(failed(judgeSilence('s', series((t) => (t >= 10 && t < 10.5 ? -10 : -100), 0, 20, 0.001), blackRun, { withinMs: 100 })), ['s']);
 });
 
 test('a silence on too little sound fails', () => {
