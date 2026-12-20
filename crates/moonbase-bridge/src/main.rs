@@ -7,6 +7,7 @@
 
 mod benchmark;
 mod cli;
+mod director_frames;
 mod films;
 mod levels;
 mod logging;
@@ -538,6 +539,10 @@ impl Session {
 }
 
 impl App {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the start of every part of Bridge, in the order it needs"
+    )]
     fn new(
         publisher: Publisher,
         choice: OutputChoice,
@@ -610,6 +615,11 @@ impl App {
             .unzip();
         let mixer = start_mixer(program.clone(), audio, audio_events, monitor, voices);
         let director = start_levels(announce, director_on, mixer.as_ref(), &session, &program, &publisher);
+        director_frames::start(
+            director.as_ref(),
+            render.as_ref().and_then(|r| r.sources.clone()),
+            &program,
+        );
         set_overlay(&session, mixer.is_some(), desk);
         set_films(&session, render.as_ref());
         let renderer_view = program.clone();

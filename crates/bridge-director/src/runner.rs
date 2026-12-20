@@ -19,6 +19,7 @@ use time::format_description::well_known::Rfc3339;
 use tokio::sync::watch;
 use tracing::{error, warn};
 
+use crate::analyzer::CameraFrame;
 use crate::core::Director;
 use crate::stage::Stage;
 
@@ -69,6 +70,7 @@ struct Shared {
 
 enum Input {
     Levels(AudioLevels),
+    Frame(CameraFrame),
     Wake,
 }
 
@@ -151,6 +153,19 @@ impl Handle {
         let _ = self.input.try_send(Input::Levels(levels));
     }
 
+    /// From the frames thread. Never blocks: a full queue drops the frame, the next one comes in
+    /// a quarter of a second.
+    pub fn push_frame(&self, frame: CameraFrame) {
+        let _ = self.input.try_send(Input::Frame(frame));
+    }
+
+    /// Whether the director wants camera frames now: it is in `auto` and did not fail. The lock
+    /// is released before this returns, so call it before anything else that waits.
+    pub fn watches_cameras(&self) -> bool {
+        let shared = lock(&self.shared);
+        shared.mode == DirectorMode::Auto && !shared.failed
+    }
+
     /// `director.setMode`.
     pub fn set_mode(&self, mode: DirectorMode) -> Result<(), ErrorPayload> {
         {
@@ -219,6 +234,7 @@ fn run(ports: &Ports, shared: &Mutex<Shared>, mut director: Director, input: &Re
     loop {
         match input.recv_timeout(TICK) {
             Ok(Input::Levels(levels)) => director.on_levels(&levels, now()),
+            Ok(Input::Frame(frame)) => director.on_frame(&frame, now()),
             Ok(Input::Wake) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -226,6 +242,7 @@ fn run(ports: &Ports, shared: &Mutex<Shared>, mut director: Director, input: &Re
         loop {
             match input.try_recv() {
                 Ok(Input::Levels(levels)) => director.on_levels(&levels, now()),
+                Ok(Input::Frame(frame)) => director.on_frame(&frame, now()),
                 Ok(Input::Wake) => {}
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
@@ -482,6 +499,47 @@ mod tests {
         rig.state(|payload, _| payload.mode == DirectorMode::Manual);
         // Manual: the levels no longer move Program.
         assert!(!rig.pump_host(-20.0, |rig| !rig.switched().is_empty()));
+    }
+
+    /// Counts the frames it is given.
+    struct FrameCounter(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Analyzer for FrameCounter {
+        fn id(&self) -> &'static str {
+            "frame_counter"
+        }
+
+        fn inputs(&self) -> &'static [AnalyzerInput] {
+            &[AnalyzerInput::Frames { width: 64, fps: 4 }]
+        }
+
+        fn on_frame(&mut self, _: &CameraFrame, _: &Stage, _: u64, _: &mut Vec<Observation>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn frames_reach_an_analysis_that_reads_frames() {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rig = rig_with(
+            Director::new(vec![Box::new(FrameCounter(Arc::clone(&count)))], Vec::new()),
+            &Refuse::default(),
+        );
+        assert!(!rig.handle.watches_cameras());
+        rig.handle.set_mode(DirectorMode::Auto).expect("ok");
+        assert!(rig.handle.watches_cameras());
+        let frame = CameraFrame {
+            camera_id: "camera".to_owned(),
+            width: 2,
+            height: 2,
+            luma: vec![0; 4],
+        };
+        let deadline = Instant::now() + WAIT;
+        while count.load(std::sync::atomic::Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            rig.handle.push_frame(frame.clone());
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(count.load(std::sync::atomic::Ordering::SeqCst) > 0);
     }
 
     struct Panicker;
