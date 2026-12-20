@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use windows::Foundation::{TimeSpan, TypedEventHandler};
@@ -32,9 +32,11 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::core::{IInspectable, Interface};
 
+use super::browser::{BrowserHost, Timing};
 use super::displays;
 use super::preview_gpu::{PreviewGpu, PreviewJob};
 use super::qpc_100ns_to_media_ns;
+use crate::browser::{BrowserSettings, PAGE_FAILED};
 use crate::clock::MediaClock;
 use crate::frame::{FramePixels, GpuShare, NtHandle, SLOTS, SharedFrame, SlotGuard, VideoFrame};
 use crate::live::{CapturePath, CpuReason, LiveError, LiveSink, LiveStatus, PathChoice, choose_path};
@@ -50,6 +52,15 @@ pub(crate) struct WindowsSessions {
     /// Windows found by program and class after their saved handle went away (D4), by window id.
     /// Only in memory: the document changes when the operator picks again.
     remembered: Mutex<HashMap<String, usize>>,
+    /// The browser engine, when this Bridge has one. Its thread starts with the first page.
+    browser: Option<BrowserEngine>,
+}
+
+/// The settings of the browser engine and the host made from them.
+#[derive(Debug)]
+struct BrowserEngine {
+    settings: BrowserSettings,
+    host: OnceLock<Result<BrowserHost, String>>,
 }
 
 impl WindowsSessions {
@@ -57,7 +68,17 @@ impl WindowsSessions {
         Self {
             slot,
             remembered: Mutex::new(HashMap::new()),
+            browser: None,
         }
+    }
+
+    /// Pages open with the browser engine, which keeps its files in `settings.data_folder`.
+    pub(crate) fn with_browser(mut self, settings: BrowserSettings) -> Self {
+        self.browser = Some(BrowserEngine {
+            settings,
+            host: OnceLock::new(),
+        });
+        self
     }
 }
 
@@ -92,11 +113,22 @@ impl SessionFactory for WindowsSessions {
                 bridge_contract::source_error_code::UNSUPPORTED,
                 "video files are not devices",
             )),
-            // No browser engine is built in yet.
-            SessionKey::Browser(_) => Err(failure(
-                bridge_contract::source_error_code::UNSUPPORTED,
-                "this Bridge has no browser engine",
-            )),
+            SessionKey::Browser(page) => {
+                let Some(engine) = &self.browser else {
+                    return Err(failure(
+                        bridge_contract::source_error_code::UNSUPPORTED,
+                        "this Bridge has no browser engine",
+                    ));
+                };
+                let host = engine.host.get_or_init(|| {
+                    BrowserHost::start(engine.settings.clone(), Timing::default()).map_err(|error| error.to_string())
+                });
+                let host = host
+                    .as_ref()
+                    .map_err(|error| failure(PAGE_FAILED, format!("the browser thread did not start: {error}")))?;
+                let (share, reason) = self.slot.current()?;
+                host.open(page, sink, share, reason)
+            }
         }
     }
 }
@@ -225,9 +257,38 @@ pub(super) struct Running {
     pub(super) gone: Arc<AtomicBool>,
     /// The capture device, for the watchdog: a reset GPU stops delivering frames without an error.
     probe: Option<DeviceProbe>,
+    /// The frame handler's state. Its lock is held while a frame is copied.
+    copier: Arc<Mutex<Copier>>,
+    /// Set when a frame was dropped because the renderer held every slot. A still page sends no
+    /// other, so the owner of the page has to ask for one.
+    pub(super) redraw: Arc<AtomicBool>,
+    /// The capture was closed, by [`Running::shut`] or by the drop.
+    closed_down: AtomicBool,
 }
 
 impl Running {
+    /// Ends the capture for good, and returns when no frame is in flight any more: frames are
+    /// blocked (`gone`), the pool stops calling, and the copier's lock is taken once, so a frame
+    /// that was being copied has been published before this returns. Frames that arrive later find
+    /// `gone` set and are dropped.
+    pub(super) fn shut(&self) {
+        self.gone.store(true, Ordering::Release);
+        self.close_capture();
+        drop(self.copier.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    /// Stops the pool, the session and the helper threads. Only the first call does anything.
+    fn close_capture(&self) {
+        if self.closed_down.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.pool.RemoveFrameArrived(self.frame_arrived);
+        let _ = self.item.RemoveClosed(self.closed);
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+
     /// The device check for the watchdog thread. `None` after the first call.
     pub(super) fn take_probe(&mut self) -> Option<DeviceProbe> {
         self.probe.take()
@@ -388,6 +449,31 @@ pub(super) fn start(
     no_share: CpuReason,
     closed_why: &'static str,
 ) -> Result<Running, LiveError> {
+    start_gated(
+        item,
+        luid,
+        cursor,
+        sink,
+        share,
+        no_share,
+        closed_why,
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+/// [`start`], where the caller owns the `gone` flag: setting it blocks every later frame, also
+/// before the capture exists, and a page sets it from the thread that drops its session.
+#[allow(clippy::too_many_arguments, reason = "start's arguments and the flag")]
+pub(super) fn start_gated(
+    item: &GraphicsCaptureItem,
+    luid: (u32, i32),
+    cursor: bool,
+    sink: &LiveSink,
+    share: Option<&Arc<GpuShare>>,
+    no_share: CpuReason,
+    closed_why: &'static str,
+    gone: Arc<AtomicBool>,
+) -> Result<Running, LiveError> {
     // The GPU path needs the renderer on Direct3D 12 and the source on the renderer's card.
     let (mut share, mut reason) =
         match choose_path(share.map(|share| (share.luid_low, share.luid_high)), no_share, luid) {
@@ -430,9 +516,9 @@ pub(super) fn start(
         tracing::info!("this Windows draws a border around the captured source");
     }
 
-    let gone = Arc::new(AtomicBool::new(false));
     let probe = DeviceProbe(gpu.device.clone());
     let mut copier = Copier::new(gpu, sink.clone(), Arc::clone(&gone));
+    let redraw = Arc::clone(&copier.redraw);
     let path = if share.is_some() {
         CapturePath::Gpu
     } else {
@@ -442,6 +528,7 @@ pub(super) fn start(
     sink.set_path(path);
     let state = Arc::new(Mutex::new(copier));
     let handler_state = Arc::clone(&state);
+    let copier_state = Arc::clone(&state);
     let frame_arrived = pool
         .FrameArrived(&TypedEventHandler::new(
             move |pool: windows::core::Ref<'_, Direct3D11CaptureFramePool>, _| {
@@ -476,16 +563,15 @@ pub(super) fn start(
         stop,
         gone,
         probe: Some(probe),
+        copier: copier_state,
+        redraw,
+        closed_down: AtomicBool::new(false),
     })
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let _ = self.pool.RemoveFrameArrived(self.frame_arrived);
-        let _ = self.item.RemoveClosed(self.closed);
-        let _ = self.session.Close();
-        let _ = self.pool.Close();
+        self.close_capture();
     }
 }
 
@@ -530,6 +616,8 @@ struct Copier {
     cpu_pace: PreviewPace,
     /// Set once the display is gone. Frames still in flight must not mark the source live again.
     lost: Arc<AtomicBool>,
+    /// See [`Running::redraw`].
+    redraw: Arc<AtomicBool>,
 }
 
 // SAFETY: a Direct3D 11 device may be used from any thread. The immediate context may not be used
@@ -540,6 +628,7 @@ impl Copier {
     fn new(gpu: Gpu, sink: LiveSink, lost: Arc<AtomicBool>) -> Self {
         Self {
             lost,
+            redraw: Arc::new(AtomicBool::new(false)),
             gpu,
             sink,
             staging: None,
@@ -567,6 +656,8 @@ impl Copier {
         let Some(frame) = newest else {
             return;
         };
+        // Set again below when this frame finds no free slot.
+        self.redraw.store(false, Ordering::Release);
         let result = (|| -> windows::core::Result<()> {
             let content = frame.ContentSize()?;
             if content != self.pool_size {
@@ -688,6 +779,8 @@ impl Copier {
             };
             let Some(slot) = shared.free_slot() else {
                 // The renderer holds every slot: skip this frame rather than overwrite a picture it reads.
+                // A page that stands still sends no other one, so it is asked for another.
+                self.redraw.store(true, Ordering::Release);
                 return Ok(());
             };
             (

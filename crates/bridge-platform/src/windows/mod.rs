@@ -10,6 +10,9 @@ mod audio_loopback;
 mod audio_render;
 mod audio_system;
 mod audio_volume;
+mod browser;
+#[cfg(test)]
+mod browser_tests;
 mod camera;
 mod cameras;
 mod capture;

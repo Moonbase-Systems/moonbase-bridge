@@ -55,7 +55,8 @@ pub use audio_output::{AudioOutput, AudioOutputFactory, FeedBuilder, NoAudioOutp
 pub use audio_output_fake::{FAKE_DEFAULT_ENDPOINT, FakeOutputScript, FakeOutputs};
 pub use audio_thread::{AudioThreadPriority, pro_audio_thread};
 pub use browser::{
-    AddressError, BrowserKey, MAX_ADDRESS_LEN, PAGE_FAILED, PageAddress, check_address, check_frame_address, page_size,
+    AddressError, BROWSER_CRASHED, BrowserKey, BrowserSettings, MAX_ADDRESS_LEN, MAX_PAGE_SIDE, PAGE_FAILED,
+    PageAddress, check_address, check_frame_address, page_size, process_failure,
 };
 pub use camera::{CameraFormat, CameraMode, CameraRequest, nv12_to_bgra, pick_mode, yuy2_to_bgra};
 pub use clock::{MediaClock, Tick, TickHint};
@@ -136,6 +137,24 @@ pub fn system_sessions_with(slot: GpuShareSlot) -> Box<dyn SessionFactory> {
     #[cfg(not(windows))]
     {
         let _ = slot;
+        Box::new(NoSessions)
+    }
+}
+
+/// Like [`system_sessions_with`], with a browser engine that keeps its files where `browser` says.
+/// Without one, a browser source fails as unsupported.
+#[cfg_attr(
+    not(windows),
+    allow(clippy::needless_pass_by_value, reason = "Windows keeps the settings")
+)]
+pub fn system_sessions_with_browser(slot: GpuShareSlot, browser: BrowserSettings) -> Box<dyn SessionFactory> {
+    #[cfg(windows)]
+    {
+        Box::new(windows::WindowsSessions::new(slot).with_browser(browser))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (slot, browser);
         Box::new(NoSessions)
     }
 }

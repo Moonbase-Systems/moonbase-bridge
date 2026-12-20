@@ -8,11 +8,29 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use bridge_project::{BrowserSource, address_origin};
 
+use crate::live::LiveError;
+
 /// The longest address Studio accepts.
 pub const MAX_ADDRESS_LEN: usize = 2048;
 
 /// The `source.error` code of a page that cannot open or load. Not in the contract yet.
 pub const PAGE_FAILED: &str = "page_failed";
+
+/// The `source.error` code of a page whose browser or renderer process was lost. Not in the contract
+/// yet.
+pub const BROWSER_CRASHED: &str = "browser_crashed";
+
+/// The longest side of a page in pixels. A key can ask for any size, and every page gets textures.
+pub const MAX_PAGE_SIDE: u32 = 4096;
+
+/// Where the browser engine keeps its files, and which port is Bridge's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserSettings {
+    /// A folder for the browser's user data, used by this Bridge only (`{local data}/browser/{port}`).
+    pub data_folder: std::path::PathBuf,
+    /// The port Bridge listens on. The page rules (S4) keep pages away from it.
+    pub bridge_port: u16,
+}
 
 /// Why an address is refused. The text never holds the address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -303,6 +321,38 @@ impl BrowserKey {
     }
 }
 
+impl BrowserKey {
+    /// `unsupported` when a side of the page is larger than [`MAX_PAGE_SIDE`].
+    pub fn check_size(&self) -> Result<(), LiveError> {
+        if self.width > MAX_PAGE_SIDE || self.height > MAX_PAGE_SIDE {
+            return Err(LiveError {
+                code: bridge_contract::source_error_code::UNSUPPORTED,
+                message: format!("a page may be at most {MAX_PAGE_SIDE} pixels on a side"),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// What a `ProcessFailed` event of the browser engine means for the page. `kind` is the value of
+/// `COREWEBVIEW2_PROCESS_FAILED_KIND`.
+///
+/// The browser process (0), the renderer of the page (1) and a renderer that does not answer (2)
+/// end the page. The GPU process (6) restarts by itself and frames go on, and a utility, helper or
+/// sub frame process (3, 4, 5, 7, 8, 9) leaves the page standing.
+pub fn process_failure(kind: i32) -> Option<LiveError> {
+    let what = match kind {
+        0 => "the browser process stopped",
+        1 => "the page's process stopped",
+        2 => "the page's process does not answer",
+        _ => return None,
+    };
+    Some(LiveError {
+        code: BROWSER_CRASHED,
+        message: what.to_owned(),
+    })
+}
+
 impl fmt::Debug for BrowserKey {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -536,6 +586,37 @@ mod tests {
             AddressError::BridgeItself,
         ] {
             assert!(!error.to_string().contains("://"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_page_side_over_4096_is_unsupported() {
+        let key = |width, height| BrowserKey {
+            url: check_address("https://example.com/overlay", PORT).expect("address"),
+            width,
+            height,
+            refresh_on_activate: false,
+            interval_ms: None,
+            bypass_cache: false,
+        };
+        assert!(key(4096, 4096).check_size().is_ok());
+        assert!(key(1, 1).check_size().is_ok());
+        for (width, height) in [(4097, 100), (100, 4097), (u32::MAX, 1)] {
+            let error = key(width, height).check_size().expect_err("too large");
+            assert_eq!(error.code, "unsupported");
+            assert!(!error.message.contains("example.com"), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn only_a_lost_browser_or_page_process_fails_the_page() {
+        for kind in [0, 1, 2] {
+            let error = process_failure(kind).expect("the page is lost");
+            assert_eq!(error.code, BROWSER_CRASHED, "kind {kind}");
+        }
+        // The GPU process restarts by itself: frames go on (trial: kind 6).
+        for kind in [3, 4, 5, 6, 7, 8, 9, -1, 100] {
+            assert!(process_failure(kind).is_none(), "kind {kind}");
         }
     }
 
