@@ -11,6 +11,7 @@ mod analyzer;
 mod core;
 mod decide;
 mod rules;
+mod runner;
 mod signal;
 mod speaker;
 mod stage;
@@ -22,6 +23,9 @@ pub use core::{Decision, Director};
 pub use decide::{Timing, decide};
 pub use rules::{
     PriorityRule, RULE_PRIORITY, RULE_SHOT, RULE_SPEAKER, Rule, Score, ShotRule, SpeakerRule, score_scenes,
+};
+pub use runner::{
+    Delivery, Handle, LEVELS_QUEUE, Ports, PublishState, STATE_PERIOD_MS, SwitchScene, TICK, spawn, spawn_with,
 };
 pub use signal::{Observation, SignalBoard};
 pub use speaker::{CROSSTALK_DB, SIGNAL_TTL_MS, SPEAKER, SpeakerAnalyzer};

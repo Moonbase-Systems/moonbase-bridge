@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use bridge_contract::{
-    ClientFrame, Device, DevicesChanged, ErrorCode, ErrorPayload, MediaFilm, MediaStatePayload, RecordingState,
-    SceneId, ServerFrame, SessionState, SourceId, WindowInfo, WindowsListed,
+    ClientFrame, Device, DevicesChanged, ErrorCode, ErrorPayload, MediaFilm, MediaStatePayload, ProgramSetScene,
+    RecordingState, RequestId, SceneId, ServerFrame, SessionState, SourceId, WindowInfo, WindowsListed,
 };
 use bridge_project::{AssetId, AssetKind, AssetLocation, MediaKind, Project, Scene, SourceKind};
 use bridge_server::{Application, Publisher, Snapshot};
@@ -207,6 +207,14 @@ pub struct SessionApp<O> {
     shared: Arc<Shared<O>>,
 }
 
+impl<O> Clone for SessionApp<O> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
 impl<O> fmt::Debug for SessionApp<O> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("SessionApp").finish_non_exhaustive()
@@ -254,6 +262,19 @@ impl<O: Output> SessionApp<O> {
             }
         });
         Self { shared }
+    }
+
+    /// Switch Program as `program.setScene` does. For the director, which must not go through
+    /// Bridge's own `program.setScene` handling (that one turns the director to manual).
+    ///
+    /// Runs on a plain thread, so a Program change must never start sending `Effect::Output`
+    /// here (that would need a Tokio runtime): today it only changes the watch channels and
+    /// publishes `session.state`.
+    pub fn set_program_scene(&self, scene_id: SceneId) -> Result<(), ErrorPayload> {
+        self.shared.handle(ClientFrame::ProgramSetScene {
+            id: RequestId::from("director"),
+            payload: ProgramSetScene { scene_id },
+        })
     }
 
     /// Serves `devices` to Studio: in the snapshot after the handshake, as the answer to
