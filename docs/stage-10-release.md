@@ -83,7 +83,7 @@ Kroki 1 do 8 zrobione na Linuksie (cross-build przez cargo-xwin). Nic nie urucho
 3. **Produkcyjny adres Studio** jako zmienna `STUDIO_ORIGIN` i sprawdzenie pytania przeglądarki o sieć lokalną na tym adresie.
 4. **Podpisywanie kodu:** certyfikat lub usługa, albo zgoda na ostrzeżenia Windowsa.
 5. **Wersja:** workspace ma `0.1.0`.
-6. **Licencja samego Bridge:** repozytorium jej nie ma, więc użytkownicy nie mają określonych warunków. Nie mogą one ograniczać praw z GPL do FFmpeg.
+6. **Licencja samego Bridge:** zdecydowano 21 grudnia 2026: `MIT OR Apache-2.0` (pliki `LICENSE-MIT` i `LICENSE-APACHE`, w pakiecie jako `.txt`). Wersja v0.1.0 wychodzi niepodpisana. Licencja nie ogranicza praw z GPL do FFmpeg.
 7. **Binarka FFmpeg:** hostować przypięty zip (`FFMPEG_WIN_URL`) czy przypiąć nowszy (np. `autobuild-2026-11-30-12-45`, `n8.1.3-1018-g945159fc5b`, binarka, której etap 9 nie mierzył).
 8. **Źródła FFmpeg (GPLv3):** kto rozdaje `ffmpeg.exe`, musi dać pełne pasujące źródła, także bibliotek. Inny serwer jest dozwolony z jasnym opisem, ale musi działać tak długo, jak oferowana jest binarka. Linki zależą od osób trzecich, własne archiwum jest bezpieczniejsze. `download.sh` BtbN zbiera biblioteki, ale uruchamia ich obraz Dockera, więc żaden krok agenta tego nie robi.
 9. **Środowisko Microsoftu:** Microsoft pozwala redystrybuować je tylko licencjonowanym użytkownikom Visual Studio. Build release używa runnera Windows z GitHuba. Trzeba potwierdzić, że warunki to pokrywają.
