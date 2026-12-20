@@ -21,6 +21,7 @@ mod audio_output_fake;
 mod audio_thread;
 mod browser;
 mod camera;
+mod capture_pace;
 mod clock;
 mod film;
 mod folder;

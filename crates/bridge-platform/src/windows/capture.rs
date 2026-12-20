@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -416,6 +416,15 @@ pub(super) fn start(
             .map_err(|error| lost(&error))?;
     let session = pool.CreateCaptureSession(item).map_err(|error| lost(&error))?;
     let _ = session.SetIsCursorCaptureEnabled(cursor);
+    // The default minimum interval caps the capture at 50 fps on a 200 Hz monitor.
+    if let Err(error) = session.SetMinUpdateInterval(TimeSpan {
+        Duration: crate::capture_pace::min_update_interval_100ns(),
+    }) {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::debug!(%error, "this Windows keeps the default minimum update interval of a capture");
+        }
+    }
     // Windows 11 can drop the yellow frame. Windows 10 cannot, and keeps drawing it.
     if session.SetIsBorderRequired(false).is_err() {
         tracing::info!("this Windows draws a border around the captured source");
