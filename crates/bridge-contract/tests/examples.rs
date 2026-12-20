@@ -181,3 +181,23 @@ fn a_channel_level_without_live_reads_as_not_live() {
     };
     assert!(!payload.channels[0].live);
 }
+
+/// The browser source of 1.14: one feature and two source error codes, each with an example.
+#[test]
+fn the_browser_source_has_its_feature_and_its_two_error_codes() {
+    use bridge_contract::{FEATURE_BROWSER_SOURCE, source_error_code};
+    assert_eq!(FEATURE_BROWSER_SOURCE, "browser_source");
+    assert_eq!(source_error_code::PAGE_FAILED, "page_failed");
+    assert_eq!(source_error_code::BROWSER_CRASHED, "browser_crashed");
+    for (file, code) in [
+        ("source-error-page-failed.json", source_error_code::PAGE_FAILED),
+        ("source-error-browser-crashed.json", source_error_code::BROWSER_CRASHED),
+    ] {
+        let text = fs::read_to_string(examples_dir().join(file)).expect("example");
+        let frame: ServerFrame = serde_json::from_str(&text).expect("a source.error frame");
+        let ServerFrame::SourceError { payload } = frame else {
+            panic!("{file} is not source.error");
+        };
+        assert_eq!(payload.code, code, "{file}");
+    }
+}

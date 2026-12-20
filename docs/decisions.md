@@ -236,3 +236,19 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 - Every independence requirement (a failed stream does not end the file, a slow disk does not skip stream frames, either can run alone) follows from the structure instead of from care in shared code.
 - The price is a second raw RGBA pipe (about 250 MB/s at 1080p30), a second RGB to YUV conversion, and one more hardware encoder session. Frames are shared `Arc<Frame>`, so Bridge makes no extra copies. The mixer pushes the same block into both buses without a lock or an allocation.
 - The stream's synchronisation state (`PictureQueue`, alignment, reserve) belongs to one frame writer, so a second writer with its own bus follows the sound on its own. `avsync.rs` is not changed.
+
+## ADR-014: Browser sources run WebView2 inside the Bridge process, behind a command and event channel
+
+**Decision:** A `browser` source shows its page with Microsoft Edge WebView2. The pages, the GPU and the network run in WebView2's own processes. Its client library (`webview2-com`, linked statically) runs inside Bridge, on one STA thread `browser` with its own message loop and a top-level window that is never shown. All access goes through `BrowserHost`: commands go in through an unbounded queue and events come out, and nobody waits for that thread (`open`, `consumers_changed` and `Drop` only post). Frames come from Windows graphics capture of that window, on the renderer's GPU. The feature `browser_source` (1.14) is advertised only with a renderer and an installed WebView2 runtime.
+
+**Risk:** A fault in the client library, or in a callback of it, runs in Bridge's process and could end Bridge, and with it the stream. The channel keeps the code that touches WebView2 in one place, so it can move into a helper process later without a change in the contract. **The owner confirms this decision before public use.**
+
+- **SmartScreen stays on.** Only the owner turns it off.
+- **Rules for the page** (new window, download, permission, screen capture, dialog, login, Bridge's own port, other programs) are listed in the browser plan and tested one by one. User data is `{local data}/MoonBase/Bridge/browser/{port}`, private, and emptied at start. Crash reports are not sent.
+- **No runtime, no engine.** Bridge asks the loader for the installed runtime at start. Without one a browser source costs one `unsupported`.
+- **No sound yet.** The page is always muted. `browser_audio` is a later feature.
+
+**Why:**
+
+- A helper process costs a second program to ship and sign. The channel makes the later move cheap, and the risk is named instead of hidden.
+- The runtime updates itself, so Bridge does not ship a browser.

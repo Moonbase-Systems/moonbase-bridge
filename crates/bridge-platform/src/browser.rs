@@ -13,12 +13,7 @@ use crate::live::LiveError;
 /// The longest address Studio accepts.
 pub const MAX_ADDRESS_LEN: usize = 2048;
 
-/// The `source.error` code of a page that cannot open or load. Not in the contract yet.
-pub const PAGE_FAILED: &str = "page_failed";
-
-/// The `source.error` code of a page whose browser or renderer process was lost. Not in the contract
-/// yet.
-pub const BROWSER_CRASHED: &str = "browser_crashed";
+pub use bridge_contract::source_error_code::{BROWSER_CRASHED, PAGE_FAILED};
 
 /// The longest side of a page in pixels. A key can ask for any size, and every page gets textures.
 pub const MAX_PAGE_SIDE: u32 = 4096;

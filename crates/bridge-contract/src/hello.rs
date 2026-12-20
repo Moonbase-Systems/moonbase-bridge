@@ -79,6 +79,11 @@ pub const FEATURE_VISUAL_AUDIO: &str = "visual_audio";
 /// not the mix. Added in 1.12.
 pub const FEATURE_MEDIA_CONTROL: &str = "media_control";
 
+/// `capabilities.features` value: a `browser` source shows its page on Program. Bridge advertises it
+/// with a renderer and the `WebView2` runtime of Windows. Without it a browser source is reported as
+/// `unsupported`. The page has no sound yet (a later `browser_audio`). Added in 1.14.
+pub const FEATURE_BROWSER_SOURCE: &str = "browser_source";
+
 /// A GPU adapter Bridge can render with. Added in 1.5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

@@ -20,6 +20,7 @@ mod audio_output;
 mod audio_output_fake;
 mod audio_thread;
 mod browser;
+mod browser_runtime;
 mod camera;
 mod capture_pace;
 mod clock;
@@ -58,6 +59,7 @@ pub use browser::{
     AddressError, BROWSER_CRASHED, BrowserKey, BrowserSettings, MAX_ADDRESS_LEN, MAX_PAGE_SIDE, PAGE_FAILED,
     PageAddress, check_address, check_frame_address, page_size, process_failure,
 };
+pub use browser_runtime::browser_runtime_installed;
 pub use camera::{CameraFormat, CameraMode, CameraRequest, nv12_to_bgra, pick_mode, yuy2_to_bgra};
 pub use clock::{MediaClock, Tick, TickHint};
 pub use film::{FilmAction, FilmHold, FilmShared, FilmState};

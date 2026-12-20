@@ -169,7 +169,11 @@ fn browser_wanted(project: &Project, browser: &BrowserSource, engine: Option<Bro
         whole_pixels(project.settings.output_profile.height),
     );
     match BrowserKey::new(browser, output, engine.bridge_port)? {
-        Ok(key) => Some(Wanted::Session(SessionKey::Browser(key))),
+        // A page too large is refused here, so that no session is opened and retried every 2 s.
+        Ok(key) => match key.check_size() {
+            Ok(()) => Some(Wanted::Session(SessionKey::Browser(key))),
+            Err(error) => Some(Wanted::Unavailable(error)),
+        },
         Err(error) => unavailable(PAGE_FAILED, error.to_string()),
     }
 }
@@ -800,6 +804,32 @@ mod tests {
             };
             assert_eq!(error.code, bridge_contract::source_error_code::UNSUPPORTED);
             assert!(!error.message.contains("example.com"), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn a_page_over_the_size_limit_is_unsupported_at_once_and_opens_no_session() {
+        let mut project = project_with_url("https://example.com/chat?token=SECRET");
+        let set_size = |project: &mut Project, width: f64, height: f64| {
+            for source in &mut project.sources {
+                if let bridge_project::SourceKind::Browser(browser) = &mut source.kind {
+                    browser.width = width;
+                    browser.height = height;
+                }
+            }
+        };
+        set_size(&mut project, 4096.0, 4096.0);
+        assert!(matches!(
+            browser_request(&project, ENGINE),
+            Some(Wanted::Session(SessionKey::Browser(_)))
+        ));
+        for (width, height) in [(4097.0, 100.0), (100.0, 4097.0), (1.0e9, 600.0)] {
+            set_size(&mut project, width, height);
+            let Some(Wanted::Unavailable(error)) = browser_request(&project, ENGINE) else {
+                panic!("expected a refusal for {width}x{height}");
+            };
+            assert_eq!(error.code, bridge_contract::source_error_code::UNSUPPORTED);
+            assert!(!error.message.contains("SECRET"), "{}", error.message);
         }
     }
 
