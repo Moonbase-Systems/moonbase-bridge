@@ -60,7 +60,7 @@ pub use settings::{
 pub use source::{
     AnimationFormat, AnimationSource, AnimationTrigger, AssetSource, AudioSource, BrowserRefresh, BrowserSource,
     CameraSource, CameraSourceSettings, CaptureTarget, EndBehavior, MediaKind, PlaybackMode, ScreenSource,
-    ScreenSourceSettings, ShapeSource, Source, SourceKind, TextSource, VideoSource,
+    ScreenSourceSettings, ShapeSource, Source, SourceKind, TextSource, VideoSource, address_origin,
 };
 pub use transition::{Dissolve, Fade, FadeCurve, Slide, SlideDirection, Transition, TransitionKind, Zoom};
 pub use validate::{MissingRef, ProjectIssue};

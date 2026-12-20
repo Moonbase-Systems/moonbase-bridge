@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::browser::BrowserKey;
 use crate::camera::CameraRequest;
 use crate::film::{FilmAction, FilmHold, FilmState};
 use crate::frame::VideoFrame;
@@ -67,14 +68,16 @@ pub enum SessionKey {
     },
     /// A video file of the project, decoded once for every element with the same settings.
     Video(VideoKey),
+    /// A web page, drawn by the browser engine. Its `Debug` prints scheme and host only.
+    Browser(BrowserKey),
 }
 
 impl SessionKey {
     /// Whether the session draws through the renderer's GPU share, and so must reopen when the
-    /// renderer is rebuilt on a new device. Displays and windows do; cameras and video files go
-    /// through memory.
+    /// renderer is rebuilt on a new device. Displays, windows and web pages do; cameras and video
+    /// files go through memory.
     pub fn shares_with_renderer(&self) -> bool {
-        matches!(self, Self::Display { .. } | Self::Window { .. })
+        matches!(self, Self::Display { .. } | Self::Window { .. } | Self::Browser(_))
     }
 }
 
@@ -1290,6 +1293,23 @@ mod tests {
         assert!(display().shares_with_renderer());
         assert!(window("Docs", true).shares_with_renderer());
         assert!(!camera(1280).shares_with_renderer());
+    }
+
+    #[test]
+    fn a_browser_shares_with_the_renderer() {
+        let address = crate::check_address("https://example.com/overlay", 9473).expect("address");
+        let key = SessionKey::Browser(BrowserKey {
+            url: address,
+            width: 1920,
+            height: 1080,
+            refresh_on_activate: false,
+            interval_ms: None,
+            bypass_cache: false,
+        });
+        assert!(
+            key.shares_with_renderer(),
+            "a page is captured on the renderer's device"
+        );
     }
 
     /// Sessions that write every call they get into one log.

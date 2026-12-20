@@ -92,6 +92,11 @@ impl SessionFactory for WindowsSessions {
                 bridge_contract::source_error_code::UNSUPPORTED,
                 "video files are not devices",
             )),
+            // No browser engine is built in yet.
+            SessionKey::Browser(_) => Err(failure(
+                bridge_contract::source_error_code::UNSUPPORTED,
+                "this Bridge has no browser engine",
+            )),
         }
     }
 }

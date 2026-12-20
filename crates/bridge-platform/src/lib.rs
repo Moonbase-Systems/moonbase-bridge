@@ -19,6 +19,7 @@ mod audio_manager;
 mod audio_output;
 mod audio_output_fake;
 mod audio_thread;
+mod browser;
 mod camera;
 mod clock;
 mod film;
@@ -52,6 +53,9 @@ pub use audio_manager::{AudioManager, AudioSession, AudioSessionFactory, AudioSu
 pub use audio_output::{AudioOutput, AudioOutputFactory, FeedBuilder, NoAudioOutputs, OutputFeed, OutputTarget};
 pub use audio_output_fake::{FAKE_DEFAULT_ENDPOINT, FakeOutputScript, FakeOutputs};
 pub use audio_thread::{AudioThreadPriority, pro_audio_thread};
+pub use browser::{
+    AddressError, BrowserKey, MAX_ADDRESS_LEN, PAGE_FAILED, PageAddress, check_address, check_frame_address, page_size,
+};
 pub use camera::{CameraFormat, CameraMode, CameraRequest, nv12_to_bgra, pick_mode, yuy2_to_bgra};
 pub use clock::{MediaClock, Tick, TickHint};
 pub use film::{FilmAction, FilmHold, FilmShared, FilmState};
