@@ -38,6 +38,17 @@ impl Scene {
 pub struct SceneSettings {
     /// Transition used when this scene goes to Program.
     pub default_transition_id: Option<TransitionId>,
+    /// Whether the director may put this scene on Program. Absent reads as not available.
+    #[serde(default)]
+    pub director: SceneDirector,
+}
+
+/// `scene.settings.director`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct SceneDirector {
+    /// The director may choose this scene.
+    pub enabled: bool,
 }
 
 /// `scene.background`.

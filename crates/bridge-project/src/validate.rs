@@ -14,7 +14,7 @@ use bridge_contract::{SceneId, SourceId};
 use crate::effect::EffectKind;
 use crate::element::{ElementKind, SceneElement};
 use crate::error::{IdKind, ParseError};
-use crate::ids::{AssetId, ChannelId, ElementId, TransitionId};
+use crate::ids::{AssetId, ChannelId, ElementId, PersonId, TransitionId};
 use crate::project::{Index, Project};
 use crate::scene::{Scene, SceneBackground};
 use crate::source::SourceKind;
@@ -41,6 +41,8 @@ pub enum MissingRef {
     Transition(TransitionId),
     /// A group member that is not an element of the scene.
     GroupMember(ElementId),
+    /// A studio person id.
+    Person(PersonId),
 }
 
 impl fmt::Display for ProjectIssue {
@@ -51,6 +53,7 @@ impl fmt::Display for ProjectIssue {
             MissingRef::Channel(id) => ("channel", id.as_ref()),
             MissingRef::Transition(id) => ("transition", id.as_ref()),
             MissingRef::GroupMember(id) => ("group member", id.as_ref()),
+            MissingRef::Person(id) => ("person", id.as_ref()),
         };
         write!(f, "{} points at missing {what} {id}", self.location)
     }
@@ -75,6 +78,11 @@ pub(crate) fn check(project: &mut Project) -> Result<Vec<ProjectIssue>, ParseErr
         positions(scene.elements.iter().map(|element| &element.id), IdKind::Element)?;
         positions(scene.groups.iter().map(|group| &group.id), IdKind::Group)?;
     }
+    if let Some(studio) = &project.studio {
+        positions(studio.cameras.iter().map(|camera| &camera.id), IdKind::StudioCamera)?;
+        positions(studio.people.iter().map(|person| &person.id), IdKind::Person)?;
+        positions(studio.microphones.iter().map(|mic| &mic.id), IdKind::Microphone)?;
+    }
     project.index = index;
 
     let mut issues = Vec::new();
@@ -82,6 +90,7 @@ pub(crate) fn check(project: &mut Project) -> Result<Vec<ProjectIssue>, ParseErr
         check_scene(project, scene, &mut issues);
     }
     check_sources(project, &mut issues);
+    check_studio(project, &mut issues);
     for channel in &project.audio_mixer.channels {
         for source_id in &channel.source_ids {
             if project.source(source_id).is_none() {
@@ -206,6 +215,44 @@ fn check_sources(project: &Project, issues: &mut Vec<ProjectIssue>) {
             issues.push(ProjectIssue {
                 location: format!("source {}", source.id),
                 missing: MissingRef::Asset(asset_id.clone()),
+            });
+        }
+    }
+}
+
+/// References from `project.studio` to sources, channels, and people.
+fn check_studio(project: &Project, issues: &mut Vec<ProjectIssue>) {
+    let Some(studio) = &project.studio else {
+        return;
+    };
+    let has_person = |id: &PersonId| studio.people.iter().any(|person| &person.id == id);
+    for camera in &studio.cameras {
+        let location = || format!("studio camera {}", camera.id);
+        if project.source(&camera.source_id).is_none() {
+            issues.push(ProjectIssue {
+                location: location(),
+                missing: MissingRef::Source(camera.source_id.clone()),
+            });
+        }
+        for person_id in camera.target.person_ids.iter().filter(|id| !has_person(id)) {
+            issues.push(ProjectIssue {
+                location: location(),
+                missing: MissingRef::Person(person_id.clone()),
+            });
+        }
+    }
+    for mic in &studio.microphones {
+        let location = || format!("studio microphone {}", mic.id);
+        if project.channel(&mic.channel_id).is_none() {
+            issues.push(ProjectIssue {
+                location: location(),
+                missing: MissingRef::Channel(mic.channel_id.clone()),
+            });
+        }
+        if let Some(person_id) = mic.person_id.as_ref().filter(|id| !has_person(id)) {
+            issues.push(ProjectIssue {
+                location: location(),
+                missing: MissingRef::Person(person_id.clone()),
             });
         }
     }

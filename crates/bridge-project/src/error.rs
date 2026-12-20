@@ -50,6 +50,12 @@ pub enum IdKind {
     Element,
     /// `scene.groups`.
     Group,
+    /// `project.studio.cameras`.
+    StudioCamera,
+    /// `project.studio.people`.
+    Person,
+    /// `project.studio.microphones`.
+    Microphone,
 }
 
 impl IdKind {
@@ -63,6 +69,9 @@ impl IdKind {
             Self::Transition => "transition",
             Self::Element => "element",
             Self::Group => "group",
+            Self::StudioCamera => "studio_camera",
+            Self::Person => "person",
+            Self::Microphone => "microphone",
         }
     }
 }
