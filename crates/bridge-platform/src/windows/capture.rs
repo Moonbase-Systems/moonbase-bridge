@@ -277,6 +277,11 @@ impl Running {
         drop(self.copier.lock().unwrap_or_else(PoisonError::into_inner));
     }
 
+    /// A handle that waits for the frame in flight, from any thread.
+    pub(super) fn quiescer(&self) -> Quiescer {
+        Quiescer(Arc::clone(&self.copier))
+    }
+
     /// Stops the pool, the session and the helper threads. Only the first call does anything.
     fn close_capture(&self) {
         if self.closed_down.swap(true, Ordering::AcqRel) {
@@ -292,6 +297,46 @@ impl Running {
     /// The device check for the watchdog thread. `None` after the first call.
     pub(super) fn take_probe(&mut self) -> Option<DeviceProbe> {
         self.probe.take()
+    }
+}
+
+/// Blocks the frames of a capture for a while. A frame is let through only when the gate is open and it
+/// was captured after the gate opened: a frame can sit in the pool, or wait for a busy thread, and
+/// be the old picture although the block is over.
+#[derive(Debug, Default)]
+pub(super) struct FrameGate {
+    blocked: AtomicBool,
+    /// Frames captured before this time (the media clock) are dropped.
+    not_before_ns: AtomicU64,
+}
+
+impl FrameGate {
+    pub(super) fn block(&self) {
+        self.blocked.store(true, Ordering::Release);
+    }
+
+    /// Opens the gate for frames captured from now on.
+    pub(super) fn lift(&self) {
+        self.not_before_ns.store(MediaClock::now_ns(), Ordering::Release);
+        self.blocked.store(false, Ordering::Release);
+    }
+
+    pub(super) fn is_blocked(&self) -> bool {
+        self.blocked.load(Ordering::Acquire)
+    }
+
+    fn allows(&self, captured_ns: u64) -> bool {
+        !self.is_blocked() && captured_ns >= self.not_before_ns.load(Ordering::Acquire)
+    }
+}
+
+/// Waits until no frame is being copied: the copier's lock is taken once. After a flag that blocks
+/// frames was set, no frame that was in flight can publish later.
+pub(super) struct Quiescer(Arc<Mutex<Copier>>);
+
+impl Quiescer {
+    pub(super) fn wait(&self) {
+        drop(self.0.lock().unwrap_or_else(PoisonError::into_inner));
     }
 }
 
@@ -458,11 +503,14 @@ pub(super) fn start(
         no_share,
         closed_why,
         Arc::new(AtomicBool::new(false)),
+        Arc::new(FrameGate::default()),
     )
 }
 
-/// [`start`], where the caller owns the `gone` flag: setting it blocks every later frame, also
-/// before the capture exists, and a page sets it from the thread that drops its session.
+/// [`start`], where the caller owns two flags. Setting `gone` blocks every later frame for good, also
+/// before the capture exists; a page sets it from the thread that drops its session. Setting
+/// `hold` drops the frames that arrive until it is cleared again: a page that reloads must not show
+/// the old picture or the empty new one.
 #[allow(clippy::too_many_arguments, reason = "start's arguments and the flag")]
 pub(super) fn start_gated(
     item: &GraphicsCaptureItem,
@@ -473,6 +521,7 @@ pub(super) fn start_gated(
     no_share: CpuReason,
     closed_why: &'static str,
     gone: Arc<AtomicBool>,
+    hold: Arc<FrameGate>,
 ) -> Result<Running, LiveError> {
     // The GPU path needs the renderer on Direct3D 12 and the source on the renderer's card.
     let (mut share, mut reason) =
@@ -518,6 +567,7 @@ pub(super) fn start_gated(
 
     let probe = DeviceProbe(gpu.device.clone());
     let mut copier = Copier::new(gpu, sink.clone(), Arc::clone(&gone));
+    copier.hold = hold;
     let redraw = Arc::clone(&copier.redraw);
     let path = if share.is_some() {
         CapturePath::Gpu
@@ -616,6 +666,8 @@ struct Copier {
     cpu_pace: PreviewPace,
     /// Set once the display is gone. Frames still in flight must not mark the source live again.
     lost: Arc<AtomicBool>,
+    /// While blocked, arriving frames are dropped; after a lift, so are the ones captured before it.
+    hold: Arc<FrameGate>,
     /// See [`Running::redraw`].
     redraw: Arc<AtomicBool>,
 }
@@ -628,6 +680,7 @@ impl Copier {
     fn new(gpu: Gpu, sink: LiveSink, lost: Arc<AtomicBool>) -> Self {
         Self {
             lost,
+            hold: Arc::new(FrameGate::default()),
             redraw: Arc::new(AtomicBool::new(false)),
             gpu,
             sink,
@@ -646,6 +699,10 @@ impl Copier {
         if self.lost.load(Ordering::Acquire) {
             // Take the frame so the pool does not hold it, and drop it.
             let _ = pool.TryGetNextFrame();
+            return;
+        }
+        if self.hold.is_blocked() {
+            while pool.TryGetNextFrame().is_ok() {}
             return;
         }
         // Take every queued frame and keep the newest: the renderer wants one picture per tick.
@@ -668,6 +725,11 @@ impl Copier {
                 self.pool_size = content;
             }
             let captured_ns = qpc_100ns_to_media_ns(frame.SystemRelativeTime()?.Duration);
+            // Captured before the block ended: it can show what the block was there to hide, and
+            // only reached this thread late.
+            if !self.hold.allows(captured_ns) {
+                return Ok(());
+            }
             let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
             // SAFETY: the surface of a WGC frame is a Direct3D 11 texture.
             let texture: ID3D11Texture2D = unsafe { access.GetInterface() }?;

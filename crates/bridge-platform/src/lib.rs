@@ -20,6 +20,7 @@ mod audio_output;
 mod audio_output_fake;
 mod audio_thread;
 mod browser;
+mod browser_life;
 mod browser_runtime;
 mod camera;
 mod capture_pace;

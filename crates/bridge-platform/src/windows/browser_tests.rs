@@ -51,10 +51,32 @@ const CHANGES_ONCE: &str = r#"<!doctype html><body style="margin:0;background:tr
 <div id=b style="position:absolute;left:0;top:0;width:200px;height:100px;background:rgb(255,0,0)"></div>
 <script>setTimeout(()=>{document.getElementById('b').style.background='rgb(0,255,0)'},2500)</script></body>"#;
 
+/// A red patch (green from the second request on) that tells which document is shown, and a block that
+/// moves, so frames never stop.
+const NUMBERED: &str = r#"<!doctype html><body style="margin:0;background:transparent;overflow:hidden">
+<div style="position:absolute;left:0;top:0;width:50px;height:100px;background:rgb(__C__)"></div>
+<div id=b style="position:absolute;top:30px;width:30px;height:30px;background:rgb(0,0,255)"></div>
+<script>let n=0;function f(){n++;document.getElementById('b').style.left=(60+n*3%120)+'px';requestAnimationFrame(f)}
+requestAnimationFrame(f)</script></body>"#;
+
+/// Animated, and after 1.5 s its script never returns.
+const HANGS: &str = r#"<!doctype html><body style="margin:0;background:transparent;overflow:hidden">
+<div id=b style="position:absolute;top:30px;width:30px;height:30px;background:rgb(0,0,255)"></div>
+<script>let n=0;function f(){n++;document.getElementById('b').style.left=(n*3%170)+'px';requestAnimationFrame(f)}
+requestAnimationFrame(f);setTimeout(()=>{for(;;){}},1500)</script></body>"#;
+
+/// Animated, and after 1.5 s busy for 3 s: slow, not stuck.
+const SLOW: &str = r#"<!doctype html><body style="margin:0;background:transparent;overflow:hidden">
+<div id=b style="position:absolute;top:30px;width:30px;height:30px;background:rgb(0,0,255)"></div>
+<script>let n=0;function f(){n++;document.getElementById('b').style.left=(n*3%170)+'px';requestAnimationFrame(f)}
+requestAnimationFrame(f);setTimeout(()=>{const t=Date.now();while(Date.now()-t<3000){}},1500)</script></body>"#;
+
 // ---- a server
 
 struct Server {
     port: u16,
+    /// Every request: its path and its text.
+    requests: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl Server {
@@ -64,35 +86,58 @@ impl Server {
         let port = listener.local_addr().expect("address").port();
         let pages: Vec<(&'static str, &'static str)> = pages.to_vec();
         let held: Arc<Mutex<Vec<TcpStream>>> = Arc::default();
+        let requests: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let log = Arc::clone(&requests);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (pages, held) = (pages.clone(), Arc::clone(&held));
+                let (pages, held, log) = (pages.clone(), Arc::clone(&held), Arc::clone(&log));
                 std::thread::spawn(move || {
                     let mut stream = stream;
                     let mut request = [0_u8; 4096];
                     let read = stream.read(&mut request).unwrap_or(0);
                     let text = String::from_utf8_lossy(&request[..read]).into_owned();
                     let path = text.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                    let ordinal = {
+                        let mut log = log.lock().expect("log");
+                        log.push((path.clone(), text.clone()));
+                        log.iter().filter(|(known, _)| *known == path).count()
+                    };
                     if path == "/hang" {
                         held.lock().expect("held").push(stream);
                         return;
                     }
                     let reply = match pages.iter().find(|(known, _)| *known == path) {
-                        Some((_, body)) => format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        ),
+                        Some((_, body)) => {
+                            // The first document is red, every later one green.
+                            let body = body.replace("__C__", if ordinal == 1 { "255,0,0" } else { "0,255,0" });
+                            let cache = if path == "/cached" { "max-age=3600" } else { "no-store" };
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nCache-Control: {cache}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
                         None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
                     };
                     let _ = stream.write_all(reply.as_bytes());
                 });
             }
         });
-        Self { port }
+        Self { port, requests }
     }
 
     fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    /// The requests for `path` so far.
+    fn requests_for(&self, path: &str) -> Vec<String> {
+        self.requests
+            .lock()
+            .expect("log")
+            .iter()
+            .filter(|(known, _)| known == path)
+            .map(|(_, text)| text.clone())
+            .collect()
     }
 }
 
@@ -142,6 +187,10 @@ impl Rig {
             ("/colours", COLOURS),
             ("/animated", ANIMATED),
             ("/changes", CHANGES_ONCE),
+            ("/numbered", NUMBERED),
+            ("/cached", NUMBERED),
+            ("/hangs", HANGS),
+            ("/slow", SLOW),
         ]);
         Self {
             host: Some(host),
@@ -174,6 +223,28 @@ impl Rig {
         Opened {
             session: Some(session),
             source,
+        }
+    }
+
+    fn open_key(&self, key: &BrowserKey, share: Option<Arc<GpuShare>>) -> Opened {
+        let (sink, source) = LiveSink::new();
+        let session = self
+            .host()
+            .open(key, sink, share, CpuReason::GpuPathDisabled)
+            .expect("the page opens");
+        Opened {
+            session: Some(session),
+            source,
+        }
+    }
+
+    /// A key for a page of this rig's server, that asks for reloads as `settings` says.
+    fn reloading(&self, path: &str, refresh: bool, interval_ms: Option<u32>, bypass: bool) -> BrowserKey {
+        BrowserKey {
+            refresh_on_activate: refresh,
+            interval_ms,
+            bypass_cache: bypass,
+            ..Self::key(&self.server.url(path), 200, 100)
         }
     }
 
@@ -401,6 +472,7 @@ fn a_page_that_does_not_load_fails() {
 fn a_page_that_never_finishes_fails() {
     let rig = Rig::new(Timing {
         load_timeout: Duration::from_secs(2),
+        ..Timing::default()
     });
     let started = Instant::now();
     let page = rig.open("/hang", 200, 100);
@@ -425,6 +497,7 @@ fn a_page_whose_browser_is_slow_to_start_fails_in_time() {
     // count from the opening of the page, so a page that never gets them fails on its own.
     let rig = Rig::new(Timing {
         load_timeout: Duration::from_millis(50),
+        ..Timing::default()
     });
     let page = rig.open("/colours", 200, 100);
     assert!(
@@ -619,6 +692,347 @@ fn a_page_larger_than_4096_is_refused_at_once() {
         panic!("a page of 4097 pixels opened");
     };
     assert_eq!(error.code, "unsupported");
+}
+
+// ---- life cycle (S8)
+
+const RED: [u8; 4] = [0, 0, 255, 255];
+const GREEN: [u8; 4] = [0, 255, 0, 255];
+
+/// The colour of the patch that tells the document, if a frame is there.
+fn patch(page: &Opened) -> Option<[u8; 4]> {
+    page.frame().map(|frame| bgra(&frame, 25, 50))
+}
+
+fn live_patch(page: &Opened, colour: [u8; 4]) {
+    assert!(
+        wait(Duration::from_secs(20), || patch(page)
+            .is_some_and(|got| near(got, colour, 3))),
+        "no frame with the expected patch; status {:?}, patch {:?}",
+        page.status(),
+        patch(page)
+    );
+}
+
+#[test]
+fn a_reload_on_return_shows_no_old_picture() {
+    let rig = Rig::new(Timing::default());
+    let page = rig.open_key(&rig.reloading("/numbered", true, None, false), None);
+    let session = page.session.as_ref().expect("session");
+    session.consumers_changed(1);
+    live_patch(&page, RED);
+    // The first open is not a return.
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(
+        rig.server.requests_for("/numbered").len(),
+        1,
+        "reloaded on the first open"
+    );
+    // The last consumer leaves: the block is up and the picture cleared before the call returns. A
+    // frame that was being copied at that moment may still come in; the browser thread clears it
+    // again, so the picture is gone within a moment, and stays gone while the page animates behind
+    // the block.
+    session.consumers_changed(0);
+    assert!(
+        wait(Duration::from_millis(500), || page.frame().is_none()),
+        "the old picture was still there"
+    );
+    let end = Instant::now() + Duration::from_millis(1200);
+    while Instant::now() < end {
+        assert!(page.frame().is_none(), "a frame came in while nobody showed the page");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(rig.server.requests_for("/numbered").len(), 1, "reloaded while away");
+    // It comes back: the new document, never the old one.
+    session.consumers_changed(1);
+    let end = Instant::now() + Duration::from_secs(20);
+    let mut green = false;
+    while Instant::now() < end && !green {
+        if let Some(got) = patch(&page) {
+            assert!(!near(got, RED, 40), "a frame of the old document: {got:?}");
+            green = near(got, GREEN, 3);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(green, "the new document never came; status {:?}", page.status());
+    assert_eq!(rig.server.requests_for("/numbered").len(), 2);
+    assert!(matches!(page.status(), LiveStatus::Live));
+}
+
+#[test]
+fn a_shown_page_reloads_by_its_interval_and_keeps_its_picture() {
+    let rig = Rig::new(Timing::default());
+    let page = rig.open_key(&rig.reloading("/numbered", false, Some(4000), false), None);
+    let session = page.session.as_ref().expect("session");
+    session.consumers_changed(1);
+    live_patch(&page, RED);
+    // The old picture stays until the new document is ready: the layer is never empty.
+    let end = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < end {
+        assert!(page.frame().is_some(), "the picture went away during a reload");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let shown = rig.server.requests_for("/numbered").len();
+    assert!(shown >= 2, "{shown} documents in ten seconds");
+    live_patch(&page, GREEN);
+    // Nobody shows it: the period stops.
+    session.consumers_changed(0);
+    std::thread::sleep(Duration::from_millis(1500));
+    let paused = rig.server.requests_for("/numbered").len();
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(
+        rig.server.requests_for("/numbered").len(),
+        paused,
+        "reloaded without consumers"
+    );
+    session.consumers_changed(1);
+    assert!(
+        wait(Duration::from_secs(10), || rig.server.requests_for("/numbered").len()
+            > paused),
+        "the period did not go on"
+    );
+}
+
+#[test]
+fn a_reload_can_bypass_the_cache() {
+    let rig = Rig::new(Timing::default());
+    let page = rig.open_key(&rig.reloading("/cached", true, None, true), None);
+    let session = page.session.as_ref().expect("session");
+    session.consumers_changed(1);
+    live_patch(&page, RED);
+    session.consumers_changed(0);
+    std::thread::sleep(Duration::from_millis(300));
+    session.consumers_changed(1);
+    assert!(
+        wait(Duration::from_secs(20), || rig.server.requests_for("/cached").len()
+            >= 2),
+        "no second request"
+    );
+    let second = rig.server.requests_for("/cached")[1].to_ascii_lowercase();
+    assert!(second.contains("no-cache"), "the cache was not bypassed: {second}");
+    live_patch(&page, GREEN);
+}
+
+#[test]
+fn an_early_gpu_failure_still_ends_with_the_painted_page() {
+    let rig = Rig::new(Timing::default());
+    let page = rig.open_url(&rig.server.url("/colours"), 200, 100, Some(fake_share()));
+    gpu_frame(&page);
+    // At once: the first frame may be the page before it painted. The renderer gives up the texture.
+    page.source.report_gpu_failure();
+    assert!(
+        wait(Duration::from_secs(10), || matches!(
+            page.frame().as_deref(),
+            Some(frame @ VideoFrame {
+                pixels: FramePixels::Cpu { .. },
+                ..
+            }) if near(bgra(frame, 25, 50), RED, 3)
+        )),
+        "no memory frame with the red patch; path {:?}, frame {:?}",
+        *page.source.path.borrow(),
+        page.frame()
+            .map(|frame| matches!(frame.pixels, FramePixels::Cpu { .. }))
+    );
+    assert_eq!(*page.source.path.borrow(), CapturePath::Cpu(CpuReason::ShareFailed));
+}
+
+// ---- failures (S9)
+
+/// The browser process of this test program: its direct child.
+fn browser_process() -> Option<u32> {
+    let me = std::process::id();
+    process_table()
+        .into_iter()
+        .find(|(_, parent, name)| *parent == me && name.eq_ignore_ascii_case("msedgewebview2.exe"))
+        .map(|(pid, _, _)| pid)
+}
+
+fn browser_processes_below_us() -> usize {
+    let me = std::process::id();
+    process_table()
+        .iter()
+        .filter(|(_, parent, name)| *parent == me && name.eq_ignore_ascii_case("msedgewebview2.exe"))
+        .count()
+}
+
+#[test]
+fn a_crashing_page_is_not_reopened_in_a_loop() {
+    let rig = Rig::new(Timing::default());
+    let key = Rig::key(&rig.server.url("/animated"), 200, 100);
+    // The manager opens a page again after its failure; here it is done at once. The first failure
+    // waits 2 s, the second 4 s: until then the page says `Starting` and asks the server for nothing.
+    let mut page = rig.open_key(&key, None);
+    for wait_secs in [2_u64, 4] {
+        assert!(
+            wait(Duration::from_secs(30), || matches!(page.status(), LiveStatus::Live)
+                && page.frame().is_some()),
+            "{:?}",
+            page.status()
+        );
+        kill_renderers(&rig);
+        assert!(wait(Duration::from_secs(15), || page.failure_code().is_some()));
+        let failed = Instant::now();
+        let asked = rig.server.requests_for("/animated").len();
+        drop(page);
+        page = rig.open_key(&key, None);
+        // A second short of the wait.
+        std::thread::sleep(Duration::from_millis(wait_secs * 1000 - 600));
+        assert!(matches!(page.status(), LiveStatus::Starting), "{:?}", page.status());
+        assert_eq!(
+            rig.server.requests_for("/animated").len(),
+            asked,
+            "the page opened before its turn"
+        );
+        assert!(
+            wait(Duration::from_secs(30), || rig.server.requests_for("/animated").len()
+                > asked),
+            "the page never opened"
+        );
+        assert!(
+            failed.elapsed().as_millis() + 50 >= u128::from(wait_secs) * 1000,
+            "the page opened after {:?}, before its {wait_secs} s",
+            failed.elapsed()
+        );
+    }
+}
+
+#[test]
+fn a_failure_is_reported_once() {
+    let rig = Rig::new(Timing::default());
+    let page = live_animated(&rig);
+    let mut status = page.source.status.clone();
+    kill_renderers(&rig);
+    let end = Instant::now() + Duration::from_secs(4);
+    let mut failures = 0;
+    while Instant::now() < end {
+        if status.has_changed().unwrap_or(false) && matches!(*status.borrow_and_update(), LiveStatus::Failed(_)) {
+            failures += 1;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(failures, 1, "the failure was published {failures} times");
+}
+
+#[test]
+fn a_silent_browser_thread_fails_its_pages() {
+    let rig = Rig::new(Timing {
+        ping_every: Duration::from_millis(500),
+        silence_limit: Duration::from_secs(6),
+        ..Timing::default()
+    });
+    let page = live_animated(&rig);
+    let browser = browser_process().expect("a browser process");
+    // The thread does not answer for fourteen seconds.
+    rig.host().break_thread(Some(Duration::from_secs(14)));
+    let started = Instant::now();
+    assert!(
+        wait(Duration::from_secs(10), || page.failure_code().is_some()),
+        "the page is still {:?}",
+        page.status()
+    );
+    assert!(started.elapsed() < Duration::from_secs(12), "{:?}", started.elapsed());
+    assert_eq!(page.failure_code(), Some(BROWSER_CRASHED));
+    assert!(page.frame().is_none(), "the page is still on the air");
+    // The browser process was ended by the watch thread, with the thread still stuck.
+    assert!(
+        wait(Duration::from_secs(5), || !process_table()
+            .iter()
+            .any(|(pid, _, _)| *pid == browser)),
+        "the browser process is still there"
+    );
+    // A page that opens now fails at once.
+    let late = rig.open("/animated", 200, 100);
+    assert_eq!(late.failure_code(), Some(BROWSER_CRASHED));
+    // The thread comes back, and pages open again: the manager tries every two seconds.
+    let end = Instant::now() + Duration::from_secs(60);
+    let mut again = rig.open("/animated", 200, 100);
+    while again.failure_code().is_some() && Instant::now() < end {
+        std::thread::sleep(Duration::from_secs(2));
+        again = rig.open("/animated", 200, 100);
+    }
+    assert!(
+        wait(Duration::from_secs(40), || matches!(again.status(), LiveStatus::Live)
+            && again.frame().is_some()),
+        "{:?}",
+        again.status()
+    );
+}
+
+#[test]
+fn a_lost_browser_process_brings_pages_back() {
+    let rig = Rig::new(Timing::default());
+    let first = live_animated(&rig);
+    let second = live_animated(&rig);
+    let browser = browser_process().expect("a browser process");
+    kill_own(browser);
+    for page in [&first, &second] {
+        assert!(wait(Duration::from_secs(15), || page.failure_code().is_some()));
+        assert_eq!(page.failure_code(), Some(BROWSER_CRASHED));
+        assert!(page.frame().is_none());
+    }
+    // The manager opens both again: one new environment serves them.
+    drop((first, second));
+    let (third, fourth) = (rig.open("/animated", 200, 100), rig.open("/animated", 200, 100));
+    for page in [&third, &fourth] {
+        assert!(
+            wait(Duration::from_secs(40), || matches!(page.status(), LiveStatus::Live)
+                && page.frame().is_some()),
+            "{:?}",
+            page.status()
+        );
+    }
+    assert_eq!(browser_processes_below_us(), 1, "more than one new browser");
+    assert_ne!(browser_process(), Some(browser));
+}
+
+#[test]
+fn a_panic_on_the_browser_thread_fails_all_pages_and_not_bridge() {
+    let rig = Rig::new(Timing::default());
+    let (first, second) = (live_animated(&rig), live_animated(&rig));
+    rig.host().break_thread(None);
+    for page in [&first, &second] {
+        assert!(
+            wait(Duration::from_secs(5), || page.failure_code().is_some()),
+            "{:?}",
+            page.status()
+        );
+        assert_eq!(page.failure_code(), Some(BROWSER_CRASHED));
+        assert!(page.frame().is_none());
+    }
+    // This test is still running: Bridge is. A page that opens later fails the same way.
+    let late = rig.open("/animated", 200, 100);
+    assert!(wait(Duration::from_secs(5), || late.failure_code().is_some()));
+    assert_eq!(late.failure_code(), Some(BROWSER_CRASHED));
+}
+
+#[test]
+fn a_page_whose_script_hangs_fails_alone_and_a_slow_page_does_not() {
+    let rig = Rig::new(Timing {
+        script_every: Duration::from_secs(1),
+        script_limit: Duration::from_secs(5),
+        ..Timing::default()
+    });
+    let (steady, slow, stuck) = (
+        rig.open("/animated", 200, 100),
+        rig.open("/slow", 200, 100),
+        rig.open("/hangs", 200, 100),
+    );
+    for page in [&steady, &slow, &stuck] {
+        page.session.as_ref().expect("session").consumers_changed(1);
+    }
+    assert!(
+        wait(Duration::from_secs(30), || stuck.failure_code().is_some()),
+        "the stuck page is still {:?}",
+        stuck.status()
+    );
+    assert_eq!(stuck.failure_code(), Some(BROWSER_CRASHED));
+    assert!(stuck.frame().is_none());
+    // The others went on: the slow one was busy for three seconds and answered after them.
+    std::thread::sleep(Duration::from_secs(2));
+    for page in [&steady, &slow] {
+        assert!(matches!(page.status(), LiveStatus::Live), "{:?}", page.status());
+        assert!(page.frame().is_some());
+    }
 }
 
 /// Not a check: how many frames a hidden animated page delivers in 10 s. Run it on purpose with

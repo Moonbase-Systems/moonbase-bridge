@@ -18,6 +18,36 @@ pub use bridge_contract::source_error_code::{BROWSER_CRASHED, PAGE_FAILED};
 /// The longest side of a page in pixels. A key can ask for any size, and every page gets textures.
 pub const MAX_PAGE_SIDE: u32 = 4096;
 
+/// Pages that consumers show at once, at most.
+pub(crate) const MAX_SHOWN_PAGES: usize = 8;
+
+/// Pixels of all pages that consumers show, together: four 4K pages (3840 by 2160), about 400 MB of
+/// shared textures.
+pub(crate) const MAX_SHOWN_PIXELS: u64 = 4 * 3840 * 2160;
+
+/// Pages nobody shows that stay open for their linger time, at most. The oldest close first.
+pub(crate) const MAX_IDLE_PAGES: usize = 8;
+
+/// Whether one more shown page of `page` pixels fits beside the pages `shown`. Idle pages are not
+/// in `shown`. `unsupported` when it does not. The text never holds an address.
+pub(crate) fn admit(shown: impl IntoIterator<Item = (u32, u32)>, page: (u32, u32)) -> Result<(), LiveError> {
+    let area = |(width, height): (u32, u32)| u64::from(width) * u64::from(height);
+    let (count, pixels) = shown.into_iter().fold((0_usize, 0_u64), |(count, pixels), size| {
+        (count + 1, pixels + area(size))
+    });
+    let why = if count >= MAX_SHOWN_PAGES {
+        format!("at most {MAX_SHOWN_PAGES} pages can be shown at once")
+    } else if pixels + area(page) > MAX_SHOWN_PIXELS {
+        format!("the pages shown at once may hold at most {MAX_SHOWN_PIXELS} pixels")
+    } else {
+        return Ok(());
+    };
+    Err(LiveError {
+        code: bridge_contract::source_error_code::UNSUPPORTED,
+        message: why,
+    })
+}
+
 /// Where the browser engine keeps its files, and which port is Bridge's own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserSettings {
