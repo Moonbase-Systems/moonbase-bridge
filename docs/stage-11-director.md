@@ -52,11 +52,30 @@ Decyzje przyjęte w tej części:
 
 Scenariusz z dwoma mikrofonami (test `two_microphones_drive_the_program`): Anna mówi, Program idzie na zbliżenie Anny (ocena około 0.97, ogólna około 0.61, zbliżenie Marka około 0.08); Marek zaczyna mówić po 6 s i dostaje Program; cisza po podtrzymaniu daje ogólną z powodem `silence_wide`; ręczne `setScene` przełącza na `manual`.
 
+## Zasłonięcie obiektywu (część G)
+Analiza `occlusion` sprawdza, czy obiektyw kamery studia nie jest zasłonięty. Tylko w trybie `auto`.
+
+```
+SourceManager -> wątek director-frames (4/s, luma 64 px) -> Handle::push_frame (try_send)
+  -> wątek director -> OcclusionAnalyzer -> sygnał occluded -> OcclusionRule (kara)
+```
+
+- Wątek `director-frames` (`crates/moonbase-bridge/src/director_frames.rs`) trzyma subskrypcję każdej kamery scen, które realizator ocenia (najwyżej 6, w kolejności `studio.cameras`), tylko gdy tryb to `auto`, realizator nie padł i analiza `occlusion` jest włączona (inaczej lista kamer jest pusta i kamery się zamykają). Czyta najnowszą klatkę z pamięci (`LiveSource.frames`) i liczy szary obraz 64 px (`VideoFrame::luma_grid`). Nie dotyka renderera ani wątku kamery i nie zajmuje miejsc z `--max-previews`. Kolejność w pętli: `watches_cameras()`, potem `program.borrow().clone()`, potem `step` (inaczej blokada realizatora i zapis do `watch` mogłyby czekać na siebie).
+- Na obrazie: `mean`, `deviation` (odchylenie standardowe), `edges` (średnia różnica sąsiadów). Zasłonięta, gdy `mean < 20` albo (`edges < 2` i `deviation < 16`). Podtrzymanie: 1 s zasłoniętych klatek włącza, 2 s czystych wyłącza, przerwa w klatkach dłuższa niż 1 s zeruje odliczanie. Te liczby to szacunek, nie pomiar (na WSL nie ma kamer). Log `debug` `occlusion frame` co 2 s na kamerę podaje wartości do strojenia w części I.
+- Sygnał: `occluded` (1 albo 0), `ttlMs` 1500, `source` `occlusion`.
+- Kara: `ocena = ocena_bazowa * (1 - waga/5 * (1 - v))`, `v` = 0 gdy scena pokazuje zasłoniętą kamerę, inaczej 1. Przy ocenach z testu E (Anna mówi): zbliżenie Anny 0.972, ogólne 0.611. Waga 5 daje zbliżeniu 0, więc wygrywa ogólne; waga 3 daje 0.389 (przełącza); waga 1 daje 0.778 (zostaje). Kara jest na liście wkładów tylko gdy obniża ocenę, z wartością ujemną. Sceny bez zasłoniętej kamery mają oceny jak w części E.
+- Powód decyzji `camera_occluded` z `cameraId`: gdy opuszczana scena ma zasłoniętą kamerę, a docelowa nie ma żadnej.
+- Decyzje: tylko `auto` (w `manual` kamery spoza Programu nie są otwierane, sygnały wygasają); nazwa reguły `occlusion` (nie `camera_health`); kara mnożąca, domyślnie włączona z wagą 5; kamera bez klatek nie karze (osobny sygnał później).
+- Znane ograniczenie: gdy w `auto` zmieni się tryb kamery (rozdzielczość, fps) w dokumencie, a kamerę trzyma też renderer, oba zostają na starej sesji do wyjścia z `auto` (`SourceManager::camera_key` dołącza do otwartej sesji). Tak samo działa dziś otwarty podgląd źródła. Naprawa poza częścią G.
+
 ## Reguły i progi
 Wartości liczbowe (sekcja „Realizator na dźwięku”) to punkt startu; strojenie w części I.
 
 ## Próba ręczna (Windows)
 Nie wykonana przy pisaniu części E. Bridge kompiluje się na Windows (`just build-win`), ale nie był tam uruchomiony. W logu: `the director switches Program` przy przełączeniu automatu, a przy kliku operatora sam wpis `program scene`. Do zrobienia: `just run-win`, dokument v5 z dwiema scenami kamer i dwoma mikrofonami, `director.setMode {auto}`, mówienie do jednego mikrofonu (Program na zbliżenie, `director.state` około 5 razy na sekundę), kliknięcie sceny w Studiu (tryb `manual`).
 
+
+Próba G (Windows, trzy kamery USB, dwa mikrofony, tryb Automat): karta „Sygnały” pokazuje trzy kamery „Obraz OK” w ciągu ok. 1 s (diody kamer spoza Programu się zapalają, to zamierzone); zasłonięcie dłonią na 5 s: po ok. 1 s „Zasłonięta”, Program schodzi z powodem „zasłonięty obiektyw”, scena ma ocenę bliską 0; po odsłonięciu ok. 2 s do „Obraz OK”. Fałszywe alarmy: szybki ruch dłoni, światło włączone i wyłączone na chwilę. Kapturek, palec przy soczewce, kartka, gładka ściana: zanotować. Tryb ręczny: wiersze kamer znikają po ok. 1,5 s, diody gasną po ok. 10 s. Zmiana trybu kamery w `auto`, potem zejście z `auto` (patrz ograniczenie wyżej). 5 minut w `auto` i 5 w ręcznym: CPU `moonbase-bridge.exe`, `renderFps`, `renderLateFrames`, linie `director frames` (`max_ms`) i `occlusion frame` (`mean`, `deviation`, `edges`) dla ujęcia zwykłego i zasłoniętego każdej kamery.
+
 ## Pomiary
-(część G: obciążenie przy trzech kamerach)
+(część G: obciążenie przy trzech kamerach) do uzupełnienia po próbie właściciela.
