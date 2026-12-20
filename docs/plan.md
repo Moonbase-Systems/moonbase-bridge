@@ -120,7 +120,7 @@ Zamknięty na Windows 14 grudnia 2026: kamień milowy sprawdzony (RX 9070 XT), 2
 
 ## 10. Później w tym samym terminie
 
-- [ ] Klatki kamer dla MoonBase AI i komenda rekomendacji ujęcia. Awaria AI nie gasi RTMP.
+- [ ] Automatyczny realizator w Bridge (etap 11): sygnały z poziomów kanałów i klatek kamer, wybór sceny, tryb automat / ręczne przejęcie. Awaria realizatora nie gasi RTMP. Plan: [stage-11-director.md](./stage-11-director.md).
 - [x] Przejścia między scenami na programie ([stage-10-transitions.md](./stage-10-transitions.md)).
 - [ ] Kreator konfiguracji w Studio, jak w OBS: wykrycie karty, koderów i łącza, propozycja rozdzielczości, klatkażu i kodera. Wybór karty renderera (`--gpu`, `capabilities.renderer.adapters` z etapu 8).
 - [x] Nagrywanie na maszynie Bridge: katalog, `mkv`, koder sprzętowy ([stage-10-recording.md](./stage-10-recording.md)). Zostaje dwugodzinne nagranie i NVENC, QSV.
