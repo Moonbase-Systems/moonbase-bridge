@@ -63,7 +63,8 @@ use crate::manager::Session;
 /// What `WebView2` is started with: pages play without a gesture. They are muted anyway.
 const BROWSER_ARGUMENTS: &str = "--autoplay-policy=no-user-gesture-required";
 
-/// How long a page may take until `DOMContentLoaded` before it fails with `page_failed`.
+/// How long a page may take, from its opening until `DOMContentLoaded`, before it fails with
+/// `page_failed`. A browser that never makes the environment or the controller counts too.
 pub(crate) const LOAD_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How often the thread looks at its pages while some are open, and while none is.
@@ -307,7 +308,7 @@ enum Phase {
     /// Waiting for the environment or the controller.
     Creating,
     /// Navigating. `DOMContentLoaded` has not come.
-    Loading { deadline: Instant },
+    Loading,
     /// Captured.
     Live,
     /// Left the air. Only its close is left.
@@ -321,6 +322,8 @@ struct Page {
     no_share: CpuReason,
     gone: Arc<AtomicBool>,
     phase: Phase,
+    /// When `Creating` and `Loading` run out, counted from the opening of the page.
+    deadline: Instant,
     root: ContainerVisual,
     web_visual: ContainerVisual,
     controls: Option<Controls>,
@@ -527,6 +530,7 @@ impl Engine {
                 no_share,
                 gone,
                 phase: Phase::Creating,
+                deadline: Instant::now() + self.timing.load_timeout,
                 root,
                 web_visual,
                 controls: None,
@@ -603,7 +607,11 @@ impl Engine {
                 tracing::info!("the browser environment is ready");
                 self.env = EnvState::Ready(environment);
                 for id in std::mem::take(&mut self.waiting_for_env) {
-                    if self.pages.contains_key(&id) {
+                    if self
+                        .pages
+                        .get(&id)
+                        .is_some_and(|page| !matches!(page.phase, Phase::Failed))
+                    {
                         self.create_controller(id);
                     }
                 }
@@ -617,7 +625,7 @@ impl Engine {
                 );
             }
             Event::NavigationFailed { id } => {
-                if matches!(self.pages.get(&id).map(|page| &page.phase), Some(Phase::Loading { .. })) {
+                if matches!(self.pages.get(&id).map(|page| &page.phase), Some(Phase::Loading)) {
                     self.fail_page(id, failure(PAGE_FAILED, "the page could not be loaded"));
                 }
             }
@@ -645,15 +653,19 @@ impl Engine {
                 return;
             }
         };
-        let Some(page) = self.pages.get_mut(&id) else {
-            // The page was closed while its controller was being made.
+        let Some(page) = self
+            .pages
+            .get_mut(&id)
+            .filter(|page| !matches!(page.phase, Phase::Failed))
+        else {
+            // The page was closed, or failed, while its controller was being made.
             if let Ok(controller) = composition.cast::<ICoreWebView2Controller>() {
                 // SAFETY: plain call.
                 let _ = unsafe { controller.Close() };
             }
             return;
         };
-        match configure(page, &composition, id, &self.events, self.timing) {
+        match configure(page, &composition, id, &self.events) {
             Ok(()) => {}
             Err(error) => {
                 tracing::warn!(page = ?page.key, %error, "a page could not be set up");
@@ -666,7 +678,7 @@ impl Engine {
         let Some(page) = self.pages.get_mut(&id) else {
             return;
         };
-        if !matches!(page.phase, Phase::Loading { .. }) {
+        if !matches!(page.phase, Phase::Loading) {
             return;
         }
         match start_capture(page) {
@@ -686,13 +698,14 @@ impl Engine {
         let mut late = Vec::new();
         for (&id, page) in &mut self.pages {
             match page.phase {
-                Phase::Loading { deadline } if now >= deadline => late.push(id),
+                Phase::Creating if now >= page.deadline => late.push((id, "the browser did not open the page in time")),
+                Phase::Loading if now >= page.deadline => late.push((id, "the page did not finish loading in time")),
                 Phase::Live => page.tick_nudge(now),
-                _ => {}
+                Phase::Creating | Phase::Loading | Phase::Failed => {}
             }
         }
-        for id in late {
-            self.fail_page(id, failure(PAGE_FAILED, "the page did not finish loading in time"));
+        for (id, message) in late {
+            self.fail_page(id, failure(PAGE_FAILED, message));
         }
     }
 
@@ -830,7 +843,6 @@ fn configure(
     composition: &ICoreWebView2CompositionController,
     id: u64,
     events: &Events,
-    timing: Timing,
 ) -> windows::core::Result<()> {
     let controller: ICoreWebView2Controller = composition.cast()?;
     // Kept first, so that a failure below still closes the page.
@@ -868,9 +880,7 @@ fn configure(
     let address = HSTRING::from(page.key.url.as_str());
     // SAFETY: plain call.
     unsafe { webview.Navigate(&address)? };
-    page.phase = Phase::Loading {
-        deadline: Instant::now() + timing.load_timeout,
-    };
+    page.phase = Phase::Loading;
     Ok(())
 }
 

@@ -419,6 +419,34 @@ fn a_page_that_never_finishes_fails() {
     assert!(page.frame().is_none());
 }
 
+#[test]
+fn a_page_whose_browser_is_slow_to_start_fails_in_time() {
+    // The environment and the controller take a few hundred milliseconds. The twenty seconds
+    // count from the opening of the page, so a page that never gets them fails on its own.
+    let rig = Rig::new(Timing {
+        load_timeout: Duration::from_millis(50),
+    });
+    let page = rig.open("/colours", 200, 100);
+    assert!(
+        wait(Duration::from_secs(20), || page.failure_code().is_some()),
+        "still {:?}",
+        page.status()
+    );
+    assert_eq!(page.failure_code(), Some(PAGE_FAILED));
+    let LiveStatus::Failed(error) = page.status() else {
+        unreachable!()
+    };
+    assert!(
+        error.message.contains("did not open"),
+        "it failed for another reason: {}",
+        error.message
+    );
+    // The controller that arrives later does not bring the page back.
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(matches!(page.status(), LiveStatus::Failed(_)), "{:?}", page.status());
+    assert!(page.frame().is_none());
+}
+
 fn live_animated(rig: &Rig) -> Opened {
     let page = rig.open("/animated", 200, 100);
     assert!(
