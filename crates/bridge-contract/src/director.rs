@@ -1,0 +1,197 @@
+//! The director: automatic scene choice. Added in 1.14.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::ids::SceneId;
+
+/// Who picks the Program scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectorMode {
+    /// The director picks the scene.
+    Auto,
+    /// The operator picks the scene.
+    Manual,
+}
+
+/// Body of `director.setMode`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectorSetMode {
+    /// The mode to switch to.
+    pub mode: DirectorMode,
+}
+
+/// What a signal is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalSubjectType {
+    /// A person of the studio.
+    Person,
+    /// A camera of the studio.
+    Camera,
+}
+
+/// The thing a signal describes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SignalSubject {
+    /// Kind of subject.
+    #[serde(rename = "type")]
+    pub subject_type: SignalSubjectType,
+    /// Person or studio camera id from the document.
+    pub id: String,
+}
+
+/// One observation of one analysis. The common format of every analysis.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Signal {
+    /// `speaking`, `audio_level`; later `occluded`, `face_visible`.
+    pub kind: String,
+    /// What it is about.
+    pub subject: SignalSubject,
+    /// 0..1.
+    pub value: f64,
+    /// 0..1.
+    pub confidence: f64,
+    /// RFC 3339: the moment the signal describes.
+    pub at: String,
+    /// How long after `at` the signal counts.
+    pub ttl_ms: u64,
+    /// Id of the analysis that made it, for example `speaker`.
+    pub source: String,
+}
+
+/// Why the director chose a scene.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionReason {
+    /// Stable string, see [`director_reason`]. Studio builds the text.
+    pub code: String,
+    /// The speaker, when the scene shows exactly one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_id: Option<String>,
+    /// The camera that shows the speaker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_id: Option<String>,
+}
+
+/// The scene on Program and why it is there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectorDecision {
+    /// The scene on Program.
+    pub scene_id: SceneId,
+    /// RFC 3339: when it was chosen (or when manual mode began).
+    pub at: String,
+    /// Why.
+    pub reason: DecisionReason,
+}
+
+/// Share of one rule in a score.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleContribution {
+    /// `speaker`, `shot`, `priority`.
+    pub rule: String,
+    /// Weighted share of the score. The contributions of a scene add up to its score.
+    pub value: f64,
+}
+
+/// Score of one scene.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SceneScore {
+    /// The scene.
+    pub scene_id: SceneId,
+    /// 0..1.
+    pub score: f64,
+    /// Where the score comes from.
+    pub contributions: Vec<RuleContribution>,
+}
+
+/// Body of `director.state`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectorStatePayload {
+    /// Who picks the Program scene.
+    pub mode: DirectorMode,
+    /// The director stopped after an internal failure. The mode is `manual` and stays so, and
+    /// `decision` is `null`.
+    #[serde(default)]
+    pub failed: bool,
+    /// `null` when there is no Program scene.
+    pub decision: Option<DirectorDecision>,
+    /// Signals that have not expired.
+    pub signals: Vec<Signal>,
+    /// Scenes the director evaluates, in document order, in both modes.
+    pub scores: Vec<SceneScore>,
+}
+
+/// `DecisionReason.code` values.
+pub mod director_reason {
+    /// The scene shows who speaks.
+    pub const SPEAKER: &str = "speaker";
+    /// Nobody speaks.
+    pub const SILENCE_WIDE: &str = "silence_wide";
+    /// The operator chose (manual mode).
+    pub const OPERATOR: &str = "operator";
+    /// Someone speaks, but no evaluated scene shows them.
+    pub const SCORE: &str = "score";
+    /// Reserved for the occlusion analysis (stage 11, part G). Not sent yet.
+    pub const CAMERA_OCCLUDED: &str = "camera_occluded";
+}
+
+/// `Signal.kind` values sent today.
+pub mod signal_kind {
+    /// 1 when the person speaks, otherwise 0.
+    pub const SPEAKING: &str = "speaking";
+    /// Level of the person's loudest microphone, 0..1.
+    pub const AUDIO_LEVEL: &str = "audio_level";
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::{ClientFrame, ErrorCode, ServerFrame, parse_client_frame};
+
+    #[test]
+    fn director_state_without_failed_reads_as_not_failed() {
+        let payload: DirectorStatePayload =
+            serde_json::from_value(json!({ "mode": "auto", "decision": null, "signals": [], "scores": [] }))
+                .expect("parses");
+        assert!(!payload.failed);
+    }
+
+    #[test]
+    fn decision_null_round_trips() {
+        let frame = ServerFrame::DirectorState {
+            payload: DirectorStatePayload {
+                mode: DirectorMode::Manual,
+                failed: true,
+                decision: None,
+                signals: Vec::new(),
+                scores: Vec::new(),
+            },
+        };
+        let value = serde_json::to_value(&frame).expect("serializes");
+        assert_eq!(value["payload"]["decision"], serde_json::Value::Null);
+        assert!(value["payload"].as_object().expect("object").contains_key("decision"));
+        let back: ServerFrame = serde_json::from_value(value).expect("parses");
+        assert_eq!(back, frame);
+    }
+
+    #[test]
+    fn set_mode_rejects_an_unknown_mode() {
+        let raw = br#"{"type":"director.setMode","id":"c-1","payload":{"mode":"auto_pilot"}}"#;
+        let error = parse_client_frame(raw).expect_err("unknown mode");
+        assert_eq!(error.code(), ErrorCode::InvalidPayload);
+        let ok =
+            parse_client_frame(br#"{"type":"director.setMode","id":"c-1","payload":{"mode":"auto"}}"#).expect("parses");
+        assert!(matches!(ok, ClientFrame::DirectorSetMode { .. }));
+    }
+}

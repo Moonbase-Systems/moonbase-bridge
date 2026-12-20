@@ -13,6 +13,7 @@
 
 mod command;
 mod device;
+mod director;
 mod error;
 mod event;
 mod frame;
@@ -26,6 +27,10 @@ pub use command::{
     ProjectBlob, ProjectUpdate, SessionLoad,
 };
 pub use device::{Device, DeviceKind, VideoMode, WindowInfo};
+pub use director::{
+    DecisionReason, DirectorDecision, DirectorMode, DirectorSetMode, DirectorStatePayload, RuleContribution,
+    SceneScore, Signal, SignalSubject, SignalSubjectType, director_reason, signal_kind,
+};
 pub use error::{ErrorCode, ErrorPayload};
 pub use event::{
     AssetList, AudioLevels, AudioSourceStats, AudioStats, CapturePath, ChannelLevel, DevicesChanged, EffectReduction,
@@ -38,10 +43,10 @@ pub use frame::{
 };
 pub use hello::{
     AdapterInfo, BridgeHello, Capabilities, ClientHello, ClientInfo, DevicePlatform, EncoderInfo, FEATURE_ASSET_UPLOAD,
-    FEATURE_AUDIO_MIX, FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_CAMERA_CAPTURE, FEATURE_MEDIA_CONTROL,
-    FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING, FEATURE_RECORDING_OPEN_FOLDER,
-    FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO,
-    FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE, HealthResponse, RendererInfo,
+    FEATURE_AUDIO_MIX, FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_CAMERA_CAPTURE, FEATURE_DIRECTOR,
+    FEATURE_MEDIA_CONTROL, FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING,
+    FEATURE_RECORDING_OPEN_FOLDER, FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW,
+    FEATURE_SYSTEM_AUDIO, FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE, HealthResponse, RendererInfo,
 };
 pub use ids::{DeviceId, RequestId, SceneId, SourceId};
 pub use state::{

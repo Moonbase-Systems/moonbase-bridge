@@ -422,7 +422,8 @@ fn request_id(frame: &ClientFrame) -> &RequestId {
         | ClientFrame::RecordingOpenFolder { id, .. }
         | ClientFrame::BenchmarkStart { id, .. }
         | ClientFrame::BenchmarkCancel { id, .. }
-        | ClientFrame::MediaControl { id, .. } => id,
+        | ClientFrame::MediaControl { id, .. }
+        | ClientFrame::DirectorSetMode { id, .. } => id,
     }
 }
 
@@ -447,6 +448,7 @@ fn command_name(frame: &ClientFrame) -> &'static str {
         ClientFrame::BenchmarkStart { .. } => "benchmark.start",
         ClientFrame::BenchmarkCancel { .. } => "benchmark.cancel",
         ClientFrame::MediaControl { .. } => "media.control",
+        ClientFrame::DirectorSetMode { .. } => "director.setMode",
     }
 }
 

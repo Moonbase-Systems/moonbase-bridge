@@ -12,6 +12,7 @@ use crate::command::{
     DevicesList, MediaControl, OverlayVoiceGain, OverlayVoiceStart, OverlayVoiceStop, ProgramSetScene, ProjectUpdate,
     SessionLoad,
 };
+use crate::director::{DirectorSetMode, DirectorStatePayload};
 use crate::error::{ErrorCode, ErrorPayload};
 use crate::event::{
     AudioLevels, DevicesChanged, OverlayVoiceEnded, RuntimeStats, SourceError, SourceRecovered, WindowsListed,
@@ -56,6 +57,7 @@ pub const CLIENT_COMMANDS: &[&str] = &[
     "benchmark.start",
     "benchmark.cancel",
     "media.control",
+    "director.setMode",
 ];
 
 /// Payload of a command that takes no parameters.
@@ -147,6 +149,9 @@ pub enum ClientFrame {
     /// only. Added in 1.12.
     #[serde(rename = "media.control")]
     MediaControl { id: RequestId, payload: MediaControl },
+    /// Switch the director between auto and manual. Added in 1.14.
+    #[serde(rename = "director.setMode")]
+    DirectorSetMode { id: RequestId, payload: DirectorSetMode },
 }
 
 /// A frame Bridge sends.
@@ -209,6 +214,9 @@ pub enum ServerFrame {
     /// The films the operator holds. Sent with `media_control` only. Added in 1.12.
     #[serde(rename = "media.state")]
     MediaState { payload: MediaStatePayload },
+    /// What the director does. Sent with `director` only. Added in 1.14.
+    #[serde(rename = "director.state")]
+    DirectorState { payload: DirectorStatePayload },
 }
 
 /// Failure of [`parse_client_frame`].

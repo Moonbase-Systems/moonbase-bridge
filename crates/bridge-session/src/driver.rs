@@ -413,6 +413,14 @@ impl<O: Output> Shared<O> {
                 details: None,
             });
         }
+        if let ClientFrame::DirectorSetMode { .. } = frame {
+            // The director belongs to Bridge's executable, which answers this before it gets here.
+            return Err(ErrorPayload {
+                code: ErrorCode::NotSupported,
+                message: "this Bridge has no director".to_owned(),
+                details: None,
+            });
+        }
         if let ClientFrame::RecordingOpenFolder { .. } = frame {
             // Bridge's executable answers this before it gets here: it owns the folder.
             return Err(ErrorPayload {

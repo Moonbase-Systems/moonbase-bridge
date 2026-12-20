@@ -79,6 +79,11 @@ pub const FEATURE_VISUAL_AUDIO: &str = "visual_audio";
 /// not the mix. Added in 1.12.
 pub const FEATURE_MEDIA_CONTROL: &str = "media_control";
 
+/// `capabilities.features` value: `director.setMode` works and `director.state` is sent. The
+/// director picks the Program scene from the microphone levels. Sent only with `audio_mix`.
+/// Added in 1.14.
+pub const FEATURE_DIRECTOR: &str = "director";
+
 /// A GPU adapter Bridge can render with. Added in 1.5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
