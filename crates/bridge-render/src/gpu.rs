@@ -19,7 +19,7 @@ use crate::color::{self, Rgba};
 use crate::effects::{self, BlurKernel, CompositeUniform, EffectLayers, IRect};
 use crate::geometry::{Affine, Rect, Size};
 use crate::layout::{Background, DrawItem, DrawList, MediaSizes, MetadataSizes, element_asset, shows_live};
-use crate::live::{self, LiveReport, LiveTextures};
+use crate::live::{self, BrowserEngine, LiveReport, LiveTextures};
 use crate::text::{Placement, TextLayer};
 use crate::textures::{AssetDir, TextureLayout, TextureStatus, Textures};
 use crate::transition::{FadeLayer, Mix};
@@ -668,6 +668,8 @@ pub struct Compositor {
     live: Box<LiveTextures>,
     /// Where the video decoders read the time of the newest tick.
     tick_hint: Option<Arc<TickHint>>,
+    /// Whether browser sources can open pages. Off until a browser engine is wired in.
+    browser_engine: Option<BrowserEngine>,
     /// When the tick being drawn was due, and the time between ticks: what the hint gets.
     tick_plan: Option<(u64, u64)>,
     /// Media clock time of the last `update_live`, which the next `submit` stamps on its frame.
@@ -732,6 +734,7 @@ impl Compositor {
             textures,
             live: Box::default(),
             tick_hint: None,
+            browser_engine: None,
             tick_plan: None,
             drawn_ns: 0,
             text,
@@ -843,6 +846,13 @@ impl Compositor {
         self.live.enable_gpu(&self.gpu.device, &self.gpu.queue)
     }
 
+    /// Tells the renderer whether a browser engine exists. Without one, browser sources are
+    /// reported as unsupported and never open a session. A renderer rebuilt after a GPU loss must
+    /// be told again.
+    pub fn set_browser_engine(&mut self, engine: Option<BrowserEngine>) {
+        self.browser_engine = engine;
+    }
+
     /// Draws screens from the sessions `manager` shares.
     pub fn set_sources(&mut self, manager: Arc<bridge_platform::SourceManager>) {
         self.live.set_manager(manager);
@@ -851,7 +861,9 @@ impl Compositor {
     /// Follows the live sources of `scene`: subscribes to new ones, releases the ones that left,
     /// and uploads each one's newest frame. Once per frame, before the layout.
     pub fn update_live(&mut self, project: &Project, scene: Option<&Scene>) {
-        let wanted = scene.map(|scene| live::wanted(project, scene)).unwrap_or_default();
+        let wanted = scene
+            .map(|scene| live::wanted(project, scene, self.browser_engine))
+            .unwrap_or_default();
         self.live
             .update(&self.gpu.device, &self.gpu.queue, &self.texture_layout, &wanted);
         self.drawn_ns = MediaClock::now_ns();
@@ -866,7 +878,9 @@ impl Compositor {
     /// without subscribing to anything or uploading. A sleeping renderer calls it so the sessions
     /// of an old document can close.
     pub fn prune_live(&mut self, project: &Project, scene: Option<&Scene>) {
-        let wanted = scene.map(|scene| live::wanted(project, scene)).unwrap_or_default();
+        let wanted = scene
+            .map(|scene| live::wanted(project, scene, self.browser_engine))
+            .unwrap_or_default();
         self.live.retain_wanted(&wanted);
     }
 
@@ -1342,6 +1356,7 @@ impl Compositor {
             ElementKind::Screen(screen) => self.live_content(&screen.source_id, false, fitted()?),
             ElementKind::Camera(camera) => self.live_content(&camera.source_id, camera.settings.mirror, fitted()?),
             ElementKind::Video(video) => self.live_content(&video.source_id, false, fitted()?),
+            ElementKind::Browser(browser) => self.live_content(&browser.source_id, false, fitted()?),
             ElementKind::Text(text) => {
                 let placed = self.text.place(
                     &self.gpu.device,

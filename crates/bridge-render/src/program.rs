@@ -985,7 +985,11 @@ fn check_sources(compositor: &mut Compositor, reports: &mut SourceReports, list:
                 &animation.source_id,
                 picture_problem(compositor, item.asset, "animation"),
             ),
-            ElementKind::Screen(_) | ElementKind::Camera(_) | ElementKind::Video(_) | ElementKind::Animation(_)
+            ElementKind::Screen(_)
+            | ElementKind::Camera(_)
+            | ElementKind::Video(_)
+            | ElementKind::Browser(_)
+            | ElementKind::Animation(_)
                 if item.live =>
             {
                 let Some(source_id) = element.source_id() else {
@@ -1003,13 +1007,6 @@ fn check_sources(compositor: &mut Compositor, reports: &mut SourceReports, list:
                 };
                 (source_id, problem)
             }
-            ElementKind::Browser(source) => (
-                &source.source_id,
-                Some((
-                    source_error_code::UNSUPPORTED,
-                    "Program Output does not draw this source yet".to_owned(),
-                )),
-            ),
             _ => continue,
         };
         match problem {

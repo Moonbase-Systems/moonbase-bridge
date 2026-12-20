@@ -8,12 +8,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use bridge_contract::SourceId;
+use bridge_contract::{SourceId, source_error_code};
 use bridge_platform::{
-    CameraRequest, FramePixels, GpuShare, LiveError, LiveSource, LiveStatus, PixelFormat, Plane, SessionKey, SlotGuard,
-    SourceManager, Subscription, element_video_key,
+    BrowserKey, CameraRequest, FramePixels, GpuShare, LiveError, LiveSource, LiveStatus, PAGE_FAILED, PixelFormat,
+    Plane, SessionKey, SlotGuard, SourceManager, Subscription, element_video_key,
 };
-use bridge_project::{CameraSource, CaptureTarget, ElementKind, Project, Scene, SourceKind};
+use bridge_project::{BrowserSource, CameraSource, CaptureTarget, ElementKind, Project, Scene, SourceKind};
 
 use crate::geometry::Size;
 use crate::shared_texture::SharedTextures;
@@ -27,6 +27,14 @@ pub(crate) enum Wanted {
     Session(SessionKey),
     /// The source cannot have a session; it says why.
     Unavailable(LiveError),
+}
+
+/// A browser engine this Bridge can open pages with. A Bridge without one, which is every build
+/// until the engine is wired in, reports a browser source as unsupported once and opens nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrowserEngine {
+    /// The port Bridge itself listens on. A page may not point at it.
+    pub bridge_port: u16,
 }
 
 /// The size and rate a camera source asks for: its own settings, else the output size and the
@@ -59,7 +67,7 @@ pub fn camera_request(project: &Project, camera: &CameraSource) -> CameraRequest
 }
 
 /// The live sources the visible elements of `scene` show.
-pub(crate) fn wanted(project: &Project, scene: &Scene) -> Vec<(SourceId, Wanted)> {
+pub(crate) fn wanted(project: &Project, scene: &Scene, engine: Option<BrowserEngine>) -> Vec<(SourceId, Wanted)> {
     let mut wanted: Vec<(SourceId, Wanted)> = Vec::new();
     // Camera sources, with the device they open and what they ask of it.
     let mut cameras: Vec<(SourceId, String, CameraRequest)> = Vec::new();
@@ -69,6 +77,7 @@ pub(crate) fn wanted(project: &Project, scene: &Scene) -> Vec<(SourceId, Wanted)
             ElementKind::Camera(camera) => &camera.source_id,
             ElementKind::Video(video) => &video.source_id,
             ElementKind::Animation(animation) => &animation.source_id,
+            ElementKind::Browser(browser) => &browser.source_id,
             _ => continue,
         };
         if wanted.iter().any(|(id, _)| id == source_id) || cameras.iter().any(|(id, ..)| id == source_id) {
@@ -119,6 +128,9 @@ pub(crate) fn wanted(project: &Project, scene: &Scene) -> Vec<(SourceId, Wanted)
                 Some(Err(error)) => wanted.push((source_id.clone(), Wanted::Unavailable(error))),
                 None => {}
             },
+            SourceKind::Browser(browser) => {
+                wanted.extend(browser_wanted(project, browser, engine).map(|request| (source_id.clone(), request)));
+            }
             _ => {}
         }
     }
@@ -139,6 +151,39 @@ pub(crate) fn wanted(project: &Project, scene: &Scene) -> Vec<(SourceId, Wanted)
         ));
     }
     wanted
+}
+
+/// What a browser source asks for. `None` when it has no address yet: nothing to draw and nothing
+/// to report.
+fn browser_wanted(project: &Project, browser: &BrowserSource, engine: Option<BrowserEngine>) -> Option<Wanted> {
+    let unavailable = |code, message: String| Some(Wanted::Unavailable(LiveError { code, message }));
+    let Some(engine) = engine else {
+        // No engine in this build: one report, no session, nothing to retry.
+        return unavailable(
+            source_error_code::UNSUPPORTED,
+            "this Bridge cannot draw browser sources yet".to_owned(),
+        );
+    };
+    let output = (
+        whole_pixels(project.settings.output_profile.width),
+        whole_pixels(project.settings.output_profile.height),
+    );
+    match BrowserKey::new(browser, output, engine.bridge_port)? {
+        Ok(key) => Some(Wanted::Session(SessionKey::Browser(key))),
+        Err(error) => unavailable(PAGE_FAILED, error.to_string()),
+    }
+}
+
+/// A size of the output frame in whole pixels.
+fn whole_pixels(value: f64) -> u32 {
+    // The clamp keeps the cast exact.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let whole = if value.is_finite() {
+        value.round().clamp(0.0, f64::from(u32::MAX)) as u32
+    } else {
+        0
+    };
+    whole
 }
 
 /// What a live source is doing, for `source.error` and `source.recovered`.
@@ -655,7 +700,7 @@ mod tests {
     }
 
     fn video_keys(project: &Project) -> Vec<(SourceId, VideoKey)> {
-        wanted(project, &project.scenes[0])
+        wanted(project, &project.scenes[0], None)
             .into_iter()
             .filter_map(|(id, wanted)| match wanted {
                 Wanted::Session(SessionKey::Video(key)) => Some((id, key)),
@@ -710,5 +755,79 @@ mod tests {
         let keys = video_keys(&project);
         assert_eq!(keys.len(), 1);
         assert!(scene_video_key(&project, &project.scenes[0], &SourceId::from(VIDEO_SOURCE)).is_none());
+    }
+
+    const BROWSER_SOURCE: &str = "00000000-0000-4000-8000-000000000017";
+
+    /// The fixture, whose first scene shows the browser source, with `url` as its address.
+    fn project_with_url(url: &str) -> Project {
+        let mut document: Value = serde_json::from_str(include_str!(
+            "../../bridge-project/tests/fixtures/studio/elements-all.json"
+        ))
+        .expect("json");
+        let source = document["project"]["sources"]
+            .as_array_mut()
+            .expect("sources")
+            .iter_mut()
+            .find(|source| source["id"] == BROWSER_SOURCE)
+            .expect("browser source");
+        source["url"] = json!(url);
+        let Value::Object(map) = document else { unreachable!() };
+        bridge_project::parse(&ProjectBlob(map)).expect("project").project
+    }
+
+    fn browser_request(project: &Project, engine: Option<BrowserEngine>) -> Option<Wanted> {
+        wanted(project, &project.scenes[0], engine)
+            .into_iter()
+            .find(|(id, _)| id.to_string() == BROWSER_SOURCE)
+            .map(|(_, wanted)| wanted)
+    }
+
+    const ENGINE: Option<BrowserEngine> = Some(BrowserEngine { bridge_port: 9473 });
+
+    #[test]
+    fn without_an_engine_a_browser_is_unsupported_and_asks_for_no_session() {
+        // Whatever the address is, also none.
+        for url in [
+            "https://example.com/chat",
+            "",
+            "file:///etc/passwd",
+            "http://localhost:9473/",
+        ] {
+            let project = project_with_url(url);
+            let Some(Wanted::Unavailable(error)) = browser_request(&project, None) else {
+                panic!("expected unsupported for {url}");
+            };
+            assert_eq!(error.code, bridge_contract::source_error_code::UNSUPPORTED);
+            assert!(!error.message.contains("example.com"), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn with_an_engine_a_browser_asks_for_a_page_or_says_why_not() {
+        let project = project_with_url("https://example.com/chat?token=SECRET");
+        let Some(Wanted::Session(SessionKey::Browser(key))) = browser_request(&project, ENGINE) else {
+            panic!("expected a page");
+        };
+        assert_eq!((key.width, key.height), (800, 600));
+        assert!(!format!("{key:?}").contains("SECRET"));
+        // No address: nothing to draw and nothing to report.
+        assert_eq!(browser_request(&project_with_url(""), ENGINE), None);
+        // A refused address is `page_failed`, and the message holds no address.
+        for url in [
+            "file:///C:/secret.html",
+            "http://localhost:9473/SECRET",
+            "https://u:p@example.com/SECRET",
+        ] {
+            let Some(Wanted::Unavailable(error)) = browser_request(&project_with_url(url), ENGINE) else {
+                panic!("expected a refusal for {url}");
+            };
+            assert_eq!(error.code, bridge_platform::PAGE_FAILED);
+            assert!(
+                !error.message.contains("SECRET") && !error.message.contains("secret"),
+                "{}",
+                error.message
+            );
+        }
     }
 }
