@@ -518,6 +518,10 @@ fn a_still_page_reaches_the_memory_path() {
     let rig = Rig::new(Timing::default());
     let page = rig.open_url(&rig.server.url("/colours"), 200, 100, Some(fake_share()));
     gpu_frame(&page);
+    // The first frame may be the empty page: the red patch is painted a moment after
+    // `DOMContentLoaded`, and later when the page opens in a private profile. The page must stand
+    // still before the renderer gives up the texture, or the forced frame can be the empty one.
+    std::thread::sleep(Duration::from_millis(1500));
     // The renderer cannot use the shared texture. The page stands still: no frame comes by itself.
     page.source.report_gpu_failure();
     assert!(

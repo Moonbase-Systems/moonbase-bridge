@@ -30,12 +30,12 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_COLOR, COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_WEB_ERROR_STATUS,
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2_2, ICoreWebView2_8,
     ICoreWebView2CompositionController, ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2Controller3,
-    ICoreWebView2Environment, ICoreWebView2Environment3, ICoreWebView2EnvironmentOptions,
+    ICoreWebView2Environment,
 };
 use webview2_com::{
-    ContentLoadingEventHandler, CoreWebView2EnvironmentOptions,
-    CreateCoreWebView2CompositionControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    DOMContentLoadedEventHandler, NavigationCompletedEventHandler, ProcessFailedEventHandler,
+    ContentLoadingEventHandler, CreateCoreWebView2CompositionControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, DOMContentLoadedEventHandler, NavigationCompletedEventHandler,
+    ProcessFailedEventHandler,
 };
 use windows::Graphics::Capture::GraphicsCaptureItem;
 use windows::System::DispatcherQueueController;
@@ -54,6 +54,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR};
 use windows_numerics::Vector2;
 
+use super::browser_guard::{self, Rules};
 use super::capture::{Running, failure, start_gated};
 use crate::browser::{BrowserKey, BrowserSettings, PAGE_FAILED, process_failure};
 use crate::frame::GpuShare;
@@ -386,6 +387,14 @@ fn pump_messages() {
 
 impl Engine {
     fn new(settings: &BrowserSettings, timing: Timing) -> windows::core::Result<Self> {
+        // Before anything of the browser exists: nothing of an earlier run stays.
+        if let Err(error) = browser_guard::prepare_data_folder(&settings.data_folder) {
+            tracing::warn!(%error, "the browser data folder was not emptied");
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_ACCESSDENIED,
+                "the browser data folder cannot be emptied",
+            ));
+        }
         // SAFETY: plain initialization of this new thread.
         unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }?;
         // SAFETY: the options are valid; the controller lives as long as the thread.
@@ -582,17 +591,13 @@ impl Engine {
         };
         let events = Rc::clone(&self.events);
         let hwnd = self.hwnd;
-        let started = (|| -> windows::core::Result<()> {
-            let environment: ICoreWebView2Environment3 = environment.cast()?;
-            let handler =
-                CreateCoreWebView2CompositionControllerCompletedHandler::create(Box::new(move |result, controller| {
-                    let result = result.and_then(|()| controller.ok_or_else(|| E_POINTER.into()));
-                    events.borrow_mut().push_back(Event::Controller { id, result });
-                    Ok(())
-                }));
-            // SAFETY: the window is ours; the handler is kept by the runtime.
-            unsafe { environment.CreateCoreWebView2CompositionController(hwnd, &handler) }
-        })();
+        let handler =
+            CreateCoreWebView2CompositionControllerCompletedHandler::create(Box::new(move |result, controller| {
+                let result = result.and_then(|()| controller.ok_or_else(|| E_POINTER.into()));
+                events.borrow_mut().push_back(Event::Controller { id, result });
+                Ok(())
+            }));
+        let started = browser_guard::request_controller(environment, hwnd, &handler);
         if let Err(error) = started {
             tracing::warn!(%error, "a page controller was not requested");
             self.fail_page(id, failure(PAGE_FAILED, "the page could not be created"));
@@ -645,6 +650,14 @@ impl Engine {
     }
 
     fn controller_ready(&mut self, id: u64, result: windows::core::Result<ICoreWebView2CompositionController>) {
+        let EnvState::Ready(environment) = &self.env else {
+            self.fail_page(
+                id,
+                failure(PAGE_FAILED, "the browser went away while the page was made"),
+            );
+            return;
+        };
+        let environment = environment.clone();
         let composition = match result {
             Ok(composition) => composition,
             Err(error) => {
@@ -665,7 +678,14 @@ impl Engine {
             }
             return;
         };
-        match configure(page, &composition, id, &self.events) {
+        match configure(
+            page,
+            &composition,
+            id,
+            &self.events,
+            &environment,
+            self.settings.bridge_port,
+        ) {
             Ok(()) => {}
             Err(error) => {
                 tracing::warn!(page = ?page.key, %error, "a page could not be set up");
@@ -823,10 +843,7 @@ impl Page {
 /// Asks the runtime for the environment. The answer comes as [`Event::Environment`].
 fn request_environment(settings: &BrowserSettings, events: &Events) -> windows::core::Result<()> {
     let events = Rc::clone(events);
-    let options = CoreWebView2EnvironmentOptions::default();
-    // SAFETY: the options object is not shared yet.
-    unsafe { options.set_additional_browser_arguments(BROWSER_ARGUMENTS.to_owned()) };
-    let options: ICoreWebView2EnvironmentOptions = options.into();
+    let options = browser_guard::environment_options(BROWSER_ARGUMENTS);
     let data = HSTRING::from(settings.data_folder.to_string_lossy().as_ref());
     let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |result, environment| {
         let result = result.and_then(|()| environment.ok_or_else(|| E_POINTER.into()));
@@ -843,6 +860,8 @@ fn configure(
     composition: &ICoreWebView2CompositionController,
     id: u64,
     events: &Events,
+    environment: &ICoreWebView2Environment,
+    bridge_port: u16,
 ) -> windows::core::Result<()> {
     let controller: ICoreWebView2Controller = composition.cast()?;
     // Kept first, so that a failure below still closes the page.
@@ -875,20 +894,25 @@ fn configure(
     // Always muted: page sound is not part of this step.
     // SAFETY: plain call.
     unsafe { webview.cast::<ICoreWebView2_8>()?.SetIsMuted(true)? };
-    protect(&webview)?;
+    let main_blocked = {
+        let events = Rc::clone(events);
+        Rc::new(move || events.borrow_mut().push_back(Event::NavigationFailed { id }))
+    };
+    browser_guard::protect(
+        &webview,
+        environment,
+        &Rules {
+            bridge_port,
+            main_blocked,
+        },
+    )?;
+    #[cfg(test)]
+    browser_guard::backstop(&webview)?;
     watch(&webview, id, events)?;
     let address = HSTRING::from(page.key.url.as_str());
     // SAFETY: plain call.
     unsafe { webview.Navigate(&address)? };
     page.phase = Phase::Loading;
-    Ok(())
-}
-
-/// The page rules (S4): popups, downloads, permissions, navigation, and the rest of section 2.
-/// `browser_guard::protect(webview, environment, rules)` replaces this body, and a page that
-/// cannot be protected must not open.
-#[allow(clippy::unnecessary_wraps, reason = "a page that cannot be protected must not open")]
-fn protect(_webview: &ICoreWebView2) -> windows::core::Result<()> {
     Ok(())
 }
 

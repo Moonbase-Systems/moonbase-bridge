@@ -118,6 +118,48 @@ fn parse(address: &str, bridge_port: Option<u16>) -> Result<PageAddress, Address
     if authority.contains('@') {
         return Err(AddressError::Credentials);
     }
+    let (host, port) = host_and_port(authority, default_port)?;
+    if bridge_port == Some(port) && host.is_loopback() {
+        return Err(AddressError::BridgeItself);
+    }
+    Ok(PageAddress(address.to_owned()))
+}
+
+/// Whether a request of a page, to `http`, `https`, `ws` or `wss`, goes to a loopback host on
+/// `bridge_port`. A user name in front of the host does not hide it, and an address whose host
+/// cannot be read counts as yes: the page rules refuse what they cannot place.
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "used by the page rules of the Windows engine")
+)]
+pub(crate) fn points_at_bridge(uri: &str, bridge_port: u16) -> bool {
+    let uri = uri.trim();
+    let starts = |prefix: &str| {
+        uri.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    };
+    let (rest, default_port) = if starts("https://") {
+        (&uri["https://".len()..], 443)
+    } else if starts("http://") {
+        (&uri["http://".len()..], 80)
+    } else if starts("wss://") {
+        (&uri["wss://".len()..], 443)
+    } else if starts("ws://") {
+        (&uri["ws://".len()..], 80)
+    } else {
+        return false;
+    };
+    let end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    match host_and_port(authority, default_port) {
+        Ok((host, port)) => port == bridge_port && host.is_loopback(),
+        Err(_) => true,
+    }
+}
+
+/// The host and port of an authority without a user name.
+fn host_and_port(authority: &str, default_port: u16) -> Result<(Host, u16), AddressError> {
     let (host, port) = if let Some(inside) = authority.strip_prefix('[') {
         let (inside, after) = inside.split_once(']').ok_or(AddressError::Host)?;
         let port = match after {
@@ -142,10 +184,7 @@ fn parse(address: &str, bridge_port: Option<u16>) -> Result<PageAddress, Address
         }
         Some(_) => return Err(AddressError::Host),
     };
-    if bridge_port == Some(port) && host.is_loopback() {
-        return Err(AddressError::BridgeItself);
-    }
-    Ok(PageAddress(address.to_owned()))
+    Ok((host, port))
 }
 
 /// The host of an address, as far as the loopback check needs to know it.
@@ -381,6 +420,43 @@ mod tests {
             "refreshSettings": { "intervalMs": null, "refreshOnActivate": false, "bypassCache": false }
         }))
         .expect("source")
+    }
+
+    #[test]
+    fn a_request_to_bridges_port_is_recognised() {
+        for uri in [
+            "http://127.0.0.1:9473/x",
+            "HTTP://LOCALHOST:9473/",
+            "ws://localhost:9473/ws",
+            "wss://[::1]:9473/",
+            "http://0.0.0.0:9473",
+            "http://2130706433:9473/",
+            "http://0x7f.1:9473/",
+            "http://user:pw@127.0.0.1:9473/",
+            "http://127.0.0.1.:9473/",
+            "http://a.localhost:9473/",
+            "http://127.0.0.1:9473?x=1",
+            // Cannot be read: refused.
+            "http://exa%6dple.com:9473/",
+            "http://:9473/",
+        ] {
+            assert!(points_at_bridge(uri, PORT), "{uri}");
+        }
+        assert!(points_at_bridge("http://127.0.0.1/", 80));
+        assert!(points_at_bridge("https://localhost/", 443));
+        for uri in [
+            "http://127.0.0.1:9474/x",
+            "http://example.com:9473/",
+            "https://example.com/",
+            "http://127.0.0.1/",
+            "data:text/html,127.0.0.1:9473",
+            "file:///C:/x.html",
+            "blob:http://example.com/1",
+            "about:blank",
+            "",
+        ] {
+            assert!(!points_at_bridge(uri, PORT), "{uri}");
+        }
     }
 
     #[test]

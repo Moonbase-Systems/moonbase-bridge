@@ -11,6 +11,9 @@ mod audio_render;
 mod audio_system;
 mod audio_volume;
 mod browser;
+mod browser_guard;
+#[cfg(test)]
+mod browser_guard_tests;
 #[cfg(test)]
 mod browser_tests;
 mod camera;
