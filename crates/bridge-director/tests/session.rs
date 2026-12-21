@@ -19,6 +19,7 @@ const HOST_CHANNEL: &str = "00000000-0000-4000-8000-000000000018";
 const WIDE: &str = "00000000-0000-4000-8000-000000000002";
 const HOST_SCENE: &str = "00000000-0000-4000-8000-000000000003";
 const GUEST_SCENE: &str = "00000000-0000-4000-8000-000000000004";
+const BOARD_SCENE: &str = "00000000-0000-4000-8000-000000000005";
 
 fn document() -> Value {
     let path =
@@ -234,7 +235,9 @@ async fn a_director_panic_leaves_the_stream_live() {
     assert_eq!(snapshot.session.state, SessionState::Running);
     // Program still answers the operator.
     director
-        .operator_scene(|| rig.app.set_program_scene(SceneId::from(GUEST_SCENE)))
+        .operator_scene(&SceneId::from(GUEST_SCENE), false, || {
+            rig.app.set_program_scene(SceneId::from(GUEST_SCENE))
+        })
         .expect("operator");
     assert_eq!(rig.program(), Some(SceneId::from(GUEST_SCENE)));
     rig.app
@@ -261,7 +264,9 @@ async fn program_set_scene_from_studio_turns_auto_off() {
     })
     .await;
     director
-        .operator_scene(|| rig.app.set_program_scene(SceneId::from(GUEST_SCENE)))
+        .operator_scene(&SceneId::from(GUEST_SCENE), false, || {
+            rig.app.set_program_scene(SceneId::from(GUEST_SCENE))
+        })
         .expect("operator");
     rig.until("manual mode is published", |rig| {
         rig.states
@@ -276,4 +281,38 @@ async fn program_set_scene_from_studio_turns_auto_off() {
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     assert_eq!(rig.program(), Some(SceneId::from(GUEST_SCENE)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_studio_pick_outside_the_director_pauses_it_and_auto_resumes() {
+    let rig = Rig::new().await;
+    rig.load().await;
+    let director = bridge_director::spawn(rig.ports()).expect("spawn");
+    director.set_mode(DirectorMode::Auto).expect("auto");
+    rig.speak(&director, "Program moves to the host", |rig| {
+        rig.program() == Some(SceneId::from(HOST_SCENE))
+    })
+    .await;
+    let board = SceneId::from(BOARD_SCENE);
+    director
+        .operator_scene(&board, true, || rig.app.set_program_scene(board.clone()))
+        .expect("operator");
+    rig.until("the pause is published", |rig| {
+        rig.states
+            .lock()
+            .expect("states")
+            .last()
+            .is_some_and(|(payload, _)| payload.mode == DirectorMode::Auto && payload.paused)
+    })
+    .await;
+    for _ in 0..30 {
+        director.push_levels(levels(-20.0));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(rig.program(), Some(board));
+    director.set_mode(DirectorMode::Auto).expect("resume");
+    rig.speak(&director, "Program leaves the board", |rig| {
+        rig.program() == Some(SceneId::from(HOST_SCENE))
+    })
+    .await;
 }

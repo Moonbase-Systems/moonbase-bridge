@@ -62,9 +62,23 @@ impl std::fmt::Debug for Ports {
     }
 }
 
+/// A scene the operator picked in `auto` (`keepAuto`), for the thread to take over.
+struct OperatorPick {
+    scene_id: SceneId,
+    /// The scene is not one the director evaluates: it pauses.
+    paused: bool,
+}
+
 struct Shared {
     mode: DirectorMode,
     failed: bool,
+    /// `auto` without switching, after an operator pick outside the director's scenes.
+    paused: bool,
+    /// Set under this lock by `operator_scene`, together with the Program change. The thread takes
+    /// it before it reads the Program, so a switch cannot overwrite it.
+    pick: Option<OperatorPick>,
+    /// `director.setMode { auto }` while paused: evaluate at once.
+    resume: bool,
     last: Option<DirectorStatePayload>,
 }
 
@@ -81,6 +95,8 @@ pub struct Handle {
     shared: Arc<Mutex<Shared>>,
     input: SyncSender<Input>,
     publish: PublishState,
+    /// To tell whether a scene is one the director evaluates.
+    program: watch::Receiver<ProgramView>,
 }
 
 impl std::fmt::Debug for Handle {
@@ -89,6 +105,7 @@ impl std::fmt::Debug for Handle {
         f.debug_struct("Handle")
             .field("mode", &shared.mode)
             .field("failed", &shared.failed)
+            .field("paused", &shared.paused)
             .finish_non_exhaustive()
     }
 }
@@ -118,6 +135,9 @@ pub fn spawn_with(ports: Ports, director: Director) -> std::io::Result<Handle> {
     let shared = Arc::new(Mutex::new(Shared {
         mode: DirectorMode::Manual,
         failed: false,
+        paused: false,
+        pick: None,
+        resume: false,
         // Before anything happens Studio still learns the mode after a handshake.
         last: Some(idle_state(DirectorMode::Manual, false)),
     }));
@@ -126,6 +146,7 @@ pub fn spawn_with(ports: Ports, director: Director) -> std::io::Result<Handle> {
         shared: Arc::clone(&shared),
         input,
         publish: Arc::clone(&ports.publish),
+        program: ports.program.clone(),
     };
     // The thread is detached: it ends when every `Handle` is gone, or with the process.
     thread::Builder::new().name("director".to_owned()).spawn(move || {
@@ -142,6 +163,9 @@ pub fn spawn_with(ports: Ports, director: Director) -> std::io::Result<Handle> {
             let mut guard = lock(&shared);
             guard.failed = true;
             guard.mode = DirectorMode::Manual;
+            guard.paused = false;
+            guard.pick = None;
+            guard.resume = false;
             (ports.publish)(&payload, Delivery::Reliable);
             guard.last = Some(payload);
         }
@@ -187,6 +211,20 @@ impl Handle {
                     )])),
                 });
             }
+            match mode {
+                // Resumes a paused director: the thread evaluates at once. Always asked, so a
+                // `manual` and `auto` between two ticks cannot leave the pause behind; the
+                // director ignores it when it is not paused.
+                DirectorMode::Auto => {
+                    shared.paused = false;
+                    shared.resume = true;
+                }
+                DirectorMode::Manual => {
+                    shared.paused = false;
+                    shared.pick = None;
+                    shared.resume = false;
+                }
+            }
             shared.mode = mode;
         }
         let _ = self.input.try_send(Input::Wake);
@@ -196,17 +234,50 @@ impl Handle {
     /// `program.setScene` from Studio. `apply` runs the session command under the director's
     /// lock: the thread switches under it too, so its late switch cannot overwrite the
     /// operator's choice.
-    pub fn operator_scene(&self, apply: impl FnOnce() -> Result<(), ErrorPayload>) -> Result<(), ErrorPayload> {
+    ///
+    /// Without `keep_auto` an accepted command turns the director to `manual`. With it, in `auto`,
+    /// a scene the director evaluates becomes its new shot and any other scene pauses it.
+    pub fn operator_scene(
+        &self,
+        scene: &SceneId,
+        keep_auto: bool,
+        apply: impl FnOnce() -> Result<(), ErrorPayload>,
+    ) -> Result<(), ErrorPayload> {
+        // Before the lock: the lock order is `Shared`, then the session's `core`, then the `watch`.
+        // The read of the watch is released at once.
+        let evaluated = keep_auto && self.evaluates(scene);
         let result = {
             let mut shared = lock(&self.shared);
             let result = apply();
             if result.is_ok() {
-                shared.mode = DirectorMode::Manual;
+                if keep_auto && shared.mode == DirectorMode::Auto && !shared.failed {
+                    shared.paused = !evaluated;
+                    shared.pick = Some(OperatorPick {
+                        scene_id: scene.clone(),
+                        paused: !evaluated,
+                    });
+                } else {
+                    shared.mode = DirectorMode::Manual;
+                    shared.paused = false;
+                    shared.pick = None;
+                }
+                shared.resume = false;
             }
             result
         };
         let _ = self.input.try_send(Input::Wake);
         result
+    }
+
+    /// Whether the director evaluates `scene` in the loaded project.
+    fn evaluates(&self, scene: &SceneId) -> bool {
+        let project = self.program.borrow().project.clone();
+        project.is_some_and(|loaded| {
+            Stage::from_project(&loaded.project)
+                .scenes
+                .iter()
+                .any(|evaluated| &evaluated.scene_id == scene)
+        })
     }
 
     /// After a handshake: send the newest state again, reliably.
@@ -226,7 +297,7 @@ impl Handle {
 
 /// Write the decision that the last switch made, so the log can be counted by reason.
 fn log_decision(director: &Director) {
-    if let (_, Some(decision)) = director.summary() {
+    if let (_, _, Some(decision)) = director.summary() {
         info!(
             scene = %decision.scene_id,
             reason = %decision.reason.code,
@@ -234,6 +305,40 @@ fn log_decision(director: &Director) {
             camera = ?decision.reason.camera_id,
             "the director decided"
         );
+    }
+}
+
+/// Takes the document the session shows. An edit of the same project keeps the timing, the
+/// speakers and a pause; another project starts over (and ends a pause).
+fn sync_stage(director: &mut Director, project: &mut Option<Arc<LoadedProject>>, view: &ProgramView) {
+    let changed = match (&*project, &view.project) {
+        (None, None) => false,
+        (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+        _ => true,
+    };
+    if !changed {
+        return;
+    }
+    let same_project = match (&*project, &view.project) {
+        (Some(old), Some(new)) => old.project.id == new.project.id,
+        _ => false,
+    };
+    let stage = view
+        .project
+        .as_ref()
+        .map_or_else(Stage::default, |loaded| Stage::from_project(&loaded.project));
+    director.set_stage(stage, !same_project);
+    project.clone_from(&view.project);
+}
+
+/// What the operator did since the last tick: a pick in `auto`, then a resume.
+fn apply_operator(director: &mut Director, pick: Option<OperatorPick>, resume: bool, now_ms: u64) {
+    if let Some(pick) = pick {
+        info!(scene = %pick.scene_id, paused = pick.paused, "the operator picked a scene in auto");
+        director.operator_pick(pick.scene_id, pick.paused, now_ms);
+    }
+    if resume && director.resume() {
+        info!("the director resumes");
     }
 }
 
@@ -271,38 +376,28 @@ fn run(ports: &Ports, shared: &Mutex<Shared>, mut director: Director, input: &Re
             }
         }
         let t = now();
+        // Before the Program is read: the session sends the new Program inside `operator_scene`,
+        // under this lock, so a pick seen here has its scene in the watch already. Reading the
+        // Program first would show the old scene as a change of its own.
+        let (mode, pick, resume) = {
+            let mut guard = lock(shared);
+            (guard.mode, guard.pick.take(), std::mem::take(&mut guard.resume))
+        };
         // The borrow ends with this statement: a switch takes the write lock of the watch.
         let view = ports.program.borrow().clone();
         let session = *ports.session.borrow();
-        let changed = match (&project, &view.project) {
-            (None, None) => false,
-            (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
-            _ => true,
-        };
-        if changed {
-            // An edit of the same project keeps the timing and the speakers.
-            let same_project = match (&project, &view.project) {
-                (Some(old), Some(new)) => old.project.id == new.project.id,
-                _ => false,
-            };
-            let stage = view
-                .project
-                .as_ref()
-                .map_or_else(Stage::default, |loaded| Stage::from_project(&loaded.project));
-            director.set_stage(stage, !same_project);
-            project.clone_from(&view.project);
-        }
-        let mode = lock(shared).mode;
+        sync_stage(&mut director, &mut project, &view);
         if director.set_mode(mode, t) {
             info!(mode = ?mode, "director mode");
             switch_error_logged = false;
         }
+        apply_operator(&mut director, pick, resume, t);
         director.observe_program(view.scene_id.clone(), t);
         if let Some(target) = director.evaluate(t)
             && matches!(session, SessionState::Ready | SessionState::Running)
         {
             let guard = lock(shared);
-            if guard.mode == DirectorMode::Auto && !guard.failed {
+            if guard.mode == DirectorMode::Auto && !guard.failed && !guard.paused && guard.pick.is_none() {
                 match (ports.switch)(&target) {
                     Ok(()) => {
                         switch_error_logged = false;
@@ -320,6 +415,14 @@ fn run(ports: &Ports, shared: &Mutex<Shared>, mut director: Director, input: &Re
             }
         }
         let t = now();
+        {
+            // `Shared.paused` follows the director, which ends a pause by itself on another project.
+            // A pick or a resume on its way is the operator's and stays as it is.
+            let mut guard = lock(shared);
+            if guard.pick.is_none() && !guard.resume {
+                guard.paused = director.paused();
+            }
+        }
         let summary = director.summary();
         let delivery = if summary != published {
             Some(Delivery::Reliable)
@@ -357,6 +460,8 @@ mod tests {
     const HOST_CHANNEL: &str = "00000000-0000-4000-8000-000000000018";
     const WIDE: &str = "00000000-0000-4000-8000-000000000002";
     const HOST_SCENE: &str = "00000000-0000-4000-8000-000000000003";
+    const BOARD_SCENE: &str = "00000000-0000-4000-8000-000000000005";
+    const HIDDEN_CAMERA_SCENE: &str = "00000000-0000-4000-8000-000000000006";
     const WAIT: Duration = Duration::from_secs(2);
 
     fn loaded() -> Arc<LoadedProject> {
@@ -509,7 +614,7 @@ mod tests {
         let rig = rig();
         rig.handle.set_mode(DirectorMode::Auto).expect("ok");
         rig.state(|payload, _| payload.mode == DirectorMode::Auto);
-        let refused = rig.handle.operator_scene(|| {
+        let refused = rig.handle.operator_scene(&SceneId::from(WIDE), false, || {
             Err(ErrorPayload {
                 code: ErrorCode::InvalidPayload,
                 message: "no such scene".to_owned(),
@@ -518,11 +623,112 @@ mod tests {
         });
         assert!(refused.is_err());
         assert_eq!(lock(&rig.handle.shared).mode, DirectorMode::Auto);
-        rig.handle.operator_scene(|| Ok(())).expect("accepted");
+        rig.handle
+            .operator_scene(&SceneId::from(WIDE), false, || Ok(()))
+            .expect("accepted");
         assert_eq!(lock(&rig.handle.shared).mode, DirectorMode::Manual);
         rig.state(|payload, _| payload.mode == DirectorMode::Manual);
         // Manual: the levels no longer move Program.
         assert!(!rig.pump_host(-20.0, |rig| !rig.switched().is_empty()));
+    }
+
+    impl Rig {
+        /// The operator picks `scene` with `keepAuto`; the Program changes like the session does it.
+        fn pick(&self, scene: &str) {
+            let id = SceneId::from(scene);
+            self.handle
+                .operator_scene(&id, true, || {
+                    self.program.send_modify(|view| view.scene_id = Some(id.clone()));
+                    Ok(())
+                })
+                .expect("accepted");
+        }
+    }
+
+    #[test]
+    fn a_pick_with_keep_auto_of_a_director_scene_stays_auto() {
+        let rig = rig();
+        rig.handle.set_mode(DirectorMode::Auto).expect("ok");
+        rig.state(|payload, _| payload.mode == DirectorMode::Auto);
+        rig.pick(HOST_SCENE);
+        let (payload, _) = rig.state(|payload, _| {
+            payload
+                .decision
+                .as_ref()
+                .is_some_and(|d| d.scene_id == SceneId::from(HOST_SCENE) && d.reason.code == "operator")
+        });
+        assert_eq!(payload.mode, DirectorMode::Auto);
+        assert!(!payload.paused);
+        assert_eq!(lock(&rig.handle.shared).mode, DirectorMode::Auto);
+    }
+
+    #[test]
+    fn a_pick_outside_the_director_pauses_and_set_mode_auto_resumes() {
+        let rig = rig();
+        rig.handle.set_mode(DirectorMode::Auto).expect("ok");
+        rig.state(|payload, _| payload.mode == DirectorMode::Auto);
+        rig.pick(BOARD_SCENE);
+        let (payload, _) = rig.state(|payload, _| payload.paused);
+        assert_eq!(payload.mode, DirectorMode::Auto);
+        assert_eq!(payload.decision.expect("decision").reason.code, "operator");
+        assert!(rig.handle.watches_cameras());
+        // The host speaks, but a paused director does not switch.
+        assert!(!rig.pump_host(-20.0, |rig| !rig.switched().is_empty()));
+        // `minShotMs` of the fixture is 4000: resuming does not wait for it.
+        let start = Instant::now();
+        rig.handle.set_mode(DirectorMode::Auto).expect("resume");
+        rig.state(|payload, _| !payload.paused);
+        assert!(rig.pump_host(-20.0, |rig| rig.switched() == vec![SceneId::from(HOST_SCENE)]));
+        assert!(start.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn the_hidden_camera_scene_counts_as_outside() {
+        let rig = rig();
+        rig.handle.set_mode(DirectorMode::Auto).expect("ok");
+        rig.state(|payload, _| payload.mode == DirectorMode::Auto);
+        rig.pick(HIDDEN_CAMERA_SCENE);
+        rig.state(|payload, _| payload.paused);
+    }
+
+    #[test]
+    fn a_pick_without_keep_auto_still_turns_manual() {
+        let rig = rig();
+        rig.handle.set_mode(DirectorMode::Auto).expect("ok");
+        rig.state(|payload, _| payload.mode == DirectorMode::Auto);
+        rig.pick(BOARD_SCENE);
+        rig.state(|payload, _| payload.paused);
+        rig.handle
+            .operator_scene(&SceneId::from(WIDE), false, || Ok(()))
+            .expect("accepted");
+        let (payload, _) = rig.state(|payload, _| payload.mode == DirectorMode::Manual);
+        assert!(!payload.paused);
+    }
+
+    #[test]
+    fn manual_and_auto_back_to_back_still_end_the_pause() {
+        let rig = rig();
+        rig.handle.set_mode(DirectorMode::Auto).expect("ok");
+        rig.state(|payload, _| payload.mode == DirectorMode::Auto);
+        rig.pick(BOARD_SCENE);
+        rig.state(|payload, _| payload.paused);
+        rig.handle.set_mode(DirectorMode::Manual).expect("ok");
+        rig.handle.set_mode(DirectorMode::Auto).expect("ok");
+        rig.state(|payload, _| payload.mode == DirectorMode::Auto && !payload.paused);
+        // The pause is over: the director switches off the board at once, to what scores best.
+        assert!(rig.pump_host(-20.0, |rig| !rig.switched().is_empty()));
+    }
+
+    #[test]
+    fn set_mode_manual_ends_the_pause() {
+        let rig = rig();
+        rig.handle.set_mode(DirectorMode::Auto).expect("ok");
+        rig.state(|payload, _| payload.mode == DirectorMode::Auto);
+        rig.pick(BOARD_SCENE);
+        rig.state(|payload, _| payload.paused);
+        rig.handle.set_mode(DirectorMode::Manual).expect("ok");
+        let (payload, _) = rig.state(|payload, _| payload.mode == DirectorMode::Manual);
+        assert!(!payload.paused);
     }
 
     /// Counts the frames it is given.
@@ -640,7 +846,9 @@ mod tests {
             rig.handle.push_levels(levels(&[(HOST_CHANNEL, -20.0)]));
         }
         // The operator still works, and a repeat after a handshake says `failed`.
-        rig.handle.operator_scene(|| Ok(())).expect("operator");
+        rig.handle
+            .operator_scene(&SceneId::from(WIDE), false, || Ok(()))
+            .expect("operator");
         rig.handle.repeat();
         rig.state(|payload, delivery| payload.failed && delivery == Delivery::Reliable);
         assert!(rig.switched().is_empty());

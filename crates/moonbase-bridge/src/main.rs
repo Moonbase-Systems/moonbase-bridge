@@ -719,8 +719,9 @@ impl bridge_server::Application for App {
             return modules.install(&payload.id);
         }
         // The director first: `director.setMode` is Bridge's own, and an accepted `program.setScene`
-        // from Studio turns the director to manual under the director's lock. Without the
-        // director both go on to the session as before (`director.setMode` is `not_supported`).
+        // from Studio turns the director to manual (or, with `keepAuto`, keeps or pauses `auto`)
+        // under the director's lock. Without the director both go on to the session as before
+        // (`director.setMode` is `not_supported`).
         if let bridge_contract::ClientFrame::DirectorSetMode { payload, .. } = &command
             && let Some(director) = &self.director
         {
@@ -730,7 +731,9 @@ impl bridge_server::Application for App {
             && let Some(director) = &self.director
         {
             let scene = payload.scene_id.clone();
-            return director.operator_scene(|| self.session.set_program_scene(scene));
+            return director.operator_scene(&payload.scene_id, payload.keep_auto, || {
+                self.session.set_program_scene(scene)
+            });
         }
         // Bridge's own folder, nothing from the command. Without the feature the session answers
         // `not_supported`.
