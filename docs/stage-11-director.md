@@ -89,7 +89,7 @@ Pełne sumy i sumy wyciąganych plików (`onnxruntime.dll` 17 253 176 B, `libonn
 - Stan: `director.modules.state` (`missing`, `downloading` z `progress`, `ready`, `failed` z kodem). Postęp najwyżej 2 razy na sekundę. Bez wznawiania: błąd sieci to pobieranie od zera.
 - Brak polecenia `remove`: na Windows nie da się usunąć załadowanej biblioteki. Ręcznie: zatrzymaj Bridge i usuń `%LOCALAPPDATA%\MoonBase\Bridge\modules\face`.
 - Windows: biblioteka ONNX Runtime wymaga Microsoft Visual C++ Redistributable 2019 lub nowszego. Bridge sam go nie doinstalowuje; Studio ma pokazać podpowiedź przy błędzie wczytania (`load_failed`).
-- Budowanie: `ring` (TLS pobierania) kompiluje C, więc `just build-win` w WSL potrzebuje `clang` (opis w README; nie sprawdzone, czy samo `clang` wystarcza ani czy build przechodzi: w części H1 nie było clanga w WSL). Wyłącznie na x86_64: `ureq`, `rustls` i `ring` nie wchodzą na arm64. `deny.toml` sprawdza te same cztery cele co `about.toml`.
+- Budowanie: `ring` (TLS pobierania) kompiluje C, więc `just build-win` w WSL potrzebuje `clang` (opis w README; sprawdzone z clang 18.1.3 z pakietów Ubuntu: build przechodzi, osobny `clang-cl` nie jest potrzebny). Wyłącznie na x86_64: `ureq`, `rustls` i `ring` nie wchodzą na arm64. `deny.toml` sprawdza te same cztery cele co `about.toml`.
 - Sprawdzone w WSL: prawdziwe pobranie obu pakietów (84 MB Windows, 12,7 MB Linux; 1,6 s w sieci domowej) i zgodność wszystkich przypiętych sum: `cargo nextest run -p bridge-modules --run-ignored only`. Nie sprawdzone: pobieranie przez Bridge na Windows, certyfikaty Windows, proxy.
 
 ## Analiza twarzy (część H2)
