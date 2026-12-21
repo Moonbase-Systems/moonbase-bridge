@@ -87,6 +87,8 @@ test('makensisDefines', () => {
   const dev = makensisDefines({ ...base, dev: true, origins: '' });
   assert.ok(dev.includes('-DAPP_ID=MoonBaseBridgeDev') && dev.includes('-DSTUDIO_URL=http://localhost:3000'));
   assert.ok(makensisDefines({ ...base, check: true }).includes('-DEXTRA_ARGS= --port 9773 --no-monitor'));
+  assert.ok(makensisDefines({ ...base, check: true }).includes('-DLNK_ARGS=--port 9773 --no-monitor'));
+  assert.ok(d.includes('-DLNK_ARGS='));
 });
 
 test('installer.nsi needs every define it uses', () => {

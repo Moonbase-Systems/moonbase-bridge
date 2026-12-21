@@ -24,7 +24,8 @@ export const DECOY_PORT = 9873;
 export const UNINSTALL_ROOT = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall';
 export const RUN_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
 export const APPROVED_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run';
-export const STOP_LINK_NAMES = ['Stop MoonBase Bridge', 'Zatrzymaj MoonBase Bridge'];
+// The stop shortcut in English or Polish, named after the app.
+export const stopLinkNames = (appName) => [`Stop ${appName}`, `Zatrzymaj ${appName}`];
 export const STUDIO_LINK_NAME = 'MoonBase Studio.url';
 export const PUBLISHER = 'Moonbase Systems';
 
@@ -371,8 +372,9 @@ function checkShortcuts(id, f, origin, { desktop, autostart }, label) {
     check(s.args === id.extraArgs.trim(), `${label}: shortcut arguments are "${id.extraArgs.trim()}" (got "${s.args}")`);
     check(samePath(s.dir, id.installDir), `${label}: shortcut working folder is ${id.installDir} (got ${s.dir})`);
   }
-  const stopName = STOP_LINK_NAMES.find((n) => fs.existsSync(win.join(menu, `${n}.lnk`)));
-  if (check(stopName !== undefined, `${label}: stop shortcut exists (${STOP_LINK_NAMES.join(' or ')})`)) {
+  const stopNames = stopLinkNames(id.appName);
+  const stopName = stopNames.find((n) => fs.existsSync(win.join(menu, `${n}.lnk`)));
+  if (check(stopName !== undefined, `${label}: stop shortcut exists (${stopNames.join(' or ')})`)) {
     const s = readShortcut(win.join(menu, `${stopName}.lnk`));
     check(samePath(s.target, win.join(id.installDir, 'stop-bridge.cmd')), `${label}: "${stopName}" runs stop-bridge.cmd in the install folder (got ${s.target})`);
   }

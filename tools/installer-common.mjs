@@ -88,6 +88,8 @@ export function makensisDefines({ version, dev = false, check = false, origins, 
     ...id,
     VERSION: version,
     VERSION4: fourPartVersion(version),
+    // Shortcut arguments: EXTRA_ARGS without its leading space.
+    LNK_ARGS: id.EXTRA_ARGS.trim(),
     STUDIO_URL: studioUrl({ dev, origins }),
     REPO_URL,
     PACKAGE_DIR: packageDir,

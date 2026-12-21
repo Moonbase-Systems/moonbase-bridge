@@ -14,6 +14,7 @@ Unicode true
 !insertmacro MBB_REQUIRE APP_NAME
 !insertmacro MBB_REQUIRE INSTALL_DIR
 !insertmacro MBB_REQUIRE EXTRA_ARGS
+!insertmacro MBB_REQUIRE LNK_ARGS
 !insertmacro MBB_REQUIRE DATA_DIR
 !insertmacro MBB_REQUIRE STUDIO_URL
 !insertmacro MBB_REQUIRE REPO_URL
@@ -224,7 +225,7 @@ Section "$(SEC_MAIN)" SecMain
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
   Delete "$SMPROGRAMS\${APP_NAME}\${STOP_LNK_EN}.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}\${STOP_LNK_PL}.lnk"
-  CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\moonbase-bridge.exe" "${EXTRA_ARGS}" "$INSTDIR\moonbase-bridge.exe" 0
+  CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\moonbase-bridge.exe" "${LNK_ARGS}" "$INSTDIR\moonbase-bridge.exe" 0
   CreateShortCut "$SMPROGRAMS\${APP_NAME}\$(LNK_STOP).lnk" "$INSTDIR\stop-bridge.cmd"
   WriteINIStr "$SMPROGRAMS\${APP_NAME}\MoonBase Studio.url" "InternetShortcut" "URL" "${STUDIO_URL}"
 
@@ -245,7 +246,7 @@ SectionEnd
 
 Section "$(SEC_DESKTOP)" SecDesktop
   SetOutPath "$INSTDIR"
-  CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\moonbase-bridge.exe" "${EXTRA_ARGS}" "$INSTDIR\moonbase-bridge.exe" 0
+  CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\moonbase-bridge.exe" "${LNK_ARGS}" "$INSTDIR\moonbase-bridge.exe" 0
 SectionEnd
 
 Section /o "$(SEC_AUTOSTART)" SecAutostart
