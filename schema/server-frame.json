@@ -666,7 +666,7 @@
       "type": "object"
     },
     "DirectorModulesStatePayload": {
-      "description": "Body of `director.modules.state`. Added in 1.15.",
+      "description": "Body of `director.modules.state`. Added in 1.16.",
       "properties": {
         "modules": {
           "description": "Every package this Bridge offers, in a fixed order.",
@@ -706,7 +706,7 @@
         },
         "paused": {
           "default": false,
-          "description": "`auto`, but the director does not switch: the operator put a scene on Program that the\ndirector does not evaluate. `director.setMode { auto }` resumes it. `false` in `manual`.\nAdded in 1.16.",
+          "description": "`auto`, but the director does not switch: the operator put a scene on Program that the\ndirector does not evaluate. `director.setMode { auto }` resumes it. `false` in `manual`.\nAdded in 1.17.",
           "type": "boolean"
         },
         "scores": {
@@ -2100,9 +2100,9 @@
       "type": "object"
     }
   },
-  "$id": "bridge-contract://server-frame/1.16",
+  "$id": "bridge-contract://server-frame/1.17",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Frames Bridge sends to Studio. Contract 1.16.",
+  "description": "Frames Bridge sends to Studio. Contract 1.17.",
   "oneOf": [
     {
       "description": "The command was accepted. The effect arrives later as an event.",
@@ -2391,7 +2391,7 @@
       "type": "object"
     },
     {
-      "description": "What the director does. Sent with `director` only. Added in 1.14.",
+      "description": "What the director does. Sent with `director` only. Added in 1.15.",
       "properties": {
         "payload": {
           "$ref": "#/$defs/DirectorStatePayload"
@@ -2408,7 +2408,7 @@
       "type": "object"
     },
     {
-      "description": "The director packages Bridge offers and where each is. Sent with `director_modules` only.\nAdded in 1.15.",
+      "description": "The director packages Bridge offers and where each is. Sent with `director_modules` only.\nAdded in 1.16.",
       "properties": {
         "payload": {
           "$ref": "#/$defs/DirectorModulesStatePayload"

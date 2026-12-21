@@ -65,7 +65,7 @@ pub struct ProgramSetScene {
     pub scene_id: SceneId,
     /// Keep the director in `auto`. A scene the director evaluates becomes Program as a new shot of
     /// the director; any other scene pauses it (`director.state.paused`). Absent or `false`: an
-    /// accepted command turns the director to `manual`. Added in 1.16.
+    /// accepted command turns the director to `manual`. Added in 1.17.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_auto: bool,
 }

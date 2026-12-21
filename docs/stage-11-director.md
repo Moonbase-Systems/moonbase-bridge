@@ -1,6 +1,6 @@
 # Etap 11: automatyczny realizator
 
-Plan całości: `plans-stage11/plan-stage11-fable.md` (poza repozytorium). Decyzja: [ADR-014](./decisions.md).
+Plan całości: `plans-stage11/plan-stage11-fable.md` (poza repozytorium). Decyzja: [ADR-016](./decisions.md).
 
 ## Dokument (format 5)
 Bridge czyta `project.studio`, `scene.settings.director.enabled` i `project.settings.director`. Szczegóły pól: `crates/bridge-project/src/studio.rs`. Brak pól to dokument bez studia: realizator nie ma czego wybierać.
@@ -8,14 +8,15 @@ Bridge czyta `project.studio`, `scene.settings.director.enabled` i `project.sett
 ## Kogo pokazuje scena
 Suma `target.personIds` kamer studia, których `sourceId` rysuje widoczny element sceny, w kolejności `studio.people`. Wspólna fixtura: `crates/bridge-project/tests/fixtures/studio/studio-room.json`.
 
-## Kontrakt 1.14
-Flaga `director` (tylko z `audio_mix`), polecenie `director.setMode { mode: auto | manual }` i zdarzenie `director.state { mode, failed, decision, signals, scores }` (od 1.16 także `paused`). Pełny opis: `docs/contract.md` (po `media_control`). Typy: `crates/bridge-contract/src/director.rs`, przykłady: `tests/examples/director-*.json`.
-
-
 ## Kontrakt 1.15
+Przy scaleniu z `dev` (21 grudnia 2026) numery przesunięto o jeden: 1.14 na `dev` to źródło `browser`.
+
+Flaga `director` (tylko z `audio_mix`), polecenie `director.setMode { mode: auto | manual }` i zdarzenie `director.state { mode, failed, decision, signals, scores }` (od 1.17 także `paused`). Pełny opis: `docs/contract.md` (po `media_control`). Typy: `crates/bridge-contract/src/director.rs`, przykłady: `tests/examples/director-*.json`.
+
+## Kontrakt 1.16
 Cecha `director_modules`, polecenie `director.modules.install { id }` i zdarzenie `director.modules.state { modules }` (część H). Opis: `docs/contract.md`, a pobierany pakiet: sekcja „Pakiet twarzy (część H)” niżej.
 
-## Kontrakt 1.16 (część J)
+## Kontrakt 1.17 (część J)
 `program.setScene { sceneId, keepAuto? }` i `director.state.paused`. Z `keepAuto: true` wybór sceny w trybie `auto` zostawia automat, a scena spoza realizatora go wstrzymuje. Wznowienie: `director.setMode { auto }`. Opis: `docs/contract.md`, a zachowanie: sekcja „Wybór operatora w trybie Automat (część J)” niżej.
 
 ## Realizator na dźwięku (część E)
@@ -94,7 +95,7 @@ SourceManager -> wątek director-frames (4/s, luma 64 px) -> Handle::push_frame 
 - Znane ograniczenie: gdy w `auto` zmieni się tryb kamery (rozdzielczość, fps) w dokumencie, a kamerę trzyma też renderer, oba zostają na starej sesji do wyjścia z `auto` (`SourceManager::camera_key` dołącza do otwartej sesji). Tak samo działa dziś otwarty podgląd źródła. Naprawa poza częścią G.
 
 ## Pakiet twarzy (część H)
-Bridge pobiera na polecenie Studia (`director.modules.install { id: "face" }`, kontrakt 1.15, cecha `director_modules`) pakiet z biblioteką ONNX Runtime 1.31.0 (Microsoft, MIT) i modelem UltraFace RFB-320 (MIT). Cecha działa też bez realizatora (Linux); sama analiza twarzy działa tylko tam, gdzie jest realizator (Windows). Platformy pakietu: Windows x64 i Linux x64. Gdzie indziej Bridge nie ogłasza `director_modules`.
+Bridge pobiera na polecenie Studia (`director.modules.install { id: "face" }`, kontrakt 1.16, cecha `director_modules`) pakiet z biblioteką ONNX Runtime 1.31.0 (Microsoft, MIT) i modelem UltraFace RFB-320 (MIT). Cecha działa też bez realizatora (Linux); sama analiza twarzy działa tylko tam, gdzie jest realizator (Windows). Platformy pakietu: Windows x64 i Linux x64. Gdzie indziej Bridge nie ogłasza `director_modules`.
 
 | Plik | Adres | SHA-256 | Rozmiar | Licencja |
 |---|---|---|---|---|
@@ -133,12 +134,11 @@ Wartości liczbowe (sekcja „Realizator na dźwięku”) to punkt startu; stroj
 ## Próba ręczna (Windows)
 Nie wykonana przy pisaniu części E. Bridge kompiluje się na Windows (`just build-win`), ale nie był tam uruchomiony. W logu: `the director switches Program` przy przełączeniu automatu, a przy kliku operatora sam wpis `program scene`. Do liczenia przełączeń według powodu służy linia `the director decided` (pola `scene`, `reason`, `person`, `camera`), zapisywana po każdym udanym przełączeniu automatu; zmianę trybu zapisuje linia `director mode` (pole `mode`), a odmowę sesji `the director could not switch Program`. Do zrobienia: `just run-win`, dokument v5 z dwiema scenami kamer i dwoma mikrofonami, `director.setMode {auto}`, mówienie do jednego mikrofonu (Program na zbliżenie, `director.state` około 5 razy na sekundę), kliknięcie sceny w Studiu (tryb `manual`).
 
-
 Próba G (Windows, trzy kamery USB, dwa mikrofony, tryb Automat): karta „Sygnały” pokazuje trzy kamery „Obraz OK” w ciągu ok. 1 s (diody kamer spoza Programu się zapalają, to zamierzone); zasłonięcie dłonią na 5 s: po ok. 1 s „Zasłonięta”, Program schodzi z powodem „zasłonięty obiektyw”, scena ma ocenę bliską 0; po odsłonięciu ok. 2 s do „Obraz OK”. Fałszywe alarmy: szybki ruch dłoni, światło włączone i wyłączone na chwilę. Kapturek, palec przy soczewce, kartka, gładka ściana: zanotować. Tryb ręczny: wiersze kamer znikają po ok. 1,5 s, diody gasną po ok. 10 s. Zmiana trybu kamery w `auto`, potem zejście z `auto` (patrz ograniczenie wyżej). 5 minut w `auto` i 5 w ręcznym: CPU `moonbase-bridge.exe`, `renderFps`, `renderLateFrames`, linie `director frames` (`max_ms`) i `occlusion frame` (`mean`, `deviation`, `edges`) dla ujęcia zwykłego i zasłoniętego każdej kamery.
 
 Próba H (Windows, kamery USB, tryb Automat, pakiet pobrany): w Opcjach › Realizator pakiet „Wykrywanie twarzy” po pobraniu pokazuje „Zainstalowany”, a wiersz „Twarz w kadrze” jest aktywny. Karta „Sygnały”: kamery zbliżenia „Twarz widoczna”. Odwrócenie się plecami albo zasłonięcie twarzy na 3 s: po ok. 2 s „Brak twarzy”, Program schodzi z powodem „brak twarzy”, ocena sceny spada o 60% (waga 3); po powrocie ok. 0,5 s do „Twarz widoczna”. Fałszywe alarmy: okulary, maska, profil, słabe światło, twarz na plakacie. Zasłonięty obiektyw ma dać powód „zasłonięty obiektyw”, a nie „brak twarzy”; ujęcie ogólne nie ma napisu twarzy; Anna wychodzi z kadru, a mikrofon dalej łapie głos (scena Anny traci ocenę). W logu przy starcie: nazwy wejść i wyjść modelu (`the face model is loaded`). 30 minut w `auto` z transmisją bez błędów. Brak Visual C++ Redistributable: stan `failed` z `load_failed` i podpowiedzią. 5 minut w `auto`: CPU `moonbase-bridge.exe`, `renderFps`, `renderLateFrames`, linie `director faces` (`pictures`, `max_ms`; powyżej 50 ms architekt przełączy źródło obrazu na luminancję) i `face reading` (`faces`, `best_score`).
 
-Próba J (Windows, tryb Automat, Anna mówi, Program na zbliżeniu Anny): (1) scena Marka na Program: Program idzie na Marka, plakietka dalej „Automat”, po `minShotMs` automat wraca na Annę. (2) Scena spoza realizatora (tablica): „Automat wstrzymany”, „Wróć do automatu”, oceny się zmieniają, Program stoi przez 30 s mówienia. (3) „Wróć do automatu”: Program od razu na najlepszą scenę. (4) Wstrzymanie, potem „Ręczne przejęcie”, potem „Automat”. (5) Wstrzymanie, potem inny projekt: wstrzymanie znika; edycja tego samego: zostaje. (6) Studio 1.16 z Bridge 1.15: wybór sceny przełącza na ręczne, jak dotąd. W logu: `the operator picked a scene in auto`, `the director resumes`, `the director decided`.
+Próba J (Windows, tryb Automat, Anna mówi, Program na zbliżeniu Anny): (1) scena Marka na Program: Program idzie na Marka, plakietka dalej „Automat”, po `minShotMs` automat wraca na Annę. (2) Scena spoza realizatora (tablica): „Automat wstrzymany”, „Wróć do automatu”, oceny się zmieniają, Program stoi przez 30 s mówienia. (3) „Wróć do automatu”: Program od razu na najlepszą scenę. (4) Wstrzymanie, potem „Ręczne przejęcie”, potem „Automat”. (5) Wstrzymanie, potem inny projekt: wstrzymanie znika; edycja tego samego: zostaje. (6) Studio 1.17 z Bridge 1.16: wybór sceny przełącza na ręczne, jak dotąd. W logu: `the operator picked a scene in auto`, `the director resumes`, `the director decided`.
 
 ## Pomiary
 (część G: obciążenie przy trzech kamerach) do uzupełnienia po próbie właściciela.

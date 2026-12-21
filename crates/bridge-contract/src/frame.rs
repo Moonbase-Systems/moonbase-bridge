@@ -150,10 +150,10 @@ pub enum ClientFrame {
     /// only. Added in 1.12.
     #[serde(rename = "media.control")]
     MediaControl { id: RequestId, payload: MediaControl },
-    /// Switch the director between auto and manual. Added in 1.14.
+    /// Switch the director between auto and manual. Added in 1.15.
     #[serde(rename = "director.setMode")]
     DirectorSetMode { id: RequestId, payload: DirectorSetMode },
-    /// Download and install a director package. Sent with `director_modules` only. Added in 1.15.
+    /// Download and install a director package. Sent with `director_modules` only. Added in 1.16.
     #[serde(rename = "director.modules.install")]
     DirectorModulesInstall {
         id: RequestId,
@@ -221,11 +221,11 @@ pub enum ServerFrame {
     /// The films the operator holds. Sent with `media_control` only. Added in 1.12.
     #[serde(rename = "media.state")]
     MediaState { payload: MediaStatePayload },
-    /// What the director does. Sent with `director` only. Added in 1.14.
+    /// What the director does. Sent with `director` only. Added in 1.15.
     #[serde(rename = "director.state")]
     DirectorState { payload: DirectorStatePayload },
     /// The director packages Bridge offers and where each is. Sent with `director_modules` only.
-    /// Added in 1.15.
+    /// Added in 1.16.
     #[serde(rename = "director.modules.state")]
     DirectorModulesState { payload: DirectorModulesStatePayload },
 }

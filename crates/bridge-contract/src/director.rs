@@ -1,4 +1,4 @@
-//! The director: automatic scene choice. Added in 1.14.
+//! The director: automatic scene choice. Added in 1.15.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -125,7 +125,7 @@ pub struct DirectorStatePayload {
     pub failed: bool,
     /// `auto`, but the director does not switch: the operator put a scene on Program that the
     /// director does not evaluate. `director.setMode { auto }` resumes it. `false` in `manual`.
-    /// Added in 1.16.
+    /// Added in 1.17.
     #[serde(default)]
     pub paused: bool,
     /// `null` when there is no Program scene.
@@ -136,7 +136,7 @@ pub struct DirectorStatePayload {
     pub scores: Vec<SceneScore>,
 }
 
-/// Body of `director.modules.install`. Added in 1.15.
+/// Body of `director.modules.install`. Added in 1.16.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DirectorModulesInstall {
@@ -190,7 +190,7 @@ pub struct DirectorModule {
     pub signals: Vec<String>,
 }
 
-/// Body of `director.modules.state`. Added in 1.15.
+/// Body of `director.modules.state`. Added in 1.16.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DirectorModulesStatePayload {
@@ -228,14 +228,14 @@ pub mod director_reason {
     pub const SPEAKER: &str = "speaker";
     /// Nobody speaks.
     pub const SILENCE_WIDE: &str = "silence_wide";
-    /// The operator chose: in manual mode, or a pick with `keepAuto` in auto (1.16).
+    /// The operator chose: in manual mode, or a pick with `keepAuto` in auto (1.17).
     pub const OPERATOR: &str = "operator";
     /// Someone speaks, but no evaluated scene shows them.
     pub const SCORE: &str = "score";
     /// The director left a scene because a camera of it is covered. `cameraId` names the camera.
     pub const CAMERA_OCCLUDED: &str = "camera_occluded";
     /// The director left a scene because a close or medium camera of it sees no face. `cameraId`
-    /// names the camera. Added in 1.15.
+    /// names the camera. Added in 1.16.
     pub const FACE_MISSING: &str = "face_missing";
 }
 
@@ -248,7 +248,7 @@ pub mod signal_kind {
     /// 1 when the lens of the camera is covered, otherwise 0. Added with the occlusion analysis.
     pub const OCCLUDED: &str = "occluded";
     /// 1 when a face is in the picture of the camera, otherwise 0. Sent by the package `face`.
-    /// Added in 1.15.
+    /// Added in 1.16.
     pub const FACE_VISIBLE: &str = "face_visible";
 }
 
