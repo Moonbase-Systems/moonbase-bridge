@@ -271,3 +271,34 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 - **Two ways to install.** The zip is kept for people who want a portable copy, so both must be checked in every release.
 - **Updates stop Bridge.** A new installer closes the Bridge of its folder, so a running stream is cut. It never touches a Bridge in another folder.
 - **Build needs two packages** (`nsis=3.09-4ubuntu1`, `7zip`) in CI and on the developer's WSL.
+
+---
+
+## ADR-016: A tray icon and a one-click self-update, in a new crate with raw Win32 and WinRT HTTP
+
+**Decision:** On Windows, Bridge shows a notification icon (the tray) with a menu, and updates itself from GitHub Releases. The code is in the new crate `bridge-tray`. The icon and menu use `Shell_NotifyIconW` and a popup menu from the `windows` crate on one thread `tray` with its own message loop and a hidden top-level window (the pattern of the browser thread in ADR-014). HTTP uses WinRT `Windows.Web.Http.HttpClient`, so TLS, the certificate store and the system proxy are Windows'. No new third-party crate is added. `moonbase-bridge` wires it in `desktop.rs`. Linux builds only the platform-neutral modules and starts nothing.
+
+**ADR-001 still holds.** Bridge has no operator window. The tray is a notification icon with a menu, not a window: nothing is shown until the user clicks it, and Bridge works the same without it (`--no-tray`).
+
+**What it does:**
+
+- The menu shows the version and the state, opens Studio and the logs folder, checks and installs updates, turns "Start with Windows" on and off (installed copies only), restarts and quits. While a stream or a recording runs, the menu starts with "Stop stream" and "Stop recording". They send `stream.stop` and `recording.stop` into the session through the same path Studio uses, with no confirmation. The tray thread never waits for Studio or for the browser engine, so the stop works while the page is reloading.
+- A check runs 2 minutes after the start and then once a day (`--no-update-check` turns it off). A download starts only on a click. The installer is `moonbase-bridge-{version}-windows-{arch}-setup.exe` from the latest release, checked against the `.sha256` file of the same release (and the `digest` field of the asset when present). Every URL, also each redirect, must be https on `api.github.com`, `github.com` or GitHub's download hosts, with the path of this repository.
+- An installed copy updates in place: Bridge starts `setup.exe /S /LAUNCH=1 /WAITPID={pid} /D=...` detached and exits; the installer waits for the process, installs and starts the new Bridge. When the install fails, `.onInstFailed` starts the old Bridge again. A zip or development copy only opens the release page.
+- An update is never installed during a stream or a recording: the click is refused, and a stream that starts during the download keeps the file as downloaded.
+
+**Alternatives rejected:**
+
+- **`tray-icon` and `muda`:** six to ten more crates, a second `windows-sys`, global event receivers, no control over `TaskbarCreated` and no way to catch a panic in the window procedure (a panic there would end Bridge and cut a stream).
+- **`reqwest`:** heavy, and the tree has no TLS stack.
+- **`ureq` 3:** with `deny.toml` `all-features = true` it pulls `webpki-root-certs` (CDLA-Permissive-2.0) and `aws-lc`.
+- **A separate updater program:** a second binary to ship, and the same trust problem.
+
+**Consequences:**
+
+- **Unsigned.** The installer Bridge downloads is not signed. The `.sha256` file comes from the same release, so it catches a damaged download and not a changed release. TLS protects the path. A stolen GitHub account could ship code to every user who clicks "Install update".
+- **No Mark-of-the-Web.** A file that Bridge downloads has no zone mark, so SmartScreen does not check it. Authenticode with `WinVerifyTrust` and a pinned publisher, or an ed25519 signature with the public key inside Bridge, would close both gaps. This is an owner decision, together with code signing.
+- **Privacy.** Once a day GitHub sees the IP address and the Bridge version (`User-Agent: MoonBase-Bridge/{version}`). No token, cookie or identifier is sent. `--no-update-check` turns it off, `--no-tray` turns off the tray and every check.
+- **A panic stays in the tray.** Every window procedure runs inside `catch_unwind`; on a panic the icon is removed, the tray thread ends and Bridge keeps serving.
+- **A second start** finds the running Bridge by its hidden window and exits after showing a balloon there. A fatal start error (for example a busy port) leaves an error icon with "Restart" and "Quit" instead of a silent exit.
+- **Not checked by a person yet:** the visible icon, menus, message boxes and balloons, real HTTPS and proxies, and an update between two published versions (see [stage-11-tray.md](./stage-11-tray.md)).

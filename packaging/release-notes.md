@@ -6,6 +6,17 @@ Windows x64 packages of MoonBase Bridge:
 - `moonbase-bridge-<version>-windows-x64.zip`: the portable option. Extract the whole zip to a
   permanent folder, then read `README.txt` in it.
 
+## New in the next version
+
+- Tray icon: Bridge now shows an icon next to the clock with a menu (state, open Studio, logs,
+  start with Windows, restart, quit). In Windows 11 it may sit under the `^` arrow; drag it to the
+  taskbar.
+- "Stop stream" and "Stop recording" in the menu, at any time, even when Studio is reloading.
+- Updates: Bridge checks GitHub once a day, and an installed copy updates with one click (never
+  during a stream or recording). Zip copies get a link to the release page. The check shows GitHub
+  your IP address and the Bridge version; turn it off with `--no-update-check`.
+- The update is not signed; its checksum comes from the same release.
+
 ## Check the download
 
 Neither file is signed, so Windows (SmartScreen) and the browser may warn about it. The `.sha256`
