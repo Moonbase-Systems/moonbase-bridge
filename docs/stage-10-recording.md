@@ -123,7 +123,7 @@ Windows (RX 9070 XT, AMF, MediaMTX), 16 grudnia 2026:
 5. **Plik po utracie zasilania.** Matroska bez `fsync` może stracić więcej niż sekundę. Sync pliku co 5 s (R13) pominięto: nie da się go sprawdzić bez odcięcia zasilania, a mógłby spowolnić zapisy `ffmpeg`.
 6. **`time` z `local-offset`** zwraca UTC na Linuksie w programie wielowątkowym, więc nazwa pliku ma tam czas UTC.
 7. **Dysk wirtualny z limitem** (VHD) dla ręcznego sprawdzenia `disk_low` i `disk_full`. Automatyczne testy wstrzykują wolne miejsce.
-8. **Ponad dwie godziny** (`record-long`): pamięć Bridge rośnie o mniej niż 50 MB, uchwyty o mniej niż 20, synchronizacja początek do końca w granicach 5 ms.
+8. **Ponad dwie godziny:** sprawdzone dwie godziny (`record-long`, niżej), dłużej nie.
 
 ## Wyniki na Windows dla R11 do R13 (17 grudnia 2026)
 
@@ -158,3 +158,14 @@ Windows, MediaMTX i AMF, według rozdziału 4 planu (`plan-stage10-recording-opu
 1. Czy użytkownik chce nagrania w czasie, gdy Studio nie jest połączone? Dziś trwa dalej.
 2. Czy zmiana projektu w czasie nagrywania ma być odmową (jak teraz), czy zatrzymaniem i nowym plikiem?
 3. Czy 2 GiB / 5 GiB / 1 GiB to dobre progi dla nagrania 1080p60?
+
+## Dwie godziny na Windows (19 i 20 grudnia 2026)
+
+`just av-check-win record-long --minutes 120 --fps 30 --size 1920x1080 --allow-running`, wersja z `dev` (7f03dcd), osobny Bridge: **52 z 52.** Nagranie i transmisja przez cały czas.
+
+- Plik 7196,8 s, 46 MB (prawie nieruchoma scena testowa, rozmiar nic nie mówi o grze). Nagranie skończyło się w stanie `idle`, bez błędu.
+- Po 30 błysków na początku, w środku i na końcu pliku, każdy z piknięciem. Średnia dźwięk minus obraz 0,4, 1,6 i 1,0 ms; 0 brakujących i 0 podwójnych klatek w 1799 odstępach każdej części.
+- Pamięć prywatna Bridge 622,0 do 622,5 MB, uchwyty 474 do 475 po rozgrzewce. `filledMs`, `droppedMs` i pominięte klatki kodera: 0 przez cały czas. Transmisja bez błędu RTMP.
+- Rdzenie po rozgrzewce: Bridge 0,43, `ffmpeg` transmisji 0,46, `ffmpeg` nagrania 0,51. Prędkość kodera od 0,917 do 1.
+
+Log: `plans-stage10/win-logs/long-record.log` poza repozytorium.

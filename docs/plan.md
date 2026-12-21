@@ -116,17 +116,35 @@ Zamknięty na Windows 14 grudnia 2026: kamień milowy sprawdzony (RX 9070 XT), 2
 - [x] Kanały z dokumentu: głośność, mute, balans.
 - [x] DSP: EQ, kompresor, limiter, bramka. Testy na buforach, bez urządzeń.
 - [x] PCM do `ffmpeg` razem z obrazem.
-- [ ] Utrata mikrofonu nie zatrzymuje obrazu: kod i testy są, zostało wyjęcie prawdziwego mikrofonu w `live`. Lista do sprawdzenia z operatorem: [stage-9-audio.md](./stage-9-audio.md), krok M.
+- [x] Utrata mikrofonu nie zatrzymuje obrazu. Wyjęcie i powrót mikrofonu USB w `live` sprawdzone z operatorem 17 grudnia 2026. Reszta punktów ręcznych (słuchawki w `live`, dwa mikrofony, echo, pomiary z tonem) jest w [stage-9-audio.md](./stage-9-audio.md).
 
 ## 10. Później w tym samym terminie
 
-- [ ] Klatki kamer dla MoonBase AI i komenda rekomendacji ujęcia. Awaria AI nie gasi RTMP.
+Zamknięty 20 grudnia 2026, po terminie 18 grudnia, przez przebiegi dwugodzinne. Kod jest na `dev`, kontrakt 1.14 (z obrazem stron). Pełny domyślny `av-check` na Windows: 526 z 528 sprawdzeń bez stron, oba odstępstwa wyjaśnione w [stage-10-visual-audio.md](./stage-10-visual-audio.md); 21 grudnia ze stronami 565 z 571, odstępstwa o czasie w [stage-10-browser.md](./stage-10-browser.md). Punkty, które nie weszły, są w rozdziale 11.
+
 - [x] Przejścia między scenami na programie ([stage-10-transitions.md](./stage-10-transitions.md)).
-- [ ] Kreator konfiguracji w Studio, jak w OBS: wykrycie karty, koderów i łącza, propozycja rozdzielczości, klatkażu i kodera. Wybór karty renderera (`--gpu`, `capabilities.renderer.adapters` z etapu 8).
-- [x] Nagrywanie na maszynie Bridge: katalog, `mkv`, koder sprzętowy ([stage-10-recording.md](./stage-10-recording.md)). Zostaje dwugodzinne nagranie i NVENC, QSV.
-- [x] Dźwięk warstw wideo i animacji w miksie Program, sterowanie filmem i zgodność obrazu w edytorze z dźwiękiem ([stage-10-visual-audio.md](./stage-10-visual-audio.md)). Sprawdzone z operatorem na Windows 16 grudnia 2026. Zostaje dwugodzinny przebieg.
-- [ ] Źródło `browser` (np. nakładki StreamElements) renderowane w Bridge poza ekranem. Do decyzji: CEF offscreen albo WebView2 / WebKitGTK.
-- [ ] Paczki release z CI (`windows-x64`, `windows-arm64`, `linux-x64`, `linux-arm64`). Link „Pobierz Bridge” w Studio przy trybie Standalone.
+- [x] Nagrywanie na maszynie Bridge: katalog, `mkv`, koder sprzętowy, statystyki nagrania, otwieranie folderu, czuwak zawieszonego zapisu ([stage-10-recording.md](./stage-10-recording.md)). Dwugodzinne nagranie 1080p30 z transmisją 19 i 20 grudnia: 52 z 52, plik 7196,8 s bez brakujących klatek, synchronizacja początek do końca 0,6 ms, pamięć +0,5 MB. Nie sprawdzono NVENC i QSV.
+- [x] Dźwięk warstw wideo i animacji w miksie Program, sterowanie filmem, zgodność obrazu w edytorze z dźwiękiem i film bez migania przy zmianie dźwięku ([stage-10-visual-audio.md](./stage-10-visual-audio.md)). Dwugodzinny przebieg `video-sound-long` 19 grudnia: 38 z 38, średnia początek do końca −0,5 ms, pamięć +0,3 MB, uchwyty +2.
+- [x] Kreator konfiguracji w Studio: pomiar renderera i koderów, propozycja rozdzielczości, klatkażu i kodera, cofanie zmian ([stage-10-benchmark.md](./stage-10-benchmark.md)). Wybór karty renderera i test łącza z Twitchem przeniesione do rozdziału 11.
+- [x] Paczka `windows-x64` z CI i `release.yaml` (szkic wydania po tagu), sprawdzona na Windows z rozpakowanego zipa ([stage-10-release.md](./stage-10-release.md)). Nic nie jest opublikowane.
+- [ ] Paczki `windows-arm64`, `linux-x64`, `linux-arm64` i link „Pobierz Bridge” w Studio: rozdział 11.
+- [x] Źródło `browser` (nakładki StreamElements i Streamlabs), sam obraz: WebView2 w procesie Bridge (ADR-014), kontrakt 1.14, odświeżanie przy powrocie i co `intervalMs`, limity stron, powrót po awarii ([stage-10-browser.md](./stage-10-browser.md)). Dźwięk strony: rozdział 11.
+- [ ] Klatki kamer dla MoonBase AI i komenda rekomendacji ujęcia: rozdział 11.
+
+## 11. Po etapie 10
+
+Kolejność proponowana, do uzgodnienia z właścicielem.
+
+1. **Domknięcie z operatorem (krótkie, ręczne).** Słuchawki w `live` (zmiana wyjścia i odłączenie), dwa mikrofony naraz, echo przy dźwięku systemu, pomiary z tonem (`just monitor-win 60`, `600`, `just loopback-win`) za zgodą, klaśnięcie przed prawdziwą kamerą, dwa prawdziwe projekty z filmami. Lista w [stage-9-audio.md](./stage-9-audio.md) i [stage-10-visual-audio.md](./stage-10-visual-audio.md).
+2. **`main`.** PR z `dev` do `main` w Bridge (jeden commit na wersji z `main`) i scalenie PR Studio, które wdraża stronę. Nagłówki produkcyjne Studio są poprawione i sprawdzone na buildzie produkcyjnym. Zostaje dostęp do sieci lokalnej z prawdziwej strony HTTPS ([stage-10-release.md](./stage-10-release.md)).
+3. **Pierwsze wydanie Windows.** Decyzje właściciela: gdzie trzymać paczkę, adres produkcyjny Studio wkompilowany w Bridge, podpis kodu, licencja repozytorium. Potem tag `v0.1.0`, pierwsze uruchomienie `release.yaml`, sprawdzenie na czystym Windowsie (podwójne kliknięcie, SmartScreen, `stop-bridge.cmd`) i link „Pobierz Bridge” w Studio.
+4. **Kreator, część C i D.** Wybór karty renderera w czasie pracy z plikiem ustawień Bridge, potem test łącza z Twitchem (plan w `plans-stage10` poza repozytorium). Na tym komputerze da się sprawdzić tylko przełączenie na kartę programową.
+5. **Dźwięk źródła `browser`.** Dźwięk strony w miksie Program ze sterowaną głośnością (funkcja `browser_audio`). Przed publicznym użyciem decyzja właściciela, czy WebView2 przenieść do osobnego procesu, i czy wyłączyć SmartScreen dla stron. Ręcznie: zablokowany ekran i wygaszony monitor przy stronie na Program.
+6. **Linux** według [linux-plan.md](./linux-plan.md): kamery V4L2, ekran przez portal i PipeWire, dźwięk z etapu 9, paczki `linux-x64` i `linux-arm64`. Paczka `windows-arm64` przy okazji CI.
+7. **MoonBase AI.** Klatki kamer dla modelu i komenda rekomendacji ujęcia. Awaria AI nie gasi RTMP.
+8. **Sprzęt, którego tu nie ma.** NVENC i QSV (nagrywanie i transmisja, limit sesji NVENC), opóźnienie słuchawek Bluetooth, laptop z dwiema kartami.
+
+Drobne rzeczy do zrobienia przy okazji: próg wolnego miejsca dla 1080p60, zapis pliku nagrania co kilka sekund (dziś świadomie pominięty), zachowanie przejść z prawdziwymi kamerami, czy kanały sceny mają przenikać z obrazem.
 
 ## Bramki
 
