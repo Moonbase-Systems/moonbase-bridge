@@ -66,3 +66,24 @@ Usunięcie danych przy odinstalowaniu (`/PURGE` albo zaznaczona opcja) kasuje ca
   - zip 73 896 958 B: `check-package` ok, `just smoke-win` ok (wersja 0.1.1, kontrakt 1.14, `stop-bridge.cmd /y` zatrzymuje tylko Bridge ze swojego folderu);
   - instalator 52 332 605 B: `check-installer` ok, `just installer-check-win` 96 z 96.
 - Lokalnie: `just lint` czysty, `just test` 1230 z 1230.
+
+## Wydanie 0.2.0 (21 grudnia 2026)
+
+- Właściciel sprawdził scaloną wersję na Windowsie ręcznie przed scaleniem do `main` i ją zatwierdził.
+- Wersja 0.2.0, kontrakt 1.17. `main` = 0d17880 (PR #14, „feat: the automatic director, release 0.2.0”, scalony przez rebase), drzewo takie samo jak `dev` 1b21e1c. Wydanie `v0.2.0` opublikowane z celem 0d17880 i oznaczone jako najnowsze: https://github.com/Moonbase-Systems/moonbase-bridge/releases/tag/v0.2.0
+- Paczki zbudowane lokalnie w WSL z commitu 7687016 (gałąź `release/0.2.0`, drzewo `main`) dla `https://app.moonbasestudio.pl`. `FFMPEG_WIN_URL` wskazywał lokalną zarchiwizowaną kopię przypiętego zipa BtbN, bo przypięty adres zwraca 404; przypięta suma SHA-256 się zgodziła.
+  - zip 75 203 633 B, SHA-256 `7b92997cccbbcd7af7291cf01da5f8d6c7fa69aebf77b9ded203e223ce4c8f75`;
+  - instalator 53 274 855 B, SHA-256 `ad63cc2d539879da4257ed4618308e9f916a7294b48742c15ac18e932d453b33`;
+  - po publikacji cztery pliki (dwie paczki i dwa `.sha256`) pobrano ponownie z wydania, `sha256sum -c` przeszło.
+- Według zgłoszenia budującego (nie sprawdzone osobno): `check-package` ok, `check-installer --zip` ok, `just smoke-win` ok (wersja 0.2.0, kontrakt 1.17, Bridge-wabik przeżył `stop-bridge.cmd`), `just installer-check-win` 96 z 96.
+- Lokalnie na scalonym drzewie przed wydaniem: `just lint` czysty, `just test` 1430 przeszło, 18 pominiętych, `cargo deny --all-features --locked check` ok, `just build-win` ok, `cargo check` ARM64 (linux) i `cargo xwin check` (windows) ok.
+- CI: PR #14 za pierwszym razem padł na „Test (windows)” przez dwa przekroczenia czasu testów WebView2 w `browser_guard_tests` (`a_download_is_cancelled`, `a_frame_may_only_go_to_web_and_inline_addresses`); po jednym ponowieniu przeszło. CI na `main` po scaleniu: wszystko zielone, także budowy windows-x64, windows-arm64, linux-x64 i linux-arm64.
+- Przebieg `Release` na tagu `v0.2.0` padł, jak przy 0.1.0 i 0.1.1, w zadaniu Preflight, w kroku „Studio origin is set and exact”: `STUDIO_ORIGIN` jest puste (zmienna repozytorium nie jest ustawiona), `package-win: no origin given`. Pliki wydania pochodzą więc z budowy lokalnej, nie z tego przebiegu.
+- Studio: PR #33 scalony do `main` (b291302) po wydaniu Bridge, zadanie wdrożenia zielone.
+
+### Czego nie sprawdzono (0.2.0)
+
+- Opublikowany instalator na czystym Windowsie.
+- Produkcyjne Studio z Bridge 0.2.0.
+- Brak Visual C++ Redistributable.
+- Pobranie pakietu twarzy z zainstalowanej paczki.
