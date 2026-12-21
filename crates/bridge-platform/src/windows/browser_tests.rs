@@ -167,8 +167,51 @@ struct Opened {
     source: LiveSource,
 }
 
+/// Holds the graphics adapter open for the whole test process, as the renderer of Bridge does. The
+/// first Direct3D device of a process can take seconds on a busy PC; without this, every test pays
+/// it on the browser thread, in the first capture.
+fn keep_adapter_open() {
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
+    };
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let (made, wait) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("adapter-keeper".to_owned())
+            .spawn(move || {
+                let mut device = None;
+                // SAFETY: the out parameter is valid for writes.
+                let _ = unsafe {
+                    D3D11CreateDevice(
+                        None,
+                        D3D_DRIVER_TYPE_HARDWARE,
+                        HMODULE::default(),
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        None,
+                        D3D11_SDK_VERSION,
+                        Some(&raw mut device),
+                        None,
+                        None,
+                    )
+                };
+                let _ = made.send(());
+                // The device lives as long as the process.
+                loop {
+                    std::thread::park();
+                }
+            });
+        if spawned.is_ok() {
+            let _ = wait.recv();
+        }
+    });
+}
+
 impl Rig {
     fn new(timing: Timing) -> Self {
+        keep_adapter_open();
         let serial = super::browser_guard_tests::SERIAL
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -670,6 +713,40 @@ fn closing_a_page_frees_its_processes() {
         wait(Duration::from_secs(15), || webview_processes() == 0),
         "{} browser processes are left",
         webview_processes()
+    );
+}
+
+#[test]
+fn a_second_host_starts_after_one_that_opened_no_page() {
+    // The end of a browser thread that was the last COM apartment of the program unloaded the
+    // composition library, and the next host crashed in `Compositor::new`. Its thread then never
+    // ended, so the end of the host waited out its time.
+    let mut rig = Rig::new(Timing::default());
+    for round in 0..3 {
+        std::thread::sleep(Duration::from_millis(200));
+        let started = Instant::now();
+        drop(rig.host.take());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "round {round}: the browser thread took {:?} to end",
+            started.elapsed()
+        );
+        rig.host = Some(
+            BrowserHost::start(
+                BrowserSettings {
+                    data_folder: rig.folder.clone(),
+                    bridge_port: 1,
+                },
+                Timing::default(),
+            )
+            .expect("the browser thread starts"),
+        );
+    }
+    let page = rig.open("/colours", 200, 100);
+    assert!(
+        wait(Duration::from_secs(30), || page.frame().is_some()),
+        "{:?}",
+        page.status()
     );
 }
 
