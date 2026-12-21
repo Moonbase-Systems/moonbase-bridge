@@ -7,6 +7,18 @@ use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
 const LOG_FILE_PREFIX: &str = "bridge";
 
+/// The folder of the browser engine's user data for the Bridge on `port`:
+/// `{local data}/MoonBase/Bridge/browser/{port}` on Windows. The engine empties it at start.
+pub(crate) fn browser_data_dir(port: u16) -> Result<PathBuf> {
+    let dirs = BaseDirs::new().context("cannot determine the user's home directory")?;
+    let base = if cfg!(windows) {
+        dirs.data_local_dir().join("MoonBase").join("Bridge")
+    } else {
+        dirs.data_local_dir().join("moonbase").join("bridge")
+    };
+    Ok(base.join("browser").join(port.to_string()))
+}
+
 /// GPU crates that log every shader and resource at `debug`. They stay at `warn` unless the
 /// filter names them.
 const NOISY_GPU_TARGETS: [&str; 4] = ["wgpu_core", "wgpu_hal", "naga", "wgpu"];

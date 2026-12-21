@@ -34,6 +34,17 @@
 //   They print the measured numbers as INFO. `bench-preempt` and `bench-refuse` need `recording` as well;
 //   every one says FAIL when Bridge does not advertise `benchmark`.
 //
+//   `browser` (stage 10, browser source) shows a page of its own
+//   little server on 127.0.0.1 (a random token in the address, no sound, nothing from outside) on Program and
+//   on RTMP, over a scene of a known colour: opaque patches (+/-12 levels), a half transparent one, an empty
+//   place, and a counter in black and white cells whose changes are the different pictures a second (at least
+//   95 % of the Program rate; `/program.mjpeg` gives 15 at most). Then away and back without a reload, the
+//   token in Bridge's logs (none), a reload on return with `refreshOnActivate` (one reload, no frame of the
+//   old document) and a killed page process (the layer is empty, the page is back within 10 s, no gap in
+//   the stream, `browser_crashed`), and the browser processes below our Bridge after it was ended (none). The judging is in browser-check.mjs, with
+//   tests. `--mutation opaque-page` makes the page background white and must fail the patch checks. It
+//   writes a picture of Program and of the stream into `evidence` beside the script.
+//
 //   `--monitor` starts Bridge without `--no-monitor`, so that its monitor plays (on the default output:
 //   the speakers of the PC). Without it nothing sounds. Meant for `video-sound-idle`.
 //
@@ -93,14 +104,18 @@
 // name and never touches Windows volume.
 
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   LIMITS as VIDEO_LIMITS,
   beepPeaks,
+  changeInRun,
+  fadeStartInRun,
+  returnInRun,
   decoderLines,
   decoderPids,
   judgeBeepsInLevels,
@@ -126,6 +141,29 @@ import {
   withoutRunStarts,
   within,
 } from './video-sound.mjs';
+import {
+  BG_HEX,
+  CELL_ROW,
+  LIMITS as BROWSER_LIMITS,
+  PATCH_ROW,
+  SIZE as BROWSER_SIZE,
+  classify,
+  descendants,
+  isBrowserProcess,
+  judgeCrash,
+  judgeFrames,
+  judgeGaps,
+  judgeLeft,
+  judgeNoReload,
+  judgePatches,
+  judgeReload,
+  judgeToken,
+  pageCountRate,
+  pageHtml,
+  pageProcesses,
+  parseProcessLines,
+  readFrame,
+} from './browser-check.mjs';
 import {
   judgeOpened,
   judgeQuietAfter,
@@ -823,6 +861,9 @@ function addSyncDevices(project, size, { effects = false, syncOffsetMs = 0 }) {
   ];
 }
 
+// The address that a `browser` source may have: the test server of the `browser` case, else none.
+let BROWSER_ORIGIN = null;
+
 // The document must not open any device. Checked on every document this script builds.
 function assertNoDevices(doc) {
   const forbidden = ['deviceId', 'monitorDeviceId', 'audioInputDeviceId', 'videoInputDeviceId', 'displayId', 'windowId', 'captureTarget'];
@@ -840,6 +881,8 @@ function assertNoDevices(doc) {
   walk(doc, 'doc');
   for (const source of doc.project.sources) {
     if (source.deviceId === SYNC_DEVICE) continue;
+    // The `browser` case: a page on the little server of this script, and no other address.
+    if (source.type === 'browser' && BROWSER_ORIGIN !== null && source.url.startsWith(`${BROWSER_ORIGIN}/`)) continue;
     const film = source.type === 'animation' && source.mediaKind === 'video';
     const file = (source.type === 'audio' || source.type === 'video' || film) && source.assetId;
     if (!file) throw new Error(`source ${source.name} is not an audio or video file source`);
@@ -2716,10 +2759,11 @@ async function makeVideoClip(name, assetId, { seconds = 2, soundSeconds = second
 
 // The base document with a `Video` scene: a white background and one full-screen layer for each of
 // `layers` (`{ source, visible }`), over `sources` (the clip of each source, by index in `clips`).
+// `otherColor`: the colour of the other scene (WHITE), when a change to it must differ from a flash of the clip.
 // `channels` (`{ sources, faderDb, muted }`) list sources by index. `fadeMs`: the Video scene is
 // entered with a fade. `film`: `loop` or `once` makes the sources and layers animations, the kind
 // that `media.control` accepts and Studio's "Animation" layer writes.
-function buildVideoDocument(env, { clips, sources, layers, channels, fadeMs = null, frameRate = FRAME_RATE, size = FRAME_SIZE, film = null }) {
+function buildVideoDocument(env, { clips, sources, layers, channels, fadeMs = null, frameRate = FRAME_RATE, size = FRAME_SIZE, film = null, otherColor = null }) {
   const doc = buildDocument({ rtmpUrl: env.rtmp, fadeMs, frameRate, size });
   const project = doc.project;
   const settings = loadFixture().project.scenes[0].elements.find((element) => element.type === 'video').settings;
@@ -2747,6 +2791,7 @@ function buildVideoDocument(env, { clips, sources, layers, channels, fadeMs = nu
     visibility: visible,
   }));
   project.scenes.push(scene);
+  if (otherColor !== null) project.scenes.find((other) => other.id === WHITE).background.color = otherColor;
   if (fadeMs !== null) {
     scene.settings.defaultTransitionId = FADE; // the white scene has it already: both ways fade
   }
@@ -2780,11 +2825,11 @@ async function updateProject(client, doc) {
 const videoStream = (env, tag, doc, seconds, body) => withStream(env, tag, doc, { recordSeconds: seconds, sceneId: VIDEO_SCENE }, body);
 
 // The flashes, the beeps and what they say about each other. `flashes` are the rising edges of the picture,
-// and the start of a white stretch is none.
-async function measureVideoSound(recording, tag, window = null) {
+// and the start of a white stretch is none. `runHigh`: the brightness above which a stretch counts.
+async function measureVideoSound(recording, tag, window = null, { runHigh = 126 } = {}) {
   const luma = await videoLuma(recording, tag, window);
   const sound = await audioWindows(recording, tag, window);
-  const runs = whiteRuns(luma);
+  const runs = whiteRuns(luma, runHigh);
   const flashes = withoutRunStarts(risingEdges(luma, 126, 126), runs);
   const beeps = risingEdges(sound, -40, -20);
   return { luma, sound, runs, flashes, beeps, ...pairOffsets(flashes, beeps) };
@@ -2909,7 +2954,9 @@ async function caseVideoSoundScene(env) {
   await uploadAsset(clip);
   for (const how of ['cut', 'fade']) {
     if (how === 'fade' && !check('feature scene_transitions', env.features.includes('scene_transitions') ? 'advertised' : 'missing: no fade can be tested', 'advertised', env.features.includes('scene_transitions'))) continue;
-    const doc = buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0 }], channels: [{ sources: [0] }], fadeMs: how === 'fade' ? FADE_MS : null });
+    // A change can land inside a flash, and a white scene looks like one: the grey scene tells them apart (luma 188
+    // against 235). A fade holds the flash it starts in, and the held flash dims to the grey.
+    const doc = buildVideoDocument(env, { clips: [clip], sources: [0], layers: [{ source: 0 }], channels: [{ sources: [0] }], fadeMs: how === 'fade' ? FADE_MS : null, otherColor: '#c8c8c8' });
     const tag = `video-sound-scene-${how}`;
     await videoStream(env, tag, doc, 120, async (client, recorder) => {
       await sleep(VIDEO_PART_SECONDS * 1000);
@@ -2919,11 +2966,13 @@ async function caseVideoSoundScene(env) {
       await sleep(VIDEO_PART_SECONDS * 1000);
       checkNoSourceError(client, tag);
       await recorder.stop();
-      const measured = await measureVideoSound(recorder.file, tag);
-      if (!check(`${how}: the other scene is a white picture`, `${measured.runs.length} white stretches`, '1', measured.runs.length === 1)) return;
+      // Half way from black (16) to the grey (188): a fade into the grey crosses it half way through, as a fade into
+      // white crosses 126.
+      const measured = await measureVideoSound(recorder.file, tag, null, { runHigh: 102 });
+      if (!check(`${how}: the other scene is a bright picture`, `${measured.runs.length} white stretches`, '1', measured.runs.length === 1)) return;
       const [run] = measured.runs;
       // A fade into the Video scene mixes the white scene out over FADE_MS, and the sound starts with it.
-      report(judgeSilence(`${how}: silence in the other scene`, measured.sound, run, { withinMs: VIDEO_LIMITS.sceneMs, tailMs: how === 'fade' ? FADE_MS + 100 : 0 }));
+      report(judgeSilence(`${how}: silence in the other scene`, measured.sound, run, { withinMs: VIDEO_LIMITS.sceneMs, tailMs: how === 'fade' ? FADE_MS + 100 : 0, changedAt: how === 'cut' ? changeInRun(measured.luma, run) : fadeStartInRun(measured.luma, run, FADE_MS), returnedAt: how === 'cut' ? returnInRun(measured.luma, run) : run.end }));
       judgeParts(measured, [
         [`${how}: before`, 0, run.start - 0.5],
         [`${how}: after`, run.end + (how === 'fade' ? FADE_MS / 1000 + 0.3 : 0.5), Infinity],
@@ -3168,7 +3217,7 @@ async function caseMediaControl(env) {
     await recorder.stop();
     checkNoSourceError(client, 'media-control');
     const measured = await measureVideoSound(recorder.file, 'media-control');
-    report(judgeHeld('pause', measured.flashes, measured.beeps, 10));
+    report(judgeHeld('pause', measured.flashes, measured.beeps, 10, { sound: measured.sound }));
     // After the first Play the flashes and the beeps come together again, also after the restart.
     const gap = longestGap(measured.flashes);
     const after = within(measured.flashes, (gap?.end ?? 0) + 2, Infinity);
@@ -3234,7 +3283,7 @@ async function caseMediaControlHold(env) {
     checkNoSourceError(client, 'media-control-hold');
     const measured = await measureVideoSound(recorder.file, 'media-control-hold');
     // 4 + 4 + 4 + 4 + 15 + 6 s of hold.
-    report(judgeHeld('hold', measured.flashes, measured.beeps, 37));
+    report(judgeHeld('hold', measured.flashes, measured.beeps, 37, { sound: measured.sound }));
   });
 }
 
@@ -3293,6 +3342,292 @@ async function caseMediaControlOnce(env) {
   });
 }
 
+// ---------------------------------------------------------------------------------------------
+// `browser`: a web page on Program (browser source, step S7). The judging is in browser-check.mjs.
+
+const BROWSER_SCENE = uuid(301);
+const EVIDENCE_DIR = path.join(DIR, 'evidence');
+
+// The page server: 127.0.0.1 and a free port only. `/<token>/page.html` is the document (each request
+// is counted and numbered, and is never cached), `/<token>/b` takes the page's beacon, and nothing
+// else answers. The token is the secret part of the address that must stay out of Bridge's logs.
+function startPageServer(token, { opaque }) {
+  const state = { docs: [], beacons: [], port: 0, close: null };
+  const server = http.createServer((request, response) => {
+    const url = new URL(request.url, 'http://127.0.0.1');
+    const [, first, second] = url.pathname.split('/');
+    if (first !== token) return void response.writeHead(404).end();
+    if (second === 'page.html') {
+      state.docs.push({ at: now() });
+      response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      return void response.end(pageHtml({ doc: state.docs.length % 64, opaque }));
+    }
+    if (second === 'b') {
+      const q = url.searchParams;
+      state.beacons.push({ at: now(), doc: Number(q.get('doc')), id: q.get('id'), count: Number(q.get('n')), visibility: q.get('v') });
+      return void response.writeHead(204).end();
+    }
+    return void response.writeHead(404).end();
+  });
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      state.port = server.address().port;
+      state.close = () => new Promise((done) => (server.closeAllConnections(), server.close(done)));
+      resolve(state);
+    });
+  });
+}
+
+// The base document plus a scene with one full-size browser layer over a background of a known colour.
+function buildBrowserDocument(env, address, { fps, refreshOnActivate }) {
+  const doc = buildDocument({ rtmpUrl: env.rtmp, frameRate: fps, size: BROWSER_SIZE });
+  const project = doc.project;
+  project.sources = [
+    {
+      id: uuid(300),
+      name: 'Page',
+      type: 'browser',
+      url: address,
+      width: BROWSER_SIZE.width,
+      height: BROWSER_SIZE.height,
+      audio: false,
+      refreshSettings: { intervalMs: null, refreshOnActivate, bypassCache: false },
+    },
+  ];
+  const scene = colorScene(BROWSER_SCENE, 'Page', BG_HEX);
+  scene.elements = [fullScreenElement(uuid(302), 'Page', BROWSER_SIZE, { type: 'browser', sourceId: uuid(300), settings: {} })];
+  project.scenes.push(scene);
+  assertNoDevices(doc);
+  return doc;
+}
+
+// The frames of a recording of the RTMP stream: the two lines of each picture, read as `readFrame` does, with
+// the time of each frame in seconds.
+async function recordingFrames(file, tag) {
+  const times = `times-${tag}.txt`;
+  const w = BROWSER_SIZE.width;
+  const graph =
+    `[0:v]signalstats,metadata=mode=print:key=lavfi.signalstats.YAVG:file=${times},scale=in_color_matrix=bt709:in_range=tv,format=rgb24,split=2[a][b];` +
+    `[a]crop=${w}:1:0:${PATCH_ROW}[p];[b]crop=${w}:1:0:${CELL_ROW}[c]`;
+  await ffmpeg(['-i', file, '-an', '-filter_complex', graph, '-map', '[p]', '-fps_mode', 'passthrough', '-f', 'rawvideo', `${tag}-p.rgb`, '-map', '[c]', '-fps_mode', 'passthrough', '-f', 'rawvideo', `${tag}-c.rgb`]);
+  const at = readPrints(path.join(WORK_DIR, times)).times;
+  return rowsToFrames(tag, at);
+}
+
+function rowsToFrames(tag, at) {
+  const p = fs.readFileSync(path.join(WORK_DIR, `${tag}-p.rgb`));
+  const c = fs.readFileSync(path.join(WORK_DIR, `${tag}-c.rgb`));
+  const line = BROWSER_SIZE.width * 3;
+  const n = Math.min(p.length, c.length) / line;
+  const frames = [];
+  for (let i = 0; i < n; i++) {
+    const frame = readFrame(p.subarray(i * line, (i + 1) * line), c.subarray(i * line, (i + 1) * line));
+    frames.push({ ...frame, at: at[i] ?? NaN });
+  }
+  return frames;
+}
+
+// `GET /program.mjpeg` for `seconds`: the JPEGs with the time each arrived (ms on this clock).
+async function readMjpeg(seconds, { fps = BROWSER_LIMITS.mjpegMaxFps, width = BROWSER_SIZE.width } = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), seconds * 1000);
+  const frames = [];
+  let buffer = Buffer.alloc(0);
+  try {
+    const response = await fetch(`${httpBase}/program.mjpeg?fps=${fps}&width=${width}`, { signal: controller.signal });
+    if (response.status !== 200) throw new Error(`GET /program.mjpeg answered ${response.status}`);
+    const reader = response.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer = Buffer.concat([buffer, value]);
+      for (;;) {
+        const head = buffer.indexOf('\r\n\r\n');
+        if (head < 0) break;
+        const length = Number(/Content-Length:\s*(\d+)/i.exec(buffer.subarray(0, head).toString('latin1'))?.[1]);
+        if (!(length > 0)) throw new Error('a part of program.mjpeg has no Content-Length');
+        if (buffer.length < head + 4 + length) break;
+        frames.push({ at: now(), jpeg: Buffer.from(buffer.subarray(head + 4, head + 4 + length)) });
+        buffer = buffer.subarray(head + 4 + length);
+      }
+    }
+  } catch (error) {
+    if (error.name !== 'AbortError') throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+  return frames;
+}
+
+// The pictures of `readMjpeg`, read like those of a recording. `at` is in seconds from `origin` (ms).
+async function mjpegFrames(jpegs, tag, origin) {
+  if (jpegs.length === 0) return [];
+  jpegs.forEach((frame, i) => fs.writeFileSync(path.join(WORK_DIR, `${tag}-${String(i).padStart(4, '0')}.jpg`), frame.jpeg));
+  const w = BROWSER_SIZE.width;
+  const graph = `[0:v]format=rgb24,split=2[a][b];[a]crop=${w}:1:0:${PATCH_ROW}[p];[b]crop=${w}:1:0:${CELL_ROW}[c]`;
+  await ffmpeg(['-framerate', '15', '-i', `${tag}-%04d.jpg`, '-filter_complex', graph, '-map', '[p]', '-fps_mode', 'passthrough', '-f', 'rawvideo', `${tag}-p.rgb`, '-map', '[c]', '-fps_mode', 'passthrough', '-f', 'rawvideo', `${tag}-c.rgb`]);
+  return rowsToFrames(tag, jpegs.map((frame) => (frame.at - origin) / 1000));
+}
+
+// One frame of a recording, as a JPEG, for the log.
+async function saveStill(file, name, seconds) {
+  fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
+  await ffmpeg(['-ss', String(seconds), '-i', file, '-an', '-frames:v', '1', '-q:v', '2', path.join(EVIDENCE_DIR, name)]);
+}
+
+async function processRows() {
+  return parseProcessLines(
+    await powershell(`Get-CimInstance Win32_Process | ForEach-Object { [Console]::Out.WriteLine('{0} {1} {2} {3}', $_.ProcessId, $_.ParentProcessId, $_.Name, $_.CommandLine) }`),
+  );
+}
+
+async function waitUntil(test, ms) {
+  const end = now() + ms;
+  while (now() < end) {
+    if (test()) return true;
+    await sleep(100);
+  }
+  return test();
+}
+
+function scanLogs() {
+  const files = [];
+  const walk = (dir) => {
+    for (const name of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
+      const file = path.join(dir, name);
+      if (fs.statSync(file).isDirectory()) walk(file);
+      else files.push({ name, text: fs.readFileSync(file, 'latin1') });
+    }
+  };
+  walk(LOG_DIR);
+  return files;
+}
+
+// A web page on Program and on RTMP: opaque patches, a half transparent one and an empty place over a
+// known background, a counter that says how many different pictures arrive, no reload when the scene is
+// left and entered again, and, when the page process is killed, an empty layer and the page again.
+// Judged on `/program.mjpeg` (15 pictures a second at most) and on the recording of the stream. The
+// 640x360 picture of this case is its own; `--size` does not change it. `--mutation opaque-page` makes the
+// page background white: the patch checks must fail.
+async function caseBrowser(env) {
+  const featured = env.features.includes('browser_source');
+  if (!check('feature browser_source', featured ? 'advertised' : 'missing: no page can be tested', 'advertised', featured)) return;
+  const fps = env.fps ?? 60;
+  const promisedMjpeg = Math.min(fps, BROWSER_LIMITS.mjpegMaxFps);
+  const token = randomBytes(12).toString('hex');
+  const server = await startPageServer(token, { opaque: env.mutation === 'opaque-page' });
+  BROWSER_ORIGIN = `http://127.0.0.1:${server.port}`;
+  const address = `${BROWSER_ORIGIN}/${token}/page.html`;
+  info('page', `server on 127.0.0.1:${server.port}, Program ${BROWSER_SIZE.width}x${BROWSER_SIZE.height} at ${fps} fps${env.mutation ? `, MUTATION ${env.mutation}` : ''}`);
+  try {
+    await withStream(env, 'browser', buildBrowserDocument(env, address, { fps, refreshOnActivate: false }), { record: false, sceneId: BROWSER_SCENE, checkLive: false }, async (client) => {
+      const started = client.liveAt;
+      const seen = await waitUntil(() => server.beacons.length > 0, 30000);
+      if (!check('the page loaded and runs', seen ? `first beacon at ${f1((server.beacons[0].at - started) / 1000)} s from the stream going live` : 'no beacon in 30 s', 'a beacon', seen)) return;
+      await sleep(2000);
+
+      // The stream: ten seconds of the recording.
+      const recorder = await startRecorder(env, 'browser-rtmp', 10);
+      await recorder.finished();
+      const rtmp = await recordingFrames(recorder.file, 'browser-rtmp');
+      report(judgePatches('rtmp', rtmp));
+      report(judgeFrames('rtmp', rtmp, fps));
+      report(judgeGaps('rtmp', rtmp.map((f) => f.at), fps));
+      info('rtmp', `${rtmp.length} frames in the file; the page counted ${f1(pageCountRate(rtmp))} a second`);
+      await saveStill(recorder.file, 'browser-rtmp.jpg', 5);
+
+      // Program, as the monitor sees it.
+      let origin = now();
+      const first = await readMjpeg(6);
+      const program = await mjpegFrames(first, 'browser-program', origin);
+      report(judgePatches('program', program));
+      report(judgeFrames('program', program, promisedMjpeg));
+      info('program', `${program.length} pictures in 6 s; the page counted ${f1(pageCountRate(program))} a second; beacons say ${[...new Set(server.beacons.map((b) => b.visibility))].join(', ')}`);
+      if (first.length) {
+        fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
+        fs.writeFileSync(path.join(EVIDENCE_DIR, 'browser-program.jpg'), first[Math.floor(first.length / 2)].jpeg);
+      }
+
+      // Away and back, without `refreshOnActivate`: no reload.
+      await client.request('program.setScene', { sceneId: BLACK });
+      await sleep(BROWSER_LIMITS.awaySeconds * 1000);
+      origin = now();
+      await client.request('program.setScene', { sceneId: BROWSER_SCENE });
+      const back = await mjpegFrames(await readMjpeg(4), 'browser-back', origin);
+      report(judgeNoReload('away and back', server.docs.length, program, back));
+      report(judgePatches('away and back', back));
+
+      // With `refreshOnActivate`: a new page for the changed source, then away and back reloads it once.
+      const reloading = buildBrowserDocument(env, address, { fps, refreshOnActivate: true });
+      const served = server.docs.length;
+      await updateProject(client, reloading);
+      const second = await waitUntil(() => server.docs.length > served && server.beacons.some((b) => b.doc === server.docs.length % 64), 20000);
+      check('refreshOnActivate: the changed source opens a new page', second ? `documents ${served} then ${server.docs.length}` : 'no new document in 20 s', 'one new document', second && server.docs.length === served + 1);
+      await sleep(2000);
+      const oldDoc = server.docs.length % 64;
+      await client.request('program.setScene', { sceneId: BLACK });
+      await sleep(BROWSER_LIMITS.awaySeconds * 1000);
+      const before = server.docs.length;
+      origin = now();
+      await client.request('program.setScene', { sceneId: BROWSER_SCENE });
+      const returned = await mjpegFrames(await readMjpeg(4), 'browser-refresh', origin);
+      report(judgeReload('refreshOnActivate', before, server.docs.length, oldDoc, returned));
+      await updateProject(client, buildBrowserDocument(env, address, { fps, refreshOnActivate: false }));
+      await waitUntil(() => server.beacons.at(-1) && now() - server.beacons.at(-1).at < 1000, 15000);
+      await sleep(2000);
+
+      // The page process is killed.
+      const rows = await processRows();
+      const pages = pageProcesses(rows, env.bridgePid);
+      check('page processes among the children of our Bridge', `${pages.length}`, 'at least 1', pages.length > 0);
+      const everyBrowser = descendants(rows, env.bridgePid).filter(isBrowserProcess).map((row) => row.pid);
+      info('browser processes', `${everyBrowser.length} below Bridge (PID ${env.bridgePid})`);
+      if (pages.length) {
+        const errors = client.mark();
+        const crashRecorder = await startRecorder(env, 'browser-crash', 20);
+        const docsBefore = server.docs.length;
+        origin = now();
+        let killedAt = null;
+        const killing = sleep(3000).then(() => {
+          killedAt = now();
+          for (const row of pages) spawnSync('taskkill', ['/PID', String(row.pid), '/F'], { stdio: 'ignore' });
+        });
+        const watched = await readMjpeg(16);
+        await killing;
+        await crashRecorder.finished();
+        const samples = (await mjpegFrames(watched, 'browser-crash', origin)).map((f) => ({ at: f.at, state: classify(f), doc: f.doc, count: f.count }));
+        const killAt = (killedAt - origin) / 1000;
+        report(judgeCrash('page killed', samples, killAt));
+        const crashed = client.events.slice(errors).filter((e) => e.type === 'source.error').map((e) => e.payload.code);
+        report([{ what: 'page killed: source.error browser_crashed', measured: crashed.join(', ') || 'none', limit: 'browser_crashed', ok: crashed.includes('browser_crashed') }]);
+        report([{ what: 'page killed: documents served again', measured: `${server.docs.length - docsBefore}`, limit: 'at least 1', ok: server.docs.length > docsBefore }]);
+        const stream = await recordingFrames(crashRecorder.file, 'browser-crash-rtmp');
+        report(judgeGaps('page killed, stream', stream.map((f) => f.at), fps));
+        await waitUntil(() => server.beacons.at(-1) && now() - server.beacons.at(-1).at < 1000, 10000);
+      }
+
+      // Logs, then the end of Bridge: the processes of the browser go with it.
+      report(judgeToken('browser', token, scanLogs()));
+      const alive = descendants(await processRows(), env.bridgePid).filter(isBrowserProcess).map((row) => row.pid);
+      const gone = new Promise((resolve) => env.bridge.once('exit', resolve));
+      killOne(env.bridgePid);
+      await Promise.race([gone, sleep(5000)]);
+      let left = alive;
+      for (let i = 0; i < 10 && left.length; i++) {
+        await sleep(1000);
+        left = await stillRunning(alive);
+      }
+      report(judgeLeft('Bridge killed', alive, left));
+      for (const pid of left) spawnSync('taskkill', ['/PID', String(pid), '/F'], { stdio: 'ignore' }); // ours: it was below our Bridge
+      await restartBridge(env);
+    });
+  } finally {
+    BROWSER_ORIGIN = null;
+    await server.close();
+  }
+}
+
 // `default`: runs without being named. `sync`: needs `--av-sync-test`.
 const CASES = {
   file: { run: caseFile, default: true },
@@ -3333,6 +3668,7 @@ const CASES = {
   bench: { run: caseBench, default: true },
   'bench-preempt': { run: caseBenchPreempt, default: true, sync: true },
   'bench-refuse': { run: caseBenchRefuse, default: true, sync: true },
+  browser: { run: caseBrowser, default: true },
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -3346,7 +3682,7 @@ function parseSize(text) {
 }
 
 function parseArgs(argv) {
-  const args = { rtmp: null, minutes: null, fps: null, size: FRAME_SIZE, cases: [], allowRunning: false, keep: false, monitor: false };
+  const args = { rtmp: null, minutes: null, fps: null, size: FRAME_SIZE, cases: [], allowRunning: false, keep: false, monitor: false, mutation: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--rtmp') args.rtmp = argv[++i];
@@ -3356,11 +3692,13 @@ function parseArgs(argv) {
     else if (a === '--allow-running') args.allowRunning = true;
     else if (a === '--keep') args.keep = true;
     else if (a === '--monitor') args.monitor = true;
+    else if (a === '--mutation') args.mutation = argv[++i];
     else if (a.startsWith('--')) throw new Error(`unknown option ${a}`);
     else args.cases.push(a);
   }
   if (!args.rtmp || !/^rtmps?:\/\/\S+$/.test(args.rtmp)) throw new Error('--rtmp rtmp://HOST:1935/live is required');
   args.rtmp = args.rtmp.replace(/\/+$/, '');
+  if (args.mutation !== null && args.mutation !== 'opaque-page') throw new Error('--mutation knows only opaque-page');
   if (args.minutes !== null && !(args.minutes > 0)) throw new Error('--minutes needs a positive number');
   if (args.fps !== null && !(args.fps > 0)) throw new Error('--fps needs a positive number');
   if (args.cases.length === 0) args.cases = Object.keys(CASES).filter((name) => CASES[name].default);
@@ -3452,7 +3790,7 @@ async function main() {
   await preflight(args);
   fs.rmSync(WORK_DIR, { recursive: true, force: true });
   fs.mkdirSync(WORK_DIR, { recursive: true });
-  const env = { rtmp: args.rtmp, minutes: args.minutes ?? 1, longMinutes: args.minutes ?? 3, fps: args.fps, size: args.size, revision: 0, bridge: null, bridgePid: null, features: [], sync: false };
+  const env = { rtmp: args.rtmp, minutes: args.minutes ?? 1, longMinutes: args.minutes ?? 3, fps: args.fps, size: args.size, revision: 0, bridge: null, bridgePid: null, features: [], sync: false, mutation: args.mutation };
   console.log(`av-check: cases ${args.cases.join(', ')}; stream ${env.rtmp}/${STREAM_KEY}; node ${process.version}`);
   env.sync = args.cases.some((name) => CASES[name].sync);
   env.bridge = await startBridge(env.sync);

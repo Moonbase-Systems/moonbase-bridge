@@ -28,7 +28,7 @@ pub use color::Rgba;
 pub use geometry::{Affine, Rect, Size};
 pub use gpu::{Compositor, DeviceHealth, DeviceLossTrigger, Frame, Gpu, RenderError, SoftwareAdapter, frame_size};
 pub use layout::{Background, Content, DrawItem, DrawList, MediaSizes, MetadataSizes, layout};
-pub use live::camera_request;
+pub use live::{BrowserEngine, camera_request};
 pub use program::{
     FrameBus, FrameSubscription, PreviewSubscription, ProgramHooks, ProgramRenderer, ProgramStats, RECOVERY_DELAYS,
     Rebuild, SourceEvent,

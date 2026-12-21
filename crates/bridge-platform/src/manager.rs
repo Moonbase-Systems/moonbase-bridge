@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::browser::{BrowserKey, MAX_IDLE_PAGES, admit};
 use crate::camera::CameraRequest;
 use crate::film::{FilmAction, FilmHold, FilmState};
 use crate::frame::VideoFrame;
@@ -67,14 +68,16 @@ pub enum SessionKey {
     },
     /// A video file of the project, decoded once for every element with the same settings.
     Video(VideoKey),
+    /// A web page, drawn by the browser engine. Its `Debug` prints scheme and host only.
+    Browser(BrowserKey),
 }
 
 impl SessionKey {
     /// Whether the session draws through the renderer's GPU share, and so must reopen when the
-    /// renderer is rebuilt on a new device. Displays and windows do; cameras and video files go
-    /// through memory.
+    /// renderer is rebuilt on a new device. Displays, windows and web pages do; cameras and video
+    /// files go through memory.
     pub fn shares_with_renderer(&self) -> bool {
-        matches!(self, Self::Display { .. } | Self::Window { .. })
+        matches!(self, Self::Display { .. } | Self::Window { .. } | Self::Browser(_))
     }
 }
 
@@ -122,6 +125,8 @@ struct Entry {
     generation: u64,
     /// [`SourceManager::restart`] asked to close this session and open it again at once.
     restart_now: bool,
+    /// When the limits of shown pages refused this page. It does not count against them.
+    refused_at: Option<Instant>,
 }
 
 impl Entry {
@@ -379,12 +384,28 @@ impl SourceManager {
                     failures: 0,
                     generation: 0,
                     restart_now: false,
+                    refused_at: None,
                 }
             });
             entry.refs += 1;
             entry.idle_since = None;
             entry.consumers_changed();
-            entry.source.clone()
+            let source = entry.source.clone();
+            if let SessionKey::Browser(page) = &key {
+                // A page is opened once per address, as a camera per device: the same address with
+                // other settings that nobody uses any more does not wait out the linger time.
+                let linger = self.inner.linger;
+                for (other, entry) in entries.iter_mut() {
+                    if other != &key
+                        && entry.refs == 0
+                        && matches!(other, SessionKey::Browser(old) if old.url == page.url)
+                    {
+                        entry.idle_since = Instant::now().checked_sub(linger);
+                    }
+                }
+                trim_idle_pages(&mut entries, linger);
+            }
+            source
         };
         self.inner.wake.notify_all();
         Subscription {
@@ -647,6 +668,25 @@ impl Drop for SourceManager {
     }
 }
 
+/// Lets all but the newest [`MAX_IDLE_PAGES`] idle pages expire at once.
+fn trim_idle_pages(entries: &mut HashMap<SessionKey, Entry>, linger: Duration) {
+    let mut idle: Vec<(Instant, SessionKey)> = entries
+        .iter()
+        .filter(|(key, entry)| matches!(key, SessionKey::Browser(_)) && entry.refs == 0)
+        .filter_map(|(key, entry)| Some((entry.idle_since?, key.clone())))
+        .collect();
+    if idle.len() <= MAX_IDLE_PAGES {
+        return;
+    }
+    idle.sort_by_key(|(since, _)| std::cmp::Reverse(*since));
+    for (_, key) in idle.into_iter().skip(MAX_IDLE_PAGES) {
+        if let Some(entry) = entries.get_mut(&key) {
+            // Already due, or the linger time before now.
+            entry.idle_since = Instant::now().checked_sub(linger);
+        }
+    }
+}
+
 /// Removes the sessions nobody uses: the ones idle for the linger, and the ones whose film another
 /// session shows. Their sessions go to `closing`, to be dropped without the lock, and the last
 /// picture of a film that closes after the linger to `to_keep`.
@@ -692,6 +732,52 @@ fn close_unused(
     });
 }
 
+/// The pages that consumers show now, with their sizes, for the limits. Idle pages do not count.
+fn shown_pages(entries: &HashMap<SessionKey, Entry>) -> HashMap<SessionKey, (u32, u32)> {
+    entries
+        .iter()
+        .filter(|(_, entry)| entry.refs > 0 && entry.refused_at.is_none())
+        .filter_map(|(key, _)| match key {
+            SessionKey::Browser(page) => Some((key.clone(), (page.width, page.height))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether a page that is due to open fits beside the pages `shown`. When it does not, it says
+/// `unsupported` and tries again after `retry`.
+fn admit_page(
+    key: &SessionKey,
+    entry: &mut Entry,
+    shown: &mut HashMap<SessionKey, (u32, u32)>,
+    now: Instant,
+    retry: Duration,
+) -> bool {
+    let SessionKey::Browser(page) = key else {
+        return true;
+    };
+    let size = (page.width, page.height);
+    let others = shown.iter().filter(|(other, _)| *other != key).map(|(_, size)| *size);
+    match admit(others, size) {
+        Ok(()) => {
+            if entry.refused_at.take().is_some() {
+                entry.sink.set_status(LiveStatus::Starting);
+            }
+            shown.insert(key.clone(), size);
+            true
+        }
+        Err(error) => {
+            tracing::warn!(code = error.code, "{}", error.message);
+            entry.refused_at = Some(now);
+            shown.remove(key);
+            entry.sink.clear_frame();
+            entry.sink.set_status(LiveStatus::Failed(error));
+            entry.next_open = Some(now + retry);
+            false
+        }
+    }
+}
+
 fn sweep(inner: &Inner, now: Instant) {
     let mut closing: Vec<Box<dyn Session>> = Vec::new();
     let mut to_keep: Vec<(VideoKey, Arc<VideoFrame>)> = Vec::new();
@@ -701,6 +787,7 @@ fn sweep(inner: &Inner, now: Instant) {
         // The end of a film is copied before its session can close.
         sync_films(&entries, &mut inner.films_lock());
         close_unused(inner, &mut entries, now, &mut closing, &mut to_keep);
+        let mut shown = shown_pages(&entries);
         for (key, entry) in entries.iter_mut() {
             if entry.refs == 0 || entry.opening {
                 continue;
@@ -714,6 +801,11 @@ fn sweep(inner: &Inner, now: Instant) {
             // A session that reported a failure is closed and opened again after the delay.
             if entry.session.is_some() && matches!(status, LiveStatus::Failed(_)) {
                 closing.extend(entry.session.take());
+                if matches!(key, SessionKey::Browser(_)) {
+                    // A dead page must not stay on the air. Its session blocks its own frames before
+                    // it fails; this catches one that failed without clearing.
+                    entry.sink.clear_frame();
+                }
                 let reset = entry.sink.take_device_reset() || std::mem::take(&mut entry.restart_now);
                 entry.next_open = Some(if reset {
                     // The GPU device went away: the first try is at once (D12).
@@ -723,6 +815,12 @@ fn sweep(inner: &Inner, now: Instant) {
                 } else {
                     entry.retry_at(now, inner.retry)
                 });
+            }
+            if entry.session.is_none()
+                && entry.next_open.is_some_and(|at| at <= now)
+                && !admit_page(key, entry, &mut shown, now, inner.retry)
+            {
+                continue;
             }
             if entry.session.is_none() && entry.next_open.is_some_and(|at| at <= now) {
                 entry.opening = true;
@@ -845,6 +943,9 @@ impl Drop for Subscription {
                 entry.idle_since = Some(Instant::now());
             }
             entry.consumers_changed();
+        }
+        if matches!(self.key, SessionKey::Browser(_)) {
+            trim_idle_pages(&mut entries, self.inner.linger);
         }
     }
 }
@@ -1290,6 +1391,153 @@ mod tests {
         assert!(display().shares_with_renderer());
         assert!(window("Docs", true).shares_with_renderer());
         assert!(!camera(1280).shares_with_renderer());
+    }
+
+    #[test]
+    fn a_browser_shares_with_the_renderer() {
+        let address = crate::check_address("https://example.com/overlay", 9473).expect("address");
+        let key = SessionKey::Browser(BrowserKey {
+            url: address,
+            width: 1920,
+            height: 1080,
+            refresh_on_activate: false,
+            interval_ms: None,
+            bypass_cache: false,
+        });
+        assert!(
+            key.shares_with_renderer(),
+            "a page is captured on the renderer's device"
+        );
+    }
+
+    #[test]
+    fn a_failed_browser_page_leaves_the_air() {
+        let address = crate::check_address("https://example.com/overlay", 9473).expect("address");
+        let key = SessionKey::Browser(BrowserKey {
+            url: address,
+            width: 64,
+            height: 64,
+            refresh_on_activate: false,
+            interval_ms: None,
+            bypass_cache: false,
+        });
+        let (manager, counts) = manager();
+        let subscription = manager.acquire(key);
+        manager.sweep(Instant::now());
+        let sink = counts.sinks.lock().expect("sinks")[0].clone();
+        sink.publish(VideoFrame::bgra(1, 0, 1, 1, 4, vec![255; 4]));
+        // A page that fails says so and leaves its last picture where it was.
+        sink.set_status(LiveStatus::Failed(LiveError {
+            code: "browser_crashed",
+            message: "gone".to_owned(),
+        }));
+        manager.sweep(Instant::now());
+        assert_eq!(closed(&counts), 1, "the failed session was closed");
+        assert!(
+            subscription.source().frames.borrow().is_none(),
+            "the dead page is still on the air"
+        );
+    }
+
+    fn page(name: &str, width: u32, height: u32, refresh: bool) -> SessionKey {
+        let address = crate::check_address(&format!("https://{name}.example/overlay"), 9473).expect("address");
+        SessionKey::Browser(BrowserKey {
+            url: address,
+            width,
+            height,
+            refresh_on_activate: refresh,
+            interval_ms: None,
+            bypass_cache: false,
+        })
+    }
+
+    fn fresh() -> (SourceManager, Arc<Counts>) {
+        manager()
+    }
+
+    fn failed_code(subscription: &Subscription) -> Option<&'static str> {
+        match subscription.source().status.borrow().clone() {
+            LiveStatus::Failed(error) => Some(error.code),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_ninth_shown_page_is_refused() {
+        let (manager, counts) = manager();
+        let mut shown: Vec<Subscription> = (0..8)
+            .map(|index| manager.acquire(page(&format!("p{index}"), 64, 64, false)))
+            .collect();
+        manager.sweep(Instant::now());
+        assert_eq!(opened(&counts), 8);
+        let ninth = manager.acquire(page("p8", 64, 64, false));
+        manager.sweep(Instant::now());
+        assert_eq!(opened(&counts), 8, "the ninth page opened");
+        assert_eq!(failed_code(&ninth), Some("unsupported"));
+        let LiveStatus::Failed(error) = ninth.source().status.borrow().clone() else {
+            unreachable!()
+        };
+        assert!(!error.message.contains("p8.example"), "{}", error.message);
+        // A page that leaves makes room: the ninth opens at its next try.
+        drop(shown.pop());
+        manager.sweep(Instant::now() + Duration::from_secs(3));
+        assert_eq!(opened(&counts), 9);
+        assert_eq!(failed_code(&ninth), None);
+        // Pages together may hold at most four 4K pages; a small one more is too much.
+        let (manager, counts) = fresh();
+        let big: Vec<Subscription> = (0..4)
+            .map(|index| manager.acquire(page(&format!("big{index}"), 3840, 2160, false)))
+            .collect();
+        manager.sweep(Instant::now());
+        assert_eq!(opened(&counts), 4, "four 4K pages fit");
+        let small = manager.acquire(page("small", 64, 64, false));
+        manager.sweep(Instant::now());
+        assert_eq!(opened(&counts), 4);
+        assert_eq!(failed_code(&small), Some("unsupported"));
+        drop(big);
+    }
+
+    #[test]
+    fn idle_pages_do_not_count() {
+        let (manager, counts) = fresh();
+        // Four 4K pages that nobody shows any more still wait out their linger time.
+        let idle: Vec<Subscription> = (0..4)
+            .map(|index| manager.acquire(page(&format!("idle{index}"), 3840, 2160, false)))
+            .collect();
+        manager.sweep(Instant::now());
+        drop(idle);
+        let shown: Vec<Subscription> = (0..4)
+            .map(|index| manager.acquire(page(&format!("shown{index}"), 3840, 2160, false)))
+            .collect();
+        manager.sweep(Instant::now());
+        assert_eq!(opened(&counts), 8, "idle pages took the room of shown ones");
+        assert!(shown.iter().all(|page| failed_code(page).is_none()));
+        // Only the eight newest idle pages stay: a ninth idle page closes the oldest at once.
+        let (manager, counts) = fresh();
+        let eight: Vec<Subscription> = (0..8)
+            .map(|index| manager.acquire(page(&format!("old{index}"), 64, 64, false)))
+            .collect();
+        manager.sweep(Instant::now());
+        drop(eight);
+        let ninth = manager.acquire(page("old8", 64, 64, false));
+        manager.sweep(Instant::now());
+        assert_eq!((opened(&counts), closed(&counts)), (9, 0));
+        drop(ninth);
+        manager.sweep(Instant::now());
+        assert_eq!(closed(&counts), 1, "nine idle pages stay open");
+    }
+
+    #[test]
+    fn idle_pages_with_the_same_address_and_other_settings_expire_at_once() {
+        let (manager, counts) = manager();
+        let first = manager.acquire(page("same", 64, 64, false));
+        manager.sweep(Instant::now());
+        drop(first);
+        let _second = manager.acquire(page("same", 64, 64, true));
+        manager.sweep(Instant::now());
+        manager.sweep(Instant::now());
+        assert_eq!(closed(&counts), 1, "the old page waited out the linger time");
+        assert_eq!(opened(&counts), 2);
     }
 
     /// Sessions that write every call they get into one log.

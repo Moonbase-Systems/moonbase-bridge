@@ -192,6 +192,11 @@ impl LiveSink {
         });
     }
 
+    /// The path now.
+    pub fn path(&self) -> CapturePath {
+        *self.path.borrow()
+    }
+
     /// Sets the path.
     pub fn set_path(&self, path: CapturePath) {
         self.path.send_if_modified(|current| {

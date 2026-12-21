@@ -1008,6 +1008,8 @@ fn pictures_keep_their_phase_when_the_renderers_clock_restarts() {
     bench.tick(first_tick);
     let video = bench.play(sound_key('a'));
     let source = video.source().clone();
+    // The decoder is running: its start is not what this measures.
+    next_frame(&source, 0);
     let before = collect_reading(&source, Some(&mut ring), Duration::from_millis(600));
     assert!(before.len() >= 10, "{} pictures", before.len());
     for (number, captured, _) in &before {
@@ -1054,6 +1056,8 @@ fn a_tick_that_jitters_inside_the_band_moves_nothing() {
     let base = tick_at(3);
     bench.tick(base);
     let video = bench.play(sound_key('a'));
+    // The jitter comes while the decoder runs, not before its start.
+    next_frame(video.source(), 0);
     // 4 ms either way is inside an eighth of 40 ms (5 ms).
     for jitter in [4_000_000_i64, -4_000_000, 2_000_000, -3_000_000] {
         bench.tick(base.saturating_add_signed(jitter));

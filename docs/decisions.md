@@ -134,7 +134,9 @@
 
 Many Studio tabs may hold a socket at once. Each socket runs its own handshake and receives its own snapshot. Events go to every socket that has finished `hello`. Commands share one session and run one at a time. Closing one tab does not stop the program or RTMP.
 
-A browser may open the socket only when its `Origin` is on the allow list. The default list is `http://localhost:3000` and `http://127.0.0.1:3000`. Repeating `--origin`, or setting `MOONBASE_BRIDGE_ORIGIN` to a comma-separated list, replaces that list. There is no wildcard. A client that omits `Origin` is accepted, because a browser always sends it and a page cannot leave it out. There is no token. Another process on the machine can still connect. The check stops another website from driving the stream.
+A browser may open the socket only when its `Origin` is on the allow list. The default list is `http://localhost:3000` and `http://127.0.0.1:3000`. Repeating `--origin`, or setting `MOONBASE_BRIDGE_ORIGIN` to a comma-separated list, replaces that list. There is no wildcard. A client that omits `Origin` is accepted, because a browser always sends it and a page cannot leave it out. There is no token.
+
+Every HTTP request, `/ws` included, must also name a local host. `Host` (every value) and the request address, if the client sent one, must be `localhost` in any letter case, an IPv4 literal, or an IPv6 literal in brackets, with or without a port. The port is not compared, so `--port` and forwarded ports work. Any other name, such as `app.localhost` or a name that points at `127.0.0.1`, gets `403` and a log line, before CORS and before a body is read. A missing `Host` is accepted, like a missing `Origin`: a browser always sends it. This closes the case where a web page on a name that resolves to loopback reads Program or a camera preview without an `Origin`. Reaching Bridge by a computer name is not supported. Another process on the machine can still connect. The check stops another website from driving the stream.
 
 `GET /health` and the WebSocket preflight send `Access-Control-Allow-Private-Network: true` for an allowed origin when the browser asks. Chrome requires that header before a public `https` page may call loopback. The operator still grants Local Network Access in the browser. That prompt is checked on the production Studio origin once the domain is known.
 
@@ -234,3 +236,21 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 - Every independence requirement (a failed stream does not end the file, a slow disk does not skip stream frames, either can run alone) follows from the structure instead of from care in shared code.
 - The price is a second raw RGBA pipe (about 250 MB/s at 1080p30), a second RGB to YUV conversion, and one more hardware encoder session. Frames are shared `Arc<Frame>`, so Bridge makes no extra copies. The mixer pushes the same block into both buses without a lock or an allocation.
 - The stream's synchronisation state (`PictureQueue`, alignment, reserve) belongs to one frame writer, so a second writer with its own bus follows the sound on its own. `avsync.rs` is not changed.
+
+## ADR-014: Browser sources run WebView2 inside the Bridge process, behind a command and event channel
+
+**Decision:** A `browser` source shows its page with Microsoft Edge WebView2. The pages, the GPU and the network run in WebView2's own processes. Its client library (`webview2-com`, linked statically) runs inside Bridge, on one STA thread `browser` with its own message loop and a top-level window that is never shown. All access goes through `BrowserHost`: commands go in through an unbounded queue and events come out, and nobody waits for that thread (`open`, `consumers_changed` and `Drop` only post). Frames come from Windows graphics capture of that window, on the renderer's GPU. The feature `browser_source` (1.14) is advertised only with a renderer and an installed WebView2 runtime.
+
+**Risk:** A fault in the client library, or in a callback of it, runs in Bridge's process and could end Bridge, and with it the stream. The channel keeps the code that touches WebView2 in one place, so it can move into a helper process later without a change in the contract. **The owner confirms this decision before public use.**
+
+- **SmartScreen stays on.** Only the owner turns it off.
+- **Rules for the page** (new window, download, permission, screen capture, dialog, login, Bridge's own port, other programs) are listed in the browser plan and tested one by one. User data is `{local data}/MoonBase/Bridge/browser/{port}`, private, and emptied at start. Crash reports are not sent.
+- **No runtime, no engine.** Bridge asks the loader for the installed runtime at start. Without one a browser source costs one `unsupported`.
+- **No sound yet.** The page is always muted. `browser_audio` is a later feature.
+- **Life cycle and failures.** A page that reloads (back on screen with `refreshOnActivate`, or `intervalMs`) blocks its frames, reloads, and lets them through when the new document has drawn two frames; a page that must not show its old picture is cleared directly in `consumers_changed(0)` and again on the browser thread after the copier's lock. A failed page waits 2 to 60 s per key before it opens again. A lost browser process fails every page of its environment and the next page makes one new environment (an event of an older one is ignored). A panic on the browser thread fails all pages and not Bridge. A watch thread pings the browser thread and, after 10 s of silence, fails all pages and ends the browser process. A page whose script never returns is failed by a script check. Limits: 8 shown pages, 33 177 600 pixels together, 8 idle pages.
+- **Two known gaps in the page rules.** (1) A WebSocket opened by a page does reach Bridge's port: the request filter may not see it. It is refused there by the exact `Origin` list (an `Origin` of a web page is never one of Bridge's). (2) A redirect of the main page to Bridge's port can arrive as one `GET` before the page is failed; the `GET` requests of Bridge change nothing.
+
+**Why:**
+
+- A helper process costs a second program to ship and sign. The channel makes the later move cheap, and the risk is named instead of hidden.
+- The runtime updates itself, so Bridge does not ship a browser.
