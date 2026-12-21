@@ -7,6 +7,7 @@
 
 mod benchmark;
 mod cli;
+mod desktop;
 mod director_faces;
 mod director_frames;
 mod films;
@@ -53,6 +54,7 @@ use bridge_server::{
     Publisher, Server,
 };
 use bridge_session::{Clock, Output, ProgramView, SessionApp, SimulatedOutput};
+use bridge_tray::api::Exit;
 use clap::Parser;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -520,10 +522,11 @@ fn set_overlay(session: &Session, mixing: bool, desk: Option<Arc<OverlayDesk>>) 
     }
 }
 
+/// The session. A cheap handle: the tray keeps a clone to stop a stream or a recording.
 #[derive(Clone)]
 enum Session {
-    Simulated(SessionApp<SimulatedOutput>),
-    Ffmpeg(SessionApp<FfmpegOutput>),
+    Simulated(Arc<SessionApp<SimulatedOutput>>),
+    Ffmpeg(Arc<SessionApp<FfmpegOutput>>),
 }
 
 impl Session {
@@ -541,7 +544,26 @@ impl Session {
             Self::Ffmpeg(app) => app.session_state(),
         }
     }
+
+    #[cfg_attr(not(windows), allow(dead_code, reason = "only the Windows tray reads it"))]
+    fn recording(&self) -> watch::Receiver<RecordingState> {
+        match self {
+            Self::Simulated(app) => app.recording_state(),
+            Self::Ffmpeg(app) => app.recording_state(),
+        }
+    }
+
+    /// The command, as the session runs it.
+    async fn handle(&self, command: bridge_contract::ClientFrame) -> Result<(), bridge_contract::ErrorPayload> {
+        match self {
+            Self::Simulated(app) => app.handle(command).await,
+            Self::Ffmpeg(app) => app.handle(command).await,
+        }
+    }
 }
+
+/// Filled when the application is built, so the tray can reach the session.
+pub(crate) type SessionSlot = Arc<std::sync::Mutex<Option<Session>>>;
 
 impl App {
     #[expect(
@@ -568,7 +590,7 @@ impl App {
                 let app = SessionApp::new(publisher.clone(), Arc::clone(&clock), |reporter| {
                     SimulatedOutput::new(reporter, SIMULATED_CONNECT)
                 });
-                let app = wire(app, device_list);
+                let app = Arc::new(wire(app, device_list));
                 let program = app.program();
                 let (_, telemetry) = watch::channel(Telemetry::default());
                 (Session::Simulated(app), program, telemetry, None, None, None, None)
@@ -591,7 +613,7 @@ impl App {
                 }
                 let encoder_use = EncoderUse::of(&app);
                 let benchmark = benchmark.map(|setup| build_benchmark(*setup, &publisher, &clock));
-                let app = wire(app, device_list);
+                let app = Arc::new(wire(app, device_list));
                 let program = app.program();
                 (
                     Session::Ffmpeg(app),
@@ -673,10 +695,7 @@ impl App {
 impl App {
     /// The command, as the session runs it.
     async fn pass_on(&self, command: bridge_contract::ClientFrame) -> Result<(), bridge_contract::ErrorPayload> {
-        match &self.session {
-            Session::Simulated(app) => app.handle(command).await,
-            Session::Ffmpeg(app) => app.handle(command).await,
-        }
+        self.session.handle(command).await
     }
 
     /// Why a benchmark may not start now, if a stream or a recording holds the encoder.
@@ -1184,13 +1203,38 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let log_dir = cli.log_dir.clone().map_or_else(logging::default_log_dir, Ok)?;
     let _log_guard = logging::init(&log_dir, &cli.log_filter)?;
+    // Before the ffmpeg probe: a second start only points at the running Bridge.
+    let slot = SessionSlot::default();
+    let desktop = match desktop::Desktop::start(&cli, &log_dir, &slot) {
+        desktop::Started::AlreadyRunning => {
+            tracing::info!(
+                port = cli.port,
+                "already running; the running Bridge was told and this start exits"
+            );
+            return Ok(());
+        }
+        desktop::Started::Desktop(desktop) => desktop,
+    };
     // The release build has no console, so without this line a busy port looks like nothing happened.
-    run(cli, &log_dir)
+    let result = run(cli, &log_dir, desktop.as_ref(), &slot)
         .await
-        .inspect_err(|error| tracing::error!(error = format!("{error:#}"), "bridge cannot run and exits"))
+        .inspect_err(|error| tracing::error!(error = format!("{error:#}"), "bridge cannot run and exits"));
+    let exit = match (result, desktop.as_ref()) {
+        (Ok(exit), _) => exit,
+        (Err(error), Some(desktop)) => {
+            // The tray shows the error and waits for Quit or Restart instead of vanishing.
+            desktop.fail(desktop::fail_reason(&error));
+            desktop.wait_for_exit().await
+        }
+        (Err(error), None) => return Err(error),
+    };
+    if let Some(desktop) = desktop {
+        desktop.finish(exit);
+    }
+    Ok(())
 }
 
-async fn run(cli: Cli, log_dir: &Path) -> Result<()> {
+async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot: &SessionSlot) -> Result<Exit> {
     let origins = cli.origins.len();
     let simulate = cli.simulate_output;
     let test_pattern = cli.test_pattern;
@@ -1220,6 +1264,7 @@ async fn run(cli: Cli, log_dir: &Path) -> Result<()> {
         .inspect_err(|error| tracing::error!(%error, "cannot start the device list; Studio sees no devices"))
         .ok();
 
+    let session_slot = Arc::clone(slot);
     let (server, _publisher) = Server::bind(
         Config {
             port: cli.port,
@@ -1237,7 +1282,7 @@ async fn run(cli: Cli, log_dir: &Path) -> Result<()> {
             },
         },
         move |publisher| {
-            App::new(
+            let app = App::new(
                 publisher,
                 modules,
                 choice,
@@ -1246,10 +1291,15 @@ async fn run(cli: Cli, log_dir: &Path) -> Result<()> {
                 hub.as_ref(),
                 Some(meter),
                 audio,
-            )
+            );
+            *session_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(app.session.clone());
+            app
         },
     )
     .await?;
+    if let Some(desktop) = desktop {
+        desktop.server_started(server.local_addr().port(), server.connections(), slot);
+    }
     let addr = server.local_addr();
 
     tracing::info!(
@@ -1270,17 +1320,52 @@ async fn run(cli: Cli, log_dir: &Path) -> Result<()> {
         "bridge started",
     );
 
+    // Why the server stops: a signal, or the tray's Quit, Restart or update.
+    let reason: Arc<OnceLock<Exit>> = Arc::default();
+    let why = Arc::clone(&reason);
+    let tray_exit = desktop.map(desktop::Desktop::exit_watch);
     server
-        .serve(async {
-            if let Err(error) = shutdown::wait_for_signal().await {
-                tracing::error!(%error, "cannot wait for a shutdown signal");
-            }
-        })
+        .serve(wait_for_stop(tray_exit, why))
         .await
         .context("http server failed")?;
+    let exit = reason.get().copied().unwrap_or(Exit::Quit);
+    if let Some(desktop) = desktop {
+        desktop.stopping();
+    }
+    slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    wind_down(
+        benchmark.as_ref().and_then(|slot| slot.get()),
+        trigger,
+        recorder_trigger,
+    )
+    .await;
+    tracing::info!("bridge stopped");
+    Ok(exit)
+}
+
+/// Waits for a signal or for the tray's Quit, Restart or update, and keeps which came first.
+async fn wait_for_stop(tray_exit: Option<watch::Receiver<Option<Exit>>>, why: Arc<OnceLock<Exit>>) {
+    let exit = tokio::select! {
+        result = shutdown::wait_for_signal() => {
+            if let Err(error) = result {
+                tracing::error!(%error, "cannot wait for a shutdown signal");
+            }
+            Exit::Quit
+        }
+        exit = desktop::wait_for_exit(tray_exit) => exit,
+    };
+    let _ = why.set(exit);
+}
+
+/// Stops what runs outside the server, at exit.
+async fn wind_down(
+    benchmark: Option<&Benchmark>,
+    trigger: Option<ShutdownTrigger>,
+    recorder_trigger: Option<ShutdownTrigger>,
+) {
     // The benchmark's encoder goes first, so it cannot hold a hardware session while the others
     // finish.
-    if let Some(benchmark) = benchmark.as_ref().and_then(|slot| slot.get()) {
+    if let Some(benchmark) = benchmark {
         benchmark.stop("no_clients").await;
     }
     // Both finish at once: a recording that needs its grace period does not delay the stream's.
@@ -1296,8 +1381,6 @@ async fn run(cli: Cli, log_dir: &Path) -> Result<()> {
             }
         }
     );
-    tracing::info!("bridge stopped");
-    Ok(())
 }
 
 /// Serves the platform's devices and, where windows are captured, its window list to Studio.

@@ -3736,7 +3736,7 @@ async function startBridge(sync, recordingDir = RECORDING_DIR) {
   fs.mkdirSync(LOG_DIR, { recursive: true });
   fs.mkdirSync(ASSET_DIR, { recursive: true });
   const child = track(
-    spawn(BRIDGE_EXE, ['--port', String(PORT), '--log-dir', LOG_DIR, '--asset-dir', ASSET_DIR, '--recording-dir', recordingDir, ...(ALLOW_MONITOR ? [] : ['--no-monitor']), ...(sync ? ['--av-sync-test'] : [])], {
+    spawn(BRIDGE_EXE, ['--port', String(PORT), '--no-tray', '--log-dir', LOG_DIR, '--asset-dir', ASSET_DIR, '--recording-dir', recordingDir, ...(ALLOW_MONITOR ? [] : ['--no-monitor']), ...(sync ? ['--av-sync-test'] : [])], {
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
       cwd: DIR,
