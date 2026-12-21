@@ -674,6 +674,40 @@ fn closing_a_page_frees_its_processes() {
 }
 
 #[test]
+fn a_second_host_starts_after_one_that_opened_no_page() {
+    // The end of a browser thread that was the last COM apartment of the program unloaded the
+    // composition library, and the next host crashed in `Compositor::new`. Its thread then never
+    // ended, so the end of the host waited out its time.
+    let mut rig = Rig::new(Timing::default());
+    for round in 0..3 {
+        std::thread::sleep(Duration::from_millis(200));
+        let started = Instant::now();
+        drop(rig.host.take());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "round {round}: the browser thread took {:?} to end",
+            started.elapsed()
+        );
+        rig.host = Some(
+            BrowserHost::start(
+                BrowserSettings {
+                    data_folder: rig.folder.clone(),
+                    bridge_port: 1,
+                },
+                Timing::default(),
+            )
+            .expect("the browser thread starts"),
+        );
+    }
+    let page = rig.open("/colours", 200, 100);
+    assert!(
+        wait(Duration::from_secs(30), || page.frame().is_some()),
+        "{:?}",
+        page.status()
+    );
+}
+
+#[test]
 fn opening_a_page_does_not_wait_for_the_browser() {
     let rig = Rig::new(Timing::default());
     let started = Instant::now();

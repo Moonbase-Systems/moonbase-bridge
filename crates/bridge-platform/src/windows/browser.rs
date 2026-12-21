@@ -61,6 +61,7 @@ use windows::Graphics::Capture::GraphicsCaptureItem;
 use windows::System::DispatcherQueueController;
 use windows::UI::Composition::{Compositor, ContainerVisual, Visual};
 use windows::Win32::Foundation::{CloseHandle, E_POINTER, HANDLE, HWND, RECT};
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::Threading::{GetCurrentThreadId, OpenProcess, PROCESS_TERMINATE, TerminateProcess};
 use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
@@ -360,6 +361,7 @@ impl std::fmt::Debug for BrowserHost {
 impl BrowserHost {
     /// Starts the thread. The environment starts with the first page.
     pub(crate) fn start(settings: BrowserSettings, timing: Timing) -> std::io::Result<Self> {
+        keep_com_loaded();
         let (commands, receiver) = mpsc::channel();
         let thread_id = Arc::new(AtomicU32::new(0));
         let link = Link {
@@ -466,6 +468,20 @@ impl Drop for BrowserHost {
             tracing::warn!("the browser thread did not end in time; Bridge leaves without it");
         }
     }
+}
+
+/// Keeps COM of the process up for good, once. `windows` caches agile activation factories
+/// (`Compositor`, `GraphicsCaptureItem`) in statics; when the browser thread is the last COM
+/// apartment of the process, its end unloads `dcomp.dll`, and the next host's `Compositor::new`
+/// calls into the unloaded library (0xc0000005).
+fn keep_com_loaded() {
+    static KEEP: std::sync::Once = std::sync::Once::new();
+    KEEP.call_once(|| {
+        // SAFETY: plain call; the cookie is never given back, so the MTA stays for the process.
+        if let Err(error) = unsafe { CoIncrementMTAUsage() } {
+            tracing::warn!(%error, "COM is not kept loaded for the browser");
+        }
+    });
 }
 
 /// Pings the browser thread, and when it is silent for too long fails every page and ends the
