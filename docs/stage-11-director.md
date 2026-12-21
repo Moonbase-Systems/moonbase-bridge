@@ -9,11 +9,15 @@ Bridge czyta `project.studio`, `scene.settings.director.enabled` i `project.sett
 Suma `target.personIds` kamer studia, których `sourceId` rysuje widoczny element sceny, w kolejności `studio.people`. Wspólna fixtura: `crates/bridge-project/tests/fixtures/studio/studio-room.json`.
 
 ## Kontrakt 1.14
-Flaga `director` (tylko z `audio_mix`), polecenie `director.setMode { mode: auto | manual }` i zdarzenie `director.state { mode, failed, decision, signals, scores }`. Pełny opis: `docs/contract.md` (po `media_control`). Typy: `crates/bridge-contract/src/director.rs`, przykłady: `tests/examples/director-*.json`.
+Flaga `director` (tylko z `audio_mix`), polecenie `director.setMode { mode: auto | manual }` i zdarzenie `director.state { mode, failed, decision, signals, scores }` (od 1.16 także `paused`). Pełny opis: `docs/contract.md` (po `media_control`). Typy: `crates/bridge-contract/src/director.rs`, przykłady: `tests/examples/director-*.json`.
 
 
 ## Kontrakt 1.15
 Cecha `director_modules`, polecenie `director.modules.install { id }` i zdarzenie `director.modules.state { modules }` (część H). Opis: `docs/contract.md`, a pobierany pakiet: sekcja „Pakiet twarzy (część H)” niżej.
+
+## Kontrakt 1.16 (część J)
+`program.setScene { sceneId, keepAuto? }` i `director.state.paused`. Z `keepAuto: true` wybór sceny w trybie `auto` zostawia automat, a scena spoza realizatora go wstrzymuje. Wznowienie: `director.setMode { auto }`. Opis: `docs/contract.md`, a zachowanie: sekcja „Wybór operatora w trybie Automat (część J)” niżej.
+
 ## Realizator na dźwięku (część E)
 Crate `crates/bridge-director`. Przepływ:
 
@@ -29,13 +33,13 @@ wątek miksera -> zadanie levels (15/s) -> publish_lossy(audio.levels) -> Studio
 
 zadanie gniazda -> App::handle
    director.setMode -> Handle::set_mode
-   program.setScene -> Handle::operator_scene(|| session.set_program_scene) -> tryb manual
+   program.setScene -> Handle::operator_scene(scene, keepAuto, || session.set_program_scene) -> manual albo wybór w auto / wstrzymanie
 App::snapshot -> Handle::repeat (po monitor.state)
 ```
 
 Kolejność blokad: bramka snapshot/polecenie serwera, potem `director.Shared`, potem `session.core`, potem `publisher.hub`. Wątek realizatora nie bierze bramki serwera.
 
-Wyścig z operatorem: wątek przełącza scenę pod blokadą `Shared` i po ponownym sprawdzeniu, że tryb to `auto`. Przyjęte `program.setScene` ustawia `manual` pod tą samą blokadą, więc spóźnione przełączenie automatu nie nadpisze wyboru operatora. Awaria (panika) wyłącza tylko automat: `failed: true`, tryb `manual`, `decision: null`; transmisja, RTMP i nagranie idą dalej.
+Wyścig z operatorem: wątek przełącza scenę pod blokadą `Shared` i po ponownym sprawdzeniu, że `mode == Auto && !failed && !paused && pick.is_none()`. Przyjęte `program.setScene` ustawia `manual` (albo, z `keepAuto`, wybór lub wstrzymanie) pod tą samą blokadą, więc spóźnione przełączenie automatu nie nadpisze wyboru operatora. Co tick wątek kopiuje `director.paused()` do `Shared.paused` (pomija, gdy czeka wybór albo wznowienie), więc inny projekt zdejmuje wstrzymanie także tam. `setMode auto` zawsze prosi o wznowienie, a realizator pomija prośbę, gdy nie jest wstrzymany. Wątek bierze `Shared` (wybór, wznowienie) przed odczytem widoku Programu: sesja wysyła nowy Program wewnątrz `apply`, pod tą blokadą, więc wybór widać dopiero, gdy jego scena jest już w `watch`. `Handle::evaluates` czyta `watch` przed zablokowaniem `Shared` (kolejność blokad `Shared`, `core`, `watch`). Awaria (panika) wyłącza tylko automat: `failed: true`, tryb `manual`, `decision: null`; transmisja, RTMP i nagranie idą dalej.
 
 ### Reguły
 Sygnały (`speaker`): na osobę z mikrofonem `speaking` (1/0 po podtrzymaniu `speakerHoldMs`) i `audio_level` (`(rmsDb + 60) / 60`), ważne 500 ms. Kanał mówi, gdy `rmsDb >= speechThresholdDb` i `rmsDb >= najgłośniejszy mikrofon - 12 dB` (przesłuch).
@@ -54,6 +58,24 @@ Decyzje przyjęte w tej części:
 2. Tryb zaczyna się jako `manual`, trwa do restartu Bridge i nie jest w dokumencie.
 
 Scenariusz z dwoma mikrofonami (test `two_microphones_drive_the_program`): Anna mówi, Program idzie na zbliżenie Anny (ocena około 0.97, ogólna około 0.61, zbliżenie Marka około 0.08); Marek zaczyna mówić po 6 s i dostaje Program; cisza po podtrzymaniu daje ogólną z powodem `silence_wide`; ręczne `setScene` przełącza na `manual`.
+
+## Wybór operatora w trybie Automat (część J)
+„Scena realizatora” to scena w `Stage::from_project(...).scenes` (włączona, ze studiem i z widoczną kamerą studia). Tablica bez `director` albo scena z ukrytą kamerą jest spoza realizatora.
+
+| Stan | Zdarzenie | Wynik |
+|---|---|---|
+| `manual` | `setScene` | Program, `manual`, `paused=false`, powód `operator` |
+| `auto` | `setScene` + `keepAuto`, scena realizatora | Program, `auto`, nowe ujęcie (`operator`, `minShotMs` od teraz) |
+| `auto` | `setScene` + `keepAuto`, scena spoza realizatora | Program, `auto`, `paused=true`, powód `operator`; sygnały i oceny dalej liczone |
+| `auto` | `setScene` bez `keepAuto` | `manual` (stare Studio) |
+| `auto`+`paused` | `setScene` + `keepAuto`, scena realizatora | `paused=false`, nowe ujęcie |
+| `auto`+`paused` | `setMode auto` | `paused=false`, ocena od razu (bez `minShotMs`; próg `switchMargin` obowiązuje, gdy na Programie jest scena realizatora) |
+| `auto`+`paused` | `setMode manual` | `manual`, `paused=false` |
+| `auto`+`paused` | edycja albo ponowne wczytanie tego samego projektu | wstrzymanie trwa |
+| `auto`+`paused` | inny projekt | `paused=false` |
+| dowolny | panika realizatora | `failed`, `manual`, `paused=false` |
+
+Logi: `the operator picked a scene in auto` (pola `scene`, `paused`), `the director resumes`, `the director decided`. Powód `operator` zostaje do pierwszego przełączenia automatu albo do wznowienia.
 
 ## Zasłonięcie obiektywu (część G)
 Analiza `occlusion` sprawdza, czy obiektyw kamery studia nie jest zasłonięty. Tylko w trybie `auto`.
@@ -115,6 +137,8 @@ Nie wykonana przy pisaniu części E. Bridge kompiluje się na Windows (`just bu
 Próba G (Windows, trzy kamery USB, dwa mikrofony, tryb Automat): karta „Sygnały” pokazuje trzy kamery „Obraz OK” w ciągu ok. 1 s (diody kamer spoza Programu się zapalają, to zamierzone); zasłonięcie dłonią na 5 s: po ok. 1 s „Zasłonięta”, Program schodzi z powodem „zasłonięty obiektyw”, scena ma ocenę bliską 0; po odsłonięciu ok. 2 s do „Obraz OK”. Fałszywe alarmy: szybki ruch dłoni, światło włączone i wyłączone na chwilę. Kapturek, palec przy soczewce, kartka, gładka ściana: zanotować. Tryb ręczny: wiersze kamer znikają po ok. 1,5 s, diody gasną po ok. 10 s. Zmiana trybu kamery w `auto`, potem zejście z `auto` (patrz ograniczenie wyżej). 5 minut w `auto` i 5 w ręcznym: CPU `moonbase-bridge.exe`, `renderFps`, `renderLateFrames`, linie `director frames` (`max_ms`) i `occlusion frame` (`mean`, `deviation`, `edges`) dla ujęcia zwykłego i zasłoniętego każdej kamery.
 
 Próba H (Windows, kamery USB, tryb Automat, pakiet pobrany): w Opcjach › Realizator pakiet „Wykrywanie twarzy” po pobraniu pokazuje „Zainstalowany”, a wiersz „Twarz w kadrze” jest aktywny. Karta „Sygnały”: kamery zbliżenia „Twarz widoczna”. Odwrócenie się plecami albo zasłonięcie twarzy na 3 s: po ok. 2 s „Brak twarzy”, Program schodzi z powodem „brak twarzy”, ocena sceny spada o 60% (waga 3); po powrocie ok. 0,5 s do „Twarz widoczna”. Fałszywe alarmy: okulary, maska, profil, słabe światło, twarz na plakacie. Zasłonięty obiektyw ma dać powód „zasłonięty obiektyw”, a nie „brak twarzy”; ujęcie ogólne nie ma napisu twarzy; Anna wychodzi z kadru, a mikrofon dalej łapie głos (scena Anny traci ocenę). W logu przy starcie: nazwy wejść i wyjść modelu (`the face model is loaded`). 30 minut w `auto` z transmisją bez błędów. Brak Visual C++ Redistributable: stan `failed` z `load_failed` i podpowiedzią. 5 minut w `auto`: CPU `moonbase-bridge.exe`, `renderFps`, `renderLateFrames`, linie `director faces` (`pictures`, `max_ms`; powyżej 50 ms architekt przełączy źródło obrazu na luminancję) i `face reading` (`faces`, `best_score`).
+
+Próba J (Windows, tryb Automat, Anna mówi, Program na zbliżeniu Anny): (1) scena Marka na Program: Program idzie na Marka, plakietka dalej „Automat”, po `minShotMs` automat wraca na Annę. (2) Scena spoza realizatora (tablica): „Automat wstrzymany”, „Wróć do automatu”, oceny się zmieniają, Program stoi przez 30 s mówienia. (3) „Wróć do automatu”: Program od razu na najlepszą scenę. (4) Wstrzymanie, potem „Ręczne przejęcie”, potem „Automat”. (5) Wstrzymanie, potem inny projekt: wstrzymanie znika; edycja tego samego: zostaje. (6) Studio 1.16 z Bridge 1.15: wybór sceny przełącza na ręczne, jak dotąd. W logu: `the operator picked a scene in auto`, `the director resumes`, `the director decided`.
 
 ## Pomiary
 (część G: obciążenie przy trzech kamerach) do uzupełnienia po próbie właściciela.
