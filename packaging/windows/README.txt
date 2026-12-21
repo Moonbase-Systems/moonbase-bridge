@@ -52,11 +52,10 @@ Dobrze wiedzieć
 - Program jest na licencji MIT lub Apache-2.0, do wyboru (pliki LICENSE-MIT.txt
   i LICENSE-APACHE.txt).
 - Program nie jest podpisany. Jeśli Windows pokaże „System Windows ochronił ten komputer”, kliknij
-  „Więcej informacji”, a potem „Uruchom mimo to”. Po pobraniu pliku przeglądarka też może
-  ostrzec, że jest rzadko pobierany; wybierz „Zachowaj”. Po pobraniu zipa możesz przed
-  rozpakowaniem kliknąć go prawym przyciskiem, wybrać Właściwości i zaznaczyć „Odblokuj”. Gdzie jest włączona
-  Inteligentna kontrola aplikacji, niepodpisane programy są blokowane i nie ma wyjątku dla
-  jednego z nich.
+  „Więcej informacji”, a potem „Uruchom mimo to”. Po pobraniu pliku przeglądarka też może ostrzec,
+  że jest rzadko pobierany; wybierz „Zachowaj”. Po pobraniu zipa możesz przed rozpakowaniem kliknąć
+  go prawym przyciskiem, wybrać Właściwości i zaznaczyć „Odblokuj”. Gdzie jest włączona Inteligentna
+  kontrola aplikacji, niepodpisane programy są blokowane i nie ma wyjątku dla jednego z nich.
 - Dzienniki: %LOCALAPPDATA%\MoonBase\Bridge\logs
 - Kamery i mikrofony: Ustawienia Windows, Prywatność, dostęp dla aplikacji klasycznych.
 - Licencje: THIRD-PARTY-NOTICES.txt i folder licenses. ffmpeg.exe jest na licencji GPLv3, źródła
@@ -117,9 +116,10 @@ Good to know
 - The program is under MIT or Apache-2.0, at your option (files LICENSE-MIT.txt and
   LICENSE-APACHE.txt).
 - The program is not signed. If Windows shows "Windows protected your PC", click "More info", then
-  "Run anyway". The browser may also warn that the file is rarely downloaded; choose "Keep". If you downloaded the zip, you can right-click it before unpacking, choose
-  Properties and tick "Unblock". Where Smart App Control is on, unsigned programs are blocked and
-  there is no exception for one program.
+  "Run anyway". The browser may also warn that the file is rarely downloaded; choose "Keep". If you
+  downloaded the zip, you can right-click it before unpacking, choose Properties and tick "Unblock".
+  Where Smart App Control is on, unsigned programs are blocked and there is no exception for one
+  program.
 - Logs: %LOCALAPPDATA%\MoonBase\Bridge\logs
 - Cameras and microphones: Windows Settings, Privacy, access for desktop apps.
 - Licenses: THIRD-PARTY-NOTICES.txt and the licenses folder. ffmpeg.exe is under the GPLv3; its
