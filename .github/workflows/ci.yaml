@@ -59,7 +59,7 @@ jobs:
         run: node tools/notices.mjs --check
       - name: Install NSIS and 7-Zip for the installer test
         if: matrix.os == 'linux'
-        run: sudo apt-get update && sudo apt-get install -y nsis=3.09-4ubuntu1 7zip
+        run: sudo apt-get update && sudo apt-get install -y nsis 7zip
       - name: Tool tests
         if: matrix.os == 'linux'
         run: node --test tools/*.test.mjs
