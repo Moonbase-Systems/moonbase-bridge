@@ -264,6 +264,16 @@ transition-win seconds="10" size="1080p" fps="60":
 test-win:
     cargo xwin test --target {{ win_target }} --workspace
 
+# Clippy for the Windows crates, as CI would run it
+[linux]
+lint-win:
+    cargo xwin clippy --target {{ win_target }} -p bridge-platform -p bridge-audio -p bridge-encoder -p bridge-tray -p moonbase-bridge --all-targets -- -D warnings
+
+# Show the real tray icon in each state for a few seconds (ignored test, needs a desktop)
+[linux]
+tray-win:
+    cargo xwin test --target {{ win_target }} -p bridge-tray -- --ignored --nocapture visible_icon
+
 # Remove the D3D12 device in the middle of a stream and check the stream has no gap (D12)
 [linux]
 recovery-win:

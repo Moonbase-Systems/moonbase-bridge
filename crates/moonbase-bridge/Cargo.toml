@@ -19,6 +19,7 @@ bridge-platform.workspace = true
 bridge-render.workspace = true
 bridge-server.workspace = true
 bridge-session.workspace = true
+bridge-tray.workspace = true
 clap.workspace = true
 directories.workspace = true
 serde_json.workspace = true
