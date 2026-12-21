@@ -93,6 +93,10 @@ pub const FEATURE_DIRECTOR: &str = "director";
 /// is sent. Bridge downloads analysis packages for the director. Added in 1.16.
 pub const FEATURE_DIRECTOR_MODULES: &str = "director_modules";
 
+/// `capabilities.features` value: `hotkeys.set` works and `hotkeys.state` is sent. Bridge switches
+/// Program on a key pressed in any program. Windows only. Added in 1.19.
+pub const FEATURE_GLOBAL_HOTKEYS: &str = "global_hotkeys";
+
 /// A GPU adapter Bridge can render with. Added in 1.5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

@@ -18,6 +18,7 @@ use crate::event::{
     AudioLevels, DevicesChanged, OverlayVoiceEnded, RuntimeStats, SourceError, SourceRecovered, WindowsListed,
 };
 use crate::hello::{BridgeHello, ClientHello};
+use crate::hotkeys::{HotkeysSet, HotkeysStatePayload};
 use crate::ids::RequestId;
 use crate::state::{
     BenchmarkStatePayload, MediaStatePayload, MonitorStatePayload, RecordingStatePayload, RtmpStatePayload,
@@ -60,6 +61,7 @@ pub const CLIENT_COMMANDS: &[&str] = &[
     "director.setMode",
     "director.pause",
     "director.modules.install",
+    "hotkeys.set",
 ];
 
 /// Payload of a command that takes no parameters.
@@ -164,6 +166,10 @@ pub enum ClientFrame {
         id: RequestId,
         payload: DirectorModulesInstall,
     },
+    /// Replace the global hotkeys and turn them on or off. Sent with `global_hotkeys` only.
+    /// Added in 1.19.
+    #[serde(rename = "hotkeys.set")]
+    HotkeysSet { id: RequestId, payload: HotkeysSet },
 }
 
 /// A frame Bridge sends.
@@ -233,6 +239,9 @@ pub enum ServerFrame {
     /// Added in 1.16.
     #[serde(rename = "director.modules.state")]
     DirectorModulesState { payload: DirectorModulesStatePayload },
+    /// The global hotkeys Bridge holds. Sent with `global_hotkeys` only. Added in 1.19.
+    #[serde(rename = "hotkeys.state")]
+    HotkeysState { payload: HotkeysStatePayload },
 }
 
 /// Failure of [`parse_client_frame`].

@@ -453,6 +453,14 @@ impl<O: Output> Shared<O> {
                 details: None,
             });
         }
+        if let ClientFrame::HotkeysSet { .. } = frame {
+            // Bridge's executable answers this when it has global hotkeys; without them it lands here.
+            return Err(ErrorPayload {
+                code: ErrorCode::NotSupported,
+                message: "this Bridge has no global hotkeys".to_owned(),
+                details: None,
+            });
+        }
         if let ClientFrame::RecordingOpenFolder { .. } = frame {
             // Bridge's executable answers this before it gets here: it owns the folder.
             return Err(ErrorPayload {
