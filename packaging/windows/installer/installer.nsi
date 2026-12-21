@@ -38,6 +38,12 @@ SetCompressor ${COMPRESSOR}
 !define STOP_LNK_EN "Stop ${APP_NAME}"
 !define STOP_LNK_PL "Zatrzymaj ${APP_NAME}"
 
+; The icon of setup.exe and uninstall.exe. MUI wants these before MUI2.nsh is included.
+!ifdef ICON
+  !define MUI_ICON "${ICON}"
+  !define MUI_UNICON "${ICON}"
+!endif
+
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
@@ -51,6 +57,9 @@ SetCompressor ${COMPRESSOR}
 !insertmacro GetSize
 !insertmacro un.GetParameters
 !insertmacro un.GetOptions
+
+Var MbbLaunch
+Var MbbWaitPid
 
 Name "${APP_NAME}"
 OutFile "${OUT_FILE}"
@@ -144,6 +153,18 @@ BrandingText "${APP_NAME} ${VERSION}"
 !insertmacro MBB_STOP_FUNCS ""
 !insertmacro MBB_STOP_FUNCS "un."
 
+; Update from the tray: the running Bridge exits by itself, so wait for it (at most 30 s) before the
+; force-stop in MbbEnsureStopped. MbbWaitPid is 0 or a positive process id.
+Function MbbWaitForPid
+  ${If} $MbbWaitPid > 0
+    System::Call 'kernel32::OpenProcess(i 0x00100000, i 0, i $MbbWaitPid)p.r0'
+    ${If} $0 <> 0
+      System::Call 'kernel32::WaitForSingleObject(p r0, i 30000)i.r1'
+      System::Call 'kernel32::CloseHandle(p r0)i.r1'
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
 ; Interactive only: Bridge copies in other folders are not stopped, the user is told.
 Function MbbWarnOthers
   System::Call 'kernel32::SetEnvironmentVariable(t "MBB_DIR", t "$INSTDIR")i'
@@ -217,6 +238,7 @@ VIProductVersion "${VERSION4}"
 
 Section "$(SEC_MAIN)" SecMain
   SectionIn RO
+  Call MbbWaitForPid
   Call MbbEnsureStopped
   !insertmacro MBB_INSTALL_FILES
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -234,6 +256,7 @@ Section "$(SEC_MAIN)" SecMain
   WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "Moonbase Systems"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\moonbase-bridge.exe"
   WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "${UNINST_KEY}" "BridgeRunCommand" '"$INSTDIR\moonbase-bridge.exe"${EXTRA_ARGS}'
   WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegStr HKCU "${UNINST_KEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
   WriteRegStr HKCU "${UNINST_KEY}" "URLInfoAbout" "${REPO_URL}"
@@ -322,6 +345,39 @@ Function .onInit
     ${EndIf}
   ${EndIf}
 
+  StrCpy $MbbLaunch 0
+  ClearErrors
+  ${GetOptions} $R0 "/LAUNCH=" $R1
+  ${IfNot} ${Errors}
+  ${AndIf} $R1 == "1"
+    StrCpy $MbbLaunch 1
+  ${EndIf}
+  StrCpy $MbbWaitPid 0
+  ClearErrors
+  ${GetOptions} $R0 "/WAITPID=" $R1
+  ${IfNot} ${Errors}
+    ; Only digits count: anything else becomes 0 (no wait).
+    StrCpy $R2 $R1
+    StrCpy $R3 0
+    ${If} $R2 != ""
+      ${Do}
+        StrCpy $R4 $R2 1 $R3
+        ${If} $R4 == ""
+          ${ExitDo}
+        ${EndIf}
+        ${If} $R4 < "0"
+        ${OrIf} $R4 > "9"
+          StrCpy $R2 ""
+          ${ExitDo}
+        ${EndIf}
+        IntOp $R3 $R3 + 1
+      ${Loop}
+    ${EndIf}
+    ${If} $R2 != ""
+      IntOp $MbbWaitPid $R2 + 0
+    ${EndIf}
+  ${EndIf}
+
   ; A silent install skips the folder page, so the folder is checked here.
   ${If} ${Silent}
     Call MbbDirBad
@@ -329,6 +385,22 @@ Function .onInit
       SetErrorLevel 5
       Abort
     ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+; An update started from the tray brings Bridge back: the new one after a good install ...
+Function .onInstSuccess
+  ${If} ${Silent}
+  ${AndIf} $MbbLaunch == 1
+    Call LaunchBridge
+  ${EndIf}
+FunctionEnd
+
+; ... and the old one when the install failed (it was stopped for the install).
+Function .onInstFailed
+  ${If} $MbbLaunch == 1
+  ${AndIf} ${FileExists} "$INSTDIR\moonbase-bridge.exe"
+    Call LaunchBridge
   ${EndIf}
 FunctionEnd
 
@@ -370,6 +442,10 @@ Section "un.$(UN_MAIN)" SecUnMain
   DeleteRegValue HKCU "${RUN_KEY}" "${APP_NAME}"
   DeleteRegValue HKCU "${APPROVED_KEY}" "${APP_NAME}"
   DeleteRegKey HKCU "${UNINST_KEY}"
+  ; Downloaded updates are never user data.
+  ${If} "${DATA_DIR}" != ""
+    RMDir /r "${DATA_DIR}\updates"
+  ${EndIf}
   SetOutPath "$TEMP"
   RMDir "$INSTDIR"
 SectionEnd

@@ -482,6 +482,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "bridge-tray"
+version = "0.2.0"
+dependencies = [
+ "bridge-platform",
+ "http",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1626,6 +1643,7 @@ dependencies = [
  "bridge-render",
  "bridge-server",
  "bridge-session",
+ "bridge-tray",
  "clap",
  "directories",
  "serde_json",
