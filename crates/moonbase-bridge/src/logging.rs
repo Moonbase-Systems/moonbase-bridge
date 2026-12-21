@@ -46,6 +46,18 @@ pub(crate) fn default_asset_dir() -> Result<PathBuf> {
     })
 }
 
+/// Per-user folder for downloaded installers (the tray's updater):
+/// `%LOCALAPPDATA%\MoonBase\Bridge\updates` on Windows, the Linux layout elsewhere.
+#[cfg_attr(not(windows), allow(dead_code, reason = "only the Windows tray stores downloads"))]
+pub(crate) fn update_dir() -> Result<PathBuf> {
+    let dirs = BaseDirs::new().context("cannot determine the user's home directory")?;
+    Ok(if cfg!(windows) {
+        dirs.data_local_dir().join("MoonBase").join("Bridge").join("updates")
+    } else {
+        dirs.data_local_dir().join("moonbase").join("bridge").join("updates")
+    })
+}
+
 /// Where recordings go: `MoonBase` in the user's Videos folder, or in the home folder when the
 /// system names no Videos folder. The folder is made when a recording starts.
 pub(crate) fn default_recording_dir() -> Result<PathBuf> {
@@ -134,6 +146,18 @@ mod tests {
             Path::new("/home/ola/Wideo/MoonBase")
         );
         assert_eq!(recording_dir_in(None, home), Path::new("/home/ola/MoonBase"));
+    }
+
+    #[test]
+    fn update_dir_ends_with_bridge_updates() {
+        let dir = update_dir().unwrap();
+        let tail: Vec<_> = dir
+            .components()
+            .rev()
+            .take(3)
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect();
+        assert_eq!(tail, ["updates", "bridge", "moonbase"]);
     }
 
     #[test]

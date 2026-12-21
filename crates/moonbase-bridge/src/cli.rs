@@ -86,6 +86,21 @@ pub(crate) struct Cli {
     #[arg(long, env = "MOONBASE_BRIDGE_NO_MONITOR")]
     pub(crate) no_monitor: bool,
 
+    /// No tray icon, no menu and no update checks (tests and diagnostics). Accepted and ignored
+    /// where there is no tray.
+    #[arg(long, env = "MOONBASE_BRIDGE_NO_TRAY")]
+    pub(crate) no_tray: bool,
+
+    /// No automatic update checks; "Check for updates" in the tray menu still works. Accepted and
+    /// ignored where there is no tray.
+    #[arg(long, env = "MOONBASE_BRIDGE_NO_UPDATE_CHECK")]
+    pub(crate) no_update_check: bool,
+
+    /// The tray icon is added hidden and shows no balloons (smoke tests). Accepted and ignored
+    /// where there is no tray.
+    #[arg(long, hide = true, env = "MOONBASE_BRIDGE_TRAY_HIDDEN")]
+    pub(crate) tray_hidden: bool,
+
     /// Most source previews (`/sources/{id}.mjpeg`) open at once. Another one gets `503`.
     #[arg(long, env = "MOONBASE_BRIDGE_MAX_PREVIEWS", default_value_t = crate::previews::DEFAULT_MAX)]
     pub(crate) max_previews: usize,
@@ -133,6 +148,9 @@ mod tests {
         assert!(!cli.audio_test_tone);
         assert!(!cli.av_sync_test);
         assert!(!cli.no_monitor);
+        assert!(!cli.no_tray);
+        assert!(!cli.no_update_check);
+        assert!(!cli.tray_hidden);
         assert_eq!(cli.capture_path, CapturePathChoice::Auto);
         assert_eq!(cli.ffmpeg, None);
         assert_eq!(cli.recording_dir, None);
@@ -201,6 +219,24 @@ mod tests {
     fn no_monitor_flag() {
         let cli = Cli::try_parse_from(["moonbase-bridge", "--no-monitor"]).unwrap();
         assert!(cli.no_monitor);
+    }
+
+    #[test]
+    fn tray_flags() {
+        let cli = Cli::try_parse_from(["moonbase-bridge", "--no-tray", "--no-update-check", "--tray-hidden"]).unwrap();
+        assert!(cli.no_tray);
+        assert!(cli.no_update_check);
+        assert!(cli.tray_hidden);
+        let cli = Cli::try_parse_from(["moonbase-bridge", "--no-update-check"]).unwrap();
+        assert!(!cli.no_tray && cli.no_update_check && !cli.tray_hidden);
+    }
+
+    #[test]
+    fn tray_flags_are_in_the_help_except_the_hidden_one() {
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("--no-tray"));
+        assert!(help.contains("--no-update-check"));
+        assert!(!help.contains("--tray-hidden"));
     }
 
     #[test]
