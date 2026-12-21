@@ -28,6 +28,10 @@ pub const ID_RESTART: u16 = 7;
 pub const ID_QUIT: u16 = 8;
 /// Id of the logoff command; never in a menu.
 pub const ID_SESSION_ENDING: u16 = 9;
+/// Menu id of "Stop stream".
+pub const ID_STOP_STREAM: u16 = 10;
+/// Menu id of "Stop recording".
+pub const ID_STOP_RECORDING: u16 = 11;
 
 /// The stable menu id of `command`.
 pub const fn id_of(command: Command) -> u16 {
@@ -41,6 +45,8 @@ pub const fn id_of(command: Command) -> u16 {
         Command::Restart => ID_RESTART,
         Command::Quit => ID_QUIT,
         Command::SessionEnding => ID_SESSION_ENDING,
+        Command::StopStream => ID_STOP_STREAM,
+        Command::StopRecording => ID_STOP_RECORDING,
     }
 }
 
@@ -185,16 +191,30 @@ fn update_entries(view: &TrayView, language: Language) -> Vec<Entry> {
 
 /// The menu for a view.
 ///
-/// Header, status, separator, Open Studio, the update items, separator, logs, autostart,
-/// separator, Restart, Quit. Disabled lines have no id. At most one item is bold: the update
-/// action when there is one, else "Open MoonBase Studio" (when it works; none while Bridge is not running).
+/// Header, status, "Stop stream" and "Stop recording" while live, separator, Open Studio, the
+/// update items, separator, logs, autostart, separator, Restart, Quit. Disabled lines have no id.
+/// At most one item is bold: the first stop item while live, else the update action when there is
+/// one, else "Open MoonBase Studio" (when it works; none while Bridge is not running).
 pub fn entries(view: &TrayView, language: Language) -> Vec<Entry> {
     let header_key = if view.portable { "header.zip" } else { "header" };
     let mut out = vec![
         info(fill(language, header_key, &[("version", &view.version)])),
         info(status_line(view, language)),
-        separator(),
     ];
+    if view.live.streaming {
+        out.push(item(Command::StopStream, lookup(language, "stop_stream").to_owned()));
+    }
+    if view.live.recording {
+        out.push(item(
+            Command::StopRecording,
+            lookup(language, "stop_recording").to_owned(),
+        ));
+    }
+    // The first stop item is the bold default while live.
+    if view.live.any() {
+        out[2].default = true;
+    }
+    out.push(separator());
     let mut studio = item(Command::OpenStudio, lookup(language, "open_studio").to_owned());
     studio.enabled = !matches!(view.status, Status::Failed(_));
     out.push(studio);
@@ -209,6 +229,11 @@ pub fn entries(view: &TrayView, language: Language) -> Vec<Entry> {
     out.push(separator());
     out.push(item(Command::Restart, lookup(language, "restart").to_owned()));
     out.push(item(Command::Quit, lookup(language, "quit").to_owned()));
+    if view.live.any() {
+        for entry in out.iter_mut().skip(3) {
+            entry.default = false;
+        }
+    }
     if !out.iter().any(|entry| entry.default)
         && let Some(entry) = out.iter_mut().find(|e| e.id == Some(ID_OPEN_STUDIO) && e.enabled)
     {
@@ -229,6 +254,8 @@ pub fn command_for(id: u16) -> Option<Command> {
         Command::Restart,
         Command::Quit,
         Command::SessionEnding,
+        Command::StopStream,
+        Command::StopRecording,
     ]
     .into_iter()
     .find(|command| id_of(*command) == id)
@@ -653,6 +680,8 @@ mod tests {
             Command::Restart,
             Command::Quit,
             Command::SessionEnding,
+            Command::StopStream,
+            Command::StopRecording,
         ];
         let mut ids = std::collections::HashSet::new();
         for command in all {
@@ -663,6 +692,8 @@ mod tests {
         assert_eq!(command_for(1000), None);
         assert_eq!(ID_OPEN_STUDIO, 1);
         assert_eq!(ID_QUIT, 8);
+        assert_eq!(ID_STOP_STREAM, 10);
+        assert_eq!(ID_STOP_RECORDING, 11);
     }
 
     #[test]
@@ -851,5 +882,105 @@ mod tests {
             Language::English,
         );
         assert_eq!(title, "You have the latest version");
+    }
+
+    fn live_view(streaming: bool, recording: bool) -> TrayView {
+        TrayView {
+            live: Live { streaming, recording },
+            ..view()
+        }
+    }
+
+    fn stop_items(list: &[Entry]) -> Vec<(Command, bool)> {
+        list.iter()
+            .filter_map(|e| {
+                let command = command_for(e.id?)?;
+                matches!(command, Command::StopStream | Command::StopRecording).then_some((command, e.default))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn stop_items_streaming_only() {
+        let list = entries(&live_view(true, false), Language::Polish);
+        assert_eq!(list[2].label, "Zatrzymaj transmisję");
+        assert!(list[2].enabled && list[2].default);
+        assert!(list[3].separator);
+        assert_eq!(list[4].label, "Otwórz MoonBase Studio");
+        assert!(!list[4].default);
+        assert_eq!(stop_items(&list), [(Command::StopStream, true)]);
+    }
+
+    #[test]
+    fn stop_items_recording_only() {
+        let list = entries(&live_view(false, true), Language::English);
+        assert_eq!(list[2].label, "Stop recording");
+        assert!(list[2].default);
+        assert!(list[3].separator);
+        assert_eq!(stop_items(&list), [(Command::StopRecording, true)]);
+    }
+
+    #[test]
+    fn stop_items_both() {
+        let list = entries(&live_view(true, true), Language::Polish);
+        assert_eq!(list[2].label, "Zatrzymaj transmisję");
+        assert_eq!(list[3].label, "Zatrzymaj nagrywanie");
+        assert!(list[4].separator);
+        assert_eq!(
+            stop_items(&list),
+            [(Command::StopStream, true), (Command::StopRecording, false)]
+        );
+        assert_eq!(list.iter().filter(|e| e.default).count(), 1);
+    }
+
+    #[test]
+    fn stop_items_with_an_update_available() {
+        for install in [true, false] {
+            let v = TrayView {
+                update: UpdateView::Available {
+                    version: "0.1.2".into(),
+                    install,
+                },
+                ..live_view(true, true)
+            };
+            let list = entries(&v, Language::Polish);
+            assert_eq!(list.iter().filter(|e| e.default).count(), 1);
+            assert!(list[2].default);
+            assert_eq!(stop_items(&list).len(), 2);
+            assert!(list.iter().any(|e| e.label.contains("0.1.2")));
+        }
+    }
+
+    #[test]
+    fn stop_items_in_every_state_while_live_and_never_when_idle() {
+        for status in all_statuses() {
+            for update in all_updates() {
+                let v = TrayView {
+                    status,
+                    update,
+                    ..view()
+                };
+                assert!(stop_items(&entries(&v, Language::English)).is_empty());
+                let v = TrayView {
+                    live: Live {
+                        streaming: true,
+                        recording: true,
+                    },
+                    ..v
+                };
+                let list = entries(&v, Language::English);
+                assert_eq!(stop_items(&list).len(), 2, "{v:?}");
+                assert_eq!(list.iter().filter(|e| e.default).count(), 1, "{v:?}");
+                assert!(list[2].default && list[4].separator);
+            }
+        }
+    }
+
+    #[test]
+    fn stop_clicks_send_without_confirmation() {
+        let v = live_view(true, true);
+        for command in [Command::StopStream, Command::StopRecording] {
+            assert_eq!(click(command, &v, Language::Polish), Click::Send(command));
+        }
     }
 }

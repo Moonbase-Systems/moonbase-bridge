@@ -16,6 +16,8 @@ pub fn polish(key: &str) -> Option<&'static str> {
         "status.stopping" => "Zamykanie…",
         "status.failed.port" => "Nie działa: port {port} jest zajęty",
         "status.failed.other" => "Nie działa: nie udało się uruchomić",
+        "stop_stream" => "Zatrzymaj transmisję",
+        "stop_recording" => "Zatrzymaj nagrywanie",
         "open_studio" => "Otwórz MoonBase Studio",
         "check" => "Sprawdź aktualizacje",
         "checking" => "Sprawdzanie aktualizacji…",
