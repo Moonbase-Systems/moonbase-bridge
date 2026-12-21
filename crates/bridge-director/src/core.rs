@@ -5,10 +5,13 @@ use bridge_contract::{
     SceneScore, Signal, director_reason,
 };
 
-use crate::analyzer::{Analyzer, AnalyzerInput, CameraFrame};
+use crate::analyzer::{Analyzer, AnalyzerInput, CameraFrame, FaceReading};
 use crate::decide::{Timing, decide};
+use crate::face::FaceAnalyzer;
 use crate::occlusion::OcclusionAnalyzer;
-use crate::rules::{OcclusionRule, PriorityRule, RULE_OCCLUSION, Rule, Score, ShotRule, SpeakerRule, score_scenes};
+use crate::rules::{
+    FaceRule, OcclusionRule, PriorityRule, RULE_FACE, RULE_OCCLUSION, Rule, Score, ShotRule, SpeakerRule, score_scenes,
+};
 use crate::signal::SignalBoard;
 use crate::speaker::SpeakerAnalyzer;
 use crate::stage::Stage;
@@ -53,18 +56,20 @@ impl std::fmt::Debug for Director {
 }
 
 impl Director {
-    /// The speaker analysis and the three rules.
+    /// The speaker, occlusion and face analyses and their rules.
     pub fn standard() -> Self {
         Self::new(
             vec![
                 Box::new(SpeakerAnalyzer::default()),
                 Box::new(OcclusionAnalyzer::default()),
+                Box::new(FaceAnalyzer::default()),
             ],
             vec![
                 Box::new(SpeakerRule),
                 Box::new(ShotRule),
                 Box::new(PriorityRule),
                 Box::new(OcclusionRule),
+                Box::new(FaceRule),
             ],
         )
     }
@@ -169,6 +174,19 @@ impl Director {
         }
     }
 
+    /// Feed one face reading of the downloaded package to the analyses that read faces.
+    pub fn on_faces(&mut self, reading: &FaceReading, now_ms: u64) {
+        let mut out = Vec::new();
+        for analyzer in &mut self.analyzers {
+            if analyzer.inputs().contains(&AnalyzerInput::Faces) {
+                analyzer.on_faces(reading, &self.stage, now_ms, &mut out);
+            }
+        }
+        for observation in out {
+            self.board.put(observation);
+        }
+    }
+
     /// Prune signals, score the scenes, and in auto mode say where to switch.
     pub fn evaluate(&mut self, now_ms: u64) -> Option<SceneId> {
         self.board.prune(now_ms);
@@ -204,7 +222,8 @@ impl Director {
         let left = self.program.replace(scene.clone());
         self.seen_program = true;
         self.last_change_ms = Some(now_ms);
-        // Leaving a scene with a covered camera for one without says so.
+        // Leaving a scene with a covered camera for one without says so. A covered camera also
+        // "sees no face", so the covered lens comes first, then the missing face.
         let covered = match (
             self.occluded_camera_of(left.as_ref(), now_ms),
             self.occluded_camera_of(Some(&scene), now_ms),
@@ -212,18 +231,52 @@ impl Director {
             (Some(camera_id), None) => Some(camera_id),
             _ => None,
         };
-        self.decision = Some(match covered {
-            Some(camera_id) => Decision {
+        let faceless = if covered.is_some() {
+            None
+        } else {
+            match (
+                self.faceless_camera_of(left.as_ref(), now_ms),
+                self.faceless_camera_of(Some(&scene), now_ms),
+            ) {
+                (Some(camera_id), None) => Some(camera_id),
+                _ => None,
+            }
+        };
+        let because = |code: &str, camera_id: String| DecisionReason {
+            code: code.to_owned(),
+            person_id: None,
+            camera_id: Some(camera_id),
+        };
+        self.decision = Some(match (covered, faceless) {
+            (Some(camera_id), _) => Decision {
                 scene_id: scene,
                 at_ms: now_ms,
-                reason: DecisionReason {
-                    code: director_reason::CAMERA_OCCLUDED.to_owned(),
-                    person_id: None,
-                    camera_id: Some(camera_id),
-                },
+                reason: because(director_reason::CAMERA_OCCLUDED, camera_id),
             },
-            None => self.decision_for(scene, now_ms),
+            (None, Some(camera_id)) => Decision {
+                scene_id: scene,
+                at_ms: now_ms,
+                reason: because(director_reason::FACE_MISSING, camera_id),
+            },
+            (None, None) => self.decision_for(scene, now_ms),
         });
+    }
+
+    /// First close or medium camera of `scene` that sees no face, in studio order, if the
+    /// director evaluates the scene and `face` counts in the score.
+    fn faceless_camera_of(&self, scene: Option<&SceneId>, now_ms: u64) -> Option<String> {
+        if !self.stage.weights.get(RULE_FACE).is_some_and(|weight| *weight > 0.0) {
+            return None;
+        }
+        let faceless = self.board.faceless_cameras(now_ms);
+        self.stage
+            .scenes
+            .iter()
+            .find(|candidate| Some(&candidate.scene_id) == scene)?
+            .cameras
+            .iter()
+            .find(|camera| camera.wants_face() && faceless.contains(&camera.camera_id))
+            .map(|camera| camera.camera_id.clone())
     }
 
     /// First covered camera of `scene` in studio order, if the director evaluates the scene.
@@ -679,5 +732,87 @@ mod tests {
                 .iter()
                 .any(|c| c.rule == "occlusion" && c.value < 0.0)
         );
+    }
+
+    fn face_reading(d: &mut Director, now: u64, camera: &str, faces: u32) {
+        d.on_faces(
+            &FaceReading {
+                camera_id: camera.to_owned(),
+                faces,
+                best_score: if faces > 0 { 0.9 } else { 0.0 },
+            },
+            now,
+        );
+    }
+
+    /// Anna speaks; `camera-1` sees no face from 10 s to 20 s. `cover` also covers its lens.
+    fn run_faces(d: &mut Director, cover: bool) -> Vec<(u64, SceneId, DecisionReason)> {
+        run_faces_from(d, cover, 10_000)
+    }
+
+    /// As `run_faces`, with the face missing from `lost_ms` to 20 s.
+    fn run_faces_from(d: &mut Director, cover: bool, lost_ms: u64) -> Vec<(u64, SceneId, DecisionReason)> {
+        let mut changes = Vec::new();
+        for now in (0..=24_000).step_by(50) {
+            feed(d, now, LOUD, QUIET);
+            if now % 250 == 0 {
+                feed_frames(d, now, cover && (10_000..20_000).contains(&now));
+            }
+            if now % 500 == 0 {
+                face_reading(d, now, "camera-1", u32::from(!(lost_ms..20_000).contains(&now)));
+            }
+            if let Some(target) = tick(d, now) {
+                changes.push((now, target, d.summary().1.expect("decision").reason));
+            }
+        }
+        changes
+    }
+
+    #[test]
+    fn a_lost_face_takes_program_away_and_gives_it_back() {
+        let mut d = director(DirectorMode::Auto, "scene-anna");
+        let changes = run_faces(&mut d, false);
+        let [(away_at, away, why_away), (back_at, back, why_back)] = &changes[..] else {
+            panic!("two switches: {changes:?}")
+        };
+        assert!((12_000..=13_000).contains(away_at), "{away_at}");
+        assert_eq!(*away, id("scene-wide"));
+        assert_eq!(why_away.code, director_reason::FACE_MISSING);
+        assert_eq!(why_away.camera_id.as_deref(), Some("camera-1"));
+        assert_eq!(why_away.person_id, None);
+        assert!((20_500..=23_000).contains(back_at), "{back_at}");
+        assert_eq!(*back, id("scene-anna"));
+        assert_eq!(why_back.code, director_reason::SPEAKER);
+        assert_eq!(why_back.person_id.as_deref(), Some("anna"));
+    }
+
+    #[test]
+    fn a_covered_lens_wins_over_a_lost_face() {
+        // A light face weight does not switch alone, so the face is already missing (from 10 s, lost at 8 s)
+        // when the covered lens (from 10 s, on after 1 s) makes the director leave: both reasons
+        // are there and the covered lens comes first.
+        let mut d = director(DirectorMode::Auto, "scene-anna");
+        let mut stage = stage_two_people();
+        stage.weights.insert("face".to_owned(), 2.0);
+        d.set_stage(stage, false);
+        let changes = run_faces_from(&mut d, true, 8_000);
+        let (away_at, away, why_away) = changes.first().expect("a switch");
+        assert!((11_000..=12_000).contains(away_at), "{away_at}");
+        assert_eq!(*away, id("scene-wide"));
+        assert_eq!(why_away.code, director_reason::CAMERA_OCCLUDED);
+        assert_eq!(why_away.camera_id.as_deref(), Some("camera-1"));
+    }
+
+    #[test]
+    fn without_face_readings_nothing_changes() {
+        let mut d = director(DirectorMode::Auto, "scene-anna");
+        let changes = run_cover(&mut d);
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].2.code, director_reason::CAMERA_OCCLUDED);
+        let mut d = director(DirectorMode::Auto, "scene-anna");
+        for now in (0..=12_000).step_by(50) {
+            feed(&mut d, now, LOUD, QUIET);
+            assert_eq!(tick(&mut d, now), None, "{now}");
+        }
     }
 }

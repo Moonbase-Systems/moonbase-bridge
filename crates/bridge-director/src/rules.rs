@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use bridge_contract::SceneId;
 
+use crate::face::FACE;
 use crate::occlusion::OCCLUSION;
 use crate::signal::SignalBoard;
 use crate::stage::{CandidateScene, MAX_WEIGHT, Shot, Stage};
@@ -16,6 +17,8 @@ pub const RULE_SHOT: &str = "shot";
 pub const RULE_PRIORITY: &str = "priority";
 /// Rule id: a camera of the scene has a covered lens.
 pub const RULE_OCCLUSION: &str = OCCLUSION;
+/// Rule id: a close or medium camera of the scene sees no face.
+pub const RULE_FACE: &str = FACE;
 
 /// One rule. A rule may later also stretch the switching limits (a speaker finishing a
 /// thought); no rule does today.
@@ -47,6 +50,34 @@ impl Rule for OcclusionRule {
     fn value(&self, scene: &CandidateScene, board: &SignalBoard, now_ms: u64) -> f64 {
         let covered = board.occluded_cameras(now_ms);
         if scene.cameras.iter().any(|camera| covered.contains(&camera.camera_id)) {
+            0.0
+        } else {
+            1.0
+        }
+    }
+}
+
+/// A close or medium camera of the scene that targets someone sees no face: 0, otherwise 1. It
+/// is a penalty. Without a signal (no package) it is 1.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FaceRule;
+
+impl Rule for FaceRule {
+    fn id(&self) -> &'static str {
+        RULE_FACE
+    }
+
+    fn penalty(&self) -> bool {
+        true
+    }
+
+    fn value(&self, scene: &CandidateScene, board: &SignalBoard, now_ms: u64) -> f64 {
+        let faceless = board.faceless_cameras(now_ms);
+        if scene
+            .cameras
+            .iter()
+            .any(|camera| camera.wants_face() && faceless.contains(&camera.camera_id))
+        {
             0.0
         } else {
             1.0
@@ -385,5 +416,69 @@ mod tests {
         stage.weights.remove("occlusion");
         let scores = score_scenes(&stage, &with_occlusion(), &board, 0);
         assert!(near(scores[0].score, 8.75 / 9.0));
+    }
+
+    fn faceless(cameras: &[(&str, f64)]) -> SignalBoard {
+        let mut board = board(&["anna"]);
+        for &(camera, value) in cameras {
+            board.put(Observation {
+                kind: signal_kind::FACE_VISIBLE,
+                subject: SignalSubject {
+                    subject_type: SignalSubjectType::Camera,
+                    id: camera.to_owned(),
+                },
+                value,
+                confidence: 1.0,
+                at_ms: 0,
+                ttl_ms: 1500,
+                source: "face",
+            });
+        }
+        board
+    }
+
+    fn with_face() -> Vec<Box<dyn Rule>> {
+        let mut rules = standard();
+        rules.push(Box::new(FaceRule));
+        rules
+    }
+
+    #[test]
+    fn face_rule_is_zero_for_a_scene_whose_close_camera_sees_no_face() {
+        let close = scene("close", vec![camera("a", Shot::Close, 3, &["anna"])]);
+        assert!(near(FaceRule.value(&close, &faceless(&[("a", 0.0)]), 0), 0.0));
+        assert!(near(FaceRule.value(&close, &faceless(&[("a", 1.0)]), 0), 1.0));
+        assert!(near(FaceRule.value(&close, &faceless(&[]), 0), 1.0));
+        // A signal that expired counts as none.
+        assert!(near(FaceRule.value(&close, &faceless(&[("a", 0.0)]), 2000), 1.0));
+        assert!(FaceRule.penalty());
+    }
+
+    #[test]
+    fn the_face_penalty_follows_the_weight() {
+        let mut stage = stage_two_people();
+        let board = faceless(&[("camera-1", 0.0)]);
+        stage.weights.insert("face".to_owned(), 3.0);
+        let scores = score_scenes(&stage, &with_face(), &board, 0);
+        assert!(near(scores[0].score, 8.75 / 9.0 * 0.4), "{}", scores[0].score);
+        assert!((scores[0].score - 0.389).abs() < 0.001);
+        stage.weights.insert("face".to_owned(), 2.0);
+        let scores = score_scenes(&stage, &with_face(), &board, 0);
+        assert!((scores[0].score - 0.583).abs() < 0.001);
+        stage.weights.remove("face");
+        let scores = score_scenes(&stage, &with_face(), &board, 0);
+        assert!(near(scores[0].score, 8.75 / 9.0));
+        assert!(scores[0].contributions.iter().all(|&(rule, _)| rule != "face"));
+    }
+
+    #[test]
+    fn a_wide_camera_without_a_face_costs_nothing() {
+        let stage = stage_two_people();
+        let plain = score_scenes(&stage, &standard(), &board(&["anna"]), 0);
+        let with = score_scenes(&stage, &with_face(), &faceless(&[("camera-3", 0.0)]), 0);
+        assert_eq!(plain, with);
+        // The same for a close camera that aims at nobody.
+        let nobody = scene("nobody", vec![camera("n", Shot::Close, 3, &[])]);
+        assert!(near(FaceRule.value(&nobody, &faceless(&[("n", 0.0)]), 0), 1.0));
     }
 }

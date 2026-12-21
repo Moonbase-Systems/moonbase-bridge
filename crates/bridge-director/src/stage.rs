@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bridge_contract::SceneId;
 use bridge_project::{CameraShot, Project};
 
+use crate::face::FACE;
 use crate::occlusion::OCCLUSION;
 use crate::rules::{RULE_PRIORITY, RULE_SHOT, RULE_SPEAKER};
 
@@ -81,11 +82,12 @@ impl Default for Limits {
     }
 }
 
-const DEFAULT_WEIGHTS: [(&str, f64); 4] = [
+const DEFAULT_WEIGHTS: [(&str, f64); 5] = [
     (RULE_SPEAKER, 5.0),
     (RULE_SHOT, 3.0),
     (RULE_PRIORITY, 1.0),
     (OCCLUSION, 5.0),
+    (FACE, 3.0),
 ];
 /// The heaviest weight of a rule.
 pub(crate) const MAX_WEIGHT: f64 = 5.0;
@@ -267,7 +269,12 @@ impl Stage {
     /// Cameras of the evaluated scenes, once each, in `studio.cameras` order, at most
     /// `MAX_WATCHED_CAMERAS`. Empty when `occlusion` is off.
     pub fn watched_cameras(&self) -> Vec<WatchedCamera> {
-        if !self.rule_enabled(OCCLUSION) {
+        self.watched_cameras_with(false)
+    }
+
+    /// Like `watched_cameras`, and with `faces` also while `face` is on (the face package runs).
+    pub fn watched_cameras_with(&self, faces: bool) -> Vec<WatchedCamera> {
+        if !(self.rule_enabled(OCCLUSION) || (faces && self.rule_enabled(FACE))) {
             return Vec::new();
         }
         self.camera_order
@@ -284,6 +291,31 @@ impl Stage {
                 source_id: camera.source_id.clone(),
             })
             .collect()
+    }
+
+    /// Watched cameras whose faces the face analysis reads: close-ups and medium shots that aim
+    /// at a person. Empty when `face` is off.
+    pub fn face_cameras(&self) -> Vec<WatchedCamera> {
+        if !self.rule_enabled(FACE) {
+            return Vec::new();
+        }
+        self.watched_cameras_with(true)
+            .into_iter()
+            .filter(|watched| {
+                self.scenes
+                    .iter()
+                    .flat_map(|scene| &scene.cameras)
+                    .find(|camera| camera.camera_id == watched.camera_id)
+                    .is_some_and(StageCamera::wants_face)
+            })
+            .collect()
+    }
+}
+
+impl StageCamera {
+    /// A close-up or medium shot of at least one person: a face should be in the picture.
+    pub fn wants_face(&self) -> bool {
+        matches!(self.shot, Shot::Close | Shot::Medium) && !self.people.is_empty()
     }
 }
 
@@ -384,6 +416,7 @@ mod tests {
         assert_eq!(stage.weights.get("shot"), Some(&3.0));
         assert_eq!(stage.weights.get("priority"), Some(&1.0));
         assert_eq!(stage.weights.get("occlusion"), Some(&5.0));
+        assert_eq!(stage.weights.get("face"), Some(&3.0));
         assert_eq!(Stage::default().limits, stage.limits);
     }
 
@@ -428,6 +461,25 @@ mod tests {
     }
 
     #[test]
+    fn face_cameras_are_close_or_medium_cameras_with_people() {
+        const HOST_CLOSE: &str = "00000000-0000-4000-8000-000000000025";
+        const GUEST_CLOSE: &str = "00000000-0000-4000-8000-000000000026";
+        let ids = |cameras: Vec<WatchedCamera>| cameras.into_iter().map(|c| c.camera_id).collect::<Vec<_>>();
+        // The fixture has `occlusion` off and `face` on by default.
+        let value = fixture();
+        assert_eq!(ids(stage(value.clone()).face_cameras()), [HOST_CLOSE, GUEST_CLOSE]);
+        assert_eq!(stage(value.clone()).watched_cameras_with(true).len(), 3);
+        assert!(stage(value.clone()).watched_cameras().is_empty());
+        let mut off = value;
+        off["project"]["settings"]["director"]["analyses"]["face"] = json!({ "enabled": false, "weight": 3 });
+        assert!(stage(off.clone()).face_cameras().is_empty());
+        assert!(stage(off.clone()).watched_cameras_with(true).is_empty());
+        off["project"]["settings"]["director"]["analyses"]["occlusion"] = json!({ "enabled": true, "weight": 5 });
+        assert_eq!(stage(off.clone()).watched_cameras_with(true).len(), 3);
+        assert!(stage(off).face_cameras().is_empty());
+    }
+
+    #[test]
     fn out_of_range_settings_are_clamped_and_unknown_analyses_ignored() {
         let mut value = fixture();
         value["project"]["settings"]["director"] = json!({
@@ -435,6 +487,7 @@ mod tests {
             "analyses": {
                 "speaker": { "enabled": true, "weight": 99 },
                 "shot": { "enabled": false, "weight": 2 },
+                "gaze": { "enabled": true, "weight": 1 },
                 "face": { "enabled": true, "weight": 1 }
             }
         });
@@ -445,7 +498,8 @@ mod tests {
         assert!((stage.limits.speech_threshold_db + 60.0).abs() < 1e-9);
         assert_eq!(stage.weights.get("speaker"), Some(&5.0));
         assert!(!stage.rule_enabled("shot"));
-        assert!(!stage.weights.contains_key("face"));
+        assert!(!stage.weights.contains_key("gaze"));
+        assert_eq!(stage.weights.get("face"), Some(&1.0));
         assert!(stage.rule_enabled("priority"));
     }
 

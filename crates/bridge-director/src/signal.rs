@@ -7,7 +7,7 @@ use bridge_contract::{Signal, SignalSubject, SignalSubjectType, signal_kind};
 /// One observation of one analysis, in the director's own time.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Observation {
-    /// `speaking`, `audio_level`, `occluded`.
+    /// `speaking`, `audio_level`, `occluded`, `face_visible`.
     pub kind: &'static str,
     /// What it is about.
     pub subject: SignalSubject,
@@ -87,6 +87,18 @@ impl SignalBoard {
                 observation.kind == signal_kind::OCCLUDED
                     && observation.subject.subject_type == SignalSubjectType::Camera
                     && observation.value >= 0.5
+            })
+            .map(|observation| observation.subject.id.clone())
+            .collect()
+    }
+
+    /// Cameras with a live `face_visible` below 0.5.
+    pub fn faceless_cameras(&self, now_ms: u64) -> BTreeSet<String> {
+        self.alive(now_ms)
+            .filter(|observation| {
+                observation.kind == signal_kind::FACE_VISIBLE
+                    && observation.subject.subject_type == SignalSubjectType::Camera
+                    && observation.value < 0.5
             })
             .map(|observation| observation.subject.id.clone())
             .collect()

@@ -48,7 +48,7 @@ pub struct SignalSubject {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Signal {
-    /// `speaking`, `audio_level`, `occluded`; later `face_visible`.
+    /// `speaking`, `audio_level`, `occluded`, `face_visible`.
     pub kind: String,
     /// What it is about.
     pub subject: SignalSubject,
@@ -94,10 +94,10 @@ pub struct DirectorDecision {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RuleContribution {
-    /// `speaker`, `shot`, `priority`, `occlusion`.
+    /// `speaker`, `shot`, `priority`, `occlusion`, `face`.
     pub rule: String,
     /// Weighted share of the score. The contributions of a scene add up to its score. Negative
-    /// for `occlusion`, which is listed only when it lowers the score.
+    /// for `occlusion` and `face`, which are listed only when they lower the score.
     pub value: f64,
 }
 
@@ -229,6 +229,9 @@ pub mod director_reason {
     pub const SCORE: &str = "score";
     /// The director left a scene because a camera of it is covered. `cameraId` names the camera.
     pub const CAMERA_OCCLUDED: &str = "camera_occluded";
+    /// The director left a scene because a close or medium camera of it sees no face. `cameraId`
+    /// names the camera. Added in 1.15.
+    pub const FACE_MISSING: &str = "face_missing";
 }
 
 /// `Signal.kind` values sent today.
@@ -239,6 +242,9 @@ pub mod signal_kind {
     pub const AUDIO_LEVEL: &str = "audio_level";
     /// 1 when the lens of the camera is covered, otherwise 0. Added with the occlusion analysis.
     pub const OCCLUDED: &str = "occluded";
+    /// 1 when a face is in the picture of the camera, otherwise 0. Sent by the package `face`.
+    /// Added in 1.15.
+    pub const FACE_VISIBLE: &str = "face_visible";
 }
 
 #[cfg(test)]

@@ -19,7 +19,7 @@ use time::format_description::well_known::Rfc3339;
 use tokio::sync::watch;
 use tracing::{error, warn};
 
-use crate::analyzer::CameraFrame;
+use crate::analyzer::{CameraFrame, FaceReading};
 use crate::core::Director;
 use crate::stage::Stage;
 
@@ -71,6 +71,7 @@ struct Shared {
 enum Input {
     Levels(AudioLevels),
     Frame(CameraFrame),
+    Faces(FaceReading),
     Wake,
 }
 
@@ -159,6 +160,11 @@ impl Handle {
         let _ = self.input.try_send(Input::Frame(frame));
     }
 
+    /// From the face thread. Never blocks: a full queue drops the reading.
+    pub fn push_faces(&self, reading: FaceReading) {
+        let _ = self.input.try_send(Input::Faces(reading));
+    }
+
     /// Whether the director wants camera frames now: it is in `auto` and did not fail. The lock
     /// is released before this returns, so call it before anything else that waits.
     pub fn watches_cameras(&self) -> bool {
@@ -235,6 +241,7 @@ fn run(ports: &Ports, shared: &Mutex<Shared>, mut director: Director, input: &Re
         match input.recv_timeout(TICK) {
             Ok(Input::Levels(levels)) => director.on_levels(&levels, now()),
             Ok(Input::Frame(frame)) => director.on_frame(&frame, now()),
+            Ok(Input::Faces(reading)) => director.on_faces(&reading, now()),
             Ok(Input::Wake) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -243,6 +250,7 @@ fn run(ports: &Ports, shared: &Mutex<Shared>, mut director: Director, input: &Re
             match input.try_recv() {
                 Ok(Input::Levels(levels)) => director.on_levels(&levels, now()),
                 Ok(Input::Frame(frame)) => director.on_frame(&frame, now()),
+                Ok(Input::Faces(reading)) => director.on_faces(&reading, now()),
                 Ok(Input::Wake) => {}
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
@@ -537,6 +545,43 @@ mod tests {
         let deadline = Instant::now() + WAIT;
         while count.load(std::sync::atomic::Ordering::SeqCst) == 0 && Instant::now() < deadline {
             rig.handle.push_frame(frame.clone());
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(count.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    }
+
+    /// Counts the face readings it is given.
+    struct FaceCounter(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Analyzer for FaceCounter {
+        fn id(&self) -> &'static str {
+            "face_counter"
+        }
+
+        fn inputs(&self) -> &'static [AnalyzerInput] {
+            &[AnalyzerInput::Faces]
+        }
+
+        fn on_faces(&mut self, _: &crate::analyzer::FaceReading, _: &Stage, _: u64, _: &mut Vec<Observation>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn face_readings_reach_an_analysis_that_reads_faces() {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rig = rig_with(
+            Director::new(vec![Box::new(FaceCounter(Arc::clone(&count)))], Vec::new()),
+            &Refuse::default(),
+        );
+        let reading = crate::analyzer::FaceReading {
+            camera_id: "camera".to_owned(),
+            faces: 1,
+            best_score: 0.9,
+        };
+        let deadline = Instant::now() + WAIT;
+        while count.load(std::sync::atomic::Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            rig.handle.push_faces(reading.clone());
             thread::sleep(Duration::from_millis(20));
         }
         assert!(count.load(std::sync::atomic::Ordering::SeqCst) > 0);
