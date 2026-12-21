@@ -20,6 +20,7 @@ use crate::event::{
 use crate::hello::{BridgeHello, ClientHello};
 use crate::hotkeys::{HotkeysSet, HotkeysStatePayload};
 use crate::ids::RequestId;
+use crate::preview::PreviewSetScene;
 use crate::state::{
     BenchmarkStatePayload, MediaStatePayload, MonitorStatePayload, RecordingStatePayload, RtmpStatePayload,
     SessionStatePayload,
@@ -62,6 +63,7 @@ pub const CLIENT_COMMANDS: &[&str] = &[
     "director.pause",
     "director.modules.install",
     "hotkeys.set",
+    "preview.setScene",
 ];
 
 /// Payload of a command that takes no parameters.
@@ -170,6 +172,9 @@ pub enum ClientFrame {
     /// Added in 1.19.
     #[serde(rename = "hotkeys.set")]
     HotkeysSet { id: RequestId, payload: HotkeysSet },
+    /// Choose the scene `GET /preview.mjpeg` shows. Sent with `scene_preview` only. Added in 1.20.
+    #[serde(rename = "preview.setScene")]
+    PreviewSetScene { id: RequestId, payload: PreviewSetScene },
 }
 
 /// A frame Bridge sends.

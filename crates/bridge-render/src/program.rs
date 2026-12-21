@@ -13,9 +13,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use bridge_contract::{SourceError, SourceId, SourceRecovered, source_error_code};
+use bridge_contract::{SceneId, SourceError, SourceId, SourceRecovered, source_error_code};
 use bridge_platform::{LiveSource, MediaClock, Subscription};
-use bridge_project::{Asset, ElementKind, Rate, SourceBacked};
+use bridge_project::{Asset, ElementKind, Rate, Scene, SourceBacked};
 use bridge_session::{LoadedProject, ProgramView};
 use tokio::sync::{mpsc, watch};
 
@@ -23,6 +23,7 @@ use crate::geometry::Size;
 use crate::gpu::{Compositor, Frame, RenderError};
 use crate::layout::{Background, DrawList, layout};
 use crate::live::LiveReport;
+use crate::scene_preview::{HOLD, ScenePreviewLoop, TickTimes};
 use crate::textures::TextureStatus;
 use crate::transition::TransitionTracker;
 
@@ -52,6 +53,8 @@ pub struct FrameBus {
     recent: Arc<Mutex<Recent>>,
     /// Downscaled copy for `GET /program.mjpeg`.
     preview: watch::Sender<Option<Arc<Frame>>>,
+    /// Downscaled picture of the previewed scene, for `GET /preview.mjpeg`.
+    scene_preview: watch::Sender<Option<Arc<Frame>>>,
     demand: Arc<Demand>,
 }
 
@@ -86,6 +89,10 @@ struct DemandState {
     shutdown: bool,
     /// Open preview clients, `(id, width)`.
     previews: Vec<(u64, u32)>,
+    /// Open clients of the scene preview, `(id, width)`.
+    scene_previews: Vec<(u64, u32)>,
+    /// When the last client of the scene preview left, `None` while there is one or never was.
+    scene_left: Option<Instant>,
     next_preview: u64,
 }
 
@@ -113,6 +120,7 @@ impl FrameBus {
             frames: watch::Sender::new(None),
             recent: Arc::default(),
             preview: watch::Sender::new(None),
+            scene_preview: watch::Sender::new(None),
             demand: Arc::default(),
         }
     }
@@ -162,43 +170,72 @@ impl FrameBus {
         self.preview.send_replace(frame);
     }
 
+    /// Publishes the picture of the previewed scene.
+    pub fn publish_scene_preview(&self, frame: Option<Arc<Frame>>) {
+        self.scene_preview.send_replace(frame);
+    }
+
     /// Starts a monitor client: the renderer draws, and the preview is at least `width` wide.
     pub fn open_preview(&self, width: u32) -> PreviewSubscription {
+        self.open(width, false)
+    }
+
+    /// Starts a client of the scene preview: the renderer draws Program and the chosen scene, the
+    /// latter at least `width` wide.
+    pub fn open_scene_preview(&self, width: u32) -> PreviewSubscription {
+        self.open(width, true)
+    }
+
+    fn open(&self, width: u32, scene: bool) -> PreviewSubscription {
         let subscription = self.subscribe();
         let id = {
             let mut state = self.demand.lock();
             let id = state.next_preview;
             state.next_preview = state.next_preview.wrapping_add(1);
-            state.previews.push((id, width));
+            if scene {
+                state.scene_previews.push((id, width));
+                state.scene_left = None;
+            } else {
+                state.previews.push((id, width));
+            }
             id
         };
+        let frames = if scene { &self.scene_preview } else { &self.preview };
         PreviewSubscription {
-            frames: self.preview.subscribe(),
+            frames: frames.subscribe(),
             subscription,
             id,
+            scene,
             demand: Arc::clone(&self.demand),
         }
     }
 
     /// Widest open monitor, or `0` when nobody is watching.
     pub fn preview_width(&self) -> u32 {
-        self.demand
-            .lock()
-            .previews
-            .iter()
-            .map(|(_, width)| *width)
-            .max()
-            .unwrap_or(0)
+        widest(&self.demand.lock().previews)
+    }
+
+    /// The widest open client of the scene preview, or `0` when there is none, and when the last
+    /// one left.
+    pub(crate) fn scene_preview_demand(&self) -> (u32, Option<Instant>) {
+        let state = self.demand.lock();
+        (widest(&state.scene_previews), state.scene_left)
     }
 }
 
-/// One `GET /program.mjpeg` client. Dropping it lets the renderer sleep when it was the last consumer.
+fn widest(clients: &[(u64, u32)]) -> u32 {
+    clients.iter().map(|(_, width)| *width).max().unwrap_or(0)
+}
+
+/// One `GET /program.mjpeg` or `GET /preview.mjpeg` client. Dropping it lets the renderer sleep when it was the last consumer.
 #[derive(Debug)]
 pub struct PreviewSubscription {
     frames: watch::Receiver<Option<Arc<Frame>>>,
     #[expect(dead_code, reason = "dropping the subscription is what releases the renderer")]
     subscription: FrameSubscription,
     id: u64,
+    /// A client of the scene preview.
+    scene: bool,
     demand: Arc<Demand>,
 }
 
@@ -212,7 +249,14 @@ impl PreviewSubscription {
 impl Drop for PreviewSubscription {
     fn drop(&mut self) {
         self.demand.update(|state| {
-            state.previews.retain(|(id, _)| *id != self.id);
+            if self.scene {
+                state.scene_previews.retain(|(id, _)| *id != self.id);
+                if state.scene_previews.is_empty() {
+                    state.scene_left = Some(Instant::now());
+                }
+            } else {
+                state.previews.retain(|(id, _)| *id != self.id);
+            }
         });
     }
 }
@@ -270,12 +314,32 @@ struct Counters {
     resets: AtomicU64,
     transitions: AtomicU64,
     lost: AtomicBool,
+    preview_frames: AtomicU64,
+    preview_skipped: AtomicU64,
 }
 
 impl ProgramStats {
     /// Frames put on the bus since the start.
     pub fn frames(&self) -> u64 {
         self.counters.frames.load(Ordering::Relaxed)
+    }
+
+    /// Pictures of the previewed scene published since the start.
+    pub fn preview_frames(&self) -> u64 {
+        self.counters.preview_frames.load(Ordering::Relaxed)
+    }
+
+    /// Passes of the scene preview left out for Program's sake, since the start.
+    pub fn preview_skipped(&self) -> u64 {
+        self.counters.preview_skipped.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_preview_frame(&self) {
+        self.counters.preview_frames.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn count_preview_skip(&self) {
+        self.counters.preview_skipped.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The live sources the Program scene shows now, with their sessions.
@@ -346,6 +410,12 @@ pub struct ProgramHooks {
     pub rebuild: Option<Box<dyn Rebuild>>,
     /// Waits between tries, [`RECOVERY_DELAYS`] when `None`. Tests pass shorter ones.
     pub delays: Option<Vec<Duration>>,
+    /// The scene the scene preview shows. Only the renderer reads it: the mixer must not know of
+    /// it. Without it there is no scene preview.
+    pub preview_scene: Option<watch::Receiver<Option<SceneId>>>,
+    /// Makes the next pass of the scene preview panic. For tests.
+    #[doc(hidden)]
+    pub preview_fault: Option<Arc<AtomicBool>>,
 }
 
 impl std::fmt::Debug for ProgramHooks {
@@ -355,7 +425,8 @@ impl std::fmt::Debug for ProgramHooks {
             .field("events", &self.events.is_some())
             .field("rebuild", &self.rebuild.is_some())
             .field("delays", &self.delays)
-            .finish()
+            .field("preview_scene", &self.preview_scene.is_some())
+            .finish_non_exhaustive()
     }
 }
 
@@ -463,6 +534,8 @@ impl ProgramRenderer {
                 events: hooks.events,
                 reported: HashMap::new(),
             },
+            preview: ScenePreviewLoop::new(hooks.preview_scene, hooks.preview_fault),
+            preview_held: false,
         };
         let thread = std::thread::Builder::new()
             .name("program-output".to_owned())
@@ -530,6 +603,10 @@ struct Loop {
     /// Decides when a scene change fades.
     transitions: TransitionTracker,
     reports: SourceReports,
+    /// The second draw, of a scene that is not on Program.
+    preview: ScenePreviewLoop,
+    /// Asleep, and the sources of the scene preview are still held.
+    preview_held: bool,
 }
 
 /// When the tick due at `deadline` was due on the media clock, given that it is `now` (`media_now` on
@@ -611,7 +688,7 @@ impl Loop {
                 compositor.plan_tick(planned, period);
             }
             let drawn = catch_unwind(AssertUnwindSafe(|| {
-                self.draw_tick(&view, &project, size, rate, tick.next)
+                self.draw_tick(&view, &project, size, rate, tick.next, deadline)
             }));
             let lost = match drawn {
                 Ok(Ok(())) => None,
@@ -620,6 +697,16 @@ impl Loop {
             };
             if let Some(why) = lost {
                 self.enter_lost(&why, &view, project.revision);
+            } else if !self.failing
+                && let Some(compositor) = self.compositor.as_deref_mut()
+            {
+                // Program's frame is out: what is left of the period is for the scene preview.
+                let times = TickTimes {
+                    at: deadline,
+                    next: tick.start + rate.frame_time(tick.next + 1),
+                };
+                self.preview
+                    .pass(compositor, &self.bus, &self.stats, &project.project, size, times);
             }
 
             // The frame whose period has started; ticks before it are late and skipped.
@@ -629,6 +716,9 @@ impl Loop {
                 .counters
                 .late
                 .fetch_add(next - (tick.next + 1), Ordering::Relaxed);
+            if next > tick.next + 1 {
+                self.preview.program_was_late();
+            }
             clock = Some(Clock { next, ..tick });
         }
     }
@@ -641,6 +731,7 @@ impl Loop {
         size: Size,
         rate: Rate,
         seq: u64,
+        deadline: Instant,
     ) -> Result<(), String> {
         let Some(compositor) = self.compositor.as_deref_mut() else {
             return Ok(());
@@ -653,7 +744,10 @@ impl Loop {
             self.transitions.reset();
         }
         compositor.update_textures(project.revision);
-        compositor.update_live(&project.project, view.scene());
+        let preview = self.preview.pick(&self.bus, view, &project.project);
+        self.preview.show(preview, compositor, &self.bus);
+        let upload = self.preview.upload_due(deadline, compositor, &self.bus);
+        compositor.update_live_with_preview(&project.project, view.scene(), preview, upload);
         // The new compositor holds the sessions now: the old subscriptions may go.
         self.held.clear();
         *self.stats.live.lock().unwrap_or_else(PoisonError::into_inner) = compositor.live_sources();
@@ -721,6 +815,7 @@ impl Loop {
     fn enter_lost(&mut self, why: &str, view: &ProgramView, revision: u64) {
         let now = Instant::now();
         self.stats.counters.lost.store(true, Ordering::Relaxed);
+        self.preview.forget(&self.bus);
         if let Some(compositor) = self.compositor.take() {
             let live: Vec<SourceId> = compositor.live_sources().into_iter().map(|(id, _)| id).collect();
             self.report_lost(view, revision, &live);
@@ -846,6 +941,10 @@ impl Loop {
             // Nobody to draw for: drop frames in flight and stale ones on the bus.
             self.flush();
             self.bus.publish(None);
+            self.preview.forget(&self.bus);
+            if let Some(compositor) = self.compositor.as_deref_mut() {
+                compositor.request_scene_preview(0);
+            }
             tracing::debug!("Program Output sleeps: no consumers");
             state = demand.lock();
         }
@@ -862,8 +961,10 @@ impl Loop {
                 .wait_timeout(state, PRUNE_POLL)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
-            // A document or scene sent while asleep: its old sources close without a draw.
-            if state.consumers == 0 && !state.shutdown && self.view.has_changed().unwrap_or(false) {
+            // A document or scene sent while asleep: its old sources close without a draw. So do
+            // the sources of the scene preview once its hold is over.
+            let hold_over = self.preview_held && state.scene_left.is_none_or(|left| left.elapsed() >= HOLD);
+            if state.consumers == 0 && !state.shutdown && (hold_over || self.view.has_changed().unwrap_or(false)) {
                 drop(state);
                 self.prune_live();
                 state = demand.lock();
@@ -883,6 +984,8 @@ impl Loop {
         if self.recovery.is_some() {
             return;
         }
+        let preview: Option<&Scene> = self.preview.pick(&self.bus, &view, &project.project);
+        self.preview_held = preview.is_some();
         let Some(compositor) = self.compositor.as_deref_mut() else {
             return;
         };
@@ -890,7 +993,7 @@ impl Loop {
             if compositor.device_problem().is_some() {
                 return None;
             }
-            compositor.prune_live(&project.project, view.scene());
+            compositor.prune_live_with_preview(&project.project, view.scene(), preview);
             Some(compositor.live_sources())
         })) {
             Ok(Some(live)) => *self.stats.live.lock().unwrap_or_else(PoisonError::into_inner) = live,
@@ -960,7 +1063,7 @@ impl Loop {
 }
 
 /// The text of a panic payload.
-fn panic_message(panic: &(dyn Any + Send)) -> String {
+pub(crate) fn panic_message(panic: &(dyn Any + Send)) -> String {
     panic
         .downcast_ref::<String>()
         .cloned()

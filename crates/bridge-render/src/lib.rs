@@ -17,6 +17,7 @@ mod live;
 pub mod order;
 pub mod program;
 mod recovery;
+mod scene_preview;
 mod shared_texture;
 mod text;
 mod text_ink;

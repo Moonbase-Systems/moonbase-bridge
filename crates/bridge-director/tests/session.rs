@@ -49,6 +49,7 @@ fn config() -> Config {
         bridge_version: "0.0.0".to_owned(),
         assets: None,
         preview: None,
+        scene_preview: None,
         source_previews: None,
         capabilities: Capabilities {
             device_platform: DevicePlatform::None,

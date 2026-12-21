@@ -97,6 +97,10 @@ pub const FEATURE_DIRECTOR_MODULES: &str = "director_modules";
 /// Program on a key pressed in any program. Windows only. Added in 1.19.
 pub const FEATURE_GLOBAL_HOTKEYS: &str = "global_hotkeys";
 
+/// `capabilities.features` value: `preview.setScene` works and `GET /preview.mjpeg` shows the
+/// chosen scene. Added in 1.20.
+pub const FEATURE_SCENE_PREVIEW: &str = "scene_preview";
+
 /// A GPU adapter Bridge can render with. Added in 1.5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

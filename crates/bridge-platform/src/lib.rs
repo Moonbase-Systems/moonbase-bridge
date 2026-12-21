@@ -59,7 +59,7 @@ pub use audio_output_fake::{FAKE_DEFAULT_ENDPOINT, FakeOutputScript, FakeOutputs
 pub use audio_thread::{AudioThreadPriority, pro_audio_thread};
 pub use browser::{
     AddressError, BROWSER_CRASHED, BrowserKey, BrowserSettings, MAX_ADDRESS_LEN, MAX_PAGE_SIDE, PAGE_FAILED,
-    PageAddress, check_address, check_frame_address, page_size, process_failure,
+    PageAddress, check_address, check_frame_address, page_size, pages_fit, process_failure,
 };
 pub use browser_runtime::browser_runtime_installed;
 pub use camera::{CameraFormat, CameraMode, CameraRequest, nv12_to_bgra, pick_mode, yuy2_to_bgra};

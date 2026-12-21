@@ -182,6 +182,7 @@ fn test_config(port: u16) -> Config {
         bridge_version: VERSION.to_owned(),
         assets: None,
         preview: None,
+        scene_preview: None,
         source_previews: None,
         capabilities: bridge_contract::Capabilities {
             device_platform: DevicePlatform::None,
@@ -1006,6 +1007,82 @@ async fn program_preview_is_missing_without_a_renderer() {
     assert_eq!(http(running.addr, "GET", "/program.mjpeg", &[]).await.status, 404);
 }
 
+/// Records the width each client asked the renderer for.
+struct RecordingPreview {
+    frame: Arc<bridge_server::PreviewPixels>,
+    widths: Arc<std::sync::Mutex<Vec<u32>>>,
+}
+
+impl bridge_server::ProgramPreview for RecordingPreview {
+    fn watch(&self, width: u32) -> Box<dyn bridge_server::PreviewWatch> {
+        self.widths.lock().expect("widths").push(width);
+        Box::new(CountingWatch {
+            frame: Arc::clone(&self.frame),
+            open: Arc::new(AtomicUsize::new(1)),
+        })
+    }
+}
+
+#[tokio::test]
+async fn the_scene_preview_clamps_what_a_client_asks_for() {
+    let widths = Arc::<std::sync::Mutex<Vec<u32>>>::default();
+    let preview = Arc::new(RecordingPreview {
+        frame: Arc::new(bridge_server::PreviewPixels::memory(
+            64,
+            32,
+            [0, 0, 255, 255].repeat(64 * 32),
+        )),
+        widths: Arc::clone(&widths),
+    });
+    let mut config = test_config(0);
+    config.scene_preview = Some(bridge_server::PreviewSource(preview));
+    let running = start_with(config).await;
+
+    let mut stream = TcpStream::connect(running.addr).await.expect("tcp");
+    let request = format!(
+        "GET /preview.mjpeg?fps=15&width=5000 HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        running.addr
+    );
+    let began = tokio::time::Instant::now();
+    stream.write_all(request.as_bytes()).await.expect("write");
+    let mut raw = Vec::new();
+    let mut buf = [0; 8192];
+    while raw.windows(2).filter(|pair| pair == b"\xff\xd8").count() < 4 {
+        let n = timeout(Duration::from_secs(3), stream.read(&mut buf))
+            .await
+            .expect("read")
+            .expect("read");
+        assert_ne!(n, 0, "the stream ended");
+        raw.extend_from_slice(&buf[..n]);
+    }
+    // Four pictures at 10 a second take 0.4 s; at the 15 asked for they would take 0.27 s.
+    assert!(began.elapsed() >= Duration::from_millis(350), "{:?}", began.elapsed());
+    assert_eq!(*widths.lock().expect("widths"), [640]);
+    let image = image::load_from_memory(jpeg_after_boundary(&raw))
+        .expect("jpeg")
+        .to_rgb8();
+    assert_eq!((image.width(), image.height()), (640, 320));
+}
+
+#[tokio::test]
+async fn the_scene_preview_is_missing_without_the_feature() {
+    let running = start().await;
+    assert_eq!(http(running.addr, "GET", "/preview.mjpeg", &[]).await.status, 404);
+}
+
+#[tokio::test]
+async fn the_scene_preview_refuses_a_foreign_origin() {
+    let running = start().await;
+    let response = http(
+        running.addr,
+        "GET",
+        "/preview.mjpeg",
+        &[("Origin", "https://evil.example")],
+    )
+    .await;
+    assert_eq!(response.status, 403);
+}
+
 /// Source previews with a limit of `limit` clients and frames that count up.
 struct CountingSources {
     open: Arc<AtomicUsize>,
@@ -1342,6 +1419,7 @@ async fn a_foreign_host_name_is_refused() {
         ("POST", "/assets/missing"),
         ("GET", "/assets/missing"),
         ("GET", "/program.mjpeg"),
+        ("GET", "/preview.mjpeg"),
         ("GET", "/sources/x.mjpeg"),
         ("OPTIONS", "/health"),
     ];

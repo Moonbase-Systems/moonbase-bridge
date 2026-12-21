@@ -138,6 +138,41 @@ fn a_lost_device_is_rebuilt_and_the_bus_never_empties() {
     assert!(after.is_some(), "no new frames after the rebuild");
 }
 
+#[test]
+fn the_scene_preview_comes_back_after_a_lost_device() {
+    let Some(gpu) = gpu() else { return };
+    let project = two_scenes();
+    let compositor = Compositor::new(gpu, Size::new(WIDTH, HEIGHT));
+    let trigger = compositor.loss_trigger();
+    let (_view, receiver) = watch::channel(view(&project, RED));
+    let (_chosen, preview_scene) = watch::channel(Some(scene_id(BLUE)));
+    let bus = FrameBus::new();
+    let renderer = ProgramRenderer::spawn_with(
+        compositor,
+        receiver,
+        bus.clone(),
+        ProgramHooks {
+            rebuild: Some(Box::new(fresh)),
+            delays: Some(delays()),
+            preview_scene: Some(preview_scene),
+            ..ProgramHooks::default()
+        },
+    )
+    .expect("thread");
+    let client = bus.open_scene_preview(640);
+    let shows_blue = || client.latest().is_some_and(|frame| frame.pixel(100, 50) == BLUE_PIXEL);
+    assert!(wait_until(Duration::from_secs(5), shows_blue), "no preview");
+
+    trigger.destroy();
+    assert!(wait_until(Duration::from_secs(10), || renderer.stats().device_resets() == 1));
+    let frames = renderer.stats().preview_frames();
+    assert!(
+        wait_until(Duration::from_secs(5), || renderer.stats().preview_frames() > frames
+            && shows_blue()),
+        "no preview after the rebuild"
+    );
+}
+
 /// The two scenes, both entered with a 10 s linear fade, so a fade is still running when the
 /// device goes.
 fn fading_scenes() -> Arc<LoadedProject> {
@@ -251,6 +286,7 @@ fn pictures_come_back_after_a_rebuild() {
             events: Some(events),
             rebuild: Some(Box::new(setup)),
             delays: Some(delays()),
+            ..ProgramHooks::default()
         },
     )
     .expect("thread");
@@ -482,6 +518,7 @@ fn sources_report_device_lost_then_recovered() {
             events: Some(events),
             rebuild: Some(Box::new(rebuild)),
             delays: Some(delays()),
+            ..ProgramHooks::default()
         },
     )
     .expect("thread");

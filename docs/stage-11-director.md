@@ -25,6 +25,9 @@ Cecha `director_modules`, polecenie `director.modules.install { id }` i zdarzeni
 ## Kontrakt 1.19 (część K8b)
 Cecha `global_hotkeys`, polecenie `hotkeys.set { enabled, bindings }` i zdarzenie `hotkeys.state`. Opis: `docs/contract.md`, a zachowanie: sekcja „Skróty globalne (część K8b)” na końcu.
 
+## Kontrakt 1.20 (część K7)
+Cecha `scene_preview`, polecenie `preview.setScene { sceneId }` i `GET /preview.mjpeg`. Opis: `docs/contract.md`, a zachowanie: sekcja „Podgląd następnej sceny (część K7)” na końcu.
+
 ## Realizator na dźwięku (część E)
 Crate `crates/bridge-director`. Przepływ:
 
@@ -194,3 +197,23 @@ Nie wykonana. Bridge i Studio z gałęzi `feature/stage11-k8`; projekt ze studie
 10. Restart Bridge: po załadowaniu projektu skróty działają od razu; plik `hotkeys.json` istnieje.
 11. Wyłączenie: `Ctrl+Alt+2` nic nie robi, a kombinacja wraca do innych programów.
 12. Test rejestracji: `just test-win` nie uruchamia go; `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER=env cargo xwin test --target x86_64-pc-windows-msvc -p bridge-platform --lib -- --ignored registers_a_real_hotkey`.
+
+## Podgląd następnej sceny (część K7)
+Monitor „Następna” w Studiu pokazuje całą scenę, którą Bridge rysuje drugi raz w pętli Programu (`bridge-render/src/scene_preview.rs`).
+
+- **Rysowanie:** po klatce Programu, osobnym `submit`, do drugiego celu w rozmiarze Programu, potem zmniejszenie do 640 px. Najwyżej 10 razy na sekundę.
+- **Pierwszeństwo Programu:** przebieg jest pomijany, gdy Program się spóźnił (i 500 ms po tym), gdy do następnej klatki zostało mniej niż `max(2 ms, min(2 × ostatni przebieg, pół okresu))` albo poprzedni odczyt nie wrócił. Panika w przebiegu wyłącza podgląd na 5 s, po trzech do restartu Bridge, bez przebudowy urządzenia GPU.
+- **Źródła:** wspólne z Programem. Tylko dla podglądu są otwarte przy czytelniku i 2 s po nim; ich klatki są wgrywane tylko w taktach, w których rusza przebieg. Scena podglądana nie trafia do miksera.
+- **Wyłączenie:** `--no-scene-preview` (punkt odniesienia w pomiarze i wyłącznik awaryjny).
+- **Log (`debug`, co 10 s):** `scene preview` z polami `frames`, `skipped`, `max_ms`.
+
+### Pomiar K7 (Windows)
+Nie wykonany. Każdy przebieg 5 minut, Program 1080p60, trzy kamery, transmisja albo nagranie.
+
+| Układ | `renderLateFrames` (przyrost) | `renderFps` | CPU | `skipped` | `max_ms` |
+| --- | --- | --- | --- | --- | --- |
+| Bez podglądu (`--no-scene-preview`) | | | | | |
+| Następna: scena z kamerą | | | | | |
+| Następna: scena z filmem 1080p | | | | | |
+| Następna: scena ze stroną | | | | | |
+| Następna: kamera, `fade` co ok. 20 s | | | | | |

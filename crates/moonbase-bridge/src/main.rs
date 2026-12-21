@@ -34,9 +34,10 @@ use bridge_contract::{
     CONTRACT_VERSION, Capabilities, Device, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_AUDIO_MIX,
     FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_BROWSER_SOURCE, FEATURE_CAMERA_CAPTURE, FEATURE_DIRECTOR,
     FEATURE_DIRECTOR_MODULES, FEATURE_GLOBAL_HOTKEYS, FEATURE_MEDIA_CONTROL, FEATURE_OVERLAY_SOUNDS,
-    FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING, FEATURE_RECORDING_OPEN_FOLDER, FEATURE_SCENE_TRANSITIONS,
-    FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO, FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE,
-    MonitorStatePayload, OverlayVoiceEnded, RecordingState, RendererInfo, SceneId, ServerFrame, SessionState, SourceId,
+    FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING, FEATURE_RECORDING_OPEN_FOLDER, FEATURE_SCENE_PREVIEW,
+    FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO,
+    FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE, MonitorStatePayload, OverlayVoiceEnded, RecordingState, RendererInfo,
+    SceneId, ServerFrame, SessionState, SourceId,
 };
 use bridge_encoder::{
     AudioClips, AudioFileSessions, FfmpegConfig, FfmpegOutput, FfmpegRecorder, Input, RecorderConfig, ShutdownTrigger,
@@ -312,6 +313,14 @@ struct Render {
     setup: RendererSetup,
     /// Bridge controls films: `media.control` is wired to `sources`, and `media_control` is advertised.
     films: bool,
+    /// Where `preview.setScene` puts its scene, for the renderer alone. `None` with
+    /// `--no-scene-preview`: then `scene_preview` is not advertised.
+    scene_preview: Option<watch::Sender<Option<SceneId>>>,
+}
+
+/// The channel of the scene preview, unless the command line turns it off.
+fn scene_preview_channel(cli: &Cli) -> Option<watch::Sender<Option<SceneId>>> {
+    (!cli.no_scene_preview).then(|| watch::Sender::new(None))
 }
 
 /// Who sent a source report.
@@ -546,6 +555,8 @@ struct App {
     director: Option<bridge_director::Handle>,
     /// The global hotkeys. `None` when Bridge does not advertise `global_hotkeys`.
     hotkeys: Option<HotkeysService>,
+    /// The scene of the scene preview. `None` when Bridge does not advertise `scene_preview`.
+    scene_preview: Option<watch::Sender<Option<SceneId>>>,
     /// Dropping it stops the device polling thread.
     _devices: Option<DeviceWatcher>,
 }
@@ -748,11 +759,14 @@ impl App {
         set_films(&session, render.as_ref());
         let hotkeys = hotkeys.map(|setup| start_hotkeys(setup, &publisher, &session, director.as_ref(), &program));
         let renderer_view = program.clone();
+        let scene_preview = render.as_ref().and_then(|render| render.scene_preview.clone());
+        let preview_scene = scene_preview.as_ref().map(watch::Sender::subscribe);
         let renderer = render.and_then(|render| {
             let hooks = ProgramHooks {
                 events: Some(events),
                 rebuild: Some(Box::new(render.setup)),
-                delays: None,
+                preview_scene,
+                ..ProgramHooks::default()
             };
             ProgramRenderer::spawn_with(render.compositor, renderer_view, render.bus, hooks)
                 .inspect_err(|error| tracing::error!(%error, "cannot start the Program Output thread"))
@@ -782,6 +796,7 @@ impl App {
             modules,
             director,
             hotkeys,
+            scene_preview,
             _devices: devices,
         }
     }
@@ -840,6 +855,14 @@ impl bridge_server::Application for App {
             && let Some(hotkeys) = &self.hotkeys
         {
             return hotkeys.set(payload);
+        }
+        // The renderer's own. Only it may hear of the scene: the mixer follows Program alone.
+        // Without a preview the session answers `not_supported`.
+        if let bridge_contract::ClientFrame::PreviewSetScene { payload, .. } = &command
+            && let Some(preview) = &self.scene_preview
+        {
+            preview.send_replace(payload.scene_id.clone());
+            return Ok(());
         }
         // The director first: `director.setMode` and `director.pause` are Bridge's own, and an accepted `program.setScene`
         // from Studio turns the director to manual (or, with `keepAuto`, keeps or pauses `auto`)
@@ -1081,6 +1104,7 @@ fn open_renderer(
                 sources,
                 setup,
                 films,
+                scene_preview: scene_preview_channel(cli),
             };
             Some((render, info))
         }
@@ -1353,6 +1377,7 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
     let (render, renderer_info) = open_renderer(&cli, asset_dir_for_render, decoder, &audio_files.sounds).unzip();
 
     let (mut features, preview) = preview_and_features(render.as_ref(), assets.is_some());
+    let scene_preview = scene_preview_source(render.as_ref(), &mut features);
     let meter = Arc::default();
     let hub = source_preview_hub(render.as_ref(), cli.max_previews, &mut features);
     let source_previews = hub.as_ref().map(|hub| Hub::source(hub, &meter));
@@ -1381,6 +1406,7 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
             bridge_version: env!("CARGO_PKG_VERSION").to_owned(),
             assets: assets.clone(),
             preview,
+            scene_preview,
             source_previews,
             capabilities: Capabilities {
                 device_platform: bridge_platform::device_platform(),
@@ -1543,12 +1569,29 @@ fn preview_and_features(render: Option<&Render>, assets: bool) -> (Vec<String>, 
     (features, preview)
 }
 
+/// `GET /preview.mjpeg`, and its `scene_preview` feature: with a renderer, unless
+/// `--no-scene-preview`.
+fn scene_preview_source(render: Option<&Render>, features: &mut Vec<String>) -> Option<PreviewSource> {
+    let render = render.filter(|render| render.scene_preview.is_some())?;
+    features.push(FEATURE_SCENE_PREVIEW.to_owned());
+    Some(PreviewSource(Arc::new(LiveScenePreview(render.bus.clone()))))
+}
+
 /// `GET /program.mjpeg` reading the renderer's preview frames.
 struct LivePreview(FrameBus);
 
 impl ProgramPreview for LivePreview {
     fn watch(&self, width: u32) -> Box<dyn PreviewWatch> {
         Box::new(LiveWatch(self.0.open_preview(width)))
+    }
+}
+
+/// `GET /preview.mjpeg` reading the pictures of the previewed scene.
+struct LiveScenePreview(FrameBus);
+
+impl ProgramPreview for LiveScenePreview {
+    fn watch(&self, width: u32) -> Box<dyn PreviewWatch> {
+        Box::new(LiveWatch(self.0.open_scene_preview(width)))
     }
 }
 
@@ -1715,8 +1758,37 @@ mod tests {
             sources: None,
             setup: RendererSetup::new(None, false),
             films: false,
+            scene_preview: None,
         };
         assert!(has(&preview_and_features(Some(&render), false).0));
+    }
+
+    #[test]
+    fn scene_preview_is_announced_with_a_renderer_and_not_with_no_scene_preview() {
+        let announced = |render: Option<&Render>| {
+            let mut features = Vec::new();
+            let source = scene_preview_source(render, &mut features);
+            assert_eq!(source.is_some(), features == [FEATURE_SCENE_PREVIEW]);
+            source.is_some()
+        };
+        assert!(!announced(None));
+        let channel = |arguments: &[&str]| scene_preview_channel(&Cli::try_parse_from(arguments).unwrap());
+        assert!(channel(&["moonbase-bridge"]).is_some());
+        assert!(channel(&["moonbase-bridge", "--no-scene-preview"]).is_none());
+        let Ok(gpu) = bridge_render::Gpu::new() else {
+            return;
+        };
+        let mut render = Render {
+            compositor: Compositor::new(gpu, bridge_render::Size::new(200.0, 100.0)),
+            bus: FrameBus::new(),
+            sources: None,
+            setup: RendererSetup::new(None, false),
+            films: false,
+            scene_preview: channel(&["moonbase-bridge"]),
+        };
+        assert!(announced(Some(&render)));
+        render.scene_preview = channel(&["moonbase-bridge", "--no-scene-preview"]);
+        assert!(!announced(Some(&render)));
     }
 
     #[test]
@@ -1733,6 +1805,7 @@ mod tests {
             sources: None,
             setup: RendererSetup::new(None, false),
             films: false,
+            scene_preview: None,
         };
         // A renderer, but no engine (no WebView2 runtime): the feature stays off.
         assert!(!has(&preview_and_features(Some(&render), true).0));

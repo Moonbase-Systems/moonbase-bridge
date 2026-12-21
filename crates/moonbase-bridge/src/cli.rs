@@ -66,6 +66,11 @@ pub(crate) struct Cli {
     #[arg(long, env = "MOONBASE_BRIDGE_NO_HOTKEYS", value_parser = BoolishValueParser::new())]
     pub(crate) no_hotkeys: bool,
 
+    /// No scene preview (measurements and diagnostics): `GET /preview.mjpeg` answers `404`, and
+    /// there is no `scene_preview` in the features.
+    #[arg(long, env = "MOONBASE_BRIDGE_NO_SCENE_PREVIEW", value_parser = BoolishValueParser::new())]
+    pub(crate) no_scene_preview: bool,
+
     /// Where recordings go. Defaults to `MoonBase` in the user's Videos folder, or in the home
     /// folder when there is none.
     ///
@@ -186,6 +191,13 @@ mod tests {
         let cli = Cli::try_parse_from(["moonbase-bridge", "--modules-dir", "/tmp/m"]).unwrap();
         assert_eq!(cli.modules_dir, Some(PathBuf::from("/tmp/m")));
         assert_eq!(Cli::try_parse_from(["moonbase-bridge"]).unwrap().modules_dir, None);
+    }
+
+    #[test]
+    fn scene_preview_option() {
+        assert!(!Cli::try_parse_from(["moonbase-bridge"]).unwrap().no_scene_preview);
+        let cli = Cli::try_parse_from(["moonbase-bridge", "--no-scene-preview"]).unwrap();
+        assert!(cli.no_scene_preview);
     }
 
     #[test]

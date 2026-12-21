@@ -683,6 +683,19 @@ pub struct Compositor {
     preview: Option<PreviewCopy>,
     /// Width of the preview to record on the next submit. `0` records nothing.
     preview_width: u32,
+    /// The second target of the scene preview, made on its first draw.
+    scene: Option<Box<ScenePreview>>,
+    /// Width of the scene preview. `0` draws none.
+    scene_width: u32,
+}
+
+/// The target the scene preview draws into, in the size of Program's, and its small copy.
+#[derive(Debug)]
+struct ScenePreview {
+    size: (u32, u32),
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    copy: Option<PreviewCopy>,
 }
 
 const BLENDS: [BlendMode; 4] = [
@@ -743,6 +756,8 @@ impl Compositor {
             fade,
             preview: None,
             preview_width: 0,
+            scene: None,
+            scene_width: 0,
         }
     }
 
@@ -780,28 +795,87 @@ impl Compositor {
 
     /// The preview copy that has come back, if it was ready. Does not wait.
     pub fn take_preview(&mut self) -> Option<Frame> {
-        let preview = self.preview.as_mut()?;
-        preview.pending.as_ref()?.mapped.get()?;
-        let pending = preview.pending.take()?;
-        if !matches!(pending.mapped.get(), Some(Ok(()))) {
-            return None;
+        self.preview.as_mut()?.take()
+    }
+
+    /// The width of the scene preview drawn by [`Self::draw_scene_preview`], in output pixels.
+    /// `0` draws none and frees its target.
+    pub fn request_scene_preview(&mut self, width: u32) {
+        self.scene_width = width;
+        if width == 0 {
+            self.scene = None;
         }
-        let row = (preview.width * BYTES_PER_PIXEL) as usize;
-        let mut data = Vec::with_capacity(row * preview.height as usize);
-        {
-            let mapped = preview.buffer.slice(..).get_mapped_range().ok()?;
-            for line in mapped.chunks(preview.padded_row as usize) {
-                data.extend_from_slice(&line[..row]);
-            }
+    }
+
+    /// Whether the last scene preview is still on its way back from the GPU.
+    pub(crate) fn scene_preview_busy(&self) -> bool {
+        self.scene
+            .as_deref()
+            .and_then(|scene| scene.copy.as_ref())
+            .and_then(|copy| copy.pending.as_ref())
+            .is_some_and(|pending| pending.mapped.get().is_none())
+    }
+
+    /// Draws `list` as frame `seq` of the scene preview, in a submission of its own, and starts
+    /// its readback without waiting. `false` when none was asked for, or the one before has not
+    /// been taken yet.
+    ///
+    /// Call it after [`Self::submit_mixed`] of the same tick: the uniform blocks written here go
+    /// to the next submission, which must not be Program's.
+    pub fn draw_scene_preview(&mut self, list: &DrawList<'_>, seq: u64) -> bool {
+        if self.scene_width == 0 {
+            return false;
         }
-        preview.buffer.unmap();
-        Some(Frame {
-            seq: pending.seq,
-            width: preview.width,
-            height: preview.height,
-            drawn_ns: pending.drawn_ns,
-            data,
-        })
+        let waiting = self
+            .scene
+            .as_deref()
+            .and_then(|scene| scene.copy.as_ref())
+            .is_some_and(|copy| copy.pending.is_some());
+        if waiting {
+            return false;
+        }
+        let size = (self.target.width, self.target.height);
+        let mut scene = match self.scene.take() {
+            Some(scene) if scene.size == size => scene,
+            _ => Box::new(ScenePreview::new(&self.gpu.device, size)),
+        };
+        let (width, height) = preview_size(size.0, size.1, self.scene_width);
+        ensure_copy(
+            &mut scene.copy,
+            &self.gpu.device,
+            &self.scale,
+            &scene.texture,
+            size,
+            (width, height),
+        );
+
+        self.effects.clear();
+        let plan = self.plan(list);
+        self.shapes.write(&self.gpu.device, &self.gpu.queue, &plan.shapes);
+        self.pictures.write(&self.gpu.device, &self.gpu.queue, &plan.pictures);
+        self.effects.upload(&self.gpu.device, &self.gpu.queue, &plan.composites);
+        let mut encoder = self.encode(list, &plan, &scene.view);
+        if let Some(copy) = &scene.copy {
+            copy.record(&self.scale, &mut encoder);
+        }
+        self.gpu.queue.submit([encoder.finish()]);
+        // Program gave the shared textures back after its own submission; so does this one.
+        self.live.finish_preview(
+            list.items
+                .iter()
+                .filter(|item| item.live)
+                .filter_map(|item| item.element.source_id()),
+        );
+        if let Some(copy) = &mut scene.copy {
+            copy.map(seq, self.drawn_ns);
+        }
+        self.scene = Some(scene);
+        true
+    }
+
+    /// The scene preview that has come back, if it was ready. Does not wait.
+    pub fn take_scene_preview(&mut self) -> Option<Frame> {
+        self.scene.as_deref_mut()?.copy.as_mut()?.take()
     }
 
     /// The adapter in use.
@@ -824,6 +898,7 @@ impl Compositor {
         if logical != self.target.logical {
             self.target = Target::new(&self.gpu.device, logical);
             self.fade.clear();
+            self.scene = None;
         }
     }
 
@@ -861,11 +936,28 @@ impl Compositor {
     /// Follows the live sources of `scene`: subscribes to new ones, releases the ones that left,
     /// and uploads each one's newest frame. Once per frame, before the layout.
     pub fn update_live(&mut self, project: &Project, scene: Option<&Scene>) {
-        let wanted = scene
-            .map(|scene| live::wanted(project, scene, self.browser_engine))
-            .unwrap_or_default();
-        self.live
-            .update(&self.gpu.device, &self.gpu.queue, &self.texture_layout, &wanted);
+        self.update_live_with_preview(project, scene, None, false);
+    }
+
+    /// [`Self::update_live`] that also follows the sources only the scene preview shows. They are
+    /// subscribed all the time, and uploaded only when `upload_preview` says that the preview
+    /// draws in this tick.
+    pub fn update_live_with_preview(
+        &mut self,
+        project: &Project,
+        scene: Option<&Scene>,
+        preview: Option<&Scene>,
+        upload_preview: bool,
+    ) {
+        let (wanted, preview_only) = live::wanted_with_preview(project, scene, preview, self.browser_engine);
+        self.live.update(
+            &self.gpu.device,
+            &self.gpu.queue,
+            &self.texture_layout,
+            &wanted,
+            &preview_only,
+            upload_preview,
+        );
         self.drawn_ns = MediaClock::now_ns();
         if let Some(hint) = &self.tick_hint {
             // Without a plan the draw time is all there is, and no period.
@@ -878,9 +970,17 @@ impl Compositor {
     /// without subscribing to anything or uploading. A sleeping renderer calls it so the sessions
     /// of an old document can close.
     pub fn prune_live(&mut self, project: &Project, scene: Option<&Scene>) {
-        let wanted = scene
-            .map(|scene| live::wanted(project, scene, self.browser_engine))
-            .unwrap_or_default();
+        self.prune_live_with_preview(project, scene, None);
+    }
+
+    /// [`Self::prune_live`] that keeps what the scene preview shows.
+    pub(crate) fn prune_live_with_preview(
+        &mut self,
+        project: &Project,
+        scene: Option<&Scene>,
+        preview: Option<&Scene>,
+    ) {
+        let (wanted, _) = live::wanted_with_preview(project, scene, preview, self.browser_engine);
         self.live.retain_wanted(&wanted);
     }
 
@@ -1033,137 +1133,23 @@ impl Compositor {
         if wanted == 0 || self.preview.as_ref().is_some_and(|preview| preview.pending.is_some()) {
             return None;
         }
-        let (width, height) = preview_size(self.target.width, self.target.height, wanted);
-        self.ensure_preview(width, height);
-        let preview = self.preview.as_ref()?;
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("preview"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &preview.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.scale.pipeline);
-            pass.set_bind_group(0, &preview.source, &[]);
-            pass.draw(0..6, 0..1);
-        }
-        let preview = self.preview.as_ref()?;
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &preview.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &preview.buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(preview.padded_row),
-                    rows_per_image: Some(preview.height),
-                },
-            },
-            wgpu::Extent3d {
-                width: preview.width,
-                height: preview.height,
-                depth_or_array_layers: 1,
-            },
+        let source_size = (self.target.width, self.target.height);
+        ensure_copy(
+            &mut self.preview,
+            &self.gpu.device,
+            &self.scale,
+            &self.target.texture,
+            source_size,
+            preview_size(source_size.0, source_size.1, wanted),
         );
+        self.preview.as_ref()?.record(&self.scale, encoder);
         Some(seq)
     }
 
     fn map_preview(&mut self, seq: Option<u64>, drawn_ns: u64) {
-        let Some(seq) = seq else {
-            return;
-        };
-        let Some(preview) = self.preview.as_mut() else {
-            return;
-        };
-        let mapped = Arc::new(OnceLock::new());
-        let done = Arc::clone(&mapped);
-        preview.buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-            let _ = done.set(result);
-        });
-        preview.pending = Some(PreviewPending { seq, drawn_ns, mapped });
-    }
-
-    fn ensure_preview(&mut self, width: u32, height: u32) {
-        let source_changed = self
-            .preview
-            .as_ref()
-            .is_none_or(|preview| preview.source_size != (self.target.width, self.target.height));
-        let size_changed = self
-            .preview
-            .as_ref()
-            .is_none_or(|preview| preview.width != width || preview.height != height);
-        if !size_changed && !source_changed {
-            return;
+        if let (Some(seq), Some(preview)) = (seq, self.preview.as_mut()) {
+            preview.map(seq, drawn_ns);
         }
-        if let Some(preview) = self.preview.as_mut()
-            && let Some(pending) = preview.pending.take()
-            && pending.mapped.get().is_some()
-        {
-            preview.buffer.unmap();
-        }
-        let device = &self.gpu.device;
-        let padded_row = (width * BYTES_PER_PIXEL).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("preview"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let source_view = self.target.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let source = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("preview-source"),
-            layout: &self.scale.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&source_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.scale.sampler),
-                },
-            ],
-        });
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("preview-readback"),
-            size: u64::from(padded_row) * u64::from(height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        self.preview = Some(PreviewCopy {
-            width,
-            height,
-            source_size: (self.target.width, self.target.height),
-            texture,
-            view,
-            source,
-            buffer,
-            padded_row,
-            pending: None,
-        });
     }
 
     /// Waits for every frame in flight and returns the newest.
@@ -1213,7 +1199,8 @@ impl Compositor {
         self.shapes.write(&self.gpu.device, &self.gpu.queue, &plan.shapes);
         self.pictures.write(&self.gpu.device, &self.gpu.queue, &plan.pictures);
         self.effects.upload(&self.gpu.device, &self.gpu.queue, &plan.composites);
-        self.encode(list, &plan)
+        let view = self.target.view.clone();
+        self.encode(list, &plan, &view)
     }
 
     /// The draws of `list` in order, with their uniform blocks. Pictures not ready are skipped.
@@ -1466,7 +1453,8 @@ impl Compositor {
         }
     }
 
-    fn encode(&mut self, list: &DrawList<'_>, plan: &Plan<'_>) -> wgpu::CommandEncoder {
+    /// Records the passes of `plan`, the last one into `target`.
+    fn encode(&mut self, list: &DrawList<'_>, plan: &Plan<'_>, target: &wgpu::TextureView) -> wgpu::CommandEncoder {
         let mut encoder = self
             .gpu
             .device
@@ -1485,7 +1473,7 @@ impl Compositor {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("program"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.target.view,
+                    view: target,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -1916,6 +1904,196 @@ struct PreviewPending {
     seq: u64,
     drawn_ns: u64,
     mapped: Arc<OnceLock<Result<(), wgpu::BufferAsyncError>>>,
+}
+
+impl ScenePreview {
+    fn new(device: &wgpu::Device, size: (u32, u32)) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("scene-preview-target"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self {
+            size,
+            texture,
+            view,
+            copy: None,
+        }
+    }
+}
+
+/// Makes `copy` a scaled copy of `source` in `size`, keeping the one that is there when it fits.
+fn ensure_copy(
+    copy: &mut Option<PreviewCopy>,
+    device: &wgpu::Device,
+    scale: &ScalePipeline,
+    source: &wgpu::Texture,
+    source_size: (u32, u32),
+    (width, height): (u32, u32),
+) {
+    let fits = copy
+        .as_ref()
+        .is_some_and(|copy| copy.source_size == source_size && (copy.width, copy.height) == (width, height));
+    if fits {
+        return;
+    }
+    if let Some(copy) = copy
+        && let Some(pending) = copy.pending.take()
+        && pending.mapped.get().is_some()
+    {
+        copy.buffer.unmap();
+    }
+    *copy = Some(PreviewCopy::new(device, scale, source, source_size, (width, height)));
+}
+
+impl PreviewCopy {
+    fn new(
+        device: &wgpu::Device,
+        scale: &ScalePipeline,
+        source_texture: &wgpu::Texture,
+        source_size: (u32, u32),
+        (width, height): (u32, u32),
+    ) -> Self {
+        let padded_row = (width * BYTES_PER_PIXEL).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("preview"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let source_view = source_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let source = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("preview-source"),
+            layout: &scale.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&scale.sampler),
+                },
+            ],
+        });
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("preview-readback"),
+            size: u64::from(padded_row) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        Self {
+            width,
+            height,
+            source_size,
+            texture,
+            view,
+            source,
+            buffer,
+            padded_row,
+            pending: None,
+        }
+    }
+
+    /// Scales the source into the small texture and copies that into the buffer.
+    fn record(&self, scale: &ScalePipeline, encoder: &mut wgpu::CommandEncoder) {
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("preview"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&scale.pipeline);
+            pass.set_bind_group(0, &self.source, &[]);
+            pass.draw(0..6, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.padded_row),
+                    rows_per_image: Some(self.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    /// Starts mapping the buffer, after the submission that wrote it.
+    fn map(&mut self, seq: u64, drawn_ns: u64) {
+        let mapped = Arc::new(OnceLock::new());
+        let done = Arc::clone(&mapped);
+        self.buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+            let _ = done.set(result);
+        });
+        self.pending = Some(PreviewPending { seq, drawn_ns, mapped });
+    }
+
+    /// The copy that has come back, if it was ready. Does not wait.
+    fn take(&mut self) -> Option<Frame> {
+        self.pending.as_ref()?.mapped.get()?;
+        let pending = self.pending.take()?;
+        if !matches!(pending.mapped.get(), Some(Ok(()))) {
+            return None;
+        }
+        let row = (self.width * BYTES_PER_PIXEL) as usize;
+        let mut data = Vec::with_capacity(row * self.height as usize);
+        {
+            let mapped = self.buffer.slice(..).get_mapped_range().ok()?;
+            for line in mapped.chunks(self.padded_row as usize) {
+                data.extend_from_slice(&line[..row]);
+            }
+        }
+        self.buffer.unmap();
+        Some(Frame {
+            seq: pending.seq,
+            width: self.width,
+            height: self.height,
+            drawn_ns: pending.drawn_ns,
+            data,
+        })
+    }
 }
 
 /// Preview pixel size: `width` across, the frame's aspect down, never larger than the frame.

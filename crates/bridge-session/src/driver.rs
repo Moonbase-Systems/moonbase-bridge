@@ -461,6 +461,14 @@ impl<O: Output> Shared<O> {
                 details: None,
             });
         }
+        if let ClientFrame::PreviewSetScene { .. } = frame {
+            // Bridge's executable answers this when it has a scene preview; without it it lands here.
+            return Err(ErrorPayload {
+                code: ErrorCode::NotSupported,
+                message: "this Bridge has no scene preview".to_owned(),
+                details: None,
+            });
+        }
         if let ClientFrame::RecordingOpenFolder { .. } = frame {
             // Bridge's executable answers this before it gets here: it owns the folder.
             return Err(ErrorPayload {
