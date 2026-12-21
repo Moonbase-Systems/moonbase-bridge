@@ -205,7 +205,7 @@ docs
 └── decisions.md     # architecture decision records
 ```
 
-The project document format is owned by Studio (`ProjectFile`, today `formatVersion` 4, in `moonbase-studio-web`). Bridge reads it and never writes it.
+The project document format is owned by Studio (`ProjectFile`, Studio writes `formatVersion` 5, in `moonbase-studio-web`). Bridge reads formats 4 and 5 (`SUPPORTED_FORMAT_VERSIONS` in `bridge-project`) and never writes it.
 
 ### Stack
 
