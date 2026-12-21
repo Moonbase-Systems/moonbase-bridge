@@ -53,3 +53,7 @@ Plan: `plans-stage10/installer-plan.md` (poza repozytorium). Decyzja techniczna:
 - Ikona.
 - Wysłanie pliku do VirusTotal.
 - Podpis kodu.
+
+## Uwaga dla komputera deweloperskiego
+
+Usunięcie danych przy odinstalowaniu (`/PURGE` albo zaznaczona opcja) kasuje cały `%LOCALAPPDATA%\MoonBase\Bridge`, także foldery `dev`, `av-check` i `package-check`. Na komputerze deweloperskim odinstalowuj bez usuwania danych.
