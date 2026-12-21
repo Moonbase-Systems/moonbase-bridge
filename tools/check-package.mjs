@@ -115,7 +115,9 @@ export function checkPackage({ zip, origins, pins = readPinsFile(path.join(root,
     if (has('stop-bridge.cmd')) {
       const cmd = read('stop-bridge.cmd').toString('latin1');
       if (!cmd.includes('\r\n') || /(^|[^\r])\n/.test(cmd)) bad('stop-bridge.cmd must have CRLF line endings');
-      if (!cmd.includes('taskkill')) bad('stop-bridge.cmd does not call taskkill');
+      if (!cmd.includes('%~dp0')) bad('stop-bridge.cmd does not use %~dp0 (the folder of the script)');
+      if (!cmd.includes('ExecutablePath')) bad('stop-bridge.cmd does not compare ExecutablePath');
+      if (/\/IM/i.test(cmd)) bad('stop-bridge.cmd uses /IM (it would stop Bridge from every folder)');
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true });

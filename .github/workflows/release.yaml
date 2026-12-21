@@ -73,7 +73,7 @@ jobs:
   package:
     name: Package
     needs: [build]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       STUDIO_ORIGIN: ${{ vars.STUDIO_ORIGIN }}
       FFMPEG_WIN_URL: ${{ vars.FFMPEG_WIN_URL }}
@@ -84,6 +84,8 @@ jobs:
         run: rustup toolchain install --no-self-update
       - name: Install just
         run: cargo install --locked just --version 1.59.0
+      - name: Install NSIS and 7-Zip
+        run: sudo apt-get update && sudo apt-get install -y nsis=3.09-4ubuntu1 7zip
       - name: Download the exe
         uses: actions/download-artifact@v7
         with:
@@ -93,11 +95,15 @@ jobs:
         run: just fetch-ffmpeg-win
       - name: Assemble and check
         run: just assemble-win target/x86_64-pc-windows-msvc/release/moonbase-bridge.exe "$STUDIO_ORIGIN"
+      - name: Build the installer
+        run: just installer-win "$STUDIO_ORIGIN"
       - name: Upload
         uses: actions/upload-artifact@v7
         with:
           name: package
-          path: target/package/*.zip*
+          path: |
+            target/package/*.zip*
+            target/package/*-setup.exe*
           if-no-files-found: error
           retention-days: 7
 
@@ -121,6 +127,14 @@ jobs:
           $zip = Get-ChildItem package/*.zip | Select-Object -First 1
           Expand-Archive -Path $zip.FullName -DestinationPath unpacked
           node tools/smoke-win.mjs "unpacked/$($zip.BaseName)" --origins "$env:STUDIO_ORIGIN"
+      - name: Install, upgrade and remove it with the installer
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem package/*-setup.exe | Select-Object -First 1
+          New-Item -ItemType Directory -Force installer-run | Out-Null
+          Copy-Item $setup.FullName, tools/installer-check-win.mjs, tools/package-common.mjs installer-run/
+          Set-Location installer-run
+          node installer-check-win.mjs $setup.Name --identity release --origins "$env:STUDIO_ORIGIN" --purge
 
   draft:
     name: Draft release
@@ -143,4 +157,4 @@ jobs:
       - name: Create the draft
         run: |
           gh release create "$TAG" --draft --verify-tag --title "MoonBase Bridge $TAG" \
-            --notes-file packaging/release-notes.md dist/*.zip dist/*.sha256
+            --notes-file packaging/release-notes.md dist/*.zip dist/*-setup.exe dist/*.sha256
