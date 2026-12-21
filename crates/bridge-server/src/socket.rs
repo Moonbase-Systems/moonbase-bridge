@@ -424,6 +424,7 @@ fn request_id(frame: &ClientFrame) -> &RequestId {
         | ClientFrame::BenchmarkCancel { id, .. }
         | ClientFrame::MediaControl { id, .. }
         | ClientFrame::DirectorSetMode { id, .. }
+        | ClientFrame::DirectorPause { id, .. }
         | ClientFrame::DirectorModulesInstall { id, .. } => id,
     }
 }
@@ -450,6 +451,7 @@ fn command_name(frame: &ClientFrame) -> &'static str {
         ClientFrame::BenchmarkCancel { .. } => "benchmark.cancel",
         ClientFrame::MediaControl { .. } => "media.control",
         ClientFrame::DirectorSetMode { .. } => "director.setMode",
+        ClientFrame::DirectorPause { .. } => "director.pause",
         ClientFrame::DirectorModulesInstall { .. } => "director.modules.install",
     }
 }

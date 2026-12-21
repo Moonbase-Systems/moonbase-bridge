@@ -923,6 +923,16 @@ async fn the_session_alone_has_no_director() {
     studio.expect_error(&id, ErrorCode::NotSupported).await;
 }
 
+#[tokio::test]
+async fn the_session_alone_cannot_pause_a_director() {
+    let rec = start_recording(false).await;
+    let (mut studio, _) = Client::open(&rec.running).await;
+    let id = studio
+        .send(|id| ClientFrame::DirectorPause { id, payload: Empty {} })
+        .await;
+    studio.expect_error(&id, ErrorCode::NotSupported).await;
+}
+
 const FILM_SOURCE: &str = "00000000-0000-4000-8000-000000000006";
 const OTHER_FILM_SOURCE: &str = "00000000-0000-4000-8000-000000000007";
 

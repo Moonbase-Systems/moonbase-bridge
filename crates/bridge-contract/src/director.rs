@@ -321,6 +321,12 @@ mod tests {
     }
 
     #[test]
+    fn director_pause_parses_with_an_empty_payload() {
+        let frame = parse_client_frame(br#"{"type":"director.pause","id":"c-13","payload":{}}"#).expect("parses");
+        assert!(matches!(frame, ClientFrame::DirectorPause { .. }));
+    }
+
+    #[test]
     fn modules_state_omits_progress_and_error_when_absent() {
         let module = DirectorModule {
             id: "face".to_owned(),

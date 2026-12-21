@@ -437,7 +437,7 @@ impl<O: Output> Shared<O> {
                 details: None,
             });
         }
-        if let ClientFrame::DirectorSetMode { .. } = frame {
+        if let ClientFrame::DirectorSetMode { .. } | ClientFrame::DirectorPause { .. } = frame {
             // The director belongs to Bridge's executable, which answers this before it gets here.
             return Err(ErrorPayload {
                 code: ErrorCode::NotSupported,

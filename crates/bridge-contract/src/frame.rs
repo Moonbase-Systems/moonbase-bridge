@@ -58,6 +58,7 @@ pub const CLIENT_COMMANDS: &[&str] = &[
     "benchmark.cancel",
     "media.control",
     "director.setMode",
+    "director.pause",
     "director.modules.install",
 ];
 
@@ -153,6 +154,10 @@ pub enum ClientFrame {
     /// Switch the director between auto and manual. Added in 1.15.
     #[serde(rename = "director.setMode")]
     DirectorSetMode { id: RequestId, payload: DirectorSetMode },
+    /// Pause the director in `auto`: Program stays and the director does not switch
+    /// (`director.state.paused`). `director.setMode { auto }` resumes it. Added in 1.18.
+    #[serde(rename = "director.pause")]
+    DirectorPause { id: RequestId, payload: Empty },
     /// Download and install a director package. Sent with `director_modules` only. Added in 1.16.
     #[serde(rename = "director.modules.install")]
     DirectorModulesInstall {
