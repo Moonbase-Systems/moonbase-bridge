@@ -1,5 +1,11 @@
 // Shared by installer-win.mjs (builds the setup.exe) and check-installer.mjs (checks one). Pure code only.
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
 import { DEV_ORIGINS } from './package-common.mjs';
+
+// The icon of setup.exe and uninstall.exe, as an absolute path of this checkout (makensis runs in WSL).
+export const SETUP_ICON = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../packaging/icons/moonbase-bridge-setup.ico');
 
 export const REPO_URL = 'https://github.com/Moonbase-Systems/moonbase-bridge';
 
@@ -95,6 +101,7 @@ export function makensisDefines({ version, dev = false, check = false, origins, 
     PACKAGE_DIR: packageDir,
     OUT_FILE: outFile,
     FILES_NSH: filesNshPath,
+    ICON: SETUP_ICON,
   };
   if (compressor) values.COMPRESSOR = compressor;
   return Object.entries(values).map(([k, v]) => `-D${k}=${v}`);

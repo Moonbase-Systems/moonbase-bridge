@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +14,7 @@ import {
   installerName,
   langKeys,
   makensisDefines,
+  SETUP_ICON,
   parse7zListing,
   studioUrl,
   usedLangKeys,
@@ -91,10 +92,22 @@ test('makensisDefines', () => {
   assert.ok(d.includes('-DLNK_ARGS='));
 });
 
+test('makensisDefines passes the setup icon for every identity', () => {
+  const base = { version: '0.1.1', origins: 'https://app.example', packageDir: '/p', outFile: '/o/x.exe', filesNshPath: '/t/files.nsh' };
+  assert.ok(path.isAbsolute(SETUP_ICON) && !/^[A-Za-z]:|\\/.test(SETUP_ICON) && SETUP_ICON.endsWith('/packaging/icons/moonbase-bridge-setup.ico'));
+  assert.ok(existsSync(SETUP_ICON));
+  for (const extra of [{}, { dev: true }, { check: true }]) assert.ok(makensisDefines({ ...base, ...extra }).includes(`-DICON=${SETUP_ICON}`));
+  const nsi = read('installer.nsi').toString();
+  const at = (re) => nsi.search(re);
+  assert.ok(nsi.includes('!define MUI_ICON "${ICON}"') && nsi.includes('!define MUI_UNICON "${ICON}"'));
+  assert.ok(at(/MUI_ICON/) < at(/!include "MUI2\.nsh"/));
+});
+
 test('installer.nsi needs every define it uses', () => {
   const nsi = read('installer.nsi').toString();
   const given = new Set(makensisDefines({ version: '1.2.3', origins: 'https://a.example', packageDir: '/p', outFile: '/o', filesNshPath: '/f' }).map((x) => x.slice(2).split('=')[0]));
   const required = [...nsi.matchAll(/^!insertmacro MBB_REQUIRE (\w+)$/gm)].map((m) => m[1]);
+  given.delete('ICON'); // optional: the script uses it under !ifdef
   assert.deepEqual(new Set(required), given);
 });
 

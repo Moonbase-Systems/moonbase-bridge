@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use clap::builder::BoolishValueParser;
 use clap::{Parser, ValueEnum};
 
 /// TCP port on `127.0.0.1`.
@@ -40,7 +41,7 @@ pub(crate) struct Cli {
     /// Pretend to publish: `stream.start` goes live after a moment and nothing leaves the machine.
     ///
     /// For Studio work until the encoder exists. Studio sees `simulated_output` in the features.
-    #[arg(long, env = "MOONBASE_BRIDGE_SIMULATE_OUTPUT")]
+    #[arg(long, env = "MOONBASE_BRIDGE_SIMULATE_OUTPUT", value_parser = BoolishValueParser::new())]
     pub(crate) simulate_output: bool,
 
     /// Path to `ffmpeg`. Defaults to `ffmpeg` next to this executable, then `PATH`.
@@ -66,13 +67,13 @@ pub(crate) struct Cli {
     /// Publish `ffmpeg`'s test pattern and tone instead of Program Output.
     ///
     /// Checks the encoder and the RTMP link on a machine without a usable GPU.
-    #[arg(long, env = "MOONBASE_BRIDGE_TEST_PATTERN")]
+    #[arg(long, env = "MOONBASE_BRIDGE_TEST_PATTERN", value_parser = BoolishValueParser::new())]
     pub(crate) test_pattern: bool,
 
     /// Adds a 1 kHz tone at -12 dBFS to the program mix, without any device.
     ///
     /// Diagnostics: checks the audio path to ffmpeg and RTMP.
-    #[arg(long, env = "MOONBASE_BRIDGE_AUDIO_TEST_TONE")]
+    #[arg(long, env = "MOONBASE_BRIDGE_AUDIO_TEST_TONE", value_parser = BoolishValueParser::new())]
     pub(crate) audio_test_tone: bool,
 
     /// Replaces the camera and microphone `moonbase:sync-test` with a flash and a beep that start
@@ -80,15 +81,30 @@ pub(crate) struct Cli {
     ///
     /// Diagnostics: the devices are in no list. Bridge does not check device ids, so a document
     /// that names them loads. Used by `tools/av-check.mjs`.
-    #[arg(long, env = "MOONBASE_BRIDGE_AV_SYNC_TEST")]
+    #[arg(long, env = "MOONBASE_BRIDGE_AV_SYNC_TEST", value_parser = BoolishValueParser::new())]
     pub(crate) av_sync_test: bool,
 
     /// Does not play the headphone monitor, and does not advertise `audio_monitor`: the browser
     /// plays it.
     ///
     /// For a second Bridge started for tests, so it does not play on the operator's output.
-    #[arg(long, env = "MOONBASE_BRIDGE_NO_MONITOR")]
+    #[arg(long, env = "MOONBASE_BRIDGE_NO_MONITOR", value_parser = BoolishValueParser::new())]
     pub(crate) no_monitor: bool,
+
+    /// No tray icon, no menu and no update checks (tests and diagnostics). Accepted and ignored
+    /// where there is no tray.
+    #[arg(long, env = "MOONBASE_BRIDGE_NO_TRAY", value_parser = BoolishValueParser::new())]
+    pub(crate) no_tray: bool,
+
+    /// No automatic update checks; "Check for updates" in the tray menu still works. Accepted and
+    /// ignored where there is no tray.
+    #[arg(long, env = "MOONBASE_BRIDGE_NO_UPDATE_CHECK", value_parser = BoolishValueParser::new())]
+    pub(crate) no_update_check: bool,
+
+    /// The tray icon is added hidden and shows no balloons (smoke tests). Accepted and ignored
+    /// where there is no tray.
+    #[arg(long, hide = true, env = "MOONBASE_BRIDGE_TRAY_HIDDEN", value_parser = BoolishValueParser::new())]
+    pub(crate) tray_hidden: bool,
 
     /// Most source previews (`/sources/{id}.mjpeg`) open at once. Another one gets `503`.
     #[arg(long, env = "MOONBASE_BRIDGE_MAX_PREVIEWS", default_value_t = crate::previews::DEFAULT_MAX)]
@@ -137,6 +153,9 @@ mod tests {
         assert!(!cli.audio_test_tone);
         assert!(!cli.av_sync_test);
         assert!(!cli.no_monitor);
+        assert!(!cli.no_tray);
+        assert!(!cli.no_update_check);
+        assert!(!cli.tray_hidden);
         assert_eq!(cli.capture_path, CapturePathChoice::Auto);
         assert_eq!(cli.ffmpeg, None);
         assert_eq!(cli.recording_dir, None);
@@ -212,6 +231,24 @@ mod tests {
     fn no_monitor_flag() {
         let cli = Cli::try_parse_from(["moonbase-bridge", "--no-monitor"]).unwrap();
         assert!(cli.no_monitor);
+    }
+
+    #[test]
+    fn tray_flags() {
+        let cli = Cli::try_parse_from(["moonbase-bridge", "--no-tray", "--no-update-check", "--tray-hidden"]).unwrap();
+        assert!(cli.no_tray);
+        assert!(cli.no_update_check);
+        assert!(cli.tray_hidden);
+        let cli = Cli::try_parse_from(["moonbase-bridge", "--no-update-check"]).unwrap();
+        assert!(!cli.no_tray && cli.no_update_check && !cli.tray_hidden);
+    }
+
+    #[test]
+    fn tray_flags_are_in_the_help_except_the_hidden_one() {
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("--no-tray"));
+        assert!(help.contains("--no-update-check"));
+        assert!(!help.contains("--tray-hidden"));
     }
 
     #[test]

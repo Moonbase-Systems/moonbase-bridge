@@ -7,10 +7,13 @@
 //   3. Sends the built-in origin (the first of --origins; default Studio's dev server) and expects
 //      access-control-allow-origin. Sends https://evil.example and expects none.
 //   4. Reads the log: "ffmpeg found" with the ffmpeg.exe of this folder.
-//   5. Starts a second Bridge on the same port. It must exit by itself, write why to its log, and the
-//      first still answers.
-//   6. Copies the exe to <folder>/smoke/decoy, starts it on port 9674, runs the package's
+//   5. Starts a second Bridge (--no-tray) on the same port. It must exit by itself, write why to its
+//      log, and the first still answers.
+//   5b. Starts a third Bridge with a hidden tray on the same port. It must find the first one's tray
+//      window, exit 0 within 10 s and write "already running" to its own log; the first still answers.
+//   6. Copies the exe to <folder>/smoke/decoy, starts it on port 9674 (--no-tray), runs the package's
 //      stop-bridge.cmd /y: the first Bridge (9673) must exit within 15 s, the decoy must still answer.
+// Every tray is hidden (--tray-hidden) or off (--no-tray): no icon, balloon or browser appears.
 // It loads no document, so no device is opened. It stops only the PIDs it started.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -45,10 +48,10 @@ function stopAll() {
 process.on('exit', stopAll);
 process.on('SIGINT', () => process.exit(130));
 
-function start(name) {
+function start(name, extra = ['--no-tray']) {
   const dir = path.join(work, name);
   fs.mkdirSync(path.join(dir, 'assets'), { recursive: true });
-  const child = spawn(exe, ['--port', String(PORT), '--no-monitor', '--log-dir', path.join(dir, 'logs'), '--asset-dir', path.join(dir, 'assets'), '--recording-dir', path.join(dir, 'recordings')], {
+  const child = spawn(exe, ['--port', String(PORT), '--no-monitor', ...extra, '--log-dir', path.join(dir, 'logs'), '--asset-dir', path.join(dir, 'assets'), '--recording-dir', path.join(dir, 'recordings')], {
     cwd: folder,
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
@@ -93,7 +96,7 @@ function readLog(name) {
 async function main() {
   if (!fs.existsSync(exe)) throw new Error(`${exe} does not exist`);
   fs.rmSync(work, { recursive: true, force: true });
-  const first = start('first');
+  const first = start('first', ['--tray-hidden', '--no-update-check']);
   const health = await waitForHealth(first, 90);
   check(JSON.parse(health.body).bridgeVersion === version, `/health bridgeVersion is ${version} (got ${health.body})`);
 
@@ -115,12 +118,20 @@ async function main() {
   check(readLog('second').includes('bridge cannot run and exits'), 'the second Bridge writes the reason to its log');
   check(await get().then(() => true, () => false), 'the first Bridge still answers');
 
+  // A second start with a tray finds the first one and leaves quietly.
+  const poke = start('poke', ['--tray-hidden', '--no-update-check']);
+  const pokeExit = await Promise.race([new Promise((r) => poke.once('exit', r)), sleep(10_000).then(() => 'timeout')]);
+  check(pokeExit === 0, `a second start with a tray exits 0 within 10 s (got ${pokeExit})`);
+  if (pokeExit === 'timeout') console.log(`poke Bridge output:\n${poke.tail}`);
+  check(readLog('poke').includes('already running'), 'the second start logs "already running"');
+  check(await get().then(() => true, () => false), 'the first Bridge still answers after the second start');
+
   // stop-bridge.cmd must stop only the Bridge of its own folder, not a copy elsewhere.
   const decoyDir = path.join(work, 'decoy');
   fs.mkdirSync(path.join(decoyDir, 'assets'), { recursive: true });
   fs.copyFileSync(exe, path.join(decoyDir, 'moonbase-bridge.exe'));
   fs.copyFileSync(path.join(folder, 'ffmpeg.exe'), path.join(decoyDir, 'ffmpeg.exe'));
-  const decoy = spawn(path.join(decoyDir, 'moonbase-bridge.exe'), ['--port', String(DECOY_PORT), '--no-monitor', '--log-dir', path.join(decoyDir, 'logs'), '--asset-dir', path.join(decoyDir, 'assets'), '--recording-dir', path.join(decoyDir, 'recordings')], { cwd: decoyDir, stdio: 'ignore', windowsHide: true });
+  const decoy = spawn(path.join(decoyDir, 'moonbase-bridge.exe'), ['--port', String(DECOY_PORT), '--no-monitor', '--no-tray', '--log-dir', path.join(decoyDir, 'logs'), '--asset-dir', path.join(decoyDir, 'assets'), '--recording-dir', path.join(decoyDir, 'recordings')], { cwd: decoyDir, stdio: 'ignore', windowsHide: true });
   started.push(decoy);
   console.log(`started decoy: PID ${decoy.pid}`);
   let decoyUp = false;

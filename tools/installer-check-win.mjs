@@ -8,6 +8,7 @@
 //   --identity release  installs the real per-user release (CI only: CI=true is required).
 //   --purge             pass /PURGE to the release uninstaller (the check identity always purges).
 //   --skip-defender     skip the optional Microsoft Defender scan of the setup.
+//   --failure-path      also run step 5c: a locked ffmpeg.exe makes the installer fail (exit 3) and /LAUNCH=1 brings the old Bridge back.
 // Ports used: 9773 (installed Bridge, check identity), 9873 (decoy), 9473 (release identity only).
 // It never stops a moonbase-bridge.exe it did not start: the PIDs found at the start are the owner's,
 // and they must still be alive at the end. Everything it stops is stopped by PID.
@@ -71,12 +72,13 @@ export function assertIdentityAllowed(identity, env) {
 }
 
 export function parseArgs(argv) {
-  const out = { setup: '', origins: '', identity: 'check', purge: false, skipDefender: false, help: false };
+  const out = { setup: '', origins: '', identity: 'check', purge: false, skipDefender: false, failurePath: false, help: false };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--help' || a === '-h') out.help = true;
     else if (a === '--purge') out.purge = true;
     else if (a === '--skip-defender') out.skipDefender = true;
+    else if (a === '--failure-path') out.failurePath = true;
     else if (a === '--origins' || a === '--identity') {
       const v = argv[i + 1];
       if (v === undefined || v.startsWith('--')) throw new Error(`${a} needs a value`);
@@ -129,8 +131,10 @@ export function splitCommand(cmd) {
 }
 
 // Silent installer arguments. /D= has to be last and must not be quoted, even when the path has spaces.
-export function installerArgs({ desktop, autostart, dir }) {
+export function installerArgs({ desktop, autostart, launch, waitPid, dir }) {
   const args = ['/S'];
+  if (launch) args.push('/LAUNCH=1');
+  if (waitPid !== undefined) args.push(`/WAITPID=${Number(waitPid)}`);
   if (desktop !== undefined) args.push(`/DESKTOP=${desktop ? 1 : 0}`);
   if (autostart !== undefined) args.push(`/AUTOSTART=${autostart ? 1 : 0}`);
   if (dir) args.push(`/D=${dir}`);
@@ -281,10 +285,10 @@ async function waitForHealth(port, seconds) {
 }
 
 // Runs a program with a hand-made command line; resolves { code, ms }.
-function runVerbatim(file, args, timeoutMs) {
+function runVerbatim(file, args, timeoutMs, env = process.env) {
   return new Promise((resolve) => {
     const t0 = Date.now();
-    const child = spawn(file, args, verbatimOptions(file, { stdio: 'ignore' }));
+    const child = spawn(file, args, verbatimOptions(file, { stdio: 'ignore', env }));
     const timer = setTimeout(() => {
       stopPid(child.pid); // ours: a hung installer
       resolve({ code: 'timeout', ms: Date.now() - t0 });
@@ -357,6 +361,8 @@ function checkUninstallEntry(id, version, label) {
   check(samePath(str('UninstallString'), uninstall), `${label}: UninstallString runs ${uninstall} (got ${str('UninstallString')})`);
   check(/\s\/S$/.test(str('QuietUninstallString')) && samePath(splitCommand(str('QuietUninstallString')).file, uninstall), `${label}: QuietUninstallString is the uninstaller with /S`);
   check(Number(str('NoModify')) === 1 && Number(str('NoRepair')) === 1, `${label}: NoModify and NoRepair are 1`);
+  const run = `"${exe}"${id.extraArgs}`;
+  check(samePath(splitCommand(str('BridgeRunCommand')).file, exe) && str('BridgeRunCommand').endsWith(id.extraArgs) && str('BridgeRunCommand').startsWith('"'), `${label}: BridgeRunCommand is ${run} (got ${str('BridgeRunCommand')})`);
   check(Number(str('EstimatedSize')) > 0, `${label}: EstimatedSize is set`);
   check(/^https?:\/\//.test(str('URLInfoAbout')), `${label}: URLInfoAbout is a URL`);
 }
@@ -418,11 +424,15 @@ async function main(opts) {
     MOONBASE_BRIDGE_LOG_DIR: logDir,
     MOONBASE_BRIDGE_ASSET_DIR: win.join(id.dataDir, 'assets'),
     MOONBASE_BRIDGE_RECORDING_DIR: win.join(id.dataDir, 'recordings'),
+    MOONBASE_BRIDGE_NO_TRAY: '1',
+    MOONBASE_BRIDGE_NO_UPDATE_CHECK: '1',
   };
 
   let owners = [];
   let decoy = null;
   let installed = false;
+  let waiter = null;
+  let lockHolder = null;
   const runDesktop = { desktop: true, autostart: true };
 
   async function uninstallLeftover(withPurge) {
@@ -476,7 +486,7 @@ async function main(opts) {
     const f = folders();
 
     // 2. Install
-    const first = await runVerbatim(setup, installerArgs({ ...runDesktop, dir: id.installDir }), 120_000);
+    const first = await runVerbatim(setup, installerArgs({ ...runDesktop, dir: id.installDir }), 120_000, bridgeEnv);
     installed = true;
     check(first.code === 0, `setup /S exits 0 (got ${first.code}, ${(first.ms / 1000).toFixed(1)} s)`);
     checkFiles(id, 'install');
@@ -490,7 +500,7 @@ async function main(opts) {
     decoy = spawn(
       decoyExe,
       ['--port', String(DECOY_PORT), '--no-monitor', '--ffmpeg', win.join(id.installDir, 'ffmpeg.exe'), '--log-dir', win.join(decoyData, 'logs'), '--asset-dir', win.join(decoyData, 'assets'), '--recording-dir', win.join(decoyData, 'recordings')],
-      { cwd: decoyDir, stdio: 'ignore', windowsHide: true },
+      { cwd: decoyDir, stdio: 'ignore', windowsHide: true, env: bridgeEnv },
     );
     decoy.on('error', () => {});
     console.log(`started decoy: PID ${decoy.pid}`);
@@ -518,7 +528,7 @@ async function main(opts) {
     }
 
     // 5. Upgrade while Bridge runs: it must be stopped, nothing else
-    const up = await runVerbatim(setup, installerArgs({ dir: id.installDir }), 120_000);
+    const up = await runVerbatim(setup, installerArgs({ dir: id.installDir }), 120_000, bridgeEnv);
     check(up.code === 0, `upgrade /S with Bridge running exits 0 (got ${up.code}, ${(up.ms / 1000).toFixed(1)} s)`);
     check(await waitFor(() => !alive(pid1), 10), `the installed Bridge (PID ${pid1}) was stopped by the upgrade`);
     check(!bridgeProcesses().some((p) => sameFolder(p.path, id.installDir)), 'no Bridge runs from the install folder after the upgrade');
@@ -528,8 +538,69 @@ async function main(opts) {
     checkUninstallEntry(id, version, 'upgrade');
     checkShortcuts(id, f, origin, runDesktop, 'upgrade (options kept)');
 
-    // 6. Upgrade with the options off
-    const off = await runVerbatim(setup, installerArgs({ desktop: false, autostart: false, dir: id.installDir }), 120_000);
+    // 5b. Update as the tray does it: /LAUNCH=1 /WAITPID=<pid>. The installer waits for the process, installs,
+    // and starts the new Bridge itself (it inherits bridgeEnv). The waiter is a process of ours that exits after 4 s.
+    waiter = spawn(process.execPath, ['-e', 'setTimeout(()=>{},4000)'], { stdio: 'ignore', windowsHide: true });
+    let waiterCode = null;
+    waiter.on('exit', (code) => {
+      waiterCode = code;
+    });
+    const waiterPid = waiter.pid;
+    const wait = await runVerbatim(setup, installerArgs({ launch: true, waitPid: waiterPid, dir: id.installDir }), 120_000, bridgeEnv);
+    check(wait.code === 0, `/S /LAUNCH=1 /WAITPID=${waiterPid} exits 0 (got ${wait.code}, ${(wait.ms / 1000).toFixed(1)} s)`);
+    check(wait.ms >= 3000, `the installer waited for the waiter (took ${(wait.ms / 1000).toFixed(1)} s, at least 3 s)`);
+    check(waiterCode === 0 && !alive(waiterPid), 'the waiter exited by itself with 0 (it was not killed)');
+    const pid5b = (await waitFor(() => bridgeProcesses().find((x) => sameFolder(x.path, id.installDir)), 30))?.pid;
+    if (check(pid5b !== undefined, 'the installer started a new Bridge from the install folder (/LAUNCH=1)')) {
+      check((await waitForHealth(id.port, 60)) !== null, `the new Bridge answers /health on ${id.port} within 60 s`);
+    }
+    check(decoy.exitCode === null && alive(decoy.pid) && (await answers(DECOY_PORT)), 'the decoy survived the /LAUNCH=1 install');
+    check(owners.every(alive), "the owner's Bridge survived the /LAUNCH=1 install");
+    checkFiles(id, 'launch install');
+    checkUninstallEntry(id, version, 'launch install');
+
+    // 5c. Failure path (only with --failure-path): ffmpeg.exe is held open without sharing, so the installer
+    // cannot replace it and exits 3; .onInstFailed starts the old Bridge again because of /LAUNCH=1.
+    if (opts.failurePath) {
+      const ffmpegFile = win.join(id.installDir, 'ffmpeg.exe');
+      lockHolder = spawn(
+        POWERSHELL(),
+        ['-NoProfile', '-NonInteractive', '-Command', "$f=[IO.File]::Open($env:MBC_LOCK,'Open','Read','None'); [Console]::Out.WriteLine('locked'); [Console]::Out.Flush(); Start-Sleep -Seconds 300"],
+        { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, env: { ...process.env, MBC_LOCK: ffmpegFile } },
+      );
+      lockHolder.on('error', () => {});
+      const locked = await new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(false), 20_000);
+        lockHolder.stdout.on('data', (d) => {
+          if (String(d).includes('locked')) {
+            clearTimeout(timer);
+            resolve(true);
+          }
+        });
+      });
+      if (check(locked, `a PowerShell (PID ${lockHolder.pid}) holds ffmpeg.exe open without sharing`)) {
+        const fail = await runVerbatim(setup, installerArgs({ launch: true, dir: id.installDir }), 120_000, bridgeEnv);
+        check(fail.code === 3, `/S /LAUNCH=1 with ffmpeg.exe locked exits 3 (got ${fail.code}, ${(fail.ms / 1000).toFixed(1)} s)`);
+        check(pid5b === undefined || (await waitFor(() => !alive(pid5b), 10)), `the Bridge of step 5b (PID ${pid5b}) was stopped by the failed install`);
+        const back = await waitFor(() => bridgeProcesses().find((x) => sameFolder(x.path, id.installDir) && x.pid !== pid5b), 30);
+        check(back !== undefined && back !== null, '.onInstFailed started the old Bridge again from the install folder');
+        check((await waitForHealth(id.port, 60)) !== null, `the old Bridge answers /health on ${id.port} again`);
+        check(decoy.exitCode === null && alive(decoy.pid) && (await answers(DECOY_PORT)), 'the decoy survived the failed install');
+        check(owners.every(alive), "the owner's Bridge survived the failed install");
+      }
+      stopPid(lockHolder.pid); // ours: the lock holder, by PID
+      await waitFor(() => !alive(lockHolder.pid), 10);
+      lockHolder = null;
+      if (locked) {
+        // the files can only be hashed once the lock is gone
+        checkFiles(id, 'failed install');
+        checkUninstallEntry(id, version, 'failed install');
+      }
+    } else skip('step 5c (failed install with a locked ffmpeg.exe): pass --failure-path');
+
+    // 6. Upgrade with the options off; it also has to stop the Bridge the installer started
+    const off = await runVerbatim(setup, installerArgs({ desktop: false, autostart: false, dir: id.installDir }), 120_000, bridgeEnv);
+    check(!bridgeProcesses().some((p) => sameFolder(p.path, id.installDir)), 'no Bridge runs from the install folder after the options-off upgrade (the one the installer started was stopped)');
     check(off.code === 0, `upgrade /DESKTOP=0 /AUTOSTART=0 exits 0 (got ${off.code})`);
     checkShortcuts(id, f, origin, { desktop: false, autostart: false }, 'options off');
 
@@ -570,6 +641,8 @@ async function main(opts) {
   } finally {
     // 10. Cleanup: only what this run started, by PID
     try {
+      if (lockHolder) stopPid(lockHolder.pid);
+      if (waiter && alive(waiter.pid)) stopPid(waiter.pid);
       stopOurs(); // the decoy and any test Bridge: found by PID and folder, never by name
       if (installed || regQuery(uninstallKey) !== null) await uninstallLeftover(purge);
       stopOurs();
@@ -584,7 +657,7 @@ async function main(opts) {
   }
 }
 
-const USAGE = `usage: node installer-check-win.mjs <setup.exe> --origins <list> [--identity check|release] [--purge] [--skip-defender]`;
+const USAGE = `usage: node installer-check-win.mjs <setup.exe> --origins <list> [--identity check|release] [--purge] [--skip-defender] [--failure-path]`;
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   let opts;
