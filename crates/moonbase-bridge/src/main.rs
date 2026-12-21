@@ -737,14 +737,19 @@ impl bridge_server::Application for App {
         {
             return modules.install(&payload.id);
         }
-        // The director first: `director.setMode` is Bridge's own, and an accepted `program.setScene`
+        // The director first: `director.setMode` and `director.pause` are Bridge's own, and an accepted `program.setScene`
         // from Studio turns the director to manual (or, with `keepAuto`, keeps or pauses `auto`)
         // under the director's lock. Without the director both go on to the session as before
-        // (`director.setMode` is `not_supported`).
+        // (`director.setMode` and `director.pause` are `not_supported`).
         if let bridge_contract::ClientFrame::DirectorSetMode { payload, .. } = &command
             && let Some(director) = &self.director
         {
             return director.set_mode(payload.mode);
+        }
+        if let bridge_contract::ClientFrame::DirectorPause { .. } = &command
+            && let Some(director) = &self.director
+        {
+            return director.pause();
         }
         if let bridge_contract::ClientFrame::ProgramSetScene { payload, .. } = &command
             && let Some(director) = &self.director
