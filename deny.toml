@@ -1,6 +1,9 @@
 # cargo-deny configuration: https://embarkstudios.github.io/cargo-deny/
 [graph]
 all-features = true
+# The same four targets as about.toml and the CI build matrix (keep in sync): nothing else is ever
+# compiled, and rustls-platform-verifier pulls a CDLA-licensed crate for wasm32 only.
+targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 
 [advisories]
 ignore = []

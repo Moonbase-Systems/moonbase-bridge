@@ -84,6 +84,15 @@ pub const FEATURE_MEDIA_CONTROL: &str = "media_control";
 /// `unsupported`. The page has no sound yet (a later `browser_audio`). Added in 1.14.
 pub const FEATURE_BROWSER_SOURCE: &str = "browser_source";
 
+/// `capabilities.features` value: `director.setMode` works and `director.state` is sent. The
+/// director picks the Program scene from the microphone levels. Sent only with `audio_mix`.
+/// Added in 1.15.
+pub const FEATURE_DIRECTOR: &str = "director";
+
+/// `capabilities.features` value: `director.modules.install` works and `director.modules.state`
+/// is sent. Bridge downloads analysis packages for the director. Added in 1.16.
+pub const FEATURE_DIRECTOR_MODULES: &str = "director_modules";
+
 /// A GPU adapter Bridge can render with. Added in 1.5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

@@ -1,5 +1,7 @@
 //! `project.settings`.
 
+use std::collections::BTreeMap;
+
 use bridge_contract::DeviceId;
 use serde::Deserialize;
 use serde::Deserializer;
@@ -24,6 +26,56 @@ pub struct ProjectSettings {
     /// Editor preview preference. The MJPEG request carries the rate; Program Output ignores this.
     #[serde(default)]
     pub preview: PreviewPreference,
+    /// Automatic director thresholds (format 5). Absent reads as Studio's defaults.
+    #[serde(default)]
+    pub director: DirectorSettings,
+}
+
+/// Default of [`DirectorSettings::min_shot_ms`].
+pub const DEFAULT_MIN_SHOT_MS: f64 = 3_000.0;
+/// Default of [`DirectorSettings::switch_margin`].
+pub const DEFAULT_SWITCH_MARGIN: f64 = 0.15;
+/// Default of [`DirectorSettings::speaker_hold_ms`].
+pub const DEFAULT_SPEAKER_HOLD_MS: f64 = 1_000.0;
+/// Default of [`DirectorSettings::speech_threshold_db`].
+pub const DEFAULT_SPEECH_THRESHOLD_DB: f64 = -40.0;
+
+/// `settings.director`. Absent reads as Studio's defaults.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DirectorSettings {
+    /// Shortest time a scene stays on Program, in milliseconds.
+    pub min_shot_ms: f64,
+    /// Lead a scene needs over the current one to take Program, 0 to 1.
+    pub switch_margin: f64,
+    /// How long a speaker counts after the voice stops, in milliseconds.
+    pub speaker_hold_ms: f64,
+    /// Channel level that counts as speech, in dB.
+    pub speech_threshold_db: f64,
+    /// Keyed by analysis id. A missing key means that analysis's own default.
+    pub analyses: BTreeMap<String, AnalysisSetting>,
+}
+
+impl Default for DirectorSettings {
+    /// Studio's `DEFAULT_DIRECTOR_SETTINGS`.
+    fn default() -> Self {
+        Self {
+            min_shot_ms: DEFAULT_MIN_SHOT_MS,
+            switch_margin: DEFAULT_SWITCH_MARGIN,
+            speaker_hold_ms: DEFAULT_SPEAKER_HOLD_MS,
+            speech_threshold_db: DEFAULT_SPEECH_THRESHOLD_DB,
+            analyses: BTreeMap::new(),
+        }
+    }
+}
+
+/// `settings.director.analyses[id]`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct AnalysisSetting {
+    /// The analysis runs.
+    pub enabled: bool,
+    /// Weight in the scene score, 0 to 5.
+    pub weight: f64,
 }
 
 /// `settings.preview`. Absent means automatic (Studio asks for at most 30).

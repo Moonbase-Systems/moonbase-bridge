@@ -11,7 +11,7 @@ MoonBase Bridge is a separate process that the operator downloads and runs next 
 
 Studio works on its own (**Standalone**): edit, undo, and save. With Bridge running it switches to **Connected**, and streaming, the program frame, monitoring, and the director become available. Losing Studio does not stop a running program. Losing Bridge does not stop editing. Losing one source does not stop the program.
 
-MoonBase AI scores camera frames that it gets from Bridge. Its shot recommendation reaches Bridge as a command. AI does not write the project and does not open devices.
+From stage 11, Bridge also runs the automatic director: it picks one of the scenes the operator marked in Studio, from microphone levels and camera frames. The director does not write the project. Its failure turns automatic switching off and does not stop the program.
 
 > **Status:** contract 1.0 and the local transport are in. Bridge listens on `127.0.0.1:9473`. The project model comes next. Work is tracked in Linear, project **MoonBase Bridge** (target: 18 December 2026).
 
@@ -114,7 +114,7 @@ Use `--log-dir` / `MOONBASE_BRIDGE_LOG_DIR` and `--log-filter` / `MOONBASE_BRIDG
 
 ### Windows from WSL
 
-WSL cannot see cameras, screens, or WASAPI devices, so device work is tested on Windows. You keep one clone in WSL, cross-compile with [cargo-xwin](https://github.com/rust-cross/cargo-xwin), and start the `.exe` from the WSL shell. WSL interop runs it as a normal Windows process. Pure Rust code needs no clang, no Visual Studio, and no sudo. The first build downloads the MSVC CRT and Windows SDK into `~/.cache/cargo-xwin`, which means you accept the Microsoft license.
+WSL cannot see cameras, screens, or WASAPI devices, so device work is tested on Windows. You keep one clone in WSL, cross-compile with [cargo-xwin](https://github.com/rust-cross/cargo-xwin), and start the `.exe` from the WSL shell. WSL interop runs it as a normal Windows process. Until stage 11 no clang was needed. Since stage 11 `ring` (the TLS of the package download) compiles C, so `cargo xwin` needs `clang` and `llvm` on `PATH` (once: `sudo apt install clang lld llvm`). Checked with Ubuntu clang 18.1.3: `just build-win` passes and no separate `clang-cl` is needed. The first build downloads the MSVC CRT and Windows SDK into `~/.cache/cargo-xwin`, which means you accept the Microsoft license.
 
 ```bash
 rustup target add x86_64-pc-windows-msvc
@@ -218,7 +218,7 @@ docs
 └── decisions.md     # architecture decision records
 ```
 
-The project document format is owned by Studio (`ProjectFile`, today `formatVersion` 4, in `moonbase-studio-web`). Bridge reads it and never writes it.
+The project document format is owned by Studio (`ProjectFile`, Studio writes `formatVersion` 5, in `moonbase-studio-web`). Bridge reads formats 4 and 5 (`SUPPORTED_FORMAT_VERSIONS` in `bridge-project`) and never writes it.
 
 ### Stack
 

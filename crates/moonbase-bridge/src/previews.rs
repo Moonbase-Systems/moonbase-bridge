@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use bridge_platform::{
-    FramePixels, MediaClock, PreviewLease, PreviewPath, PreviewPicture, SessionKey, SourceManager, Subscription,
-    VideoFrame,
+    CameraRequest, FramePixels, MediaClock, PreviewLease, PreviewPath, PreviewPicture, SessionKey, SourceManager,
+    Subscription, VideoFrame,
 };
-use bridge_project::{CaptureTarget, ElementKind, SourceKind};
+use bridge_project::{CaptureTarget, ElementKind, Project, SourceKind};
 use bridge_server::{
     PreviewMeter, PreviewPixels, SourcePreviewError, SourcePreviewSource, SourcePreviews, SourceWatch,
 };
@@ -81,16 +81,28 @@ fn session_key(
             }
             Some(manager.display_key(&id, cursor))
         }
-        SourceKind::Camera(camera) => {
-            let id = camera.device_id.as_ref()?.to_string();
-            if id.is_empty() {
-                return None;
-            }
+        SourceKind::Camera(_) => {
+            let (id, request) = camera_device_request(&loaded.project, source_id)?;
             // A camera that Program shows already is joined; otherwise it opens as the source asks.
-            Some(manager.camera_key(&id, bridge_render::camera_request(&loaded.project, camera)))
+            Some(manager.camera_key(&id, request))
         }
         _ => None,
     }
+}
+
+/// The device and the request of the camera source `source_id`, `None` when the project has no such
+/// camera source or it has no device. Program, Preview and the director all ask for this, then
+/// join an open session of the device with `SourceManager::camera_key`.
+pub(crate) fn camera_device_request(project: &Project, source_id: &str) -> Option<(String, CameraRequest)> {
+    let source = project.source(&source_id.into())?;
+    let SourceKind::Camera(camera) = &source.kind else {
+        return None;
+    };
+    let id = camera.device_id.as_ref()?.to_string();
+    if id.is_empty() {
+        return None;
+    }
+    Some((id, bridge_render::camera_request(project, camera)))
 }
 
 /// Cursor of the Program element that shows `source_id`. Preview follows it so both share the

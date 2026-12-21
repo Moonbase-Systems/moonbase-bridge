@@ -5,15 +5,12 @@
 ```
 moonbase-studio-web  ── edits ProjectFile, sends commands ───►  moonbase-bridge
         ▲                                                            │
-        └──────────── session state, devices, runtime numbers ───────┘
-                                                                     │ camera frames
-moonbase-ai  ◄───────────────────────────────────────────────────────┘
-        └──────────── shot recommendation as a command ──────────────► moonbase-bridge
+        └──── session state, devices, runtime numbers, director ─────┘
 ```
 
-- **Studio** owns the document. Bridge receives the whole project when a session starts and incremental changes afterwards. Undo history never travels.
-- **Bridge** owns devices, the Program Output, the program mix, and the RTMP publication.
-- **AI** reads frames from Bridge, including cameras that are not on Program. It never writes the project and never opens devices.
+- **Studio** owns the document, including the virtual studio (`project.studio`). Bridge receives the whole project when a session starts and incremental changes afterwards. Undo history never travels.
+- **Bridge** owns devices, the Program Output, the program mix, the RTMP publication, and, from stage 11, the automatic director.
+- **Director** runs on its own thread inside Bridge. It reads levels and small camera frames, turns them into signals, scores the scenes marked as available and switches Program the same way `program.setScene` does. It never writes the project. A failure turns automatic switching off and leaves Program and RTMP running. Plan: [stage-11-director.md](./stage-11-director.md) (Polish).
 
 The transport is local (127.0.0.1). The command set, the session states, and the JSON Schema live in `bridge-contract`. The conversation is described in [contract.md](./contract.md).
 

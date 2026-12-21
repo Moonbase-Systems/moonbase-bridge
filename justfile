@@ -65,10 +65,11 @@ hooks:
 win_target := "x86_64-pc-windows-msvc"
 win_exe := "target/" + win_target + "/debug/moonbase-bridge.exe"
 
+# The cargo-xwin recipes need clang for the C code of `ring` (see README).
 # cargo-xwin defaults the runner to wine. WSL can start .exe files directly.
 export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER := "env"
 
-# Build the Windows debug binary
+# Build the Windows debug binary (needs clang for the C code of `ring`; see README)
 [linux]
 build-win:
     cargo xwin build --target {{ win_target }} -p moonbase-bridge

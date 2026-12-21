@@ -56,6 +56,10 @@ Dobrze wiedzieć
   że jest rzadko pobierany; wybierz „Zachowaj”. Po pobraniu zipa możesz przed rozpakowaniem kliknąć
   go prawym przyciskiem, wybrać Właściwości i zaznaczyć „Odblokuj”. Gdzie jest włączona Inteligentna
   kontrola aplikacji, niepodpisane programy są blokowane i nie ma wyjątku dla jednego z nich.
+- Realizator może, gdy poprosi o to Studio, pobrać pakiet wykrywania twarzy (ok. 84 MB z github.com i
+  raw.githubusercontent.com: ONNX Runtime 1.31.0 firmy Microsoft na licencji MIT i model UltraFace
+  na licencji MIT) do %LOCALAPPDATA%\MoonBase\Bridge\modules. Bridge pobiera go dopiero po
+  kliknięciu w Studio. Usunięcie danych przy odinstalowaniu usuwa też ten pakiet.
 - Dzienniki: %LOCALAPPDATA%\MoonBase\Bridge\logs
 - Kamery i mikrofony: Ustawienia Windows, Prywatność, dostęp dla aplikacji klasycznych.
 - Licencje: THIRD-PARTY-NOTICES.txt i folder licenses. ffmpeg.exe jest na licencji GPLv3, źródła
@@ -120,6 +124,11 @@ Good to know
   downloaded the zip, you can right-click it before unpacking, choose Properties and tick "Unblock".
   Where Smart App Control is on, unsigned programs are blocked and there is no exception for one
   program.
+- The director can, when Studio asks for it, download the face detection package (about 84 MB from
+  github.com and raw.githubusercontent.com: ONNX Runtime 1.31.0 by Microsoft under the MIT license
+  and the UltraFace model under the MIT license) to %LOCALAPPDATA%\MoonBase\Bridge\modules.
+  Bridge downloads it only after you click in Studio. Removing the data when you uninstall removes this
+  package too.
 - Logs: %LOCALAPPDATA%\MoonBase\Bridge\logs
 - Cameras and microphones: Windows Settings, Privacy, access for desktop apps.
 - Licenses: THIRD-PARTY-NOTICES.txt and the licenses folder. ffmpeg.exe is under the GPLv3; its
