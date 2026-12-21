@@ -73,3 +73,18 @@ document_id! {
     /// Element or audio effect id.
     EffectId
 }
+
+document_id! {
+    /// `project.studio.cameras[].id`.
+    StudioCameraId
+}
+
+document_id! {
+    /// `project.studio.people[].id`.
+    PersonId
+}
+
+document_id! {
+    /// `project.studio.microphones[].id`.
+    MicrophoneId
+}

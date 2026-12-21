@@ -2,7 +2,7 @@
 //!
 //! The task runs whenever the mixer does, also without a connected Studio, so peaks do not pile
 //! up and the first reading of a new tab is current. Each frame goes out lossy: a socket whose
-//! queue is half full misses it instead of being closed.
+//! queue is half full misses it instead of being closed. The same readings go to the director.
 
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ const PERIOD: Duration = Duration::from_nanos(66_666_667);
 
 /// Starts the publisher task. It takes the readings of `mix`, so nothing else may call
 /// [`MixStats::take_levels`].
-pub(crate) fn spawn(publisher: Publisher, mix: MixStats) {
+pub(crate) fn spawn(publisher: Publisher, mix: MixStats, director: Option<bridge_director::Handle>) {
     tokio::spawn(async move {
         let mut ticks = interval(PERIOD);
         // `Delay` would stretch every late tick into a lower rate on Windows' coarse timers.
@@ -24,6 +24,9 @@ pub(crate) fn spawn(publisher: Publisher, mix: MixStats) {
         loop {
             ticks.tick().await;
             if let Some(payload) = mix.take_levels() {
+                if let Some(director) = &director {
+                    director.push_levels(payload.clone());
+                }
                 publisher.publish_lossy(&ServerFrame::AudioLevels { payload });
             }
         }

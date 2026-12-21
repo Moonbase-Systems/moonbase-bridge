@@ -8,6 +8,8 @@
 //!   asset location `kind`, and an unknown value of a plain string enum all read as `Unknown`.
 //!   The document is accepted.
 //! - A known `type` with a bad field rejects the whole document with the path of that field.
+//! - Format 4 and 5 read the same way. Format 5 adds `project.studio`, `scene.settings.director`
+//!   and `project.settings.director`, all optional.
 //! - Duplicate ids are rejected. A project without scenes is valid. A dangling reference is a
 //!   [`ProjectIssue`].
 
@@ -23,6 +25,7 @@ mod rate;
 mod scene;
 mod settings;
 mod source;
+mod studio;
 mod tagged;
 mod transition;
 mod validate;
@@ -48,25 +51,33 @@ pub use element_settings::{
     VerticalAlign, VideoSettings, VisualFit,
 };
 pub use error::{IdKind, ParseError};
-pub use ids::{AssetId, ChannelId, EffectId, ElementId, GroupId, OverlaySoundId, ProjectId, TransitionId};
+pub use ids::{
+    AssetId, ChannelId, EffectId, ElementId, GroupId, MicrophoneId, OverlaySoundId, PersonId, ProjectId,
+    StudioCameraId, TransitionId,
+};
 pub use project::Project;
 pub use rate::Rate;
-pub use scene::{ColorBackground, ImageBackground, Scene, SceneBackground, SceneGroup, SceneSettings};
+pub use scene::{ColorBackground, ImageBackground, Scene, SceneBackground, SceneDirector, SceneGroup, SceneSettings};
 pub use settings::{
-    AUTO_ENCODER, AudioSettings, CaptureSettings, DEFAULT_AUDIO_BITRATE_KBPS, DEFAULT_KEYFRAME_INTERVAL_SEC,
-    DEFAULT_VIDEO_BITRATE_KBPS, OutputProfile, OutputSettings, ProjectSettings, StreamAudioSettings, StreamDestination,
-    StreamService, StreamVideoSettings, VideoSettings as ProjectVideo,
+    AUTO_ENCODER, AnalysisSetting, AudioSettings, CaptureSettings, DEFAULT_AUDIO_BITRATE_KBPS,
+    DEFAULT_KEYFRAME_INTERVAL_SEC, DEFAULT_MIN_SHOT_MS, DEFAULT_SPEAKER_HOLD_MS, DEFAULT_SPEECH_THRESHOLD_DB,
+    DEFAULT_SWITCH_MARGIN, DEFAULT_VIDEO_BITRATE_KBPS, DirectorSettings, OutputProfile, OutputSettings,
+    ProjectSettings, StreamAudioSettings, StreamDestination, StreamService, StreamVideoSettings,
+    VideoSettings as ProjectVideo,
 };
 pub use source::{
     AnimationFormat, AnimationSource, AnimationTrigger, AssetSource, AudioSource, BrowserRefresh, BrowserSource,
     CameraSource, CameraSourceSettings, CaptureTarget, EndBehavior, MediaKind, PlaybackMode, ScreenSource,
     ScreenSourceSettings, ShapeSource, Source, SourceKind, TextSource, VideoSource, address_origin,
 };
+pub use studio::{
+    CameraShot, CameraTarget, FloorPoint, Microphone, Person, Room, StudioCamera, TargetMode, VirtualStudio,
+};
 pub use transition::{Dissolve, Fade, FadeCurve, Slide, SlideDirection, Transition, TransitionKind, Zoom};
 pub use validate::{MissingRef, ProjectIssue};
 
 /// `formatVersion` values this Bridge reads. Bridge advertises them in `bridge.hello`.
-pub const SUPPORTED_FORMAT_VERSIONS: [u32; 1] = [4];
+pub const SUPPORTED_FORMAT_VERSIONS: [u32; 2] = [4, 5];
 
 /// A document that passed [`parse`].
 #[derive(Debug, Clone, PartialEq)]
