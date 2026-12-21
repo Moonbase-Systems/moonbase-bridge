@@ -1617,6 +1617,7 @@ dependencies = [
  "bridge-contract",
  "bridge-director",
  "bridge-encoder",
+ "bridge-faces",
  "bridge-modules",
  "bridge-platform",
  "bridge-project",

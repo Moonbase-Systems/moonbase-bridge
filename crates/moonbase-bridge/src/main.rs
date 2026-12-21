@@ -7,6 +7,7 @@
 
 mod benchmark;
 mod cli;
+mod director_faces;
 mod director_frames;
 mod films;
 mod levels;
@@ -622,11 +623,12 @@ impl App {
             .unzip();
         let mixer = start_mixer(program.clone(), audio, audio_events, monitor, voices);
         let director = start_levels(announce, director_on, mixer.as_ref(), &session, &program, &publisher);
-        director_frames::start(
-            director.as_ref(),
-            render.as_ref().and_then(|r| r.sources.clone()),
-            &program,
-        );
+        // Without cameras there are no pictures, so the model would only load for nothing.
+        let sources = render.as_ref().and_then(|r| r.sources.clone());
+        let faces = sources
+            .as_ref()
+            .and_then(|_| director_faces(director.as_ref(), modules.as_ref()));
+        director_frames::start(director.as_ref(), sources, &program, faces);
         set_overlay(&session, mixer.is_some(), desk);
         set_films(&session, render.as_ref());
         let renderer_view = program.clone();
@@ -1039,6 +1041,17 @@ fn announce_modules(cli: &Cli, features: &mut Vec<String>) -> Result<(Option<Ins
         features.push(FEATURE_DIRECTOR_MODULES.to_owned());
     }
     Ok((installer, dir))
+}
+
+/// The face model thread, when Bridge has the director and the packages.
+fn director_faces(
+    director: Option<&bridge_director::Handle>,
+    modules: Option<&bridge_modules::ModulesHandle>,
+) -> Option<director_faces::Faces> {
+    let (director, modules) = (director?, modules?);
+    director_faces::spawn(modules.clone(), director.clone())
+        .inspect_err(|error| tracing::error!(%error, "cannot start the face model thread; the face analysis is off"))
+        .ok()
 }
 
 /// Starts the modules thread. A failure turns the packages off: the command then lands in the
