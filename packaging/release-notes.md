@@ -1,16 +1,24 @@
-Windows x64 package of MoonBase Bridge. Extract the whole zip to a permanent folder, then read
-`README.txt` in it.
+Windows x64 packages of MoonBase Bridge:
+
+- `moonbase-bridge-<version>-windows-x64-setup.exe`: the installer, recommended. It installs for
+  the current user in `%LOCALAPPDATA%\Programs\MoonBase Bridge`, needs no administrator rights,
+  and adds Start menu shortcuts (optionally a desktop shortcut and starting with Windows).
+- `moonbase-bridge-<version>-windows-x64.zip`: the portable option. Extract the whole zip to a
+  permanent folder, then read `README.txt` in it.
 
 ## Check the download
 
-The zip is not signed, so Windows may warn about it. The `.sha256` file shows whether the download is
-damaged. It does not show who made it. Compare the hash in PowerShell:
+Neither file is signed, so Windows (SmartScreen) and the browser may warn about it. The `.sha256`
+files show whether a download is damaged. They do not show who made it. Compare the hash of
+each file in PowerShell:
 
 ```powershell
+Get-FileHash .\moonbase-bridge-<version>-windows-x64-setup.exe -Algorithm SHA256
 Get-FileHash .\moonbase-bridge-<version>-windows-x64.zip -Algorithm SHA256
 ```
 
-The line must equal the content of the `.zip.sha256` file next to it.
+Each hash must equal the one in the `.sha256` file next to the download (`-setup.exe.sha256`
+and `.zip.sha256`).
 
 ## FFmpeg
 

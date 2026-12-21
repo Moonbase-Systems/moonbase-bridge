@@ -9,6 +9,8 @@
 //   4. Reads the log: "ffmpeg found" with the ffmpeg.exe of this folder.
 //   5. Starts a second Bridge on the same port. It must exit by itself, write why to its log, and the
 //      first still answers.
+//   6. Copies the exe to <folder>/smoke/decoy, starts it on port 9674, runs the package's
+//      stop-bridge.cmd /y: the first Bridge (9673) must exit within 15 s, the decoy must still answer.
 // It loads no document, so no device is opened. It stops only the PIDs it started.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -16,6 +18,7 @@ import http from 'node:http';
 import path from 'node:path';
 
 const PORT = 9673;
+const DECOY_PORT = 9674;
 const DEV_ORIGIN = 'http://localhost:3000';
 
 const args = process.argv.slice(2);
@@ -57,9 +60,9 @@ function start(name) {
   return child;
 }
 
-function get(headers = {}) {
+function get(headers = {}, port = PORT) {
   return new Promise((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port: PORT, path: '/health', headers, timeout: 3000 }, (res) => {
+    const req = http.request({ host: '127.0.0.1', port, path: '/health', headers, timeout: 3000 }, (res) => {
       let body = '';
       res.on('data', (c) => (body += c));
       res.on('end', () => resolve({ headers: res.headers, body }));
@@ -111,6 +114,32 @@ async function main() {
   if (!exited) console.log(`second Bridge output:\n${second.tail}`);
   check(readLog('second').includes('bridge cannot run and exits'), 'the second Bridge writes the reason to its log');
   check(await get().then(() => true, () => false), 'the first Bridge still answers');
+
+  // stop-bridge.cmd must stop only the Bridge of its own folder, not a copy elsewhere.
+  const decoyDir = path.join(work, 'decoy');
+  fs.mkdirSync(path.join(decoyDir, 'assets'), { recursive: true });
+  fs.copyFileSync(exe, path.join(decoyDir, 'moonbase-bridge.exe'));
+  fs.copyFileSync(path.join(folder, 'ffmpeg.exe'), path.join(decoyDir, 'ffmpeg.exe'));
+  const decoy = spawn(path.join(decoyDir, 'moonbase-bridge.exe'), ['--port', String(DECOY_PORT), '--no-monitor', '--log-dir', path.join(decoyDir, 'logs'), '--asset-dir', path.join(decoyDir, 'assets'), '--recording-dir', path.join(decoyDir, 'recordings')], { cwd: decoyDir, stdio: 'ignore', windowsHide: true });
+  started.push(decoy);
+  console.log(`started decoy: PID ${decoy.pid}`);
+  let decoyUp = false;
+  for (const end = Date.now() + 90_000; Date.now() < end && decoy.exitCode === null; await sleep(500)) {
+    if (await get({}, DECOY_PORT).then(() => true, () => false)) {
+      decoyUp = true;
+      break;
+    }
+  }
+  check(decoyUp, `the decoy Bridge answers on port ${DECOY_PORT}`);
+  const firstExit = new Promise((r) => first.once('exit', () => r(true)));
+  const stopper = spawn(process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', path.join(folder, 'stop-bridge.cmd'), '/y'], { cwd: folder, stdio: 'ignore', windowsHide: true });
+  const stopped = await Promise.race([firstExit, sleep(15_000).then(() => false)]);
+  check(stopped, 'stop-bridge.cmd /y stops the first Bridge within 15 s');
+  const cmdExit = await Promise.race([new Promise((r) => stopper.once('exit', r)), sleep(30_000).then(() => 'timeout')]);
+  check(cmdExit === 0, `stop-bridge.cmd /y exits with 0 (got ${cmdExit})`);
+  check(await get().then(() => false, () => true), 'the first Bridge no longer answers');
+  check(decoy.exitCode === null && (await get({}, DECOY_PORT).then(() => true, () => false)), 'the decoy Bridge in another folder still answers');
+  if (decoy.exitCode === null) process.kill(decoy.pid);
 }
 
 try {

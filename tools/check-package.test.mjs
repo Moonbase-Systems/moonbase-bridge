@@ -12,6 +12,8 @@ import { fillReadme, readVersion, toCrlf } from './package-win.mjs';
 const tmp = mkdtempSync(path.join(os.tmpdir(), 'package-test-'));
 after(() => rmSync(tmp, { recursive: true, force: true }));
 
+const GOOD_CMD = '@echo off\nset "MBB_DIR=%~dp0"\npowershell Get-CimInstance Win32_Process ExecutablePath\n';
+
 // A PE32+ file that imports the given DLLs: one section, the import table at its start.
 function fakeExe({ imports = ['kernel32.dll'], subsystem = 2, machine = 0x8664, extra = '' }) {
   const b = Buffer.alloc(0x600);
@@ -58,7 +60,7 @@ function makePackage({ origins = ORIGIN, exeOptions = {}, drop = [], add = {}, f
   const content = {
     'moonbase-bridge.exe': fakeExe({ extra: shown, ...exeOptions }),
     'ffmpeg.exe': Buffer.from('ffmpeg'),
-    'stop-bridge.cmd': Buffer.from(toCrlf('@echo off\ntaskkill /F\n')),
+    'stop-bridge.cmd': Buffer.from(toCrlf(GOOD_CMD)),
     'README.txt': Buffer.from(fillReadme('Bridge {{VERSION}} at {{ORIGINS}}\n{{KIND}}\n', { version: '0.1.0', origins: shown, dev })),
     'THIRD-PARTY-NOTICES.txt': Buffer.from(notices),
     'LICENSE-MIT.txt': Buffer.from('MIT text'),
@@ -112,8 +114,10 @@ const broken = {
   'a notices file without the font texts': [{ notices: '\n1. FFmpeg\n' }, /has no/],
   'an unfilled placeholder': [{ files: { 'README.txt': 'Bridge 0.1.0 at https://studio.example {{ORIGINS}}' } }, /unfilled placeholder: \{\{ORIGINS\}\}/],
   'a README without the version': [{ files: { 'README.txt': 'at https://studio.example' } }, /does not name the version/],
-  'LF in the .cmd': [{ files: { 'stop-bridge.cmd': '@echo off\ntaskkill /F\n' } }, /CRLF/],
-  'a .cmd without taskkill': [{ files: { 'stop-bridge.cmd': toCrlf('@echo off\n') } }, /does not call taskkill/],
+  'LF in the .cmd': [{ files: { 'stop-bridge.cmd': GOOD_CMD } }, /CRLF/],
+  'a .cmd without %~dp0': [{ files: { 'stop-bridge.cmd': toCrlf('@echo off\nExecutablePath\n') } }, /does not use %~dp0/],
+  'a .cmd without ExecutablePath': [{ files: { 'stop-bridge.cmd': toCrlf('@echo off\nset d=%~dp0\n') } }, /does not compare ExecutablePath/],
+  'a .cmd with /IM': [{ files: { 'stop-bridge.cmd': toCrlf(`${GOOD_CMD}taskkill /F /IM moonbase-bridge.exe\n`) } }, /uses \/IM/],
 };
 for (const [what, [options, expected]] of Object.entries(broken)) {
   test(`${what} fails`, () => {
