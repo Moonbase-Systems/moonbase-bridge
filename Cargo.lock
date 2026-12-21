@@ -285,7 +285,7 @@ checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
 
 [[package]]
 name = "bridge-audio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bridge-contract",
  "bridge-platform",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-contract"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "jsonschema",
  "pretty_assertions",
@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-encoder"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bridge-audio",
  "bridge-contract",
@@ -335,7 +335,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bridge-contract",
  "bridge-project",
@@ -356,7 +356,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-project"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bridge-contract",
  "pretty_assertions",
@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-render"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bridge-contract",
  "bridge-platform",
@@ -394,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "bridge-contract",
@@ -414,7 +414,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-session"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bridge-contract",
  "bridge-project",
@@ -1429,7 +1429,7 @@ dependencies = [
 
 [[package]]
 name = "moonbase-bridge"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bridge-audio",
