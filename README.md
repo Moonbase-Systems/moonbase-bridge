@@ -148,6 +148,19 @@ just package-win                         # -dev package: works only with http://
 just notices                             # write THIRD-PARTY-NOTICES.txt (needs cargo-about)
 ```
 
+The installer (`setup.exe`, NSIS, per-user, no administrator rights) is built on Linux from the zip. It needs `sudo apt-get install -y nsis=3.09-4ubuntu1 7zip`. The notes are in [`docs/stage-11-installer.md`](./docs/stage-11-installer.md).
+
+```bash
+just installer-win https://studio.example        # setup.exe and .sha256 in target/package, from the newest zip there
+just installer-check-win https://studio.example  # install, upgrade and remove the check variant on Windows (ports 9773, 9873)
+```
+
+The whole local flow, with the production origin:
+
+```bash
+just package-win https://app.moonbasestudio.pl && just installer-win https://app.moonbasestudio.pl && just smoke-win https://app.moonbasestudio.pl && just installer-check-win https://app.moonbasestudio.pl
+```
+
 `MOONBASE_BRIDGE_DEFAULT_ORIGINS` is the build-time variable the recipe sets. It replaces the dev origins inside the exe. `--origin` and `MOONBASE_BRIDGE_ORIGIN` still win at run time. Each origin must be exactly what a browser sends: no trailing slash, no path. The output is in `target/package/`, and `tools/check-package.mjs` checks it. A version tag (`v*`) starts [`release.yaml`](./.github/workflows/release.yaml), which makes a draft release from the repository variable `STUDIO_ORIGIN`.
 
 ### Checks

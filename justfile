@@ -99,6 +99,25 @@ package-win origins="": fetch-ffmpeg-win
 assemble-win exe origins="":
     node tools/package-win.mjs --exe "{{ exe }}" --ffmpeg-dir "{{ ffmpeg_win_dir }}" --origins "{{ origins }}" --out target/package
 
+# Build the Windows installer (setup.exe, NSIS, per-user) in target/package from the newest zip there, so run package-win first. Give the origins the package was built with. Needs: sudo apt-get install -y nsis=3.09-4ubuntu1 7zip
+[linux]
+installer-win origins="":
+    node tools/installer-win.mjs --origins "{{ origins }}" --out target/package
+
+# Build the check variant of the installer, install it on Windows into a test folder and check it (files, shortcuts, upgrade, uninstall). Needs the zip from package-win and nsis and 7zip as for installer-win. Uses ports 9773 and 9873 and touches only %LOCALAPPDATA%/MoonBase/Bridge/installer-check
+[linux]
+installer-check-win origins="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    node tools/installer-win.mjs --origins "{{ origins }}" --out target/package --check-identity
+    local_app_data="$(cd /mnt/c && cmd.exe /c 'echo %LOCALAPPDATA%' | tr -d '\r')"
+    dir="$(wslpath "${local_app_data}")/MoonBase/Bridge/installer-check/run"
+    rm -rf "${dir}"
+    mkdir -p "${dir}"
+    setup="$(ls -t target/package/installer-check/*-setup.exe | head -1)"
+    cp "${setup}" tools/installer-check-win.mjs tools/package-common.mjs "${dir}/"
+    cd "${dir}" && node.exe installer-check-win.mjs "$(basename "${setup}")" --origins "{{ origins }}"
+
 # Start the newest package in target/package on Windows and check that it answers. Give the origins it was built with
 [linux]
 smoke-win origins="":
