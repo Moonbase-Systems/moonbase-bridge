@@ -17,7 +17,7 @@ use bridge_session::{LoadedProject, ProgramView};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::sync::watch;
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 use crate::analyzer::{CameraFrame, FaceReading};
 use crate::core::Director;
@@ -223,6 +223,19 @@ impl Handle {
     }
 }
 
+/// Write the decision that the last switch made, so the log can be counted by reason.
+fn log_decision(director: &Director) {
+    if let (_, Some(decision)) = director.summary() {
+        info!(
+            scene = %decision.scene_id,
+            reason = %decision.reason.code,
+            person = ?decision.reason.person_id,
+            camera = ?decision.reason.camera_id,
+            "the director decided"
+        );
+    }
+}
+
 fn run(ports: &Ports, shared: &Mutex<Shared>, mut director: Director, input: &Receiver<Input>) {
     let start = Instant::now();
     let wall = OffsetDateTime::now_utc();
@@ -280,6 +293,7 @@ fn run(ports: &Ports, shared: &Mutex<Shared>, mut director: Director, input: &Re
         }
         let mode = lock(shared).mode;
         if director.set_mode(mode, t) {
+            info!(mode = ?mode, "director mode");
             switch_error_logged = false;
         }
         director.observe_program(view.scene_id.clone(), t);
@@ -292,6 +306,7 @@ fn run(ports: &Ports, shared: &Mutex<Shared>, mut director: Director, input: &Re
                     Ok(()) => {
                         switch_error_logged = false;
                         director.switched(target, now());
+                        log_decision(&director);
                     }
                     Err(failure) => {
                         if !switch_error_logged {
