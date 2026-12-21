@@ -118,6 +118,10 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 /// How often the watch thread pings the browser thread, and how long silence may last.
 const PING_EVERY: Duration = Duration::from_secs(2);
 const SILENCE_LIMIT: Duration = Duration::from_secs(10);
+/// How long the start of a capture may keep the thread from answering. Its Direct3D device is the
+/// first of the process when nothing else holds the graphics adapter open, and the driver can take
+/// seconds for that on a busy PC. A call that never returns is still found, after this.
+const LONG_CALL_LIMIT: Duration = Duration::from_secs(60);
 /// How often a page with consumers is asked to run a script, and how long it may not answer.
 const SCRIPT_EVERY: Duration = Duration::from_secs(3);
 const SCRIPT_LIMIT: Duration = Duration::from_secs(10);
@@ -131,6 +135,8 @@ pub(crate) struct Timing {
     pub(crate) ping_every: Duration,
     /// See [`SILENCE_LIMIT`].
     pub(crate) silence_limit: Duration,
+    /// See [`LONG_CALL_LIMIT`].
+    pub(crate) long_call_limit: Duration,
     /// See [`SCRIPT_EVERY`].
     pub(crate) script_every: Duration,
     /// See [`SCRIPT_LIMIT`].
@@ -143,6 +149,7 @@ impl Default for Timing {
             load_timeout: LOAD_TIMEOUT,
             ping_every: PING_EVERY,
             silence_limit: SILENCE_LIMIT,
+            long_call_limit: LONG_CALL_LIMIT,
             script_every: SCRIPT_EVERY,
             script_limit: SCRIPT_LIMIT,
         }
@@ -236,6 +243,8 @@ struct Shared {
     pong_ms: AtomicU64,
     /// The browser thread did not answer for too long. New pages fail at once.
     silent: AtomicBool,
+    /// When the long call under way began, in milliseconds after `started`, plus one; 0 for none.
+    long_call_ms: AtomicU64,
     process: Mutex<Option<BrowserProcess>>,
 }
 
@@ -246,6 +255,7 @@ impl Shared {
             started: Instant::now(),
             pong_ms: AtomicU64::new(0),
             silent: AtomicBool::new(false),
+            long_call_ms: AtomicU64::new(0),
             process: Mutex::new(None),
         })
     }
@@ -253,6 +263,26 @@ impl Shared {
     fn pong(&self) {
         let ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.pong_ms.store(ms, Ordering::Release);
+    }
+
+    /// Runs a call that may take seconds on a busy PC. The watch thread does not count it as
+    /// silence, up to the long call limit.
+    fn long_call<T>(&self, call: impl FnOnce() -> T) -> T {
+        self.pong();
+        let ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.long_call_ms.store(ms.saturating_add(1), Ordering::Release);
+        let result = call();
+        self.long_call_ms.store(0, Ordering::Release);
+        self.pong();
+        result
+    }
+
+    /// How long the long call under way has run, if one is.
+    fn long_call_running(&self) -> Option<Duration> {
+        match self.long_call_ms.load(Ordering::Acquire) {
+            0 => None,
+            ms => Some(self.started.elapsed().saturating_sub(Duration::from_millis(ms - 1))),
+        }
     }
 
     fn silence(&self) -> Duration {
@@ -495,6 +525,13 @@ fn watch_thread(shared: &Shared, link: &Link, timing: Timing, stopped: &mpsc::Re
             return;
         }
         link.post(Command::Ping);
+        // A known slow call is no silence, until it runs too long.
+        if shared
+            .long_call_running()
+            .is_some_and(|running| running < timing.long_call_limit)
+        {
+            continue;
+        }
         let silence = shared.silence();
         if silence >= timing.silence_limit {
             if !shared.silent.swap(true, Ordering::AcqRel) {
@@ -1202,7 +1239,7 @@ impl Engine {
         };
         page.latest_navigation = page.latest_navigation.max(navigation);
         match page.phase {
-            Phase::Loading => match start_capture(page) {
+            Phase::Loading => match self.shared.long_call(|| start_capture(page)) {
                 Ok(running) => {
                     *page.handle.quiescer.lock().unwrap_or_else(PoisonError::into_inner) = Some(running.quiescer());
                     page.capture = Some(running);

@@ -167,8 +167,51 @@ struct Opened {
     source: LiveSource,
 }
 
+/// Holds the graphics adapter open for the whole test process, as the renderer of Bridge does. The
+/// first Direct3D device of a process can take seconds on a busy PC; without this, every test pays
+/// it on the browser thread, in the first capture.
+fn keep_adapter_open() {
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
+    };
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let (made, wait) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("adapter-keeper".to_owned())
+            .spawn(move || {
+                let mut device = None;
+                // SAFETY: the out parameter is valid for writes.
+                let _ = unsafe {
+                    D3D11CreateDevice(
+                        None,
+                        D3D_DRIVER_TYPE_HARDWARE,
+                        HMODULE::default(),
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        None,
+                        D3D11_SDK_VERSION,
+                        Some(&raw mut device),
+                        None,
+                        None,
+                    )
+                };
+                let _ = made.send(());
+                // The device lives as long as the process.
+                loop {
+                    std::thread::park();
+                }
+            });
+        if spawned.is_ok() {
+            let _ = wait.recv();
+        }
+    });
+}
+
 impl Rig {
     fn new(timing: Timing) -> Self {
+        keep_adapter_open();
         let serial = super::browser_guard_tests::SERIAL
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
