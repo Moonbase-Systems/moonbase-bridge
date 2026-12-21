@@ -319,6 +319,40 @@ impl StageCamera {
     }
 }
 
+/// The scenes behind the scene keys: the director's scenes, then every other scene, both in
+/// document order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SceneKeys {
+    /// Scenes the director evaluates.
+    pub lanes: Vec<SceneId>,
+    /// Every other scene.
+    pub orbit: Vec<SceneId>,
+}
+
+impl SceneKeys {
+    /// Number the scenes of a document.
+    pub fn from_project(project: &Project) -> Self {
+        let lanes: Vec<SceneId> = Stage::from_project(project)
+            .scenes
+            .into_iter()
+            .map(|scene| scene.scene_id)
+            .collect();
+        let orbit = project
+            .scenes
+            .iter()
+            .filter(|scene| !lanes.contains(&scene.id))
+            .map(|scene| scene.id.clone())
+            .collect();
+        Self { lanes, orbit }
+    }
+
+    /// The `n`th scene of one group, counted from 1. `None` for 0 and past the end.
+    pub fn scene(&self, orbit: bool, n: usize) -> Option<&SceneId> {
+        let group = if orbit { &self.orbit } else { &self.lanes };
+        group.get(n.checked_sub(1)?)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -401,6 +435,59 @@ mod tests {
         let at = scene_index(&value, "Guest");
         value["project"]["scenes"][at]["settings"]["director"] = json!({ "enabled": false });
         assert_eq!(stage(value).scenes.len(), 2);
+    }
+
+    fn keys(value: Value) -> SceneKeys {
+        SceneKeys::from_project(&project(value))
+    }
+
+    fn ids(numbers: &[u32]) -> Vec<SceneId> {
+        numbers
+            .iter()
+            .map(|n| SceneId::from(format!("00000000-0000-4000-8000-{n:012}").as_str()))
+            .collect()
+    }
+
+    /// Studio checks the same lists for the same document: the spec of `deckSceneOrder` that
+    /// reads `studio-room` (`director-deck-view.spec.ts` or `bridge-fixtures.spec.ts`).
+    #[test]
+    fn scene_keys_of_studio_room_match_studio() {
+        let keys = keys(fixture());
+        assert_eq!(keys.lanes, ids(&[2, 3, 4]), "Wide, Host, Guest");
+        assert_eq!(keys.orbit, ids(&[5, 6]), "Board, Hidden camera");
+        assert_eq!(keys.scene(false, 1), Some(&keys.lanes[0]));
+        assert_eq!(keys.scene(true, 2), Some(&keys.orbit[1]));
+    }
+
+    #[test]
+    fn scene_keys_count_from_one_and_stop_at_the_end() {
+        let keys = keys(fixture());
+        for orbit in [false, true] {
+            assert_eq!(keys.scene(orbit, 0), None);
+            assert_eq!(keys.scene(orbit, 10), None);
+        }
+        assert_eq!(keys.scene(false, 4), None);
+    }
+
+    #[test]
+    fn a_scene_without_the_director_or_a_camera_is_in_orbit() {
+        let mut value = fixture();
+        let guest = scene_index(&value, "Guest");
+        value["project"]["scenes"][guest]["settings"]["director"] = json!({ "enabled": false });
+        let board = scene_index(&value, "Board");
+        value["project"]["scenes"][board]["settings"]["director"] = json!({ "enabled": true });
+        let keys = keys(value);
+        assert_eq!(keys.lanes, ids(&[2, 3]), "Board is enabled and shows no studio camera");
+        assert_eq!(keys.orbit, ids(&[4, 5, 6]));
+    }
+
+    #[test]
+    fn without_a_studio_every_scene_is_in_orbit() {
+        let mut value = fixture();
+        value["project"].as_object_mut().expect("project").remove("studio");
+        let keys = keys(value);
+        assert_eq!(keys.lanes, Vec::new());
+        assert_eq!(keys.orbit, ids(&[2, 3, 4, 5, 6]));
     }
 
     #[test]
