@@ -113,3 +113,23 @@ Okna i dymki:
 ## Prywatność
 
 Raz na dobę GitHub widzi adres IP i wersję Bridge (`User-Agent`). Nie ma tokenu, ciasteczek ani identyfikatora. Wyłączenie: `--no-update-check`. README w paczce mówi o tym w obu językach.
+
+## Wydanie 0.3.0 (21 grudnia 2026)
+
+- Na prośbę właściciela tray poszedł do `dev`, `main` i do wydania bez jego ręcznego testu. Ręczny test (lista wyżej) zostaje na później.
+- Merge `feature/tray` do `dev`: 7d5d494. Konflikty z etapem 11 rozwiązane: reżyser ma ADR-016, tray dostał ADR-017; czekanie na zamknięcie serwera przeniesione do `wait_for_stop`, żeby `run` mieścił się w limicie linii.
+- Wersja 0.3.0 (d264cb2, merge do `dev` 15c16ec), kontrakt 1.17 bez zmian. `main` = 05d147f (PR #15, „feat: a tray icon and one-click updates, release 0.3.0”, scalony przez rebase), drzewo takie samo jak `dev` 15c16ec. Wydanie `v0.3.0` z celem 05d147f, oznaczone jako najnowsze: https://github.com/Moonbase-Systems/moonbase-bridge/releases/tag/v0.3.0
+- Paczki zbudowane lokalnie w WSL z gałęzi `release/0.3.0` (drzewo `main`) dla `https://app.moonbasestudio.pl`, z zarchiwizowaną kopią przypiętego zipa FFmpeg (`FFMPEG_WIN_URL`):
+  - zip 75 430 020 B, SHA-256 `0eed4686cedc5b7b56f5a6c400c33fdcb17069ad70e7856c74318c72531dc775`;
+  - instalator 53 463 514 B, SHA-256 `87805eb25a9b6ccb610e074079f76961949553a6b29a5048ddda1246b07339f8`;
+  - po publikacji cztery pliki pobrano ponownie z wydania, `sha256sum -c` przeszło; `releases/latest` zwraca `v0.3.0`, a pola `digest` zgadzają się z plikami.
+- Sprawdzone lokalnie na scalonym drzewie: `just lint` (clippy, fmt, taplo), `just test` 1590 z 1590 (18 pominiętych), `just deny`, clippy dla Windows, testy Windows `bridge-tray` 171 (1 pominięty, wymaga pulpitu) i wszystkie zestawy `moonbase-bridge`. `just smoke-win`: wersja 0.3.0, kontrakt 1.17, wbudowany adres Studio, wabik przeżył `stop-bridge.cmd`. `just installer-check-win`: 121 PASS, Defender bez zagrożeń.
+- `program_preview_sends_two_jpegs_and_releases_the_renderer` (`bridge-server`) dwa razy przekroczył 1 s na odczyt w pełnym zestawie przy load average około 20 (budowy innych sesji), w tym raz w hooku przed pushem. Osobno 10 z 10. Testu nie zmieniono.
+- CI PR #15: „Test (windows)” za pierwszym razem padł na `browser_guard_tests::nothing_is_kept_between_runs` („the browser data folder cannot be emptied (0x80070005)”, WebView2 na maszynie GitHub); po jednym ponowieniu przeszło. Reszta zielona.
+- Przebieg `Release` na tagu `v0.3.0` pada jak wcześniej w Preflight (`STUDIO_ORIGIN` nie jest ustawione); pliki pochodzą z budowy lokalnej.
+- Kto ma 0.2.0 lub starszą, aktualizuje raz ręcznie (te wersje nie mają traya). Od 0.3.0 następne wersje przyjdą przez tray.
+
+### Czego nie sprawdzono (0.3.0)
+
+- Wszystko z listy „Czego nie sprawdzono” wyżej, w tym ikona, menu i dymki oraz prawdziwa aktualizacja z 0.3.0 do następnej opublikowanej wersji.
+- Opublikowany instalator na czystym Windowsie.
