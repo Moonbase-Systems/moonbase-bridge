@@ -47,3 +47,11 @@ just av-check-win browser --mutation opaque-page  # mutation: white page backgro
 - Page sound (there is none; S10 and S11 are not approved).
 - A locked computer and a display that is off.
 - Any outside address.
+
+## Wyniki na Windows (21 grudnia 2026)
+
+- **Testy:** Linux `just test` 1230 z 1230, `just lint` czysty. Windows `just test-win` 1281 z 1281 (17 pominiętych), clippy dla Windows bez ostrzeżeń, `just deny` bez uwag.
+- **Dwie poprawki testów.** Testy silnika stron liczą procesy przeglądarki całego programu testowego, więc przy równoległym `just test-win` trzy z nich padały. Biorą teraz tę samą blokadę co testy zasad stron i same idą po kolei. Dwa testy fazy filmu w `bridge-encoder::decode` dawały dekoderowi 600 ms od startu, a start programu pomocniczego z dysku WSL trwał tego dnia około 450 ms (zwykły program Windows: 50 ms). Padały też na `dev`. Mierzą teraz od pierwszej klatki. Granice zostały te same.
+- **Pełny domyślny `av-check` z przypadkiem `browser`:** 565 z 571. Wszystkie 43 sprawdzenia stron przeszły, między innymi: 60,0 różnych klatek strony na sekundę na RTMP, najdłuższa przerwa 17 ms, kolory w granicach ±3 poziomów, powrót bez przeładowania, `refreshOnActivate` z jednym przeładowaniem i 0 klatek starego dokumentu, po zabiciu procesu strony pusta warstwa po 0,3 s i strona z powrotem po 3,0 s, `browser_crashed`, bez przerwy w streamie, 0 wystąpień tokenu w logach, 0 procesów przeglądarki po końcu Bridge.
+- **Sześć odstępstw, wszystkie o czasie, nie o stronach.** W tle działał Bridge użytkownika ze stroną i filmem w pętli. Powtórzone osobno `fade`, `record` i `record-killed` przeszły (95 z 96). Zostało `media-control: stop then play: command to the first beep`: 116 i 128 ms przy granicy 100 ms. Ten sam przypadek na `dev` (7f03dcd) dał tego samego dnia 106 ms, wcześniej 72 i 85 ms. To nie jest skutek tego etapu. Do powtórzenia na spokojnym komputerze.
+- **Logi:** `plans-stage10/win-logs/full-browser.log`, `full-browser-rerun.log`, `media-control-dev.log` (poza repozytorium).
