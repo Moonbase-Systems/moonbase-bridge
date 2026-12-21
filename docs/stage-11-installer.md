@@ -32,6 +32,7 @@ Plan: `plans-stage10/installer-plan.md` (poza repozytorium). Decyzja techniczna:
 - `release.yaml`: zadanie `package` na `ubuntu-24.04` buduje instalator, zadanie `smoke` instaluje go, aktualizuje i usuwa z tożsamością wydania (`--identity release --purge`), szkic wydania dostaje `setup.exe` i `.sha256`.
 - `ci.yaml`: testy narzędzi na Linuksie budują prawdziwy instalator przy każdym PR.
 - Cały lokalny przebieg: `just package-win URL && just installer-win URL && just smoke-win URL && just installer-check-win URL`.
+- **Studio zależy od nazw w wydaniu.** Przycisk „Pobierz Bridge” w Studio czyta najnowsze opublikowane wydanie z GitHuba. Tag musi mieć postać `vX.Y.Z`, a instalator musi się nazywać dokładnie `moonbase-bridge-<wersja>-windows-x64-setup.exe`. Przy innej nazwie przycisk prowadzi tylko do strony wydania.
 
 ## Wyniki
 
