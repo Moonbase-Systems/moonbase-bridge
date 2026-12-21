@@ -133,6 +133,10 @@ pub enum Command {
     Quit,
     /// Windows is logging off or shutting down.
     SessionEnding,
+    /// Stop the running stream (no confirmation).
+    StopStream,
+    /// Stop the running recording (no confirmation).
+    StopRecording,
 }
 
 /// A balloon notification, without text: the tray writes it in the user's language.
@@ -302,6 +306,14 @@ pub trait Ui: Send + Sync {
     fn set_view(&self, view: TrayView);
     /// Shows a balloon.
     fn notify(&self, notice: Notice);
+}
+
+/// Stops what Studio started, without going through a Studio page.
+pub trait Control: Send + Sync {
+    /// Stops the stream; fire and forget, errors are logged by the implementation.
+    fn stop_stream(&self);
+    /// Stops the recording; fire and forget, errors are logged by the implementation.
+    fn stop_recording(&self);
 }
 
 /// The operating system as the controller sees it.
