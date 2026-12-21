@@ -22,6 +22,9 @@ Cecha `director_modules`, polecenie `director.modules.install { id }` i zdarzeni
 ## Kontrakt 1.18 (część K6)
 `director.pause {}`: w trybie `auto` automat przestaje przełączać i zostawia Program (`paused: true`, powód `operator`, `at` bez zmian); w `manual` odpowiedź to `invalid_state`. Wznawia `director.setMode { auto }`, a po tym wstrzymaniu blokada ujęcia (`minShotMs`) liczy się dalej od ostatniej zmiany Programu. Opis: `docs/contract.md`, a zachowanie w tabeli części J niżej.
 
+## Kontrakt 1.19 (część K8b)
+Cecha `global_hotkeys`, polecenie `hotkeys.set { enabled, bindings }` i zdarzenie `hotkeys.state`. Opis: `docs/contract.md`, a zachowanie: sekcja „Skróty globalne (część K8b)” na końcu.
+
 ## Realizator na dźwięku (część E)
 Crate `crates/bridge-director`. Przepływ:
 
@@ -163,3 +166,31 @@ Nie wykonana. Bridge z gałęzi `feature/stage11-k6` i Studio z tej samej gałę
 6. Wstrzymanie, potem klik w satelitę („Przerwa”), potem „Wróć do automatu”: automat wybiera scenę od razu (zachowanie 1.17).
 7. Studio z `feature/stage11-k6` i wydany Bridge 0.3.0 (kontrakt 1.17): przycisk nieaktywny ze zdaniem „Ten Bridge nie wstrzymuje automatu…”.
 8. W logu Bridge: `the operator paused the director`, potem `the director resumes`.
+
+## Skróty globalne (część K8b)
+Klawisze, które działają z dowolnego programu, także przy zamkniętym Studiu. Tylko Windows, domyślnie wyłączone. Decyzja: [ADR-018](./decisions.md).
+
+- **Plik:** `%LOCALAPPDATA%\MoonBase\Bridge\hotkeys.json` (gdzie indziej `~/.local/share/moonbase/bridge/hotkeys.json`), inny przez `--hotkeys-file`. Zapis: plik `.part` i zmiana nazwy. Brak pliku albo plik nie do użycia (zły JSON, lista łamiąca reguły): lista domyślna, wyłączona; drugi przypadek zostawia `warn` w logu.
+- **Lista domyślna:** `Ctrl+Alt+1…9` dla scen realizatora (`scene.1…9`), `Ctrl+Alt+Shift+1…9` dla pozostałych (`orbit.1…9`).
+- **Reguły:** najwyżej jeden wpis na akcję; te same klawisze tylko raz; `ctrl`, `alt` albo `win` są wymagane (sam `shift` i goły klawisz zabrałyby znaki całemu komputerowi), wyjątek to `F13…F24`.
+- **AltGr:** na polskiej klawiaturze prawy Alt to `Ctrl+Alt`, więc prawy Alt z cyfrą wyzwala domyślny skrót sceny. Skrót można zmienić.
+- **Wyłączenie:** `--no-hotkeys` (testy i diagnostyka) nie startuje wątku i nie ogłasza cechy. Drugi Bridge na innym porcie czyta ten sam plik: klawisze zajęte przez pierwszy dostaje z `registered: false`.
+- **Naciśnięcie:** Bridge liczy numer w załadowanym dokumencie (`bridge_director::SceneKeys`: sceny realizatora, potem pozostałe, obie listy w kolejności dokumentu) i robi to, co `program.setScene` z `keepAuto: true` (tabela części J). Bez projektu albo bez takiej sceny nic się nie dzieje. Przytrzymanie przełącza raz (`MOD_NOREPEAT`). Dokument w Bridge wygrywa z niezapisanymi w nim zmianami w Studiu.
+- **Wątki:** `hotkeys` (`bridge-platform`) rejestruje klawisze i odbiera `WM_HOTKEY`; wysyła tylko indeks klawisza. `hotkey-press` (`moonbase-bridge`) czeka na sesję i realizator. Przy wyjściu Bridge wyrejestrowuje klawisze, zanim uruchomi się następny.
+- **Log:** `global hotkeys registered` (pola `hotkeys`, `refused`), `a global hotkey switches Program` (pole `scene`), `a global hotkey could not switch Program`.
+
+## Próba K8b (Windows)
+Nie wykonana. Bridge i Studio z gałęzi `feature/stage11-k8`; projekt ze studiem:
+
+1. Opcje → Skróty → „Skróty globalne”: wyłączone, 18 wierszy z domyślnymi klawiszami.
+2. Włączenie: żaden wiersz nie jest „Zajęty przez inny program” (jeśli jest, zanotować program).
+3. Automat, inne okno (Notatnik): `Ctrl+Alt+2` daje drugą scenę realizatora, stan „Automat”.
+4. `Ctrl+Alt+Shift+1`: pierwsza scena spoza realizatora, „Automat wstrzymany”.
+5. W Notatniku `1 2 3` i `! @ #` wpisują się normalnie.
+6. Prawy Alt+2: zanotować, czy przełącza (spodziewane: tak).
+7. Skrót sceny 1 zmieniony na `Ctrl+Alt+F1`: nowy działa bez restartu, stary nie.
+8. Skrót trzymany przez inny program: wiersz pokazuje „Zajęty przez inny program”.
+9. Zamknięta karta Studia: `Ctrl+Alt+2` nadal przełącza (`just logs-win`).
+10. Restart Bridge: po załadowaniu projektu skróty działają od razu; plik `hotkeys.json` istnieje.
+11. Wyłączenie: `Ctrl+Alt+2` nic nie robi, a kombinacja wraca do innych programów.
+12. Test rejestracji: `just test-win` nie uruchamia go; `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER=env cargo xwin test --target x86_64-pc-windows-msvc -p bridge-platform --lib -- --ignored registers_a_real_hotkey`.
