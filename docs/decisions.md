@@ -254,3 +254,20 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 
 - A helper process costs a second program to ship and sign. The channel makes the later move cheap, and the risk is named instead of hidden.
 - The runtime updates itself, so Bridge does not ship a browser.
+
+## ADR-015: The Windows installer is NSIS, built on Linux, per user, without administrator rights
+
+**Decision:** The installer is one `setup.exe` made with NSIS 3.09 (`makensis`) on Linux, in WSL and on `ubuntu-24.04` in CI. The version of NSIS is pinned (package version and the hash of the stub) and the build stops when it differs. The installer runs as the user (`RequestExecutionLevel user`) and installs into `%LOCALAPPDATA%\Programs\MoonBase Bridge`. It writes only to `HKCU`, so it never asks for administrator rights. Pages and texts are in English and Polish, chosen by the language of Windows. The zip stays as a second way to get Bridge, and the files of the installer are checked byte for byte against that zip.
+
+**Alternatives rejected:**
+
+- **Inno Setup:** runs only on Windows, so the release job would need a Windows runner and a second toolchain, and WSL could not build it.
+- **WiX / MSI:** needs Windows too, and an MSI wants administrator rights or a hard-to-keep per-user mode. The wish is a simple installer for one program, and MSI adds more than it gives.
+
+**Consequences:**
+
+- **Unsigned.** SmartScreen warns on a downloaded `setup.exe`, and Smart App Control may block it. Signing is an owner decision.
+- **Antivirus risk.** An unsigned installer that stops a running program can be flagged. The stop logic is limited to the Bridge of the same folder, and the check on Windows includes a Defender scan.
+- **Two ways to install.** The zip is kept for people who want a portable copy, so both must be checked in every release.
+- **Updates stop Bridge.** A new installer closes the Bridge of its folder, so a running stream is cut. It never touches a Bridge in another folder.
+- **Build needs two packages** (`nsis=3.09-4ubuntu1`, `7zip`) in CI and on the developer's WSL.
