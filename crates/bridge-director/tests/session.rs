@@ -242,6 +242,7 @@ async fn a_director_panic_leaves_the_stream_live() {
             id: RequestId::from("c-3"),
             payload: ProgramSetScene {
                 scene_id: SceneId::from(WIDE),
+                keep_auto: false,
             },
         })
         .await

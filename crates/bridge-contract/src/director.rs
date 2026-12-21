@@ -123,6 +123,11 @@ pub struct DirectorStatePayload {
     /// `decision` is `null`.
     #[serde(default)]
     pub failed: bool,
+    /// `auto`, but the director does not switch: the operator put a scene on Program that the
+    /// director does not evaluate. `director.setMode { auto }` resumes it. `false` in `manual`.
+    /// Added in 1.16.
+    #[serde(default)]
+    pub paused: bool,
     /// `null` when there is no Program scene.
     pub decision: Option<DirectorDecision>,
     /// Signals that have not expired.
@@ -223,7 +228,7 @@ pub mod director_reason {
     pub const SPEAKER: &str = "speaker";
     /// Nobody speaks.
     pub const SILENCE_WIDE: &str = "silence_wide";
-    /// The operator chose (manual mode).
+    /// The operator chose: in manual mode, or a pick with `keepAuto` in auto (1.16).
     pub const OPERATOR: &str = "operator";
     /// Someone speaks, but no evaluated scene shows them.
     pub const SCORE: &str = "score";
@@ -252,7 +257,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{ClientFrame, ErrorCode, ServerFrame, parse_client_frame};
+    use crate::{ClientFrame, ErrorCode, ProgramSetScene, ServerFrame, parse_client_frame};
 
     #[test]
     fn director_state_without_failed_reads_as_not_failed() {
@@ -263,11 +268,36 @@ mod tests {
     }
 
     #[test]
+    fn director_state_without_paused_reads_as_not_paused() {
+        let payload: DirectorStatePayload =
+            serde_json::from_value(json!({ "mode": "auto", "decision": null, "signals": [], "scores": [] }))
+                .expect("parses");
+        assert!(!payload.paused);
+    }
+
+    #[test]
+    fn set_scene_without_keep_auto_reads_as_false_and_omits_it() {
+        let raw = br#"{"type":"program.setScene","id":"c-1","payload":{"sceneId":"scene-1"}}"#;
+        let ClientFrame::ProgramSetScene { payload, .. } = parse_client_frame(raw).expect("parses") else {
+            panic!("not a program.setScene");
+        };
+        assert!(!payload.keep_auto);
+        let value = serde_json::to_value(&payload).expect("serializes");
+        assert!(!value.as_object().expect("object").contains_key("keepAuto"));
+        let kept = ProgramSetScene {
+            keep_auto: true,
+            ..payload
+        };
+        assert_eq!(serde_json::to_value(&kept).expect("serializes")["keepAuto"], true);
+    }
+
+    #[test]
     fn decision_null_round_trips() {
         let frame = ServerFrame::DirectorState {
             payload: DirectorStatePayload {
                 mode: DirectorMode::Manual,
                 failed: true,
+                paused: false,
                 decision: None,
                 signals: Vec::new(),
                 scores: Vec::new(),

@@ -273,7 +273,10 @@ impl<O: Output> SessionApp<O> {
     pub fn set_program_scene(&self, scene_id: SceneId) -> Result<(), ErrorPayload> {
         self.shared.handle(ClientFrame::ProgramSetScene {
             id: RequestId::from("director"),
-            payload: ProgramSetScene { scene_id },
+            payload: ProgramSetScene {
+                scene_id,
+                keep_auto: false,
+            },
         })
     }
 

@@ -240,7 +240,7 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 
 ## ADR-014: The director is a module of Bridge
 
-**Decision:** The automatic director is a library crate, `bridge-director`, with no device or renderer dependency, run on its own thread by `moonbase-bridge`. Analyzers turn inputs (channel levels, small frames) into signals of one shape (`kind`, `subject`, `value`, `confidence`, `at`, `ttlMs`, `source`). Rules turn signals into a score per scene. The decision switches only after `minShotMs` and with a lead of at least `switchMargin`. It switches Program through the same path as `program.setScene`. A `program.setScene` from Studio sets the mode to `manual`.
+**Decision:** The automatic director is a library crate, `bridge-director`, with no device or renderer dependency, run on its own thread by `moonbase-bridge`. Analyzers turn inputs (channel levels, small frames) into signals of one shape (`kind`, `subject`, `value`, `confidence`, `at`, `ttlMs`, `source`). Rules turn signals into a score per scene. The decision switches only after `minShotMs` and with a lead of at least `switchMargin`. It switches Program through the same path as `program.setScene`. A `program.setScene` from Studio sets the mode to `manual`; since 1.16, with `keepAuto`, it keeps `auto` (a scene outside the director pauses it).
 
 - Bridge reads `project.studio`, `scene.settings.director` and `project.settings.director` (format 5). It never computes geometry: Studio writes the people a camera shows into `target.personIds`.
 - A panic or an error in the director thread sets the mode to `manual` and reports it. Program Output, the mix and RTMP keep running.

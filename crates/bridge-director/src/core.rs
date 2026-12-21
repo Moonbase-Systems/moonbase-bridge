@@ -323,6 +323,7 @@ impl Director {
         DirectorStatePayload {
             mode: self.mode,
             failed: false,
+            paused: false,
             decision: self.decision.as_ref().map(|decision| DirectorDecision {
                 scene_id: decision.scene_id.clone(),
                 at: at(decision.at_ms),

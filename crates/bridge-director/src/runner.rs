@@ -101,6 +101,7 @@ fn idle_state(mode: DirectorMode, failed: bool) -> DirectorStatePayload {
     DirectorStatePayload {
         mode,
         failed,
+        paused: false,
         decision: None,
         signals: Vec::new(),
         scores: Vec::new(),

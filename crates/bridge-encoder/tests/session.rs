@@ -316,7 +316,10 @@ async fn program_output_flows_through_scene_changes_without_a_restart() {
         studio
             .command_and_skip(|id| ClientFrame::ProgramSetScene {
                 id,
-                payload: ProgramSetScene { scene_id: scene },
+                payload: ProgramSetScene {
+                    scene_id: scene,
+                    keep_auto: false,
+                },
             })
             .await;
         tokio::time::sleep(Duration::from_millis(200)).await;

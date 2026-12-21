@@ -323,6 +323,7 @@ async fn load_update_and_reject_over_the_socket() {
             id,
             payload: ProgramSetScene {
                 scene_id: second.clone(),
+                keep_auto: false,
             },
         })
         .await;
@@ -609,6 +610,7 @@ async fn program_view_follows_load_update_and_set_scene() {
             id,
             payload: ProgramSetScene {
                 scene_id: second.clone(),
+                keep_auto: false,
             },
         })
         .await;
