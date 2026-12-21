@@ -11,6 +11,7 @@ mod desktop;
 mod director_faces;
 mod director_frames;
 mod films;
+mod hotkeys;
 mod levels;
 mod logging;
 mod monitor_events;
@@ -32,10 +33,10 @@ use bridge_audio::{
 use bridge_contract::{
     CONTRACT_VERSION, Capabilities, Device, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_AUDIO_MIX,
     FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_BROWSER_SOURCE, FEATURE_CAMERA_CAPTURE, FEATURE_DIRECTOR,
-    FEATURE_DIRECTOR_MODULES, FEATURE_MEDIA_CONTROL, FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW,
-    FEATURE_RECORDING, FEATURE_RECORDING_OPEN_FOLDER, FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE,
-    FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO, FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE, MonitorStatePayload,
-    OverlayVoiceEnded, RecordingState, RendererInfo, SceneId, ServerFrame, SessionState, SourceId,
+    FEATURE_DIRECTOR_MODULES, FEATURE_GLOBAL_HOTKEYS, FEATURE_MEDIA_CONTROL, FEATURE_OVERLAY_SOUNDS,
+    FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING, FEATURE_RECORDING_OPEN_FOLDER, FEATURE_SCENE_TRANSITIONS,
+    FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO, FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE,
+    MonitorStatePayload, OverlayVoiceEnded, RecordingState, RendererInfo, SceneId, ServerFrame, SessionState, SourceId,
 };
 use bridge_encoder::{
     AudioClips, AudioFileSessions, FfmpegConfig, FfmpegOutput, FfmpegRecorder, Input, RecorderConfig, ShutdownTrigger,
@@ -65,6 +66,7 @@ use bridge_modules::Installer;
 use crate::benchmark::{Benchmark, FfmpegSpeeds, Speeds};
 use crate::cli::{CapturePathChoice, Cli};
 use crate::films::FilmDesk;
+use crate::hotkeys::{HotkeysService, Registrar};
 use crate::monitor_events::LastMonitor;
 use crate::previews::Hub;
 use crate::recording_folder::RecordingFolder;
@@ -121,6 +123,94 @@ struct RecorderSetup {
     shutdown: bridge_encoder::ShutdownSignal,
     /// `recording.openFolder` is advertised, so Bridge answers it.
     open_folder: bool,
+}
+
+/// What the global hotkeys need, ready before the session exists. The keys are registered when
+/// [`App::new`] reads the stored list.
+struct HotkeysSetup {
+    registrar: Arc<dyn Registrar>,
+    /// Indexes of the pressed keys, from the hotkey thread.
+    presses: std::sync::mpsc::Receiver<usize>,
+    file: PathBuf,
+    /// Filled when the service is built, so `run` can give the keys back at exit.
+    slot: Arc<OnceLock<HotkeysService>>,
+}
+
+/// The hotkey thread, when this system can register keys and `--no-hotkeys` is not set. Adds
+/// `global_hotkeys` to the features then. A thread that does not start leaves Bridge without them.
+fn open_hotkeys(cli: &Cli, features: &mut Vec<String>) -> Result<Option<HotkeysSetup>> {
+    if cli.no_hotkeys || !bridge_platform::can_register_hotkeys() {
+        return Ok(None);
+    }
+    let file = cli
+        .hotkeys_file
+        .clone()
+        .map_or_else(logging::default_hotkeys_file, Ok)?;
+    let (sender, presses) = std::sync::mpsc::channel();
+    let started = bridge_platform::Hotkeys::start(Box::new(move |index| {
+        let _ = sender.send(index);
+    }));
+    let registrar = match started {
+        Ok(hotkeys) => Arc::new(hotkeys),
+        Err(error) => {
+            tracing::warn!(%error, "cannot start the hotkey thread; there are no global hotkeys");
+            return Ok(None);
+        }
+    };
+    features.push(FEATURE_GLOBAL_HOTKEYS.to_owned());
+    Ok(Some(HotkeysSetup {
+        registrar,
+        presses,
+        file,
+        slot: Arc::default(),
+    }))
+}
+
+/// Registers the stored keys and starts the thread that acts on a press. A press does what
+/// `program.setScene` with `keepAuto` does.
+fn start_hotkeys(
+    setup: HotkeysSetup,
+    publisher: &Publisher,
+    session: &Session,
+    director: Option<&bridge_director::Handle>,
+    program: &watch::Receiver<ProgramView>,
+) -> HotkeysService {
+    let HotkeysSetup {
+        registrar,
+        presses,
+        file,
+        slot,
+    } = setup;
+    let publisher = publisher.clone();
+    let service = HotkeysService::start(
+        file,
+        registrar,
+        Arc::new(move |payload| publisher.publish(&ServerFrame::HotkeysState { payload })),
+    );
+    let _ = slot.set(service.clone());
+    let (session, director) = (session.clone(), director.cloned());
+    let listening = hotkeys::listen(presses, &service, program.clone(), move |scene| {
+        operator_scene(&session, director.as_ref(), scene, true)
+    });
+    if let Err(error) = listening {
+        tracing::error!(%error, "cannot start the hotkey press thread; a pressed hotkey does nothing");
+    }
+    service
+}
+
+/// The scene the operator picked. With a director, the pick goes through it: an accepted one turns
+/// it to manual or, with `keep_auto`, keeps or pauses `auto`, under the director's lock.
+fn operator_scene(
+    session: &Session,
+    director: Option<&bridge_director::Handle>,
+    scene: &SceneId,
+    keep_auto: bool,
+) -> Result<(), bridge_contract::ErrorPayload> {
+    let apply = || session.set_program_scene(scene.clone());
+    match director {
+        Some(director) => director.operator_scene(scene, keep_auto, apply),
+        None => apply(),
+    }
 }
 
 /// Whether Bridge advertises `recording`: Program is drawn (a renderer), `ffmpeg` is there with at
@@ -454,6 +544,8 @@ struct App {
     modules: Option<bridge_modules::ModulesHandle>,
     /// The automatic scene choice. `None` when Bridge does not advertise `director`.
     director: Option<bridge_director::Handle>,
+    /// The global hotkeys. `None` when Bridge does not advertise `global_hotkeys`.
+    hotkeys: Option<HotkeysService>,
     /// Dropping it stops the device polling thread.
     _devices: Option<DeviceWatcher>,
 }
@@ -580,6 +672,7 @@ impl App {
         previews: Option<&Arc<Hub>>,
         meter: Option<Arc<PreviewMeter>>,
         audio: AudioSetup,
+        hotkeys: Option<HotkeysSetup>,
     ) -> Self {
         let clock: Clock = Arc::new(rfc3339_now);
         let modules = modules.and_then(|installer| start_modules(installer, &publisher));
@@ -653,6 +746,7 @@ impl App {
         director_frames::start(director.as_ref(), sources, &program, faces);
         set_overlay(&session, mixer.is_some(), desk);
         set_films(&session, render.as_ref());
+        let hotkeys = hotkeys.map(|setup| start_hotkeys(setup, &publisher, &session, director.as_ref(), &program));
         let renderer_view = program.clone();
         let renderer = render.and_then(|render| {
             let hooks = ProgramHooks {
@@ -687,6 +781,7 @@ impl App {
             _mixer: mixer,
             modules,
             director,
+            hotkeys,
             _devices: devices,
         }
     }
@@ -723,6 +818,9 @@ impl bridge_server::Application for App {
         if let Some(modules) = &self.modules {
             modules.repeat();
         }
+        if let Some(hotkeys) = &self.hotkeys {
+            hotkeys.repeat();
+        }
         if let Some(benchmark) = &self.benchmark {
             benchmark.repeat();
         }
@@ -736,6 +834,12 @@ impl bridge_server::Application for App {
             && let Some(modules) = &self.modules
         {
             return modules.install(&payload.id);
+        }
+        // Bridge's own keys. Without them the session answers `not_supported`.
+        if let bridge_contract::ClientFrame::HotkeysSet { payload, .. } = &command
+            && let Some(hotkeys) = &self.hotkeys
+        {
+            return hotkeys.set(payload);
         }
         // The director first: `director.setMode` and `director.pause` are Bridge's own, and an accepted `program.setScene`
         // from Studio turns the director to manual (or, with `keepAuto`, keeps or pauses `auto`)
@@ -754,10 +858,7 @@ impl bridge_server::Application for App {
         if let bridge_contract::ClientFrame::ProgramSetScene { payload, .. } = &command
             && let Some(director) = &self.director
         {
-            let scene = payload.scene_id.clone();
-            return director.operator_scene(&payload.scene_id, payload.keep_auto, || {
-                self.session.set_program_scene(scene)
-            });
+            return operator_scene(&self.session, Some(director), &payload.scene_id, payload.keep_auto);
         }
         // Bridge's own folder, nothing from the command. Without the feature the session answers
         // `not_supported`.
@@ -1239,6 +1340,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+#[expect(clippy::too_many_lines, reason = "the start and the end of Bridge, in order")]
 async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot: &SessionSlot) -> Result<Exit> {
     let origins = cli.origins.len();
     let simulate = cli.simulate_output;
@@ -1264,6 +1366,8 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
     } = choose_output(&cli, render.as_ref(), &audio, &recording_dir, &mut features).await;
 
     let (modules, modules_dir) = announce_modules(&cli, &mut features)?;
+    let hotkeys = open_hotkeys(&cli, &mut features)?;
+    let hotkeys_slot = hotkeys.as_ref().map(|setup| Arc::clone(&setup.slot));
 
     let devices = DeviceWatcher::spawn(bridge_platform::system_backend(), bridge_platform::POLL_INTERVAL)
         .inspect_err(|error| tracing::error!(%error, "cannot start the device list; Studio sees no devices"))
@@ -1296,6 +1400,7 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
                 hub.as_ref(),
                 Some(meter),
                 audio,
+                hotkeys,
             );
             *session_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(app.session.clone());
             app
@@ -1329,10 +1434,12 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
     let reason: Arc<OnceLock<Exit>> = Arc::default();
     let why = Arc::clone(&reason);
     let tray_exit = desktop.map(desktop::Desktop::exit_watch);
-    server
-        .serve(wait_for_stop(tray_exit, why))
-        .await
-        .context("http server failed")?;
+    let outcome = server.serve(wait_for_stop(tray_exit, why)).await;
+    // First, and also after a failure: a Bridge started next must find the keys free.
+    if let Some(hotkeys) = hotkeys_slot.as_ref().and_then(|slot| slot.get()) {
+        hotkeys.close();
+    }
+    outcome.context("http server failed")?;
     let exit = reason.get().copied().unwrap_or(Exit::Quit);
     if let Some(desktop) = desktop {
         desktop.stopping();
@@ -1776,6 +1883,24 @@ mod tests {
         let file = dir.path().join("not-a-folder");
         std::fs::write(&file, b"x").unwrap();
         assert!(open_modules_with(&file, Arc::new(NoFetch)).is_none());
+    }
+
+    /// On Windows this starts the hotkey thread and registers nothing.
+    #[test]
+    fn global_hotkeys_is_announced_only_on_windows_and_not_with_no_hotkeys() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hotkeys.json");
+        let open = |extra: &[&str]| {
+            let base = ["moonbase-bridge", "--hotkeys-file", file.to_str().unwrap()];
+            let cli = Cli::try_parse_from(base.iter().chain(extra)).unwrap();
+            let mut features = Vec::new();
+            let setup = open_hotkeys(&cli, &mut features).unwrap();
+            (setup.is_some(), features)
+        };
+        let (started, features) = open(&[]);
+        assert_eq!(started, cfg!(windows));
+        assert_eq!(features.iter().any(|f| f == FEATURE_GLOBAL_HOTKEYS), cfg!(windows));
+        assert_eq!(open(&["--no-hotkeys"]), (false, Vec::new()));
     }
 
     #[test]

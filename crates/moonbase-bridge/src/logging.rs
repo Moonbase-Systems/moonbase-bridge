@@ -59,6 +59,25 @@ pub(crate) fn default_modules_dir() -> Result<PathBuf> {
     })
 }
 
+/// The file of the global hotkeys.
+///
+/// - Windows: `%LOCALAPPDATA%\MoonBase\Bridge\hotkeys.json`
+/// - Elsewhere: `$XDG_DATA_HOME/moonbase/bridge/hotkeys.json` (`~/.local/share/...`)
+pub(crate) fn default_hotkeys_file() -> Result<PathBuf> {
+    let dirs = BaseDirs::new().context("cannot determine the user's home directory")?;
+    Ok(if cfg!(windows) {
+        dirs.data_local_dir()
+            .join("MoonBase")
+            .join("Bridge")
+            .join("hotkeys.json")
+    } else {
+        dirs.data_local_dir()
+            .join("moonbase")
+            .join("bridge")
+            .join("hotkeys.json")
+    })
+}
+
 /// Per-user folder for downloaded installers (the tray's updater):
 /// `%LOCALAPPDATA%\MoonBase\Bridge\updates` on Windows, the Linux layout elsewhere.
 #[cfg_attr(not(windows), allow(dead_code, reason = "only the Windows tray stores downloads"))]

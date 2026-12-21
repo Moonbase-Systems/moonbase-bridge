@@ -56,6 +56,16 @@ pub(crate) struct Cli {
     #[arg(long, env = "MOONBASE_BRIDGE_MODULES_DIR")]
     pub(crate) modules_dir: Option<PathBuf>,
 
+    /// The file that keeps the global hotkeys. Defaults to `hotkeys.json` in the per-user data
+    /// directory.
+    #[arg(long, env = "MOONBASE_BRIDGE_HOTKEYS_FILE")]
+    pub(crate) hotkeys_file: Option<PathBuf>,
+
+    /// No global hotkeys (tests and diagnostics), and no `global_hotkeys` in the features.
+    /// Accepted and ignored where there are none.
+    #[arg(long, env = "MOONBASE_BRIDGE_NO_HOTKEYS", value_parser = BoolishValueParser::new())]
+    pub(crate) no_hotkeys: bool,
+
     /// Where recordings go. Defaults to `MoonBase` in the user's Videos folder, or in the home
     /// folder when there is none.
     ///
@@ -176,6 +186,16 @@ mod tests {
         let cli = Cli::try_parse_from(["moonbase-bridge", "--modules-dir", "/tmp/m"]).unwrap();
         assert_eq!(cli.modules_dir, Some(PathBuf::from("/tmp/m")));
         assert_eq!(Cli::try_parse_from(["moonbase-bridge"]).unwrap().modules_dir, None);
+    }
+
+    #[test]
+    fn hotkey_options() {
+        let cli = Cli::try_parse_from(["moonbase-bridge", "--hotkeys-file", "/tmp/h.json", "--no-hotkeys"]).unwrap();
+        assert_eq!(cli.hotkeys_file, Some(PathBuf::from("/tmp/h.json")));
+        assert!(cli.no_hotkeys);
+        let cli = Cli::try_parse_from(["moonbase-bridge"]).unwrap();
+        assert_eq!(cli.hotkeys_file, None);
+        assert!(!cli.no_hotkeys);
     }
 
     #[test]
