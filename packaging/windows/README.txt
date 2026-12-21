@@ -52,8 +52,9 @@ Dobrze wiedzieć
 - Program jest na licencji MIT lub Apache-2.0, do wyboru (pliki LICENSE-MIT.txt
   i LICENSE-APACHE.txt).
 - Program nie jest podpisany. Jeśli Windows pokaże „System Windows ochronił ten komputer”, kliknij
-  „Więcej informacji”, a potem „Uruchom mimo to”. Po pobraniu pliku przeglądarka też może ostrzec, że jest rzadko pobierany; wybierz „Zachowaj”. Po pobraniu zipa możesz przed rozpakowaniem
-  kliknąć go prawym przyciskiem, wybrać Właściwości i zaznaczyć „Odblokuj”. Gdzie jest włączona
+  „Więcej informacji”, a potem „Uruchom mimo to”. Po pobraniu pliku przeglądarka też może
+  ostrzec, że jest rzadko pobierany; wybierz „Zachowaj”. Po pobraniu zipa możesz przed
+  rozpakowaniem kliknąć go prawym przyciskiem, wybrać Właściwości i zaznaczyć „Odblokuj”. Gdzie jest włączona
   Inteligentna kontrola aplikacji, niepodpisane programy są blokowane i nie ma wyjątku dla
   jednego z nich.
 - Dzienniki: %LOCALAPPDATA%\MoonBase\Bridge\logs
