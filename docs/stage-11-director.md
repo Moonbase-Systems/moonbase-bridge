@@ -19,6 +19,9 @@ Cecha `director_modules`, polecenie `director.modules.install { id }` i zdarzeni
 ## Kontrakt 1.17 (część J)
 `program.setScene { sceneId, keepAuto? }` i `director.state.paused`. Z `keepAuto: true` wybór sceny w trybie `auto` zostawia automat, a scena spoza realizatora go wstrzymuje. Wznowienie: `director.setMode { auto }`. Opis: `docs/contract.md`, a zachowanie: sekcja „Wybór operatora w trybie Automat (część J)” niżej.
 
+## Kontrakt 1.18 (część K6)
+`director.pause {}`: w trybie `auto` automat przestaje przełączać i zostawia Program (`paused: true`, powód `operator`, `at` bez zmian); w `manual` odpowiedź to `invalid_state`. Wznawia `director.setMode { auto }`, a po tym wstrzymaniu blokada ujęcia (`minShotMs`) liczy się dalej od ostatniej zmiany Programu. Opis: `docs/contract.md`, a zachowanie w tabeli części J niżej.
+
 ## Realizator na dźwięku (część E)
 Crate `crates/bridge-director`. Przepływ:
 
@@ -34,13 +37,14 @@ wątek miksera -> zadanie levels (15/s) -> publish_lossy(audio.levels) -> Studio
 
 zadanie gniazda -> App::handle
    director.setMode -> Handle::set_mode
+   director.pause -> Handle::pause
    program.setScene -> Handle::operator_scene(scene, keepAuto, || session.set_program_scene) -> manual albo wybór w auto / wstrzymanie
 App::snapshot -> Handle::repeat (po monitor.state)
 ```
 
 Kolejność blokad: bramka snapshot/polecenie serwera, potem `director.Shared`, potem `session.core`, potem `publisher.hub`. Wątek realizatora nie bierze bramki serwera.
 
-Wyścig z operatorem: wątek przełącza scenę pod blokadą `Shared` i po ponownym sprawdzeniu, że `mode == Auto && !failed && !paused && pick.is_none()`. Przyjęte `program.setScene` ustawia `manual` (albo, z `keepAuto`, wybór lub wstrzymanie) pod tą samą blokadą, więc spóźnione przełączenie automatu nie nadpisze wyboru operatora. Co tick wątek kopiuje `director.paused()` do `Shared.paused` (pomija, gdy czeka wybór albo wznowienie), więc inny projekt zdejmuje wstrzymanie także tam. `setMode auto` zawsze prosi o wznowienie, a realizator pomija prośbę, gdy nie jest wstrzymany. Wątek bierze `Shared` (wybór, wznowienie) przed odczytem widoku Programu: sesja wysyła nowy Program wewnątrz `apply`, pod tą blokadą, więc wybór widać dopiero, gdy jego scena jest już w `watch`. `Handle::evaluates` czyta `watch` przed zablokowaniem `Shared` (kolejność blokad `Shared`, `core`, `watch`). Awaria (panika) wyłącza tylko automat: `failed: true`, tryb `manual`, `decision: null`; transmisja, RTMP i nagranie idą dalej.
+Wyścig z operatorem: wątek przełącza scenę pod blokadą `Shared` i po ponownym sprawdzeniu, że `mode == Auto && !failed && !paused && pick.is_none()`. Przyjęte `program.setScene` ustawia `manual` (albo, z `keepAuto`, wybór lub wstrzymanie) pod tą samą blokadą, więc spóźnione przełączenie automatu nie nadpisze wyboru operatora. Co tick wątek kopiuje `director.paused()` do `Shared.paused` (pomija, gdy czeka wybór, wstrzymanie albo wznowienie), więc inny projekt zdejmuje wstrzymanie także tam. `setMode auto` zawsze prosi o wznowienie, a realizator pomija prośbę, gdy nie jest wstrzymany. Wątek bierze `Shared` (wybór, wstrzymanie, wznowienie) przed odczytem widoku Programu: sesja wysyła nowy Program wewnątrz `apply`, pod tą blokadą, więc wybór widać dopiero, gdy jego scena jest już w `watch`. `Handle::evaluates` czyta `watch` przed zablokowaniem `Shared` (kolejność blokad `Shared`, `core`, `watch`). Awaria (panika) wyłącza tylko automat: `failed: true`, tryb `manual`, `decision: null`; transmisja, RTMP i nagranie idą dalej.
 
 ### Reguły
 Sygnały (`speaker`): na osobę z mikrofonem `speaking` (1/0 po podtrzymaniu `speakerHoldMs`) i `audio_level` (`(rmsDb + 60) / 60`), ważne 500 ms. Kanał mówi, gdy `rmsDb >= speechThresholdDb` i `rmsDb >= najgłośniejszy mikrofon - 12 dB` (przesłuch).
@@ -70,13 +74,18 @@ Scenariusz z dwoma mikrofonami (test `two_microphones_drive_the_program`): Anna 
 | `auto` | `setScene` + `keepAuto`, scena spoza realizatora | Program, `auto`, `paused=true`, powód `operator`; sygnały i oceny dalej liczone |
 | `auto` | `setScene` bez `keepAuto` | `manual` (stare Studio) |
 | `auto`+`paused` | `setScene` + `keepAuto`, scena realizatora | `paused=false`, nowe ujęcie |
-| `auto`+`paused` | `setMode auto` | `paused=false`, ocena od razu (bez `minShotMs`; próg `switchMargin` obowiązuje, gdy na Programie jest scena realizatora) |
+| `auto`+`paused` (scena spoza realizatora) | `setMode auto` | `paused=false`, ocena od razu (bez `minShotMs`; próg `switchMargin` obowiązuje, gdy na Programie jest scena realizatora) |
 | `auto`+`paused` | `setMode manual` | `manual`, `paused=false` |
 | `auto`+`paused` | edycja albo ponowne wczytanie tego samego projektu | wstrzymanie trwa |
 | `auto`+`paused` | inny projekt | `paused=false` |
+| `auto` | `director.pause` | `paused=true`, Program i `at` bez zmian, powód `operator`; sygnały i oceny dalej liczone |
+| `auto`+`paused` | `director.pause` | `ack`, nic się nie zmienia (rodzaj wstrzymania też) |
+| `manual` | `director.pause` | `invalid_state` |
+| wstrzymany przez `director.pause` | `setMode auto` | `paused=false`, ta sama scena i `at`, zwykły powód; próg `switchMargin` i `minShotMs` od ostatniej zmiany Programu |
+| wstrzymany przez `director.pause` | `setScene` + `keepAuto` | jak wyżej dla wyboru sceny; dalej wznowienie bez blokady, gdy scena spoza realizatora |
 | dowolny | panika realizatora | `failed`, `manual`, `paused=false` |
 
-Logi: `the operator picked a scene in auto` (pola `scene`, `paused`), `the director resumes`, `the director decided`. Powód `operator` zostaje do pierwszego przełączenia automatu albo do wznowienia.
+Logi: `the operator picked a scene in auto` (pola `scene`, `paused`), `the operator paused the director`, `the director resumes`, `the director decided`. Powód `operator` zostaje do pierwszego przełączenia automatu albo do wznowienia.
 
 ## Zasłonięcie obiektywu (część G)
 Analiza `occlusion` sprawdza, czy obiektyw kamery studia nie jest zasłonięty. Tylko w trybie `auto`.
@@ -142,3 +151,15 @@ Próba J (Windows, tryb Automat, Anna mówi, Program na zbliżeniu Anny): (1) sc
 
 ## Pomiary
 (część G: obciążenie przy trzech kamerach) do uzupełnienia po próbie właściciela.
+
+## Próba K6 (Windows)
+Nie wykonana. Bridge z gałęzi `feature/stage11-k6` i Studio z tej samej gałęzi, dwa mikrofony, tryb Automat:
+
+1. Anna mówi, Program na zbliżeniu Anny. „Wstrzymaj automat”: stan „Automat wstrzymany”, zielone „Wróć do automatu”, Program zostaje na Annie.
+2. Marek mówi przez 10 s: Program się nie zmienia, rakiety dalej się ruszają, w „Powód” zdanie „Automat wstrzymany. Ujęcie zostaje…”.
+3. „Wróć do automatu”: przy dalej mówiącym Marku Program przechodzi na Marka od razu (blokada dawno minęła).
+4. Zaraz po zmianie sceny przez automat: „Wstrzymaj automat” i po sekundzie „Wróć do automatu”. Licznik „Do zmiany” pokazuje resztę tej samej blokady i zmiana następuje, gdy dojdzie do zera (±0,3 s).
+5. „Ręczne przejęcie”: przycisk „Wstrzymaj automat” znika. Powrót na „Automat”: wraca.
+6. Wstrzymanie, potem klik w satelitę („Przerwa”), potem „Wróć do automatu”: automat wybiera scenę od razu (zachowanie 1.17).
+7. Studio z `feature/stage11-k6` i wydany Bridge 0.3.0 (kontrakt 1.17): przycisk nieaktywny ze zdaniem „Ten Bridge nie wstrzymuje automatu…”.
+8. W logu Bridge: `the operator paused the director`, potem `the director resumes`.
