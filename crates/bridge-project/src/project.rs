@@ -11,6 +11,7 @@ use crate::ids::{AssetId, ChannelId, ProjectId, TransitionId};
 use crate::scene::Scene;
 use crate::settings::ProjectSettings;
 use crate::source::Source;
+use crate::studio::VirtualStudio;
 use crate::transition::Transition;
 
 /// The project document Studio sends. Bridge reads it and never writes it.
@@ -33,6 +34,8 @@ pub struct Project {
     pub audio_mixer: AudioMixer,
     /// Transitions between scenes.
     pub transitions: Vec<Transition>,
+    /// Virtual studio (format 5). `None` in a format 4 document and in a project without one.
+    pub studio: Option<VirtualStudio>,
     #[serde(skip)]
     pub(crate) index: Index,
 }

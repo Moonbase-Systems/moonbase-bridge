@@ -10,9 +10,9 @@ use std::time::Instant;
 
 use bridge_contract::{DeviceId, ErrorCode, ErrorPayload, ProjectBlob, SourceId};
 use bridge_project::{
-    AUTO_ENCODER, AudioEffectKind, CaptureTarget, DEFAULT_AUDIO_BITRATE_KBPS, EffectKind, ElementKind, FitMode, IdKind,
-    MediaKind, MissingRef, Monitoring, OverlayBus, ParseError, SceneBackground, SourceKind, StreamService,
-    StreamVideoSettings, TransitionKind, parse,
+    AUTO_ENCODER, AudioEffectKind, CameraShot, CaptureTarget, DEFAULT_AUDIO_BITRATE_KBPS, DirectorSettings, EffectKind,
+    ElementKind, FitMode, IdKind, MediaKind, MissingRef, Monitoring, OverlayBus, ParseError, PersonId, SceneBackground,
+    SourceKind, StreamService, StreamVideoSettings, TargetMode, TransitionKind, parse,
 };
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
@@ -203,8 +203,8 @@ fn the_video_sound_fixture_has_video_clips_and_a_channel_that_lists_one() {
     assert_eq!(project.scenes.len(), 2);
 }
 
-/// Fields Bridge keeps as raw JSON. Whatever is inside them stays, new fields included.
-const RAW: [&str; 3] = ["content", "typography", "animations"];
+/// Fields Bridge keeps as raw JSON, and maps keyed by id. Whatever is inside them stays, new fields included.
+const RAW: [&str; 4] = ["content", "typography", "animations", "analyses"];
 
 /// Adds a field Bridge does not know to every object in `value`.
 fn add_future_fields(value: &mut Value) {
@@ -342,7 +342,7 @@ fn duplicate_ids_are_rejected_and_a_project_without_scenes_is_not() {
 
 #[test]
 fn only_supported_format_versions_are_read() {
-    for version in [json!(5), json!(3), json!("4"), json!(4.5)] {
+    for version in [json!(6), json!(3), json!("5"), json!(4.5)] {
         let mut doc = load("empty.json");
         doc["formatVersion"] = version.clone();
         assert_eq!(rejected(doc), ParseError::UnsupportedFormat { found: version });
@@ -354,7 +354,7 @@ fn only_supported_format_versions_are_read() {
     assert_eq!(payload.code, ErrorCode::InvalidProject);
     let details = payload.details.expect("details");
     assert_eq!(details["formatVersion"], Value::Null);
-    assert_eq!(details["supported"], json!([4]));
+    assert_eq!(details["supported"], json!([4, 5]));
 }
 
 #[test]
@@ -613,4 +613,256 @@ fn an_old_document_with_the_removed_overlay_fields_parses_equal_to_a_new_one() {
             .is_empty()
     );
     assert_eq!(parse_overlay(old), parse_overlay(new));
+}
+
+/// `elements-all.json` as format 5 with a small studio (a 6 x 4 m room) around its camera source.
+fn with_studio() -> Value {
+    let mut doc = load("elements-all.json");
+    doc["formatVersion"] = json!(5);
+    let camera = doc["project"]["sources"][0]["id"].clone();
+    let channel = doc["project"]["audioMixer"]["channels"][0]["id"].clone();
+    doc["project"]["studio"] = json!({
+        "room": { "width": 6, "depth": 4 },
+        "cameras": [{
+            "id": "cam-1", "name": "Wide", "sourceId": camera,
+            "position": { "x": 3, "z": 0.3 }, "height": 1.5, "rotationDeg": 90, "fovDeg": 70,
+            "shot": "wide", "priority": 3,
+            "target": { "mode": "auto", "personIds": ["p-1"] }
+        }],
+        "people": [{ "id": "p-1", "name": "Host", "position": { "x": 3, "z": 2.5 }, "rotationDeg": 270 }],
+        "microphones": [{
+            "id": "m-1", "name": "Host mic", "channelId": channel, "personId": "p-1",
+            "position": { "x": 3, "z": 2.2 }
+        }]
+    });
+    doc["project"]["scenes"][0]["settings"]["director"] = json!({ "enabled": true });
+    doc["project"]["settings"]["director"] = json!({ "analyses": { "speaker": { "enabled": true, "weight": 1 } } });
+    doc
+}
+
+#[test]
+fn format_4_and_5_read_the_same_without_a_studio() {
+    let v4 = parse(&blob(load("empty.json"))).expect("v4");
+    let mut doc = load("empty.json");
+    doc["formatVersion"] = json!(5);
+    let v5 = parse(&blob(doc)).expect("v5");
+    assert_eq!(v4, v5);
+    assert!(v5.project.studio.is_none());
+    assert_eq!(v5.project.settings.director, DirectorSettings::default());
+    assert!(v5.project.scenes.iter().all(|scene| !scene.settings.director.enabled));
+}
+
+#[test]
+fn a_format_4_document_still_reads() {
+    for name in studio_names() {
+        let mut doc = load(&name);
+        doc["formatVersion"] = json!(4);
+        let parsed = parse(&blob(doc)).unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(parsed.issues, Vec::new(), "{name}");
+    }
+}
+
+#[test]
+fn reads_the_virtual_studio() {
+    let parsed = parse(&blob(with_studio())).expect("parses");
+    assert_eq!(parsed.issues, Vec::new());
+    let studio = parsed.project.studio.expect("studio");
+    let [camera] = studio.cameras.as_slice() else {
+        panic!("one camera");
+    };
+    assert_eq!(camera.shot, CameraShot::Wide);
+    assert_eq!(camera.priority, 3);
+    assert_eq!(camera.target.mode, TargetMode::Auto);
+    assert_eq!(camera.target.person_ids, [PersonId::from("p-1")]);
+    assert_eq!(studio.people.len(), 1);
+    assert_eq!(studio.microphones[0].person_id, Some(PersonId::from("p-1")));
+    assert!((studio.room.width - 6.0).abs() < 1e-9 && (studio.room.depth - 4.0).abs() < 1e-9);
+    assert!(parsed.project.scenes[0].settings.director.enabled);
+}
+
+#[test]
+fn reads_the_director_settings() {
+    let mut doc = load("empty.json");
+    doc["formatVersion"] = json!(5);
+    doc["project"]["settings"]["director"] = json!({
+        "minShotMs": 4000, "switchMargin": 0.2, "speakerHoldMs": 500, "speechThresholdDb": -35,
+        "analyses": { "speaker": { "enabled": true, "weight": 1.5 } }
+    });
+    let settings = parse(&blob(doc)).expect("parses").project.settings.director;
+    assert!((settings.min_shot_ms - 4000.0).abs() < 1e-9);
+    assert!((settings.switch_margin - 0.2).abs() < 1e-9);
+    assert!((settings.speaker_hold_ms - 500.0).abs() < 1e-9);
+    assert!((settings.speech_threshold_db + 35.0).abs() < 1e-9);
+    assert!(settings.analyses["speaker"].enabled);
+    assert!((settings.analyses["speaker"].weight - 1.5).abs() < 1e-9);
+
+    let mut doc = load("empty.json");
+    doc["formatVersion"] = json!(5);
+    doc["project"]["settings"]["director"] = json!({ "minShotMs": 4000 });
+    let settings = parse(&blob(doc)).expect("parses").project.settings.director;
+    let defaults = DirectorSettings::default();
+    assert!((settings.min_shot_ms - 4000.0).abs() < 1e-9);
+    assert_eq!(
+        DirectorSettings {
+            min_shot_ms: defaults.min_shot_ms,
+            ..settings
+        },
+        defaults
+    );
+}
+
+#[test]
+fn an_unknown_shot_and_target_mode_are_kept() {
+    let mut doc = with_studio();
+    doc["project"]["studio"]["cameras"][0]["shot"] = json!("dolly");
+    doc["project"]["studio"]["cameras"][0]["target"]["mode"] = json!("tracking");
+    let studio = parse(&blob(doc)).expect("accepted").project.studio.expect("studio");
+    assert_eq!(studio.cameras[0].shot, CameraShot::Unknown);
+    assert_eq!(studio.cameras[0].target.mode, TargetMode::Unknown);
+}
+
+#[test]
+fn dangling_studio_references_are_issues() {
+    let mut doc = with_studio();
+    doc["project"]["studio"]["cameras"][0]["sourceId"] = json!("gone");
+    doc["project"]["studio"]["cameras"][0]["target"]["personIds"] = json!(["nobody"]);
+    doc["project"]["studio"]["microphones"][0]["channelId"] = json!("gone");
+    doc["project"]["studio"]["microphones"][0]["personId"] = json!("nobody");
+    let parsed = parse(&blob(doc)).expect("accepted");
+    let missing: Vec<&MissingRef> = parsed.issues.iter().map(|issue| &issue.missing).collect();
+    assert_eq!(missing.len(), 4, "{:?}", parsed.issues);
+    assert!(matches!(missing[0], MissingRef::Source(id) if id.as_ref() == "gone"));
+    assert!(matches!(missing[1], MissingRef::Person(id) if id.as_ref() == "nobody"));
+    assert!(matches!(missing[2], MissingRef::Channel(id) if id.as_ref() == "gone"));
+    assert!(matches!(missing[3], MissingRef::Person(id) if id.as_ref() == "nobody"));
+}
+
+#[test]
+fn duplicate_studio_ids_are_rejected() {
+    let mut doc = with_studio();
+    let person = doc["project"]["studio"]["people"][0].clone();
+    doc["project"]["studio"]["people"]
+        .as_array_mut()
+        .expect("array")
+        .push(person);
+    assert!(matches!(
+        rejected(doc),
+        ParseError::DuplicateId {
+            kind: IdKind::Person,
+            ..
+        }
+    ));
+
+    let mut doc = with_studio();
+    let camera = doc["project"]["studio"]["cameras"][0].clone();
+    doc["project"]["studio"]["cameras"]
+        .as_array_mut()
+        .expect("array")
+        .push(camera);
+    assert!(matches!(
+        rejected(doc),
+        ParseError::DuplicateId {
+            kind: IdKind::StudioCamera,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_bad_studio_field_rejects_the_document_with_its_path() {
+    let mut doc = with_studio();
+    doc["project"]["studio"]["cameras"][0]["fovDeg"] = json!("wide");
+    assert_eq!(structure_path(&rejected(doc)), "project.studio.cameras[0].fovDeg");
+}
+
+#[test]
+fn unknown_fields_in_the_studio_change_nothing() {
+    let plain = parse(&blob(with_studio())).expect("plain");
+    let mut future = with_studio();
+    add_future_fields(&mut future);
+    let parsed = parse(&blob(future)).expect("with new fields");
+    assert_eq!(parsed, plain);
+}
+
+#[test]
+fn scene_people_follow_visible_cameras() {
+    let parsed = parse(&blob(with_studio())).expect("parses");
+    let project = &parsed.project;
+    let names = |project: &bridge_project::Project, scene: &bridge_contract::SceneId| -> Vec<String> {
+        project
+            .scene_people(scene)
+            .iter()
+            .map(|person| person.name.clone())
+            .collect()
+    };
+    let scene = project.scenes[0].id.clone();
+    assert_eq!(names(project, &scene), ["Host"]);
+
+    let mut hidden = with_studio();
+    let count = hidden["project"]["scenes"][0]["elements"]
+        .as_array()
+        .expect("elements")
+        .len();
+    for index in 0..count {
+        hidden["project"]["scenes"][0]["elements"][index]["visibility"] = json!(false);
+    }
+    let hidden = parse(&blob(hidden)).expect("parses").project;
+    assert!(hidden.scene_people(&scene).is_empty());
+
+    assert!(
+        project
+            .scene_people(&bridge_contract::SceneId::from("unknown"))
+            .is_empty()
+    );
+    let plain = parse(&blob(load("elements-all.json"))).expect("parses").project;
+    assert!(plain.scene_people(&plain.scenes[0].id).is_empty());
+}
+
+#[test]
+fn scene_people_match_the_studio_fixture() {
+    let project = parse(&blob(load("studio-room.json"))).expect("parses").project;
+    let people = |name: &str| -> Vec<String> {
+        let scene = project.scenes.iter().find(|scene| scene.name == name).expect("scene");
+        project
+            .scene_people(&scene.id)
+            .iter()
+            .map(|person| person.name.clone())
+            .collect()
+    };
+    assert_eq!(people("Wide"), ["Host", "Guest"]);
+    assert_eq!(people("Host"), ["Host"]);
+    assert_eq!(people("Guest"), ["Guest"]);
+    assert!(people("Board").is_empty());
+    assert!(people("Hidden camera").is_empty());
+
+    let enabled = |name: &str| {
+        project
+            .scenes
+            .iter()
+            .find(|scene| scene.name == name)
+            .expect("scene")
+            .settings
+            .director
+            .enabled
+    };
+    assert!(enabled("Wide") && enabled("Host") && enabled("Guest") && enabled("Hidden camera"));
+    assert!(!enabled("Board"));
+
+    let director = &project.settings.director;
+    assert!((director.min_shot_ms - 4000.0).abs() < 1e-9);
+    assert!(!director.analyses["occlusion"].enabled);
+    assert!(director.analyses["speaker"].enabled);
+
+    let studio = project.studio.as_ref().expect("studio");
+    assert_eq!(studio.cameras.len(), 3);
+    assert_eq!(studio.people.len(), 2);
+    assert_eq!(studio.microphones.len(), 2);
+    for point in studio
+        .people
+        .iter()
+        .map(|person| person.position)
+        .chain(studio.cameras.iter().map(|camera| camera.position))
+    {
+        assert!((0.0..=studio.room.width).contains(&point.x) && (0.0..=studio.room.depth).contains(&point.z));
+    }
 }

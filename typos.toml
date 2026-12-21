@@ -18,6 +18,7 @@ extend-exclude = [
   "docs/stage-10-transitions.md",
   "docs/stage-10-release.md",
   "docs/stage-11-installer.md",
+  "docs/stage-11-director.md",
   "packaging/",
   "THIRD-PARTY-NOTICES.txt",
   "docs/linux-plan.md",

@@ -129,7 +129,7 @@ Zamknięty 20 grudnia 2026, po terminie 18 grudnia, przez przebiegi dwugodzinne.
 - [x] Paczka `windows-x64` z CI i `release.yaml` (szkic wydania po tagu), sprawdzona na Windows z rozpakowanego zipa ([stage-10-release.md](./stage-10-release.md)). Nic nie jest opublikowane.
 - [ ] Paczki `windows-arm64`, `linux-x64`, `linux-arm64` i link „Pobierz Bridge” w Studio: rozdział 11.
 - [x] Źródło `browser` (nakładki StreamElements i Streamlabs), sam obraz: WebView2 w procesie Bridge (ADR-014), kontrakt 1.14, odświeżanie przy powrocie i co `intervalMs`, limity stron, powrót po awarii ([stage-10-browser.md](./stage-10-browser.md)). Dźwięk strony: rozdział 11.
-- [ ] Klatki kamer dla MoonBase AI i komenda rekomendacji ujęcia: rozdział 11.
+- [x] Automatyczny realizator w Bridge zamiast osobnego MoonBase AI: rozdział 11, punkt 7.
 
 ## 11. Po etapie 10
 
@@ -142,7 +142,7 @@ Kolejność proponowana, do uzgodnienia z właścicielem.
 4. **Kreator, część C i D.** Wybór karty renderera w czasie pracy z plikiem ustawień Bridge, potem test łącza z Twitchem (plan w `plans-stage10` poza repozytorium). Na tym komputerze da się sprawdzić tylko przełączenie na kartę programową.
 5. **Dźwięk źródła `browser`.** Dźwięk strony w miksie Program ze sterowaną głośnością (funkcja `browser_audio`). Przed publicznym użyciem decyzja właściciela, czy WebView2 przenieść do osobnego procesu, i czy wyłączyć SmartScreen dla stron. Ręcznie: zablokowany ekran i wygaszony monitor przy stronie na Program.
 6. **Linux** według [linux-plan.md](./linux-plan.md): kamery V4L2, ekran przez portal i PipeWire, dźwięk z etapu 9, paczki `linux-x64` i `linux-arm64`. Paczka `windows-arm64` przy okazji CI.
-7. **MoonBase AI.** Klatki kamer dla modelu i komenda rekomendacji ujęcia. Awaria AI nie gasi RTMP.
+7. **Automatyczny realizator** (etap 11, ADR-016, [stage-11-director.md](./stage-11-director.md)). Zrobione A–J: mowa, zasłonięta kamera, pakiet twarzy do pobrania, automat z wyborem operatora i wstrzymaniem, kontrakt 1.15–1.17. Wydanie 0.2.0. Awaria realizatora nie gasi RTMP.
 8. **Sprzęt, którego tu nie ma.** NVENC i QSV (nagrywanie i transmisja, limit sesji NVENC), opóźnienie słuchawek Bluetooth, laptop z dwiema kartami.
 
 Drobne rzeczy do zrobienia przy okazji: próg wolnego miejsca dla 1080p60, zapis pliku nagrania co kilka sekund (dziś świadomie pominięty), zachowanie przejść z prawdziwymi kamerami, czy kanały sceny mają przenikać z obrazem.

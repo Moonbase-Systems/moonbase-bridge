@@ -57,3 +57,12 @@ Plan: `plans-stage10/installer-plan.md` (poza repozytorium). Decyzja techniczna:
 ## Uwaga dla komputera deweloperskiego
 
 Usunięcie danych przy odinstalowaniu (`/PURGE` albo zaznaczona opcja) kasuje cały `%LOCALAPPDATA%\MoonBase\Bridge`, także foldery `dev`, `av-check` i `package-check`. Na komputerze deweloperskim odinstalowuj bez usuwania danych.
+
+## Wydanie 0.1.1 (21 grudnia 2026)
+
+- Właściciel sprawdził instalator ręcznie: „Wszystko działa”.
+- Wersja 0.1.1, `main` = c3bc982 (PR #13, jeden commit z drzewem `dev` fc7d2be). CI na PR: wszystkie zadania zielone, także budowa prawdziwego instalatora w testach narzędzi.
+- Paczki zbudowane z tego drzewa dla `https://app.moonbasestudio.pl`:
+  - zip 73 896 958 B: `check-package` ok, `just smoke-win` ok (wersja 0.1.1, kontrakt 1.14, `stop-bridge.cmd /y` zatrzymuje tylko Bridge ze swojego folderu);
+  - instalator 52 332 605 B: `check-installer` ok, `just installer-check-win` 96 z 96.
+- Lokalnie: `just lint` czysty, `just test` 1230 z 1230.

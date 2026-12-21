@@ -323,6 +323,7 @@ async fn load_update_and_reject_over_the_socket() {
             id,
             payload: ProgramSetScene {
                 scene_id: second.clone(),
+                keep_auto: false,
             },
         })
         .await;
@@ -609,6 +610,7 @@ async fn program_view_follows_load_update_and_set_scene() {
             id,
             payload: ProgramSetScene {
                 scene_id: second.clone(),
+                keep_auto: false,
             },
         })
         .await;
@@ -902,6 +904,21 @@ async fn the_session_alone_has_no_benchmark() {
     studio.expect_error(&id, ErrorCode::NotSupported).await;
     let id = studio
         .send(|id| ClientFrame::BenchmarkCancel { id, payload: Empty {} })
+        .await;
+    studio.expect_error(&id, ErrorCode::NotSupported).await;
+}
+
+#[tokio::test]
+async fn the_session_alone_has_no_director() {
+    let rec = start_recording(false).await;
+    let (mut studio, _) = Client::open(&rec.running).await;
+    let id = studio
+        .send(|id| ClientFrame::DirectorSetMode {
+            id,
+            payload: bridge_contract::DirectorSetMode {
+                mode: bridge_contract::DirectorMode::Auto,
+            },
+        })
         .await;
     studio.expect_error(&id, ErrorCode::NotSupported).await;
 }

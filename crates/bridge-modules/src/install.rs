@@ -1,0 +1,721 @@
+//! Installing a package: download, check, extract and move in place in one step.
+//!
+//! Everything is made in `<root>/tmp/<id>-<nanoseconds>/`. The folder is renamed to
+//! `<root>/<id>/<version>/` only after every file matched its pinned size and SHA-256 and the
+//! manifest is written, so a reader never sees half a package.
+
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use tracing::{error, warn};
+
+use bridge_contract::module_error;
+
+use crate::archive::{self, ArchiveError};
+use crate::catalog::{MODEL_FILE, MODEL_LICENSE_FILE, Package, Pinned};
+use crate::fetch::{FetchError, Fetcher};
+
+/// File name of the manifest inside an installed package.
+pub const MANIFEST_FILE: &str = "manifest.json";
+
+/// An installed package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installed {
+    /// `<root>/<id>/<version>`.
+    pub dir: PathBuf,
+    /// The ONNX Runtime library.
+    pub runtime: PathBuf,
+    /// The model.
+    pub model: PathBuf,
+}
+
+/// Why an install failed.
+#[derive(Debug, thiserror::Error)]
+pub enum InstallError {
+    /// The download failed.
+    #[error(transparent)]
+    Fetch(#[from] FetchError),
+    /// A file is not what was pinned.
+    #[error("{name}: sha256 {got}, expected {expected}")]
+    Checksum {
+        /// File name.
+        name: String,
+        /// Pinned sum.
+        expected: String,
+        /// Sum of the file Bridge got.
+        got: String,
+    },
+    /// The archive does not hold the expected file.
+    #[error(transparent)]
+    Archive(#[from] ArchiveError),
+    /// Bridge could not write the files.
+    #[error("disk: {0}")]
+    Disk(#[from] io::Error),
+}
+
+impl InstallError {
+    /// The `module_error` code for Studio.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Fetch(FetchError::Write(_)) | Self::Disk(_) | Self::Archive(ArchiveError::Io(_)) => {
+                module_error::DISK
+            }
+            Self::Fetch(FetchError::TooLong(_)) | Self::Checksum { .. } => module_error::CHECKSUM_MISMATCH,
+            Self::Fetch(_) => module_error::NETWORK,
+            Self::Archive(_) => module_error::ARCHIVE,
+        }
+    }
+}
+
+/// Removes its folder when dropped, unless it was kept.
+struct WorkDir {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// Installs one package into a modules folder.
+pub struct Installer {
+    root: PathBuf,
+    package: Package,
+    fetcher: Arc<dyn Fetcher>,
+}
+
+impl std::fmt::Debug for Installer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Installer")
+            .field("root", &self.root)
+            .field("package", &self.package.id)
+            .field("fetcher", &"..")
+            .finish()
+    }
+}
+
+/// Removes a path whatever it is, without following a link.
+fn remove_any(path: &Path) -> io::Result<()> {
+    let kind = fs::symlink_metadata(path)?.file_type();
+    if kind.is_dir() {
+        fs::remove_dir_all(path)
+    } else if kind.is_symlink() {
+        // On Windows a link to a folder goes with `remove_dir`, not `remove_file`.
+        fs::remove_file(path).or_else(|_| fs::remove_dir(path))
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+/// A real folder at `path`: a link or a file there is removed first, then the folder is made.
+fn ensure_real_dir(path: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir()) {
+        remove_any(path)?;
+    }
+    fs::create_dir_all(path)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::with_capacity(64), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// Size and SHA-256 of a file.
+fn measure(path: &Path) -> io::Result<(u64, String)> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 64 * 1024];
+    let mut size = 0_u64;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok((size, hex(&hasher.finalize())));
+        }
+        size += read as u64;
+        hasher.update(&buffer[..read]);
+    }
+}
+
+impl Installer {
+    /// `root` is the modules folder. Creates it and `tmp`, removes what `tmp` holds and the other
+    /// versions of the package.
+    pub fn open(root: PathBuf, package: Package, fetcher: Arc<dyn Fetcher>) -> io::Result<Self> {
+        let tmp = root.join("tmp");
+        fs::create_dir_all(&root)?;
+        ensure_real_dir(&tmp)?;
+        for entry in fs::read_dir(&tmp)? {
+            let path = entry?.path();
+            if let Err(e) = remove_any(&path) {
+                warn!(path = %path.display(), error = %e, "cannot remove a leftover of an earlier install");
+            }
+        }
+        let package_dir = root.join(package.id);
+        if fs::symlink_metadata(&package_dir).is_ok_and(|m| m.is_dir()) {
+            for entry in fs::read_dir(&package_dir)? {
+                let entry = entry?;
+                if entry.file_name() != package.version {
+                    let path = entry.path();
+                    if let Err(e) = remove_any(&path) {
+                        warn!(path = %path.display(), error = %e, "cannot remove an old version of a package");
+                    }
+                }
+            }
+        }
+        Ok(Self { root, package, fetcher })
+    }
+
+    /// The package this installer manages.
+    pub fn package(&self) -> &Package {
+        &self.package
+    }
+
+    /// `root/<id>/<version>`.
+    pub fn target(&self) -> PathBuf {
+        self.root.join(self.package.id).join(self.package.version)
+    }
+
+    /// Every file a package holds, with the pinned size and SHA-256 (the manifest has none).
+    fn expected(&self) -> Vec<(&'static str, u64, &'static str)> {
+        let p = &self.package;
+        vec![
+            (p.runtime.name, p.runtime.size, p.runtime.sha256),
+            (p.notices[0].name, p.notices[0].size, p.notices[0].sha256),
+            (p.notices[1].name, p.notices[1].size, p.notices[1].sha256),
+            (MODEL_FILE, p.model.size, p.model.sha256),
+            (MODEL_LICENSE_FILE, p.model_license.size, p.model_license.sha256),
+        ]
+    }
+
+    fn installed(&self) -> Installed {
+        let dir = self.target();
+        Installed {
+            runtime: dir.join(self.package.runtime.name),
+            model: dir.join(MODEL_FILE),
+            dir,
+        }
+    }
+
+    fn matches(&self) -> bool {
+        let dir = self.target();
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            return false;
+        }
+        let Ok(read) = fs::read_dir(&dir) else {
+            return false;
+        };
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        for entry in read {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            names.insert(entry.file_name().to_string_lossy().into_owned());
+        }
+        let mut wanted: BTreeSet<String> = self.expected().iter().map(|(n, ..)| (*n).to_owned()).collect();
+        wanted.insert(MANIFEST_FILE.to_owned());
+        if names != wanted {
+            return false;
+        }
+        for (name, size, sha) in self.expected() {
+            let path = dir.join(name);
+            if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+                return false;
+            }
+            match measure(&path) {
+                Ok((got_size, got_sha)) if got_size == size && got_sha == sha => {}
+                _ => return false,
+            }
+        }
+        let manifest = dir.join(MANIFEST_FILE);
+        fs::symlink_metadata(&manifest).is_ok_and(|m| m.is_file())
+            && fs::read(&manifest).is_ok_and(|b| serde_json::from_slice::<serde_json::Value>(&b).is_ok())
+    }
+
+    /// The package as it is on disk now: exactly the expected files, each with its pinned size and
+    /// SHA-256. A partial or changed package is removed and gives `None`.
+    pub fn check(&self) -> Option<Installed> {
+        let dir = self.target();
+        if fs::symlink_metadata(&dir).is_err() {
+            return None;
+        }
+        if self.matches() {
+            return Some(self.installed());
+        }
+        warn!(dir = %dir.display(), "the installed package does not match its pins; removing it");
+        if let Err(e) = remove_any(&dir) {
+            error!(dir = %dir.display(), error = %e, "cannot remove the damaged package");
+        }
+        None
+    }
+
+    fn download(
+        &self,
+        pinned: &Pinned,
+        out: &Path,
+        done: &mut u64,
+        total: u64,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<(), InstallError> {
+        let mut file = File::create(out)?;
+        let mut hasher = Sha256::new();
+        let mut size = 0_u64;
+        self.fetcher.fetch(pinned.url, pinned.size, &mut |chunk| {
+            file.write_all(chunk)?;
+            hasher.update(chunk);
+            size += chunk.len() as u64;
+            *done += chunk.len() as u64;
+            progress(*done, total);
+            Ok(())
+        })?;
+        file.flush()?;
+        let got = hex(&hasher.finalize());
+        let name = out
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if size != pinned.size {
+            return Err(InstallError::Checksum {
+                name,
+                expected: format!("{} bytes", pinned.size),
+                got: format!("{size} bytes"),
+            });
+        }
+        if got != pinned.sha256 {
+            return Err(InstallError::Checksum {
+                name,
+                expected: pinned.sha256.to_owned(),
+                got,
+            });
+        }
+        Ok(())
+    }
+
+    /// Downloads, checks and moves the package in place. `progress(done, total)` after every chunk.
+    pub fn install(&self, progress: &mut dyn FnMut(u64, u64)) -> Result<Installed, InstallError> {
+        let p = &self.package;
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let work = WorkDir {
+            path: self.root.join("tmp").join(format!("{}-{nanos}", p.id)),
+            keep: false,
+        };
+        fs::create_dir_all(&work.path)?;
+        let total = p.size_bytes();
+        let mut done = 0_u64;
+
+        let archive_path = work.path.join("archive.part");
+        self.download(&p.archive, &archive_path, &mut done, total, progress)?;
+        self.download(&p.model, &work.path.join(MODEL_FILE), &mut done, total, progress)?;
+        self.download(
+            &p.model_license,
+            &work.path.join(MODEL_LICENSE_FILE),
+            &mut done,
+            total,
+            progress,
+        )?;
+
+        for extracted in std::iter::once(&p.runtime).chain(p.notices.iter()) {
+            let out = work.path.join(extracted.name);
+            archive::extract(p.archive_kind, &archive_path, extracted.entry, &out)?;
+            let (size, sha) = measure(&out)?;
+            if size != extracted.size {
+                return Err(InstallError::Checksum {
+                    name: extracted.name.to_owned(),
+                    expected: format!("{} bytes", extracted.size),
+                    got: format!("{size} bytes"),
+                });
+            }
+            if sha != extracted.sha256 {
+                return Err(InstallError::Checksum {
+                    name: extracted.name.to_owned(),
+                    expected: extracted.sha256.to_owned(),
+                    got: sha,
+                });
+            }
+        }
+        fs::remove_file(&archive_path)?;
+
+        let files: Vec<_> = self
+            .expected()
+            .into_iter()
+            .map(|(name, size, sha)| serde_json::json!({ "name": name, "sha256": sha, "size": size }))
+            .collect();
+        let installed_at = OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_default();
+        let manifest = serde_json::json!({
+            "id": p.id,
+            "version": p.version,
+            "platform": p.platform.label(),
+            "installedAt": installed_at,
+            "files": files,
+        });
+        let part = work.path.join("manifest.json.part");
+        fs::write(&part, serde_json::to_vec_pretty(&manifest).map_err(io::Error::from)?)?;
+        fs::rename(&part, work.path.join(MANIFEST_FILE))?;
+
+        let target = self.target();
+        if fs::symlink_metadata(&target).is_ok() {
+            remove_any(&target)?;
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut work = work;
+        fs::rename(&work.path, &target)?;
+        work.keep = true;
+        Ok(self.installed())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    //! A fake fetcher and a package built from bytes, for the tests of this crate.
+
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::catalog::{ArchiveKind, Extracted, Platform, RUNTIME_LICENSE_FILE, RUNTIME_NOTICES_FILE};
+
+    pub(crate) fn leak(s: String) -> &'static str {
+        Box::leak(s.into_boxed_str())
+    }
+
+    pub(crate) fn sha(bytes: &[u8]) -> String {
+        hex(&Sha256::digest(bytes))
+    }
+
+    /// Answers from a map; `None` is a network error. Counts calls and delivered chunks.
+    #[derive(Default)]
+    pub(crate) struct FakeFetcher {
+        pub(crate) bodies: Mutex<HashMap<String, Option<Vec<u8>>>>,
+        pub(crate) calls: AtomicUsize,
+        pub(crate) chunks: AtomicUsize,
+        /// The first this many calls fail with a network error.
+        pub(crate) fail_first: AtomicUsize,
+    }
+
+    impl Fetcher for FakeFetcher {
+        fn fetch(
+            &self,
+            url: &str,
+            max_bytes: u64,
+            sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+        ) -> Result<(), FetchError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_first.load(Ordering::SeqCst) > 0 {
+                self.fail_first.fetch_sub(1, Ordering::SeqCst);
+                return Err(FetchError::Network("connection reset".to_owned()));
+            }
+            let body = self.bodies.lock().expect("lock").get(url).cloned().flatten();
+            let Some(body) = body else {
+                return Err(FetchError::Network("no route".to_owned()));
+            };
+            let mut total = 0_u64;
+            for chunk in body.chunks(1000) {
+                total += chunk.len() as u64;
+                if total > max_bytes {
+                    return Err(FetchError::TooLong(max_bytes));
+                }
+                self.chunks.fetch_add(1, Ordering::SeqCst);
+                sink(chunk)?;
+            }
+            Ok(())
+        }
+    }
+
+    pub(crate) struct Fixture {
+        pub(crate) package: Package,
+        pub(crate) fetcher: Arc<FakeFetcher>,
+        pub(crate) model: Vec<u8>,
+    }
+
+    /// A Linux-style package of a few kilobytes.
+    pub(crate) fn fixture() -> Fixture {
+        let runtime = vec![7_u8; 2500];
+        let license = b"licence of the runtime".to_vec();
+        let notices = b"third party notices".to_vec();
+        let model: Vec<u8> = (0..3500_u32).map(|i| (i % 251) as u8).collect();
+        let model_license = b"licence of the model".to_vec();
+
+        let mut archive = Vec::new();
+        {
+            let encoder = flate2::write::GzEncoder::new(&mut archive, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(encoder);
+            for (name, data) in [
+                ("top/lib/lib.so.1", &runtime),
+                ("top/LICENSE", &license),
+                ("top/Notices.txt", &notices),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder.append_data(&mut header, name, data.as_slice()).expect("append");
+            }
+            builder
+                .into_inner()
+                .expect("tar")
+                .finish()
+                .expect("gz")
+                .flush()
+                .expect("flush");
+        }
+
+        let extracted = |entry: &str, name: &'static str, data: &[u8]| Extracted {
+            entry: leak(entry.to_owned()),
+            name,
+            sha256: leak(sha(data)),
+            size: data.len() as u64,
+        };
+        let pinned = |url: &str, data: &[u8]| Pinned {
+            url: leak(url.to_owned()),
+            sha256: leak(sha(data)),
+            size: data.len() as u64,
+        };
+
+        let package = Package {
+            id: bridge_contract::director_module::FACE,
+            version: "1.0.0",
+            platform: Platform::LinuxX64,
+            archive: pinned("https://github.com/test/ort.tgz", &archive),
+            archive_kind: ArchiveKind::TarGz,
+            runtime: extracted("top/lib/lib.so.1", "lib.so.1", &runtime),
+            notices: [
+                extracted("top/LICENSE", RUNTIME_LICENSE_FILE, &license),
+                extracted("top/Notices.txt", RUNTIME_NOTICES_FILE, &notices),
+            ],
+            model: pinned("https://raw.githubusercontent.com/test/model.onnx", &model),
+            model_license: pinned("https://raw.githubusercontent.com/test/LICENSE", &model_license),
+        };
+        let fetcher = Arc::new(FakeFetcher::default());
+        {
+            let mut bodies = fetcher.bodies.lock().expect("lock");
+            bodies.insert(package.archive.url.to_owned(), Some(archive));
+            bodies.insert(package.model.url.to_owned(), Some(model.clone()));
+            bodies.insert(package.model_license.url.to_owned(), Some(model_license));
+        }
+        Fixture {
+            package,
+            fetcher,
+            model,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use pretty_assertions::assert_eq;
+
+    use super::testing::{fixture, sha};
+    use super::*;
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("read")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn open(fx: &super::testing::Fixture, root: &Path) -> Installer {
+        Installer::open(root.to_path_buf(), fx.package.clone(), fx.fetcher.clone()).expect("open")
+    }
+
+    #[test]
+    fn installs_checks_and_moves_in_place() {
+        let fx = fixture();
+        let dir = tempfile::tempdir().expect("dir");
+        let installer = open(&fx, dir.path());
+        let mut last = (0, 0);
+        let ready = installer.install(&mut |d, t| last = (d, t)).expect("install");
+        assert_eq!(last.0, fx.package.size_bytes());
+        assert_eq!(last.1, fx.package.size_bytes());
+        assert_eq!(ready.dir, installer.target());
+        assert_eq!(
+            names(&ready.dir),
+            vec![
+                "lib.so.1".to_owned(),
+                "manifest.json".to_owned(),
+                "onnxruntime-LICENSE.txt".to_owned(),
+                "onnxruntime-ThirdPartyNotices.txt".to_owned(),
+                "ultraface-LICENSE.txt".to_owned(),
+                "version-RFB-320.onnx".to_owned(),
+            ]
+        );
+        assert_eq!(fs::read(&ready.model).expect("read"), fx.model);
+        assert!(names(&dir.path().join("tmp")).is_empty());
+    }
+
+    #[test]
+    fn a_wrong_checksum_leaves_nothing() {
+        let fx = fixture();
+        let dir = tempfile::tempdir().expect("dir");
+        let url = fx.package.model.url;
+        {
+            let mut bodies = fx.fetcher.bodies.lock().expect("lock");
+            let body = bodies.get_mut(url).expect("model").as_mut().expect("body");
+            body[10] ^= 1;
+        }
+        let installer = open(&fx, dir.path());
+        let error = installer.install(&mut |_, _| {}).expect_err("changed byte");
+        assert!(matches!(error, InstallError::Checksum { .. }));
+        assert_eq!(error.code(), "checksum_mismatch");
+        assert!(!installer.target().exists());
+        assert!(names(&dir.path().join("tmp")).is_empty());
+    }
+
+    #[test]
+    fn a_longer_body_is_refused_early() {
+        let fx = fixture();
+        let dir = tempfile::tempdir().expect("dir");
+        let url = fx.package.model.url;
+        fx.fetcher
+            .bodies
+            .lock()
+            .expect("lock")
+            .get_mut(url)
+            .expect("model")
+            .as_mut()
+            .expect("body")
+            .extend([0; 1]);
+        let installer = open(&fx, dir.path());
+        let error = installer.install(&mut |_, _| {}).expect_err("too long");
+        assert!(matches!(error, InstallError::Fetch(FetchError::TooLong(_))));
+        assert_eq!(error.code(), "checksum_mismatch");
+        // The archive, then the 3500 B model: 3 chunks of 1000 B were accepted, the 4th (500 B +
+        // 1 B) crossed the limit and delivered nothing; the licence was never asked for.
+        assert_eq!(fx.fetcher.calls.load(Ordering::SeqCst), 2);
+        assert!(!installer.target().exists());
+    }
+
+    #[test]
+    fn a_network_error_then_a_retry_installs() {
+        let fx = fixture();
+        let dir = tempfile::tempdir().expect("dir");
+        fx.fetcher.fail_first.store(1, Ordering::SeqCst);
+        let installer = open(&fx, dir.path());
+        let error = installer.install(&mut |_, _| {}).expect_err("network");
+        assert_eq!(error.code(), "network");
+        assert!(names(&dir.path().join("tmp")).is_empty());
+        installer.install(&mut |_, _| {}).expect("second try");
+    }
+
+    #[test]
+    fn a_missing_archive_entry_is_an_archive_error() {
+        let mut fx = fixture();
+        fx.package.runtime.entry = "top/lib/not-there.so";
+        let dir = tempfile::tempdir().expect("dir");
+        let installer = open(&fx, dir.path());
+        let error = installer.install(&mut |_, _| {}).expect_err("missing");
+        assert_eq!(error.code(), "archive");
+        assert!(names(&dir.path().join("tmp")).is_empty());
+    }
+
+    #[test]
+    fn check_after_a_restart_is_ready() {
+        let fx = fixture();
+        let dir = tempfile::tempdir().expect("dir");
+        open(&fx, dir.path()).install(&mut |_, _| {}).expect("install");
+        let again = open(&fx, dir.path());
+        let installed = again.check().expect("ready");
+        assert_eq!(installed.dir, again.target());
+        assert_eq!(fx.fetcher.calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_changed_file_is_removed_at_check() {
+        let fx = fixture();
+        let dir = tempfile::tempdir().expect("dir");
+        let installer = open(&fx, dir.path());
+        let ready = installer.install(&mut |_, _| {}).expect("install");
+        let mut bytes = fs::read(&ready.model).expect("read");
+        bytes[0] ^= 1;
+        fs::write(&ready.model, &bytes).expect("write");
+        assert_eq!(installer.check(), None);
+        assert!(!installer.target().exists());
+    }
+
+    #[test]
+    fn a_missing_or_extra_file_is_removed_at_check() {
+        let fx = fixture();
+        let dir = tempfile::tempdir().expect("dir");
+        let installer = open(&fx, dir.path());
+        let ready = installer.install(&mut |_, _| {}).expect("install");
+        fs::write(ready.dir.join("extra.dll"), b"x").expect("write");
+        assert_eq!(installer.check(), None);
+        assert!(!installer.target().exists());
+
+        let ready = installer.install(&mut |_, _| {}).expect("install again");
+        fs::remove_file(ready.dir.join("manifest.json")).expect("remove");
+        assert_eq!(installer.check(), None);
+    }
+
+    #[test]
+    fn open_cleans_tmp_and_old_versions() {
+        let fx = fixture();
+        let dir = tempfile::tempdir().expect("dir");
+        open(&fx, dir.path()).install(&mut |_, _| {}).expect("install");
+        fs::create_dir_all(dir.path().join("tmp/x")).expect("tmp");
+        fs::write(dir.path().join("tmp/x/part"), b"half").expect("write");
+        fs::create_dir_all(dir.path().join("face/0.9.0")).expect("old");
+        let installer = open(&fx, dir.path());
+        assert!(names(&dir.path().join("tmp")).is_empty());
+        assert_eq!(names(&dir.path().join("face")), vec!["1.0.0".to_owned()]);
+        assert!(installer.check().is_some());
+    }
+
+    #[test]
+    fn the_sum_helper_agrees_with_the_known_value() {
+        assert_eq!(
+            sha(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod link_tests {
+    use super::testing::fixture;
+    use super::*;
+
+    #[test]
+    fn a_link_in_place_of_tmp_is_removed_not_followed() {
+        let fx = fixture();
+        let dir = tempfile::tempdir().expect("dir");
+        let outside = tempfile::tempdir().expect("outside");
+        fs::write(outside.path().join("keep.txt"), b"mine").expect("write");
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("tmp")).expect("link");
+        Installer::open(dir.path().to_path_buf(), fx.package, fx.fetcher).expect("open");
+        assert!(outside.path().join("keep.txt").exists());
+        assert!(fs::symlink_metadata(dir.path().join("tmp")).expect("tmp").is_dir());
+    }
+
+    #[test]
+    fn a_link_in_place_of_the_package_is_removed_at_check() {
+        let fx = fixture();
+        let dir = tempfile::tempdir().expect("dir");
+        let outside = tempfile::tempdir().expect("outside");
+        let installer = Installer::open(dir.path().to_path_buf(), fx.package, fx.fetcher).expect("open");
+        fs::create_dir_all(installer.target().parent().expect("parent")).expect("parent");
+        std::os::unix::fs::symlink(outside.path(), installer.target()).expect("link");
+        assert_eq!(installer.check(), None);
+        assert!(fs::symlink_metadata(installer.target()).is_err());
+        assert!(outside.path().exists());
+    }
+}

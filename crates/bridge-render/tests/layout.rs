@@ -4,12 +4,14 @@
 //! preview's own `applyPlacement` and Pixi containers, read back with `toGlobal`. The documents
 //! are the Studio fixtures in `bridge-project`. Regenerate both together.
 
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
 
 use bridge_contract::{ProjectBlob, SceneId};
 use bridge_project::BlendMode;
-use bridge_render::{Background, DrawItem, MetadataSizes, Size, layout};
+use bridge_render::{Background, DrawItem, MediaSizes, MetadataSizes, Size, layout};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -180,4 +182,64 @@ fn layout_matches_the_studio_preview() {
             }
         }
     }
+}
+
+/// Every live element reports this size, as a texture of the last frame would.
+struct LastFrame(Size);
+
+impl MediaSizes for LastFrame {
+    fn element(&self, _: &bridge_project::Project, _: &bridge_project::SceneElement) -> Option<Size> {
+        Some(self.0)
+    }
+
+    fn asset(&self, _: &bridge_project::Project, _: &bridge_project::AssetId) -> Option<Size> {
+        None
+    }
+}
+
+/// A scene with one camera element of the fixture's camera source, cropped 25% left and 50% bottom.
+fn camera_project() -> bridge_project::Project {
+    let mut element = common::shape(1, [0.0, 0.0, 200.0, 100.0], &serde_json::json!({}));
+    element["type"] = serde_json::json!("camera");
+    element["sourceId"] = serde_json::json!("00000000-0000-4000-8000-000000000005");
+    element["crop"] = serde_json::json!({ "left": 0.25, "right": 0, "top": 0, "bottom": 0.5 });
+    element["settings"] = serde_json::json!({
+        "fitMode": "fill", "cornerRadius": 0, "maskSourceId": null, "mirror": false, "preferredAspectRatio": null
+    });
+    let scene = common::scene(1, serde_json::json!({ "kind": "none" }), vec![element], &[]);
+    common::project_with(vec![scene])
+}
+
+#[test]
+fn a_camera_crop_reaches_the_uv() {
+    let project = camera_project();
+    let list = layout(
+        &project,
+        &project.scenes[0],
+        Size::new(200.0, 100.0),
+        &LastFrame(Size::new(1280.0, 720.0)),
+    );
+    assert_eq!(list.items.len(), 1);
+    let item = &list.items[0];
+    let content = item.content.expect("content");
+    assert!(item.live, "a camera shows live frames");
+    let rect = [content.rect.x, content.rect.y, content.rect.width, content.rect.height];
+    for (got, want) in rect.iter().zip([0.0, 0.0, 200.0, 100.0]) {
+        assert!(
+            (got - want).abs() < 1e-9,
+            "fill stretches the cropped part over the box: {rect:?}"
+        );
+    }
+    let uv = [content.uv.x, content.uv.y, content.uv.width, content.uv.height];
+    for (got, want) in uv.iter().zip([0.25, 0.0, 0.75, 0.5]) {
+        assert!((got - want).abs() < 1e-9, "uv {uv:?}");
+    }
+}
+
+#[test]
+fn a_live_element_without_a_frame_has_no_content() {
+    let project = camera_project();
+    let list = layout(&project, &project.scenes[0], Size::new(200.0, 100.0), &MetadataSizes);
+    assert!(list.items[0].content.is_none());
+    assert!(list.items[0].live);
 }
