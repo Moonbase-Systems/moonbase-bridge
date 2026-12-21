@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::future::Future;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -10,8 +10,9 @@ use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::header::{CONTENT_LENGTH, ORIGIN, RETRY_AFTER};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::header::{CONTENT_LENGTH, HOST, ORIGIN, RETRY_AFTER};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -232,6 +233,8 @@ fn router<A: Application>(state: AppState<A>) -> Router {
         .route("/program.mjpeg", get(program_mjpeg::<A>))
         .route("/sources/{file}", get(source_mjpeg::<A>))
         .layer(cors)
+        // Added after the CORS layer, so it runs first: also for preflights, before any body is read.
+        .layer(middleware::from_fn(check_host))
         .with_state(state)
 }
 
@@ -354,6 +357,57 @@ fn error_response(status: StatusCode, code: ErrorCode, message: String) -> Respo
         }),
     )
         .into_response()
+}
+
+/// Refuses a request whose `Host` or request address names anything but a loopback-style name
+/// (ADR-007). A page whose DNS name points at 127.0.0.1 sends no `Origin` for an `<img>` or a
+/// simple request, so the name is the only thing that tells it apart from Studio.
+async fn check_host(request: Request<Body>, next: Next) -> Response {
+    let hosts = request.headers().get_all(HOST);
+    let mut allowed = hosts.iter().all(|value| value.to_str().is_ok_and(host_allowed));
+    if let Some(authority) = request.uri().authority() {
+        allowed &= host_allowed(authority.as_str());
+    }
+    if !allowed {
+        let host = hosts
+            .iter()
+            .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+            .collect::<Vec<_>>()
+            .join(", ");
+        tracing::warn!(host, "rejected request host");
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(request).await
+}
+
+/// `localhost` in any case, an IPv4 literal, or an IPv6 literal in brackets, with an optional
+/// port. The port is not compared. Nothing else counts as an IP, and no other name is allowed.
+pub(crate) fn host_allowed(authority: &str) -> bool {
+    let name = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((inner, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        return inner.parse::<Ipv6Addr>().is_ok() && port_allowed(tail);
+    } else {
+        match authority.split_once(':') {
+            Some((name, port)) => {
+                if !port_allowed(&format!(":{port}")) {
+                    return false;
+                }
+                name
+            }
+            None => authority,
+        }
+    };
+    name.eq_ignore_ascii_case("localhost") || name.parse::<Ipv4Addr>().is_ok()
+}
+
+/// An empty tail, or `:` followed by digits only.
+fn port_allowed(tail: &str) -> bool {
+    match tail.strip_prefix(':') {
+        None => tail.is_empty(),
+        Some(port) => !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()),
+    }
 }
 
 pub(crate) enum OriginDecision {

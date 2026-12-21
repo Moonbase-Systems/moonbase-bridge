@@ -11,6 +11,8 @@ export const PACKAGE_FILES = [
   'stop-bridge.cmd',
   'README.txt',
   'THIRD-PARTY-NOTICES.txt',
+  'LICENSE-MIT.txt',
+  'LICENSE-APACHE.txt',
   'licenses/FFmpeg-LICENSE.txt',
   'licenses/Rust-COPYRIGHT-library.html',
   'SHA256SUMS',

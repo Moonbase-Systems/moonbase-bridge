@@ -55,10 +55,16 @@ pub fn decode_args_for(
 ///   over every loop. The default (`min_hard_comp=0.1`) lets up to 100 ms build up first.
 /// - `-max_interleave_delta 1000000` limits how long `ffmpeg` holds picture while it waits for
 ///   sound that is shorter than the picture. The default is 10 s of raw frames.
+/// - `fps=...:start_time=0` puts the first picture at zero. After a seek between two pictures it
+///   would be one picture later, and the AVI muxer fills that gap with an empty picture.
 /// - A speed below 0.5 needs two `atempo` filters, because one reaches only 0.5.
 fn sound_args(path: &Path, key: &VideoKey, seek: Duration, alpha: bool, decoder: Option<&str>) -> Vec<OsString> {
     let mut args = input_args(path, key, seek, decoder);
-    let picture = format!("setpts=PTS/{},fps={}", f64::from(key.rate_milli) / 1000.0, key.fps);
+    let picture = format!(
+        "setpts=PTS/{},fps={}:start_time=0",
+        f64::from(key.rate_milli) / 1000.0,
+        key.fps
+    );
     let filter = format!(
         "[0:V:0]{picture}[v];[0:a:0]aresample=48000:async=1:min_hard_comp=0.005:first_pts=0{},\
          aformat=sample_fmts=flt:channel_layouts=mono|stereo[a]",
@@ -281,7 +287,7 @@ mod tests {
                 sound_line(&sound, 0, false, None, true),
                 format!(
                     "{HEAD} -i clip -filter_complex {} {}",
-                    graph("setpts=PTS/1,fps=30", ""),
+                    graph("setpts=PTS/1,fps=30:start_time=0", ""),
                     tail("nv12")
                 ),
             ),
@@ -289,7 +295,7 @@ mod tests {
                 sound_line(&looping, 0, false, None, true),
                 format!(
                     "{HEAD} -stream_loop -1 -i clip -filter_complex {} {}",
-                    graph("setpts=PTS/1,fps=30", ""),
+                    graph("setpts=PTS/1,fps=30:start_time=0", ""),
                     tail("nv12")
                 ),
             ),
@@ -298,7 +304,7 @@ mod tests {
                 sound_line(&trimmed, 500, false, None, true),
                 format!(
                     "{HEAD} -ss 2.000 -to 4.000 -i clip -filter_complex {} {}",
-                    graph("setpts=PTS/1.5,fps=30000/1001", ",atempo=1.5"),
+                    graph("setpts=PTS/1.5,fps=30000/1001:start_time=0", ",atempo=1.5"),
                     tail("nv12")
                 ),
             ),
@@ -306,7 +312,7 @@ mod tests {
                 sound_line(&sound, 0, true, Some("libvpx-vp9"), true),
                 format!(
                     "{HEAD} -c:v libvpx-vp9 -i clip -filter_complex {} {}",
-                    graph("setpts=PTS/1,fps=30", ""),
+                    graph("setpts=PTS/1,fps=30:start_time=0", ""),
                     tail("bgra")
                 ),
             ),

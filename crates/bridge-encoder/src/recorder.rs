@@ -41,6 +41,8 @@ pub const START_TIMEOUT: Duration = Duration::from_secs(10);
 pub const RECORDER_STOP_GRACE: Duration = Duration::from_secs(15);
 /// How often the free space is read.
 pub const DISK_CHECK: Duration = Duration::from_secs(1);
+/// How long the file may stay the same size before the recorder gives up on it.
+pub const STALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// Names tried when the chosen one turns out to be taken at the last moment.
 const MAX_NAME_ATTEMPTS: u32 = 5;
 /// How long a file system call of the recorder may take before it counts as hung.
@@ -78,8 +80,13 @@ pub struct RecorderConfig {
     pub start_timeout: Duration,
     /// See [`RECORDER_STOP_GRACE`].
     pub stop_grace: Duration,
+    /// See [`STALL_TIMEOUT`].
+    pub stall_timeout: Duration,
     /// How long `ffmpeg` may take to open Bridge's PCM input after the first frame.
     pub pcm_accept_timeout: Duration,
+    /// Free bytes of the recording folder's disk as the recorder last read them, `None` while no
+    /// recording runs. Bridge reads it for `runtime.stats`.
+    pub free: watch::Sender<Option<u64>>,
     /// Called with the path just chosen, before `ffmpeg` starts. A test puts a file there to
     /// make the race between the name check and the start happen.
     pub on_named: Option<NamedHook>,
@@ -118,7 +125,9 @@ impl RecorderConfig {
             disk_check: DISK_CHECK,
             start_timeout: START_TIMEOUT,
             stop_grace: RECORDER_STOP_GRACE,
+            stall_timeout: STALL_TIMEOUT,
             pcm_accept_timeout: crate::output::PCM_ACCEPT_TIMEOUT,
+            free: watch::channel(None).0,
             on_named: None,
         }
     }
@@ -153,6 +162,8 @@ impl FfmpegRecorder {
             avoided: Vec::new(),
             started: false,
             low: false,
+            last_size: None,
+            stalled: Duration::ZERO,
             disk_busy: Arc::new(AtomicBool::new(false)),
             internal_tx,
         };
@@ -220,6 +231,10 @@ struct Actor {
     started: bool,
     /// `LowDisk(true)` was reported last.
     low: bool,
+    /// `total_size` of `ffmpeg` at the last tick.
+    last_size: Option<u64>,
+    /// Time of ticks (not of the clock) in which `total_size` did not change.
+    stalled: Duration,
     /// A free-space call is in flight. One per recording, so a hung drive holds one thread.
     disk_busy: Arc<AtomicBool>,
     internal_tx: mpsc::UnboundedSender<(u64, Internal)>,
@@ -246,7 +261,10 @@ impl Actor {
                         self.on_internal(event).await;
                     }
                 }
-                _ = tick.tick(), if self.started => self.check_disk(),
+                _ = tick.tick(), if self.started => {
+                    self.check_disk();
+                    self.check_progress().await;
+                }
                 () = wait_for_shutdown(shutdown.as_mut()) => {
                     tracing::info!("finishing the recording before exit");
                     break;
@@ -286,6 +304,7 @@ impl Actor {
     /// Reports a failure. The recording is over.
     fn fail(&mut self, payload: ErrorPayload) {
         self.settings = None;
+        self.config.free.send_replace(None);
         self.reporter.report(RecorderEvent::Failed(payload));
     }
 
@@ -294,6 +313,7 @@ impl Actor {
         self.generation += 1;
         self.started = false;
         self.low = false;
+        self.reset_stall();
         self.disk_busy = Arc::new(AtomicBool::new(false));
         let Some(settings) = self.settings.clone() else {
             return;
@@ -329,6 +349,7 @@ impl Actor {
             Internal::Run(RunEvent::Failed(payload)) => self.on_run_failed(payload).await,
             Internal::Grown(true) => {
                 self.started = true;
+                self.reset_stall();
                 self.reporter.report(RecorderEvent::Started);
             }
             Internal::Grown(false) => {
@@ -349,6 +370,7 @@ impl Actor {
         let Prepared { path, file, free } = prepared;
         let folder = self.config.dir.to_string_lossy().into_owned();
         self.reporter.report(RecorderEvent::Opening { folder, file });
+        self.config.free.send_replace(Some(free));
         if self.config.limits.is_low(free) {
             self.low = true;
             self.reporter.report(RecorderEvent::LowDisk(true));
@@ -469,6 +491,40 @@ impl Actor {
         self.fail(error);
     }
 
+    fn reset_stall(&mut self) {
+        self.last_size = None;
+        self.stalled = Duration::ZERO;
+    }
+
+    /// Ends a recording whose file stopped growing. Only `total_size` counts: the frame writer
+    /// changes the other telemetry every tick, and `ffmpeg` may keep printing blocks while the
+    /// disk is stuck. Ticks are counted, not clock time, so a computer that wakes from sleep does
+    /// not kill a good recording.
+    async fn check_progress(&mut self) {
+        let size = self
+            .telemetry
+            .borrow()
+            .progress
+            .as_ref()
+            .and_then(|progress| progress.total_size);
+        if size.is_some() && size != self.last_size {
+            self.last_size = size;
+            self.stalled = Duration::ZERO;
+            return;
+        }
+        self.stalled += self.config.disk_check;
+        if self.stalled < self.config.stall_timeout {
+            return;
+        }
+        tracing::warn!(?size, "the recording file stopped growing");
+        // Whatever `end()` finds, the recording is lost: it is a failure, not a stop.
+        self.end().await;
+        self.fail(error(
+            "write_failed",
+            "the recording file stopped growing; the disk may not answer",
+        ));
+    }
+
     fn check_disk(&mut self) {
         if self.disk_busy.swap(true, Ordering::AcqRel) {
             return;
@@ -515,6 +571,7 @@ impl Actor {
             self.fail(payload);
             return;
         }
+        self.config.free.send_replace(Some(free));
         let low = self.config.limits.is_low(free);
         if low != self.low {
             self.low = low;
@@ -527,6 +584,7 @@ impl Actor {
     async fn end(&mut self) -> Ended {
         self.generation += 1;
         self.started = false;
+        self.config.free.send_replace(None);
         let Some(active) = self.current.take() else {
             return Ended::Nothing;
         };
