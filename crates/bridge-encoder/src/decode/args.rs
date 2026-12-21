@@ -161,6 +161,7 @@ mod tests {
             restart_on_activate: false,
             autoplay: true,
             sound: false,
+            preview: false,
         }
     }
 
@@ -174,6 +175,14 @@ mod tests {
 
     const HEAD: &str = "-hide_banner -nostdin -nostats -loglevel info";
     const MAP: &str = "-map 0:V:0 -an -sn -dn -vf";
+
+    #[test]
+    fn the_preview_copy_of_a_film_with_sound_decodes_no_sound() {
+        let preview = VideoKey { sound: true, ..key() }.for_preview();
+        assert!(!preview.sound);
+        assert!(line(&preview, 0, false, None).contains(MAP), "-an is in it");
+        assert_eq!(line(&preview, 0, false, None), line(&key(), 0, false, None));
+    }
 
     #[test]
     fn the_command_line() {

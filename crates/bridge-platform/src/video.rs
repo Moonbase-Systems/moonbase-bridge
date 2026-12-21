@@ -30,6 +30,9 @@ pub struct VideoKey {
     /// A mixer channel lists the source: the decoder also decodes the sound track and hands it to
     /// the mix. Turning sound on or off starts the decoder again; volume and mute never do.
     pub sound: bool,
+    /// The copy the scene preview plays: its own decoder, always without sound. It is another film
+    /// for the manager and saves no place, so it changes nothing about the film of Program.
+    pub preview: bool,
 }
 
 impl VideoKey {
@@ -39,6 +42,25 @@ impl VideoKey {
     pub fn film(&self) -> Self {
         Self {
             sound: false,
+            ..self.clone()
+        }
+    }
+
+    /// The key of the scene preview's own copy of this film, which never has sound.
+    #[must_use]
+    pub fn for_preview(&self) -> Self {
+        Self {
+            preview: true,
+            sound: false,
+            ..self.clone()
+        }
+    }
+
+    /// The key Program plays where the scene preview plays this one.
+    #[must_use]
+    pub fn program(&self) -> Self {
+        Self {
+            preview: false,
             ..self.clone()
         }
     }

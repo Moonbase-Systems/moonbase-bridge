@@ -578,3 +578,39 @@ fn keep_system_out_of_the_monitor(plan: &mut MixPlan) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use bridge_contract::ProjectBlob;
+    use bridge_project::parse;
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    /// A video that only another scene than Program shows, the previewed one for instance, has no
+    /// key: the mix opens nothing for it.
+    #[test]
+    fn a_video_shown_only_in_another_scene_has_no_picture() {
+        const VIDEO_SOURCE: &str = "00000000-0000-4000-8000-000000000011";
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../bridge-project/tests/fixtures/studio/elements-all.json");
+        let mut document: Value = serde_json::from_str(&std::fs::read_to_string(path).expect("fixture")).expect("json");
+        let project = &mut document["project"];
+        for asset in project["assets"].as_array_mut().expect("assets") {
+            asset["location"] = json!({ "kind": "storageKey", "key": "file" });
+            asset["metadata"]["sha256"] = json!("a".repeat(64));
+        }
+        let mut other = project["scenes"][0].clone();
+        other["id"] = json!("scene-without-video");
+        other["elements"] = json!([]);
+        project["scenes"].as_array_mut().expect("scenes").push(other);
+        let Value::Object(map) = document else {
+            panic!("an object");
+        };
+        let project = parse(&ProjectBlob(map)).expect("parse").project;
+        let input = SourceInput::Video(SourceId::from(VIDEO_SOURCE));
+        let key = |scene: usize| audio_key(&input, &project, project.scenes.get(scene));
+        assert!(matches!(key(0), Ok(AudioKey::Video(video)) if !video.preview));
+        assert!(matches!(key(1), Err(KeyProblem::NoPicture)));
+    }
+}

@@ -1182,3 +1182,117 @@ fn a_previewed_screen_goes_on_program_without_opening_again() {
     // The preview of what is on air now is nothing.
     assert!(preview_until(&rig, &client, |frame| frame.is_none(), || {}));
 }
+
+const FILM_SOURCE: &str = "00000000-0000-4000-8000-000000000011";
+
+/// A document whose second scene (`BLUE`) shows a film on black and whose first (`RED`) does not.
+/// A channel of the mixer lists the film.
+fn film_project() -> Arc<LoadedProject> {
+    let film = json!({
+        "id": "00000000-0000-4000-8000-000000000012",
+        "name": "Film",
+        "parentGroupId": null,
+        "transform": transform(0.0, 0.0, 200.0, 100.0),
+        "crop": { "left": 0, "right": 0, "top": 0, "bottom": 0 },
+        "appearance": { "opacity": 1 },
+        "effects": [],
+        "visibility": true,
+        "locked": false,
+        "type": "video",
+        "sourceId": FILM_SOURCE,
+        "settings": {
+            "fitMode": "fill", "cornerRadius": 0, "maskSourceId": null, "loop": true, "autoplay": true,
+            "restartOnSceneActivate": false, "playbackRate": 1, "muted": false, "volume": 1,
+            "startTime": 0, "endTime": null
+        }
+    });
+    let background = json!({ "kind": "color", "color": "#000000" });
+    let mut document = document_with(vec![
+        scene(RED, background.clone(), vec![], &[]),
+        scene(BLUE, background, vec![film], &[]),
+    ]);
+    let source = document["project"]["sources"]
+        .as_array()
+        .expect("sources")
+        .iter()
+        .find(|source| source["id"] == FILM_SOURCE)
+        .expect("film source")
+        .clone();
+    let asset = document["project"]["assets"]
+        .as_array_mut()
+        .expect("assets")
+        .iter_mut()
+        .find(|asset| asset["id"] == source["assetId"])
+        .expect("film asset");
+    asset["location"] = json!({ "kind": "storageKey", "key": "video" });
+    asset["metadata"]["sha256"] = json!("a".repeat(64));
+    let mut project = parse(document);
+    project.audio_mixer.channels[0]
+        .source_ids
+        .push(bridge_contract::SourceId::from(FILM_SOURCE));
+    Arc::new(LoadedProject {
+        revision: 1,
+        project,
+        issues: Vec::new(),
+    })
+}
+
+/// The keys of the film sessions that are open.
+fn film_sessions(manager: &SourceManager) -> Vec<(bool, bool)> {
+    let mut keys: Vec<(bool, bool)> = manager
+        .sessions()
+        .into_iter()
+        .filter_map(|(key, _)| match key {
+            SessionKey::Video(video) => Some((video.preview, video.sound)),
+            _ => None,
+        })
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+#[test]
+fn a_film_of_the_preview_has_its_own_silent_session() {
+    let project = film_project();
+    let Some(rig) = previewing(view(&project, RED), Some(BLUE)) else {
+        return;
+    };
+    let _program = rig.running.bus.subscribe();
+    let client = rig.running.bus.open_scene_preview(640);
+    let open = |wanted: &[(bool, bool)]| {
+        sweep_until(&rig.manager, Duration::from_secs(5), |manager| {
+            film_sessions(manager) == wanted
+        })
+    };
+    assert!(open(&[(true, false)]), "{:?}", film_sessions(&rig.manager));
+
+    // The scene goes on Program: a session of Program's own, with sound.
+    rig.running.view.send_replace(view(&project, BLUE));
+    assert!(
+        sweep_until(&rig.manager, Duration::from_secs(5), |manager| {
+            film_sessions(manager).contains(&(false, true))
+        }),
+        "{:?}",
+        film_sessions(&rig.manager)
+    );
+    // The preview of what is on air holds nothing, so its decoder closes.
+    std::thread::sleep(Duration::from_millis(200));
+    rig.manager.sweep(Instant::now() + Duration::from_secs(11));
+    assert_eq!(film_sessions(&rig.manager), [(false, true)]);
+
+    // And the preview of another scene closes its decoder with its reader.
+    rig.running.view.send_replace(view(&project, RED));
+    assert!(sweep_until(&rig.manager, Duration::from_secs(5), |manager| {
+        film_sessions(manager).contains(&(true, false))
+    }));
+    drop(client);
+    std::thread::sleep(Duration::from_millis(2500));
+    rig.manager.sweep(Instant::now() + Duration::from_secs(11));
+    assert!(
+        sweep_until(&rig.manager, Duration::from_secs(5), |manager| {
+            !film_sessions(manager).contains(&(true, false))
+        }),
+        "{:?}",
+        film_sessions(&rig.manager)
+    );
+}

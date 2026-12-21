@@ -82,6 +82,7 @@ fn key(id: char) -> VideoKey {
         restart_on_activate: false,
         autoplay: true,
         sound: false,
+        preview: false,
     }
 }
 

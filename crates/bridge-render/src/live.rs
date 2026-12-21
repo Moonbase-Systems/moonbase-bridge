@@ -158,9 +158,9 @@ pub(crate) fn wanted(project: &Project, scene: &Scene, engine: Option<BrowserEng
 ///
 /// Program's come first and never change for the preview. A source both scenes show is Program's.
 /// Of the rest of the preview, a source that cannot have a session is left out (it is not reported
-/// either), so is a film (it would share Program's decoder settings, sound included), and a page is
-/// taken only while it fits beside the pages listed before it, so that it takes no room a Program
-/// page needs.
+/// either), a film gets its own silent decoder ([`VideoKey::for_preview`](bridge_platform::VideoKey)),
+/// and a page is taken only while it fits beside the pages listed before it, so that it takes no
+/// room a Program page needs.
 pub(crate) fn wanted_with_preview(
     project: &Project,
     program: Option<&Scene>,
@@ -176,11 +176,11 @@ pub(crate) fn wanted_with_preview(
         if list.iter().any(|(listed, _)| *listed == id) {
             continue;
         }
-        let Wanted::Session(key) = &request else {
+        let Wanted::Session(mut key) = request else {
             continue;
         };
-        match key {
-            SessionKey::Video(_) => continue,
+        match &key {
+            SessionKey::Video(video) => key = SessionKey::Video(video.for_preview()),
             SessionKey::Browser(page) => {
                 // One session per key: a page listed already costs nothing.
                 let pages: HashMap<&BrowserKey, (u32, u32)> = list
@@ -197,7 +197,7 @@ pub(crate) fn wanted_with_preview(
             _ => {}
         }
         preview_only.insert(id.clone());
-        list.push((id, request));
+        list.push((id, Wanted::Session(key)));
     }
     (list, preview_only)
 }
@@ -721,6 +721,7 @@ mod tests {
             restart_on_activate: false,
             autoplay: true,
             sound: false,
+            preview: false,
         };
         assert_eq!(key(&source("once")), expected(false));
         assert_eq!(key(&source("loop")), expected(true));
@@ -946,15 +947,30 @@ mod tests {
     }
 
     #[test]
-    fn the_preview_takes_no_film_and_nothing_that_cannot_open() {
+    fn a_film_of_the_preview_is_its_own_silent_copy_and_nothing_that_cannot_open_is_taken() {
         let project = project_with_channels(&[&[VIDEO_SOURCE]], &[]);
         let (program, preview) = two_scenes(&project, |_| false, |_| true);
         let (list, only) = wanted_with_preview(&project, Some(&program), Some(&preview), None);
-        assert!(!only.is_empty());
-        for id in [VIDEO_SOURCE, ANIMATION_SOURCE, BROWSER_SOURCE] {
-            assert!(!ids(&list).iter().any(|listed| listed == id), "{id}");
-        }
+        let films: Vec<&VideoKey> = list
+            .iter()
+            .filter_map(|(_, wanted)| match wanted {
+                Wanted::Session(SessionKey::Video(key)) => Some(key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(films.len(), 2);
+        assert!(films.iter().all(|key| key.preview && !key.sound), "{films:?}");
+        assert!(only.contains(&SourceId::from(VIDEO_SOURCE)));
+        // Without a browser engine the page cannot open.
+        assert!(!ids(&list).iter().any(|listed| listed == BROWSER_SOURCE));
         assert!(list.iter().all(|(_, wanted)| matches!(wanted, Wanted::Session(_))));
+        // The same film on Program is Program's, sound and all.
+        let (list, only) = wanted_with_preview(&project, Some(&preview), Some(&preview), None);
+        assert!(only.is_empty());
+        assert!(
+            list.iter()
+                .all(|(_, wanted)| !matches!(wanted, Wanted::Session(SessionKey::Video(key)) if key.preview))
+        );
     }
 
     #[test]

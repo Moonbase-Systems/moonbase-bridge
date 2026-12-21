@@ -204,6 +204,7 @@ Monitor „Następna” w Studiu pokazuje całą scenę, którą Bridge rysuje d
 - **Rysowanie:** po klatce Programu, osobnym `submit`, do drugiego celu w rozmiarze Programu, potem zmniejszenie do 640 px. Najwyżej 10 razy na sekundę.
 - **Pierwszeństwo Programu:** przebieg jest pomijany, gdy Program się spóźnił (i 500 ms po tym), gdy do następnej klatki zostało mniej niż `max(2 ms, min(2 × ostatni przebieg, pół okresu))` albo poprzedni odczyt nie wrócił. Panika w przebiegu wyłącza podgląd na 5 s, po trzech do restartu Bridge, bez przebudowy urządzenia GPU.
 - **Źródła:** wspólne z Programem. Tylko dla podglądu są otwarte przy czytelniku i 2 s po nim; ich klatki są wgrywane tylko w taktach, w których rusza przebieg. Scena podglądana nie trafia do miksera.
+- **Filmy:** film, którego Program nie pokazuje, ma w podglądzie drugi, zawsze niemy dekoder (`VideoKey::preview`). Zaczyna od miejsca filmu Programu, nie zapisuje miejsca i nie ma go w `media.state`. Stan `media.control` bierze przy otwarciu; późniejsze polecenie nie dociera do otwartej już kopii.
 - **Wyłączenie:** `--no-scene-preview` (punkt odniesienia w pomiarze i wyłącznik awaryjny).
 - **Log (`debug`, co 10 s):** `scene preview` z polami `frames`, `skipped`, `max_ms`.
 

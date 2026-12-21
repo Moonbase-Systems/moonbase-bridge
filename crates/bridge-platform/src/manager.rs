@@ -242,7 +242,8 @@ fn sync_films(entries: &HashMap<SessionKey, Entry>, films: &mut HashMap<VideoKey
         let SessionKey::Video(video) = key else {
             continue;
         };
-        if entry.session.is_none() {
+        // The scene preview's copy says nothing about the film.
+        if video.preview || entry.session.is_none() {
             continue;
         }
         let state = open.entry(video.film()).or_default();
@@ -361,8 +362,10 @@ impl SourceManager {
             };
             let entry = entries.entry(key.clone()).or_insert_with(|| {
                 let (sink, source) = LiveSink::new();
+                // The preview's copy of a film takes the hold, the end and the start of the film of
+                // Program when it opens, so a film the operator stopped does not play in it.
                 if let SessionKey::Video(video) = &key
-                    && let Some(record) = self.inner.films_lock().get(&video.film())
+                    && let Some(record) = self.inner.films_lock().get(&video.program().film())
                 {
                     let film = sink.film();
                     film.set_hold(record.hold);
@@ -718,7 +721,8 @@ fn close_unused(
             && entry
                 .idle_since
                 .is_some_and(|since| now.saturating_duration_since(since) >= inner.linger);
-        if idle_too_long && let Some(video) = video {
+        // The preview's copy keeps no picture: it would push out one a film of Program needs.
+        if idle_too_long && let Some(video) = video.filter(|video| !video.preview) {
             // What the film showed last comes back with its next session. A failed session has
             // cleared its picture, so nothing stale is kept.
             if let Some(frame) = entry.sink.frame() {
@@ -1540,6 +1544,67 @@ mod tests {
         assert_eq!(opened(&counts), 2);
     }
 
+    /// The scene preview's copy of a film is another session, and it changes nothing about the
+    /// film: not its hold, its picture, its end or its sessions.
+    #[test]
+    fn the_preview_copy_of_a_film_is_its_own_session() {
+        let (manager, log) = films();
+        let copy = film_key(false).for_preview();
+        assert!(copy.preview && !copy.sound);
+        assert_eq!(film_key(true).for_preview(), copy);
+        assert!(copy.film().preview, "another film for the manager");
+        assert_eq!(copy.program(), film_key(false));
+
+        let program = manager.acquire(SessionKey::Video(film_key(false)));
+        manager.sweep(Instant::now());
+        calls(&log);
+        let preview = manager.acquire(SessionKey::Video(copy.clone()));
+        manager.sweep(Instant::now());
+        assert_eq!(manager.sessions().len(), 2);
+        assert_eq!(calls(&log), ["Play", "consumers 1"]);
+        manager.film(&film_key(false), FilmAction::Pause);
+        assert_eq!(calls(&log), ["Pause"], "the copy is not told");
+        assert_eq!(manager.film_states().len(), 1);
+        // An end of the copy is nobody's news.
+        log.sinks.lock().expect("sinks")[1].film().set_ended(true);
+        assert_eq!(
+            manager.film_states(),
+            [(film_key(false), FilmState::Held(FilmHold::Paused))]
+        );
+
+        // A new session of the film does not start with the picture of the copy.
+        log.sinks.lock().expect("sinks")[1].publish(picture(7));
+        drop(program);
+        manager.sweep(Instant::now() + Duration::from_secs(60));
+        assert_eq!(manager.sessions().len(), 1, "the copy does not stand in for the film");
+        let again = manager.acquire(SessionKey::Video(film_key(true)));
+        assert_eq!(shown(&again), None);
+
+        // A copy that opens takes the hold of the film.
+        drop(preview);
+        manager.sweep(Instant::now() + Duration::from_secs(120));
+        calls(&log);
+        let _preview = manager.acquire(SessionKey::Video(copy));
+        manager.sweep(Instant::now() + Duration::from_secs(121));
+        assert_eq!(calls(&log), ["Pause", "consumers 1"]);
+    }
+
+    /// The pictures kept for films of Program are not pushed out by copies of the preview.
+    #[test]
+    fn a_closed_preview_copy_keeps_no_picture() {
+        let (manager, log) = films();
+        show_and_close(&manager, &log, film_key(false), 7);
+        for number in 0..=u8::try_from(KEPT_FILMS).expect("small") {
+            let copy = VideoKey {
+                sha256: format!("{number:064}"),
+                ..film_key(false)
+            };
+            show_and_close(&manager, &log, copy.for_preview(), number);
+        }
+        let again = manager.acquire(SessionKey::Video(film_key(false)));
+        assert_eq!(shown(&again), Some(7));
+    }
+
     /// Sessions that write every call they get into one log.
     #[derive(Default)]
     struct FilmLog {
@@ -1579,6 +1644,7 @@ mod tests {
             restart_on_activate: false,
             autoplay: true,
             sound,
+            preview: false,
         }
     }
 

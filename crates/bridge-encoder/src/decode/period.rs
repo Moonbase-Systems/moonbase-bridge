@@ -431,6 +431,7 @@ mod tests {
                 restart_on_activate: false,
                 autoplay: true,
                 sound: true,
+                preview: false,
             };
             let mut args = decode_args_for(&path, &key, Duration::ZERO, false, None, true);
             args.pop();
