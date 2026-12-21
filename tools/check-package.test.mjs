@@ -52,12 +52,17 @@ function makePackage({ origins = ORIGIN, exeOptions = {}, drop = [], add = {}, f
   const noticesFile = path.join(dir, 'notices-in-repo.txt');
   mkdirSync(dir, { recursive: true });
   writeFileSync(noticesFile, GOOD_NOTICES);
+  const licenseFiles = { 'LICENSE-MIT.txt': path.join(dir, 'license-mit-in-repo'), 'LICENSE-APACHE.txt': path.join(dir, 'license-apache-in-repo') };
+  writeFileSync(licenseFiles['LICENSE-MIT.txt'], 'MIT text');
+  writeFileSync(licenseFiles['LICENSE-APACHE.txt'], 'Apache text');
   const content = {
     'moonbase-bridge.exe': fakeExe({ extra: shown, ...exeOptions }),
     'ffmpeg.exe': Buffer.from('ffmpeg'),
     'stop-bridge.cmd': Buffer.from(toCrlf('@echo off\ntaskkill /F\n')),
     'README.txt': Buffer.from(fillReadme('Bridge {{VERSION}} at {{ORIGINS}}\n{{KIND}}\n', { version: '0.1.0', origins: shown, dev })),
     'THIRD-PARTY-NOTICES.txt': Buffer.from(notices),
+    'LICENSE-MIT.txt': Buffer.from('MIT text'),
+    'LICENSE-APACHE.txt': Buffer.from('Apache text'),
     'licenses/FFmpeg-LICENSE.txt': Buffer.from('GPL'),
     'licenses/Rust-COPYRIGHT-library.html': Buffer.from('<html>'),
   };
@@ -74,7 +79,7 @@ function makePackage({ origins = ORIGIN, exeOptions = {}, drop = [], add = {}, f
   execFileSync('zip', ['-X', '-q', '-r', zip, name], { cwd: dir });
   writeFileSync(`${zip}.sha256`, `${zipSum ? sha256(execFileSync('cat', [zip])) : '0'.repeat(64)}  ${name}.zip\n`);
   const pins = { ffmpeg_win_exe_sha256: sha256('ffmpeg'), ffmpeg_win_license_sha256: sha256('GPL') };
-  return { zip, origins, pins, noticesFile };
+  return { zip, origins, pins, noticesFile, licenseFiles };
 }
 
 const problems = (options, changes = {}) => checkPackage({ ...makePackage(options), ...changes });
@@ -100,6 +105,10 @@ const broken = {
   'a home path': [{ exeOptions: { extra: `${ORIGIN} /home/someone/.cargo/x.rs` } }, /contains a home path/],
   'a wrong machine': [{ exeOptions: { machine: 0xaa64 } }, /is not x64/],
   'stale notices': [{ notices: GOOD_NOTICES + 'old' }, /differs from the file in the repository/],
+  'a missing LICENSE-MIT.txt': [{ drop: ['LICENSE-MIT.txt'] }, /missing file: .*LICENSE-MIT\.txt/],
+  'a missing LICENSE-APACHE.txt': [{ drop: ['LICENSE-APACHE.txt'] }, /missing file: .*LICENSE-APACHE\.txt/],
+  'a changed LICENSE-MIT.txt': [{ files: { 'LICENSE-MIT.txt': 'MIT edited' } }, /LICENSE-MIT\.txt differs from the file in the repository/],
+  'a changed LICENSE-APACHE.txt': [{ files: { 'LICENSE-APACHE.txt': 'Apache edited' } }, /LICENSE-APACHE\.txt differs from the file in the repository/],
   'a notices file without the font texts': [{ notices: '\n1. FFmpeg\n' }, /has no/],
   'an unfilled placeholder': [{ files: { 'README.txt': 'Bridge 0.1.0 at https://studio.example {{ORIGINS}}' } }, /unfilled placeholder: \{\{ORIGINS\}\}/],
   'a README without the version': [{ files: { 'README.txt': 'at https://studio.example' } }, /does not name the version/],
@@ -125,7 +134,7 @@ test('a package named -dev with real origins fails', () => {
 });
 
 test('every file of a package is expected by the checker', () => {
-  assert.equal(PACKAGE_FILES.length, 8);
+  assert.equal(PACKAGE_FILES.length, 10);
 });
 
 test('origins that Bridge would compare wrongly are refused', () => {

@@ -16,7 +16,7 @@ const NAME = /^moonbase-bridge-(\d+\.\d+\.\d+[\w.+-]*?)-windows-x64(-dev)?\.zip$
 const CRT = [/^vcruntime/, /^msvcp/, /^api-ms-win-crt-/];
 
 // Returns the list of problems; empty means the package is good.
-export function checkPackage({ zip, origins, pins = readPinsFile(path.join(root, 'justfile')), noticesFile = path.join(root, 'THIRD-PARTY-NOTICES.txt') }) {
+export function checkPackage({ zip, origins, pins = readPinsFile(path.join(root, 'justfile')), noticesFile = path.join(root, 'THIRD-PARTY-NOTICES.txt'), licenseFiles = { 'LICENSE-MIT.txt': path.join(root, 'LICENSE-MIT'), 'LICENSE-APACHE.txt': path.join(root, 'LICENSE-APACHE') } }) {
   const found = [];
   const bad = (msg) => found.push(msg);
   const base = path.basename(zip);
@@ -97,6 +97,10 @@ export function checkPackage({ zip, origins, pins = readPinsFile(path.join(root,
       for (const part of ['\n1. FFmpeg\n', '\n2. Chromium\n', 'The Inter Project Authors', 'The Roboto Project Authors', 'The Arimo Project Authors', '\n5. Crates whose package has no license file\n', '\n6. Rust crates\n']) {
         if (!text.includes(part)) bad(`THIRD-PARTY-NOTICES.txt has no ${JSON.stringify(part.trim())}`);
       }
+    }
+
+    for (const [name, repoFile] of Object.entries(licenseFiles)) {
+      if (has(name) && !read(name).equals(readFileSync(repoFile))) bad(`${name} differs from the file in the repository`);
     }
 
     if (has('README.txt')) {

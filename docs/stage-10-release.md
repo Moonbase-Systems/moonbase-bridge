@@ -7,7 +7,7 @@ Przygotowanie pakietu `moonbase-bridge-<wersja>-windows-x64.zip`. **Nic nie jest
 - **Wersja z `autobuild-2026-12-03-12-48` zniknie.** BtbN trzyma 14 ostatnich dziennych buildów i ostatni build każdego miesiąca. Ten tag jest dziś czternasty. Następny build (około 12:45 UTC 17 grudnia) usuwa jego wydanie, a `just fetch-ffmpeg-win` przestaje działać w świeżym checkoucie i w CI. Zip trzeba pobrać wcześniej i trzymać poza repozytoriami.
 - **Exe z buildu debug nie ruszy na czystym Windowsie.** Importuje `VCRUNTIME140.dll`, która jest częścią Visual C++ Redistributable, a nie Windowsa. Pakiet linkuje CRT statycznie (`+crt-static`).
 - **Czcionki.** Inter, Roboto i Arimo mają licencję OFL 1.1 (tabele nazw wszystkich 12 plików). Żadna nie deklaruje Reserved Font Name. Dawne zdanie w `docs/stage-7-render.md` jest już poprawione w tym samym pliku.
-- **Repozytorium jest publiczne i nie ma licencji.** Artefakty workflowu publicznego repozytorium może pobrać każdy użytkownik GitHuba. Po scaleniu do `main` zadanie `build` wydawałoby kompresor i czcionki bez informacji o licencjach, więc dostają teraz `THIRD-PARTY-NOTICES.txt`.
+- **Repozytorium jest publiczne i nie miało licencji** (od 21 grudnia 2026 ma `MIT OR Apache-2.0`, decyzja 6 niżej). Artefakty workflowu publicznego repozytorium może pobrać każdy użytkownik GitHuba. Po scaleniu do `main` zadanie `build` wydawałoby kompresor i czcionki bez informacji o licencjach, więc dostają teraz `THIRD-PARTY-NOTICES.txt`.
 
 ## Decyzje
 
@@ -92,7 +92,7 @@ Nie sprawdzono: Firefoksa i Safari, prawdziwej strony HTTPS (strona testowa był
 3. **Produkcyjny adres Studio** jako zmienna `STUDIO_ORIGIN` i sprawdzenie pytania przeglądarki o sieć lokalną na tym adresie.
 4. **Podpisywanie kodu:** certyfikat lub usługa, albo zgoda na ostrzeżenia Windowsa.
 5. **Wersja:** workspace ma `0.1.0`.
-6. **Licencja samego Bridge:** repozytorium jej nie ma, więc użytkownicy nie mają określonych warunków. Nie mogą one ograniczać praw z GPL do FFmpeg.
+6. **Licencja samego Bridge:** zdecydowano 21 grudnia 2026: `MIT OR Apache-2.0` (pliki `LICENSE-MIT` i `LICENSE-APACHE`, w pakiecie jako `.txt`). Wersja v0.1.0 wychodzi niepodpisana. Licencja nie ogranicza praw z GPL do FFmpeg.
 7. **Binarka FFmpeg:** hostować przypięty zip (`FFMPEG_WIN_URL`) czy przypiąć nowszy (np. `autobuild-2026-11-30-12-45`, `n8.1.3-1018-g945159fc5b`, binarka, której etap 9 nie mierzył).
 8. **Źródła FFmpeg (GPLv3):** kto rozdaje `ffmpeg.exe`, musi dać pełne pasujące źródła, także bibliotek. Inny serwer jest dozwolony z jasnym opisem, ale musi działać tak długo, jak oferowana jest binarka. Linki zależą od osób trzecich, własne archiwum jest bezpieczniejsze. `download.sh` BtbN zbiera biblioteki, ale uruchamia ich obraz Dockera, więc żaden krok agenta tego nie robi.
 9. **Środowisko Microsoftu:** Microsoft pozwala redystrybuować je tylko licencjonowanym użytkownikom Visual Studio. Build release używa runnera Windows z GitHuba. Trzeba potwierdzić, że warunki to pokrywają.

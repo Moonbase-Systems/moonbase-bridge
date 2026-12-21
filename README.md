@@ -223,3 +223,11 @@ The reasons are in [`docs/decisions.md`](./docs/decisions.md).
 ### VS Code helpers
 
 Recommended extensions are in [`.vscode/extensions.json`](./.vscode/extensions.json). rust-analyzer runs clippy on save.
+
+## License
+
+MoonBase Bridge is licensed under either of [MIT](./LICENSE-MIT) or [Apache-2.0](./LICENSE-APACHE), at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project, as defined in the Apache-2.0 license, is dual licensed as above, without any additional terms or conditions.
+
+The `ffmpeg.exe` shipped in the Windows package is a separate program under the GPLv3 (see `THIRD-PARTY-NOTICES.txt`).

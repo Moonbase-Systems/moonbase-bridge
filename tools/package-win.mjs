@@ -54,11 +54,13 @@ function build({ exe, ffmpegDir, origins, out }) {
   put('licenses/FFmpeg-LICENSE.txt', path.join(ffmpegDir, 'LICENSE.txt'));
   put('licenses/Rust-COPYRIGHT-library.html', path.join(sysroot, 'share/doc/rust/COPYRIGHT-library.html'));
   put('THIRD-PARTY-NOTICES.txt', path.join(root, 'THIRD-PARTY-NOTICES.txt'));
+  put('LICENSE-MIT.txt', path.join(root, 'LICENSE-MIT'));
+  put('LICENSE-APACHE.txt', path.join(root, 'LICENSE-APACHE'));
   const text = (file) => readFileSync(path.join(root, 'packaging/windows', file), 'utf8');
   writeFileSync(path.join(dir, 'stop-bridge.cmd'), toCrlf(text('stop-bridge.cmd')));
   writeFileSync(path.join(dir, 'README.txt'), fillReadme(text('README.txt'), { version, origins: list, dev }));
 
-  const files = ['moonbase-bridge.exe', 'ffmpeg.exe', 'stop-bridge.cmd', 'README.txt', 'THIRD-PARTY-NOTICES.txt', 'licenses/FFmpeg-LICENSE.txt', 'licenses/Rust-COPYRIGHT-library.html'].sort();
+  const files = ['moonbase-bridge.exe', 'ffmpeg.exe', 'stop-bridge.cmd', 'README.txt', 'THIRD-PARTY-NOTICES.txt', 'LICENSE-MIT.txt', 'LICENSE-APACHE.txt', 'licenses/FFmpeg-LICENSE.txt', 'licenses/Rust-COPYRIGHT-library.html'].sort();
   writeFileSync(path.join(dir, 'SHA256SUMS'), files.map((f) => `${sha256File(path.join(dir, f))}  ${f}\n`).join(''));
   const all = [...files, 'SHA256SUMS'].sort();
   for (const f of [...all, 'licenses', '']) utimesSync(path.join(dir, f), date, date);
