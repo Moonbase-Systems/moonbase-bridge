@@ -66,6 +66,9 @@ test('installerArgs puts /D= last and never quotes it', () => {
   assert.deepEqual(installerArgs({ dir }), ['/S', `/D=${dir}`]);
   assert.equal(installerArgs({ desktop: true, dir }).at(-1), `/D=${dir}`);
   assert.ok(!installerArgs({ dir }).join(' ').includes('"'));
+  assert.deepEqual(installerArgs({ launch: true, waitPid: 4242, dir }), ['/S', '/LAUNCH=1', '/WAITPID=4242', `/D=${dir}`]);
+  assert.deepEqual(installerArgs({ launch: true, dir }), ['/S', '/LAUNCH=1', `/D=${dir}`]);
+  assert.equal(installerArgs({ launch: true, waitPid: 7, dir }).at(-1), `/D=${dir}`);
 });
 
 test('verbatimOptions keeps the command line as built', () => {
@@ -118,12 +121,13 @@ test('release identity needs CI=true', () => {
 
 test('parseArgs', () => {
   const a = parseArgs(['setup.exe', '--origins', 'https://app.example']);
-  assert.deepEqual(a, { setup: 'setup.exe', origins: 'https://app.example', identity: 'check', purge: false, skipDefender: false, help: false });
+  assert.deepEqual(a, { setup: 'setup.exe', origins: 'https://app.example', identity: 'check', purge: false, skipDefender: false, failurePath: false, help: false });
   const b = parseArgs(['--identity', 'release', '--purge', 's.exe', '--origins', 'https://a,https://b', '--skip-defender']);
   assert.equal(b.identity, 'release');
   assert.ok(b.purge && b.skipDefender);
   assert.equal(b.origins, 'https://a,https://b');
   assert.ok(parseArgs(['--help']).help);
+  assert.equal(parseArgs(['s.exe', '--origins', 'x', '--failure-path']).failurePath, true);
   assert.throws(() => parseArgs(['--origins', 'x']), /setup/);
   assert.throws(() => parseArgs(['s.exe']), /origins/);
   assert.throws(() => parseArgs(['s.exe', '--origins']), /value/);
