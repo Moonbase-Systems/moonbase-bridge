@@ -28,6 +28,7 @@ mod clock;
 mod film;
 mod folder;
 mod frame;
+mod hotkeys;
 mod list;
 mod live;
 mod loopback_state;
@@ -69,6 +70,7 @@ pub use frame::{
     ColorInfo, ColorMatrix, ColorRange, FramePixels, GpuShare, NtHandle, PixelFormat, Plane, SLOTS, SharedFrame,
     SlotGuard, VideoFrame,
 };
+pub use hotkeys::{Chord, Hotkeys, OnPress, can_register_hotkeys, is_bare_function_key, virtual_key};
 pub use list::{DeviceBackend, DeviceError, DeviceWatcher, NoDevices, POLL_INTERVAL, order};
 pub use live::{CapturePath, CpuReason, LiveError, LiveSink, LiveSource, LiveStatus, PathChoice, choose_path};
 pub use loopback_state::LoopbackState;
