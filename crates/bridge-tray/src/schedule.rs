@@ -69,7 +69,8 @@ mod tests {
             waits,
             [3600, 7200, 14_400, 28_800, 57_600, DAY_SECS, DAY_SECS, DAY_SECS]
         );
-        let huge = next_check(at(u64::MAX / 4), Some(at(1000)), u32::MAX, true).expect("due");
+        // Far ahead but within the range of the Windows clock.
+        let huge = next_check(at(4_000_000_000), Some(at(1000)), u32::MAX, true).expect("due");
         assert_eq!(huge.duration_since(at(1000)).expect("later").as_secs(), DAY_SECS);
     }
 

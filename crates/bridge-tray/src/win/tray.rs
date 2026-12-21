@@ -440,11 +440,9 @@ fn fill<const N: usize>(target: &mut [u16; N], text: &str) {
 
 /// Title and text of a balloon.
 ///
-/// TODO(lead, merge): switch to the Notice texts of `menu.rs`/`text.rs` once that function exists;
-/// this placeholder only prints the notice.
+/// Balloon title and text, in the tray's language.
 fn notice_text(notice: &Notice, language: Language) -> (String, String) {
-    let _ = language;
-    ("MoonBase Bridge".to_owned(), format!("{notice:?}"))
+    menu::notice_text(notice, language)
 }
 
 /// Balloon icon flag by notice.
