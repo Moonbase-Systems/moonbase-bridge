@@ -617,6 +617,9 @@ enum Phase {
 const PAINT_WAIT: Duration = Duration::from_secs(5);
 /// A check that failed (the script context was replaced) is made again after this.
 const PAINT_RETRY: Duration = Duration::from_millis(50);
+/// How long the block stays after the page said it drew two frames: the renderer has drawn them,
+/// but the compositor can still show the old document for a frame.
+const PAINT_SETTLE: Duration = Duration::from_millis(100);
 
 /// A reload that has not reached `DOMContentLoaded`.
 struct ReloadWait {
@@ -874,6 +877,7 @@ impl Engine {
                 // way, or a page still loading its first document, lifts it itself.
                 if count > 0
                     && page.reload.is_none()
+                    && page.painting.is_none()
                     && matches!(page.phase, Phase::Live)
                     && page.handle.hold.is_blocked()
                 {
@@ -899,6 +903,9 @@ impl Engine {
             Reload::OnReturn => page.handle.block_and_clear(),
             Reload::Interval => page.handle.hold.block(),
         }
+        // A check of the document before, or its time, must not lift the block of this reload.
+        page.painting = None;
+        page.paint_retry_at = None;
         page.reload = Some(ReloadWait {
             floor: page.latest_navigation,
             deadline: now + load_timeout,
@@ -1098,8 +1105,8 @@ impl Engine {
                     && page.painting.is_some()
                 {
                     if done {
-                        page.painting = None;
-                        page.lift(Instant::now());
+                        // `tick` lifts the block at this time.
+                        page.painting = Some(Instant::now() + PAINT_SETTLE);
                     } else {
                         page.paint_retry_at = Some(Instant::now() + PAINT_RETRY);
                     }
