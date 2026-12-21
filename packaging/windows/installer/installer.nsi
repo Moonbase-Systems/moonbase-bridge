@@ -38,6 +38,12 @@ SetCompressor ${COMPRESSOR}
 !define STOP_LNK_EN "Stop ${APP_NAME}"
 !define STOP_LNK_PL "Zatrzymaj ${APP_NAME}"
 
+; The icon of setup.exe and uninstall.exe. MUI wants these before MUI2.nsh is included.
+!ifdef ICON
+  !define MUI_ICON "${ICON}"
+  !define MUI_UNICON "${ICON}"
+!endif
+
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
