@@ -413,6 +413,14 @@ impl<O: Output> Shared<O> {
                 details: None,
             });
         }
+        if let ClientFrame::RecordingOpenFolder { .. } = frame {
+            // Bridge's executable answers this before it gets here: it owns the folder.
+            return Err(ErrorPayload {
+                code: ErrorCode::NotSupported,
+                message: "this Bridge cannot open the recording folder".to_owned(),
+                details: None,
+            });
+        }
         if let ClientFrame::MediaControl { payload, .. } = frame {
             return self.media_control(&payload.source_id, payload.action);
         }

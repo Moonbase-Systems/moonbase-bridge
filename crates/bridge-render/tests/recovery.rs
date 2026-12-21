@@ -14,8 +14,8 @@ use bridge_platform::{
 };
 use bridge_project::Project;
 use bridge_render::{
-    AssetDir, Compositor, Frame, FrameBus, Gpu, ProgramHooks, ProgramRenderer, RenderError, RendererSetup, Size,
-    SoftwareAdapter, SourceEvent,
+    AssetDir, BrowserEngine, Compositor, Frame, FrameBus, Gpu, ProgramHooks, ProgramRenderer, RenderError,
+    RendererSetup, Size, SoftwareAdapter, SourceEvent,
 };
 use bridge_session::{LoadedProject, ProgramView};
 use common::{
@@ -519,4 +519,77 @@ fn sources_report_device_lost_then_recovered() {
         "the session stayed open through the loss (D6)"
     );
     assert_eq!(rebuilds.load(Ordering::SeqCst), 1);
+}
+
+struct Counting(Arc<Mutex<Vec<SessionKey>>>, Arc<AtomicU32>);
+struct Page(Arc<AtomicU32>);
+impl Session for Page {}
+impl Drop for Page {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+impl SessionFactory for Counting {
+    fn open(&self, key: &SessionKey, _: LiveSink) -> Result<Box<dyn Session>, LiveError> {
+        self.0.lock().expect("opened").push(key.clone());
+        Ok(Box::new(Page(Arc::clone(&self.1))))
+    }
+}
+
+#[test]
+fn a_rebuilt_renderer_keeps_the_browser_engine() {
+    let Some(gpu) = gpu() else { return };
+    drop(gpu);
+    let opened: Arc<Mutex<Vec<SessionKey>>> = Arc::default();
+    let closed = Arc::new(AtomicU32::new(0));
+    let manager = Arc::new(SourceManager::manual(
+        Box::new(Counting(Arc::clone(&opened), Arc::clone(&closed))),
+        Duration::from_secs(10),
+        Duration::from_secs(2),
+    ));
+    let mut setup = RendererSetup::new(None, false);
+    setup.sources = Some(Arc::clone(&manager));
+    setup.browser_engine = Some(BrowserEngine { bridge_port: 9473 });
+    let size = Size::new(WIDTH, HEIGHT);
+    // The device is lost: the Program loop asks the setup for another compositor.
+    bridge_render::Rebuild::lost(&mut setup);
+    let mut compositor = bridge_render::Rebuild::rebuild(&mut setup, size, 5).expect("compositor");
+
+    let mut document = document_with(vec![scene(
+        RED,
+        json!({ "kind": "color", "color": "#000000" }),
+        vec![browser_element(10)],
+        &[],
+    )]);
+    document["project"]["sources"]
+        .as_array_mut()
+        .expect("sources")
+        .iter_mut()
+        .find(|source| source["id"] == BROWSER_SOURCE)
+        .expect("browser source")["url"] = json!("https://example.com/overlay");
+    let project = parse(document);
+    compositor.update_live(&project, project.scenes.first());
+    manager.sweep(Instant::now());
+    assert!(
+        matches!(opened.lock().expect("opened").as_slice(), [SessionKey::Browser(_)]),
+        "the rebuilt renderer opened the page"
+    );
+    // A sleeping renderer prunes with the same engine, so the page stays.
+    compositor.prune_live(&project, project.scenes.first());
+    manager.sweep(Instant::now() + Duration::from_secs(60));
+    assert_eq!(closed.load(Ordering::SeqCst), 0, "pruning kept the page");
+    // Without it the session would be let go and closed after its linger time.
+    compositor.prune_live(&project, None);
+    manager.sweep(Instant::now() + Duration::from_secs(60));
+    assert_eq!(closed.load(Ordering::SeqCst), 1);
+}
+
+const BROWSER_SOURCE: &str = "00000000-0000-4000-8000-000000000017";
+
+fn browser_element(id: u32) -> serde_json::Value {
+    let mut element = picture(id, [0.0, 0.0, 100.0, 100.0], "fill", 0.0, true);
+    element["type"] = json!("browser");
+    element["sourceId"] = json!(BROWSER_SOURCE);
+    element["settings"] = json!({});
+    element
 }

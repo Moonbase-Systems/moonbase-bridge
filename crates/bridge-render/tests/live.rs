@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 
 use bridge_contract::SourceError;
 use bridge_platform::{
-    ColorInfo, ColorMatrix, ColorRange, FramePixels, LiveError, LiveSink, LiveStatus, PixelFormat, Plane, Session,
-    SessionFactory, SessionKey, SourceManager, VideoFrame, VideoKey,
+    BrowserKey, ColorInfo, ColorMatrix, ColorRange, FramePixels, LiveError, LiveSink, LiveStatus, PixelFormat, Plane,
+    Session, SessionFactory, SessionKey, SourceManager, VideoFrame, VideoKey,
 };
 use bridge_project::{Project, Rate};
-use bridge_render::{Compositor, Frame, FrameBus, ProgramRenderer, Size, SourceEvent, layout};
+use bridge_render::{BrowserEngine, Compositor, Frame, FrameBus, ProgramRenderer, Size, SourceEvent, layout};
 use bridge_session::{LoadedProject, ProgramView};
 use common::{HEIGHT, WIDTH, assert_pixel, document_with, gpu, parse, scene, transform};
 use serde_json::{Value, json};
@@ -621,7 +621,11 @@ fn a_video_element_draws_the_frames_of_its_session() {
 
 /// The first `source.error` of the Program loop for `project`, after `fail` had the sinks.
 fn first_error(project: Project, fail: impl FnOnce(&Sinks)) -> Option<SourceError> {
-    let bench = bench()?;
+    first_error_on(bench()?, project, fail)
+}
+
+/// [`first_error`] on a bench the test made.
+fn first_error_on(bench: Bench, project: Project, fail: impl FnOnce(&Sinks)) -> Option<SourceError> {
     let scene = project.scenes[0].id.clone();
     let loaded = Arc::new(LoadedProject {
         revision: 1,
@@ -771,6 +775,56 @@ fn an_animation_video_plays_through_the_video_decoder() {
     }
 }
 
+/// Red as a decoder writes it: NV12, BT.709, limited range.
+fn red_video_frame(seq: u64) -> VideoFrame {
+    let mut data = vec![63; 16];
+    data.extend([102, 240].repeat(4));
+    VideoFrame {
+        seq,
+        captured_ns: 0,
+        width: 4,
+        height: 4,
+        color: ColorInfo {
+            matrix: ColorMatrix::Bt709,
+            range: ColorRange::Limited,
+        },
+        pixels: FramePixels::Cpu {
+            format: PixelFormat::Nv12,
+            data,
+            planes: vec![Plane { offset: 0, stride: 4 }, Plane { offset: 16, stride: 4 }],
+        },
+    }
+}
+
+#[test]
+fn turning_the_sound_on_keeps_the_picture() {
+    let Some(mut bench) = bench() else { return };
+    let silent = project_with_animation("video", "loop", true);
+    bench.settle(&silent);
+    let silent_key = only_key(&bench.sinks);
+    let sink = bench.sinks.0.lock().expect("sinks")[&silent_key].clone();
+    sink.publish(red_video_frame(1));
+    assert_pixel(&bench.render(&silent), 100, 50, [255, 0, 0, 255]);
+
+    // A channel of the mixer lists the source: the key has sound, so the element is another
+    // session of the same film.
+    let mut loud = silent.clone();
+    loud.audio_mixer.channels[0]
+        .source_ids
+        .push(bridge_contract::SourceId::from(ANIMATION_SOURCE));
+    // The manager thread has not opened the new session. The picture must not go in between.
+    let frame = bench.render(&loud);
+    assert_eq!(
+        bench.sinks.0.lock().expect("sinks").len(),
+        1,
+        "no new session was opened yet"
+    );
+    assert_pixel(&frame, 100, 50, [255, 0, 0, 255]);
+    bench.manager.sweep(Instant::now());
+    assert_eq!(bench.sinks.0.lock().expect("sinks").len(), 2, "the new session opened");
+    assert_pixel(&bench.render(&loud), 100, 50, [255, 0, 0, 255]);
+}
+
 #[test]
 fn an_animation_video_that_does_not_decode_is_reported_on_its_source() {
     let project = project_with_animation("video", "once", true);
@@ -796,21 +850,210 @@ fn a_gif_animation_asks_for_no_session() {
     assert!(bench.sinks.0.lock().expect("sinks").is_empty());
 }
 
-#[test]
-fn a_browser_is_still_unsupported() {
-    let mut element = screen(10, [0.0, 0.0, 200.0, 100.0], "fill");
+const BROWSER_SOURCE: &str = "00000000-0000-4000-8000-000000000017";
+const SECOND_BROWSER_SOURCE: &str = "00000000-0000-4000-8000-000000000117";
+const BRIDGE_PORT: u16 = 9473;
+/// Half red, premultiplied, in BGRA byte order.
+const HALF_RED: [u8; 4] = [0, 0, 128, 128];
+
+/// A bench whose Bridge has a browser engine.
+fn bench_with_engine() -> Option<Bench> {
+    let mut bench = bench()?;
+    bench.compositor.set_browser_engine(Some(BrowserEngine {
+        bridge_port: BRIDGE_PORT,
+    }));
+    Some(bench)
+}
+
+fn browser_element(id: u32, source: &str, [x, y, width, height]: [f64; 4], visible: bool) -> Value {
+    let mut element = screen(id, [x, y, width, height], "fill");
     element["type"] = json!("browser");
-    element["sourceId"] = json!("00000000-0000-4000-8000-000000000017");
+    element["sourceId"] = json!(source);
     element["settings"] = json!({});
-    let project = parse(document_with(vec![scene(
+    element["visibility"] = json!(visible);
+    element
+}
+
+/// A project of one scene on `background` with these elements. The browser source is `url` and
+/// `width` by `height`, and a second one is the same page.
+fn project_with_browsers(background: &str, url: &str, [width, height]: [f64; 2], elements: Vec<Value>) -> Project {
+    let mut document = document_with(vec![scene(
         2,
-        json!({ "kind": "color", "color": "#000000" }),
-        vec![element],
+        json!({ "kind": "color", "color": background }),
+        elements,
         &[],
-    )]));
-    let Some(error) = first_error(project, |_| panic!("no session for a browser")) else {
+    )]);
+    let sources = document["project"]["sources"].as_array_mut().expect("sources");
+    let first = sources
+        .iter_mut()
+        .find(|source| source["id"] == BROWSER_SOURCE)
+        .expect("browser source");
+    first["url"] = json!(url);
+    first["width"] = json!(width);
+    first["height"] = json!(height);
+    let mut second = first.clone();
+    second["id"] = json!(SECOND_BROWSER_SOURCE);
+    second["name"] = json!("Chat again");
+    sources.push(second);
+    parse(document)
+}
+
+fn browser_key(project: &Project) -> SessionKey {
+    let bridge_project::SourceKind::Browser(source) = &project.source(&BROWSER_SOURCE.into()).expect("source").kind
+    else {
+        panic!("not a browser");
+    };
+    SessionKey::Browser(
+        BrowserKey::new(source, (200, 100), BRIDGE_PORT)
+            .expect("an address")
+            .expect("a key"),
+    )
+}
+
+/// A page of `pixels.len()` columns and two rows, every row the same.
+fn page_frame(seq: u64, pixels: &[[u8; 4]]) -> VideoFrame {
+    let row: Vec<u8> = pixels.concat();
+    let data = [row.clone(), row].concat();
+    VideoFrame::bgra(
+        seq,
+        0,
+        u32::try_from(pixels.len()).expect("width"),
+        2,
+        pixels.len() * 4,
+        data,
+    )
+}
+
+impl Bench {
+    fn sink_of(&self, key: &SessionKey) -> LiveSink {
+        self.sinks
+            .0
+            .lock()
+            .expect("sinks")
+            .get(key)
+            .expect("session is open")
+            .clone()
+    }
+}
+
+#[test]
+fn a_browser_page_is_drawn_over_the_scene() {
+    let Some(mut bench) = bench_with_engine() else { return };
+    let project = project_with_browsers(
+        "#ffffff",
+        "https://example.com/overlay",
+        [200.0, 100.0],
+        vec![browser_element(10, BROWSER_SOURCE, [0.0, 0.0, 200.0, 100.0], true)],
+    );
+    bench.settle(&project);
+    let key = browser_key(&project);
+    bench.sink_of(&key).publish(page_frame(1, &[HALF_RED, HALF_RED]));
+    let frame = bench.render(&project);
+    // Premultiplied half red over white: 255, 127, 127.
+    assert_pixel(&frame, 100, 50, [255, 127, 127, 255]);
+}
+
+#[test]
+fn a_cropped_page_matches_studio() {
+    let Some(mut bench) = bench_with_engine() else { return };
+    // Studio's `browserCropPlacement` spec: a box of 150 by 100 over a page of 200 by 100 with a
+    // quarter cropped from the left has scale 1 and tx -50. The page is blue on its left half and
+    // red on its right half, so the box starts 50 pixels into the blue and the red begins 50
+    // pixels inside the box.
+    let project = project_with_browsers(
+        "#000000",
+        "https://example.com/overlay",
+        [200.0, 100.0],
+        vec![{
+            let mut element = browser_element(10, BROWSER_SOURCE, [0.0, 0.0, 150.0, 100.0], true);
+            element["crop"]["left"] = json!(0.25);
+            element
+        }],
+    );
+    bench.settle(&project);
+    bench
+        .sink_of(&browser_key(&project))
+        .publish(page_frame(1, &[BLUE, BLUE, RED, RED]));
+    let frame = bench.render(&project);
+    assert_pixel(&frame, 10, 50, [0, 0, 255, 255]);
+    assert_pixel(&frame, 100, 50, [255, 0, 0, 255]);
+    assert_pixel(&frame, 140, 50, [255, 0, 0, 255]);
+    assert_pixel(&frame, 175, 50, [0, 0, 0, 255]);
+
+    // Its second case: a page of 100 by 100 in a box of 200 by 100 is centred, scale 1, tx 50.
+    let square = project_with_browsers(
+        "#000000",
+        "https://example.com/overlay",
+        [100.0, 100.0],
+        vec![browser_element(10, BROWSER_SOURCE, [0.0, 0.0, 200.0, 100.0], true)],
+    );
+    let mut bench = bench_with_engine().expect("gpu");
+    bench.settle(&square);
+    bench
+        .sink_of(&browser_key(&square))
+        .publish(VideoFrame::bgra(1, 0, 2, 2, 8, [RED; 4].concat()));
+    let frame = bench.render(&square);
+    assert_pixel(&frame, 100, 50, [255, 0, 0, 255]);
+    assert_pixel(&frame, 40, 50, [0, 0, 0, 255]);
+    assert_pixel(&frame, 160, 50, [0, 0, 0, 255]);
+}
+
+#[test]
+fn a_hidden_browser_opens_no_page() {
+    let Some(mut bench) = bench_with_engine() else { return };
+    let project = project_with_browsers(
+        "#000000",
+        "https://example.com/overlay",
+        [200.0, 100.0],
+        vec![browser_element(10, BROWSER_SOURCE, [0.0, 0.0, 200.0, 100.0], false)],
+    );
+    bench.settle(&project);
+    bench.settle(&project);
+    assert!(bench.sinks.0.lock().expect("sinks").is_empty());
+}
+
+#[test]
+fn two_elements_share_one_page() {
+    let Some(mut bench) = bench_with_engine() else { return };
+    // Two sources with the same page, one element each: one page.
+    let project = project_with_browsers(
+        "#000000",
+        "https://example.com/overlay",
+        [200.0, 100.0],
+        vec![
+            browser_element(10, BROWSER_SOURCE, [0.0, 0.0, 100.0, 100.0], true),
+            browser_element(11, SECOND_BROWSER_SOURCE, [100.0, 0.0, 100.0, 100.0], true),
+        ],
+    );
+    bench.settle(&project);
+    assert_eq!(
+        bench.sinks.0.lock().expect("sinks").len(),
+        1,
+        "one page for two sources"
+    );
+    bench
+        .sink_of(&browser_key(&project))
+        .publish(page_frame(1, &[RED, RED]));
+    let frame = bench.render(&project);
+    assert_pixel(&frame, 50, 50, [255, 0, 0, 255]);
+    assert_pixel(&frame, 150, 50, [255, 0, 0, 255]);
+}
+
+#[test]
+fn a_browser_without_an_engine_is_unsupported() {
+    let project = project_with_browsers(
+        "#000000",
+        "https://example.com/overlay",
+        [200.0, 100.0],
+        vec![browser_element(10, BROWSER_SOURCE, [0.0, 0.0, 200.0, 100.0], true)],
+    );
+    let Some(bench) = bench() else { return };
+    let sinks = Arc::clone(&bench.sinks);
+    let Some(error) = first_error_on(bench, project, |_| panic!("no session for a browser without an engine")) else {
         return;
     };
     assert_eq!(error.code, "unsupported");
-    assert_eq!(error.source_id.as_ref(), "00000000-0000-4000-8000-000000000017");
+    assert_eq!(error.source_id.as_ref(), BROWSER_SOURCE);
+    // The factory's `open` was never called, so there is nothing to retry.
+    assert!(sinks.0.lock().expect("sinks").is_empty());
 }

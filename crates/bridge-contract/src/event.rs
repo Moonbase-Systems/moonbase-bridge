@@ -134,6 +134,31 @@ pub struct RuntimeStats {
     /// Program mix. `null` while Bridge does not mix. Added in 1.6.
     #[serde(default)]
     pub audio: Measured<AudioStats>,
+    /// The recording to a file. `null` while no recording is starting, running, or ending.
+    /// Absent before 1.13. Added in 1.13.
+    #[serde(default)]
+    pub recording: Measured<Box<RecordingStats>>,
+}
+
+/// What the recorder's own `ffmpeg` reports, in `runtime.stats`. The counters start again with
+/// each file. Added in 1.13.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingStats {
+    /// Size of the file so far, in bytes.
+    pub bytes: Measured<u64>,
+    /// Frames per second the recorder's `ffmpeg` writes.
+    pub fps: Measured<f64>,
+    /// Speed of the recorder's `ffmpeg`: 1 is real time.
+    pub speed: Measured<f64>,
+    /// Ticks the frame writer skipped because `ffmpeg` did not take frames in time.
+    pub skipped_frames: Measured<u64>,
+    /// Silence the writer added to the file because the mix was late.
+    pub filled_ms: Measured<u64>,
+    /// Sound dropped from the file because the mix ran ahead.
+    pub dropped_ms: Measured<u64>,
+    /// Free bytes on the disk of the recording folder, as read once a second.
+    pub free_bytes: Measured<u64>,
 }
 
 /// One meter reading in dB, floored at −60. Added in 1.6.
@@ -363,6 +388,11 @@ pub mod source_error_code {
     /// Several windows match the saved one and none is certain. Bridge shows nothing and Studio
     /// asks the operator to pick again. Added in 1.5.
     pub const WINDOW_AMBIGUOUS: &str = "window_ambiguous";
+    /// A browser page could not open or load: a refused address, no `DOMContentLoaded` in time,
+    /// or an error page. The message never holds the address. Added in 1.14.
+    pub const PAGE_FAILED: &str = "page_failed";
+    /// The browser process or the process of the page was lost. Added in 1.14.
+    pub const BROWSER_CRASHED: &str = "browser_crashed";
 }
 
 /// Body of `source.error`.
@@ -427,6 +457,7 @@ mod tests {
             sources: Vec::new(),
             previews: Measured(None),
             audio: Measured(None),
+            recording: Measured(None),
         };
         let value = serde_json::to_value(&stats).expect("serialize stats");
         assert_eq!(
@@ -445,6 +476,7 @@ mod tests {
                 "sources": [],
                 "previews": null,
                 "audio": null,
+                "recording": null,
             })
         );
     }
@@ -466,6 +498,21 @@ mod tests {
         assert!(stats.sources.is_empty());
         assert_eq!(stats.previews, Measured(None));
         assert_eq!(stats.audio, Measured(None));
+    }
+
+    #[test]
+    fn stats_without_recording_read_it_as_null() {
+        let stats: RuntimeStats = serde_json::from_value(json!({
+            "at": "2026-12-17T12:00:00Z",
+            "fps": null,
+            "bitrateKbps": null,
+            "speed": null,
+            "droppedFrames": null,
+            "cpuPercent": null,
+            "memoryBytes": null,
+        }))
+        .expect("1.12 stats");
+        assert_eq!(stats.recording, Measured(None));
     }
 
     #[test]

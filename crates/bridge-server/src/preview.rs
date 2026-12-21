@@ -147,29 +147,36 @@ fn preview_chunks(
     shutdown: watch::Receiver<bool>,
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send {
     let period = Duration::from_secs(1) / fps;
-    futures_util::stream::unfold((watch, shutdown), move |(watch, mut shutdown)| async move {
-        loop {
-            if *shutdown.borrow() {
-                return None;
-            }
-            tokio::select! {
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        return None;
-                    }
+    // Pictures go out on a fixed grid: the time to prepare one, and a timer that fires late, do not
+    // add to the period. A picture that takes longer than a period skips to the next slot.
+    let mut slots = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    slots.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    futures_util::stream::unfold(
+        (watch, shutdown, slots),
+        move |(watch, mut shutdown, mut slots)| async move {
+            loop {
+                if *shutdown.borrow() {
+                    return None;
                 }
-                () = tokio::time::sleep(period) => {}
+                tokio::select! {
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            return None;
+                        }
+                    }
+                    _ = slots.tick() => {}
+                }
+                let Some(frame) = watch.latest() else {
+                    continue;
+                };
+                let encoded = tokio::task::spawn_blocking(move || encode_jpeg(&frame, width)).await;
+                let Ok(Ok(jpeg)) = encoded else {
+                    continue;
+                };
+                return Some((Ok(multipart(&jpeg)), (watch, shutdown, slots)));
             }
-            let Some(frame) = watch.latest() else {
-                continue;
-            };
-            let encoded = tokio::task::spawn_blocking(move || encode_jpeg(&frame, width)).await;
-            let Ok(Ok(jpeg)) = encoded else {
-                continue;
-            };
-            return Some((Ok(multipart(&jpeg)), (watch, shutdown)));
-        }
-    })
+        },
+    )
 }
 
 fn multipart(jpeg: &[u8]) -> Bytes {
@@ -731,12 +738,15 @@ fn note_delivery(meter: &PreviewMeter, noticed: Option<(u64, Instant)>, seq: u64
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use axum::body::Bytes;
+    use futures_util::StreamExt;
 
     use super::{
-        PreviewMeter, PreviewPixels, clamp_source_preview_fps, encode_jpeg, next_preview_slot, should_send_preview,
+        PreviewMeter, PreviewPixels, PreviewWatch, clamp_source_preview_fps, encode_jpeg, next_preview_slot,
+        preview_chunks, should_send_preview,
     };
 
     fn count_sends(source_every: Duration, period: Duration, seconds: u64) -> u32 {
@@ -805,6 +815,35 @@ mod tests {
         assert!(meter.cached("other", 1, 960).is_none());
         assert!(meter.cached("src", 1, 640).is_none());
         assert!(meter.cached("src", 2, 960).is_none());
+    }
+
+    /// A picture that takes `cost` to prepare, like a JPEG on a slow machine.
+    struct SlowPicture {
+        cost: Duration,
+    }
+
+    impl PreviewWatch for SlowPicture {
+        fn latest(&self) -> Option<Arc<PreviewPixels>> {
+            std::thread::sleep(self.cost);
+            Some(Arc::new(PreviewPixels::memory(2, 2, vec![255; 16])))
+        }
+    }
+
+    #[tokio::test]
+    async fn preparing_a_program_picture_does_not_slow_the_preview() {
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let watch = Box::new(SlowPicture {
+            cost: Duration::from_millis(50),
+        });
+        let mut chunks = std::pin::pin!(preview_chunks(watch, 10, 160, shutdown));
+        let started = Instant::now();
+        for _ in 0..10 {
+            chunks.next().await.expect("open").expect("chunk");
+        }
+        let took = started.elapsed();
+        // Ten periods of 100 ms. Period plus cost would be 1.5 s.
+        assert!(took >= Duration::from_millis(950), "faster than asked for: {took:?}");
+        assert!(took < Duration::from_millis(1300), "the cost adds up: {took:?}");
     }
 
     #[test]

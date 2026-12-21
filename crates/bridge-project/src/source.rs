@@ -77,7 +77,10 @@ tagged_union!(SourceKind, "type", {
 });
 
 /// `browser` source.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+///
+/// `Debug` prints the address as scheme and host only: a page address often holds a secret (an
+/// alert box token), and a log line or a panic must never carry it.
+#[derive(Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserSource {
     /// Page address.
@@ -94,6 +97,55 @@ pub struct BrowserSource {
     pub audio: bool,
     /// When the page reloads.
     pub refresh_settings: BrowserRefresh,
+}
+
+impl std::fmt::Debug for BrowserSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BrowserSource")
+            .field("url", &address_origin(&self.url))
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("zoom", &self.zoom)
+            .field("audio", &self.audio)
+            .field("refresh_settings", &self.refresh_settings)
+            .finish()
+    }
+}
+
+/// The scheme and host of a page address, for logs: `https://example.com`. User, password, port,
+/// path, query and fragment are never part of it, and an address that has no `scheme://host` shape
+/// gives `<address>`.
+#[must_use]
+pub fn address_origin(address: &str) -> String {
+    let address = address.trim();
+    let Some((scheme, rest)) = address.split_once("://") else {
+        return "<address>".to_owned();
+    };
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte))
+    {
+        return "<address>".to_owned();
+    }
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or_default();
+    // Everything up to the last `@` is the user and the password.
+    let host_and_port = authority.rsplit('@').next().unwrap_or_default();
+    let host = if host_and_port.starts_with('[') {
+        host_and_port.split_inclusive(']').next().unwrap_or_default()
+    } else {
+        host_and_port.split(':').next().unwrap_or_default()
+    };
+    let plain = !host.is_empty()
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._[]:".contains(&byte));
+    if plain {
+        format!("{}://{}", scheme.to_ascii_lowercase(), host.to_ascii_lowercase())
+    } else {
+        "<address>".to_owned()
+    }
 }
 
 /// `browser.refreshSettings`.
@@ -369,4 +421,47 @@ const fn one_repeat() -> Option<u32> {
 
 const fn yes() -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn browser(url: &str) -> BrowserSource {
+        BrowserSource {
+            url: url.to_owned(),
+            width: 800.0,
+            height: 600.0,
+            zoom: 1.0,
+            audio: false,
+            refresh_settings: BrowserRefresh {
+                interval_ms: None,
+                refresh_on_activate: false,
+                bypass_cache: false,
+            },
+        }
+    }
+
+    #[test]
+    fn a_browser_source_debug_holds_scheme_and_host_only() {
+        let source = browser("https://user:pw@Alerts.Example.com:8443/box/SECRET?token=SECRET#SECRET");
+        let text = format!("{source:?}");
+        assert!(text.contains("https://alerts.example.com"), "{text}");
+        assert!(
+            !text.contains("SECRET") && !text.contains("user") && !text.contains("8443"),
+            "{text}"
+        );
+        // The kind that holds it, and the source around it, print the same way.
+        let kind = format!("{:?}", SourceKind::Browser(source));
+        assert!(!kind.contains("SECRET"), "{kind}");
+    }
+
+    #[test]
+    fn the_origin_of_an_address_is_scheme_and_host_or_nothing() {
+        assert_eq!(address_origin("http://[::1]:9473/x?y"), "http://[::1]");
+        assert_eq!(address_origin("not a url SECRET"), "<address>");
+        assert_eq!(address_origin("https://exa mple.com/SECRET"), "<address>");
+        assert_eq!(address_origin("https://%73ecret.example/"), "<address>");
+        assert_eq!(address_origin("https://a@b@host.example/"), "https://host.example");
+    }
 }

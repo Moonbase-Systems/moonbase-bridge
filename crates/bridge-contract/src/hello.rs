@@ -61,6 +61,10 @@ pub const FEATURE_SCENE_TRANSITIONS: &str = "scene_transitions";
 /// in Bridge's folder, and `recording.state` is sent. Added in 1.9.
 pub const FEATURE_RECORDING: &str = "recording";
 
+/// `capabilities.features` value: `recording.openFolder` opens the recording folder in the file
+/// manager. Sent only with `recording`, and only where Bridge can open a folder. Added in 1.13.
+pub const FEATURE_RECORDING_OPEN_FOLDER: &str = "recording_open_folder";
+
 /// `capabilities.features` value: `benchmark.start` and `benchmark.cancel` measure the renderer
 /// and each encoder, and `benchmark.state` is sent. Added in 1.10.
 pub const FEATURE_BENCHMARK: &str = "benchmark";
@@ -74,6 +78,11 @@ pub const FEATURE_VISUAL_AUDIO: &str = "visual_audio";
 /// `animation` source, and `media.state` is sent. Needs a renderer, the asset store and `ffmpeg`,
 /// not the mix. Added in 1.12.
 pub const FEATURE_MEDIA_CONTROL: &str = "media_control";
+
+/// `capabilities.features` value: a `browser` source shows its page on Program. Bridge advertises it
+/// with a renderer and the `WebView2` runtime of Windows. Without it a browser source is reported as
+/// `unsupported`. The page has no sound yet (a later `browser_audio`). Added in 1.14.
+pub const FEATURE_BROWSER_SOURCE: &str = "browser_source";
 
 /// A GPU adapter Bridge can render with. Added in 1.5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -38,11 +38,11 @@ fn animation_source<'a>(project: &'a Project, element: &SceneElement) -> Option<
     }
 }
 
-/// Whether `element` shows the frames of a live session: a screen, a camera, a video, or an
+/// Whether `element` shows the frames of a live session: a screen, a camera, a web page, a video, or an
 /// animation that is a video file. Every other element shows a picture or is drawn by itself.
 pub(crate) fn shows_live(project: &Project, element: &SceneElement) -> bool {
     match &element.kind {
-        ElementKind::Screen(_) | ElementKind::Camera(_) | ElementKind::Video(_) => true,
+        ElementKind::Screen(_) | ElementKind::Camera(_) | ElementKind::Video(_) | ElementKind::Browser(_) => true,
         ElementKind::Animation(_) => {
             animation_source(project, element).is_some_and(|source| source.media_kind == MediaKind::Video)
         }
@@ -247,8 +247,8 @@ fn fit(element: &SceneElement) -> Option<FitMode> {
         ElementKind::Screen(screen) => Some(screen.settings.fit.fit_mode),
         ElementKind::Image(image) => Some(image.settings.fit.fit_mode),
         ElementKind::Video(video) => Some(video.settings.fit.fit_mode),
-        // As Studio's `drawStill` and video path: contain.
-        ElementKind::Animation(_) => Some(FitMode::Contain),
+        // As Studio's `drawStill` and video path, and `browserCropPlacement`: contain.
+        ElementKind::Animation(_) | ElementKind::Browser(_) => Some(FitMode::Contain),
         _ => None,
     }
 }

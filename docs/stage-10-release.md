@@ -7,7 +7,7 @@ Przygotowanie pakietu `moonbase-bridge-<wersja>-windows-x64.zip`. **Nic nie jest
 - **Wersja z `autobuild-2026-12-03-12-48` zniknie.** BtbN trzyma 14 ostatnich dziennych buildów i ostatni build każdego miesiąca. Ten tag jest dziś czternasty. Następny build (około 12:45 UTC 17 grudnia) usuwa jego wydanie, a `just fetch-ffmpeg-win` przestaje działać w świeżym checkoucie i w CI. Zip trzeba pobrać wcześniej i trzymać poza repozytoriami.
 - **Exe z buildu debug nie ruszy na czystym Windowsie.** Importuje `VCRUNTIME140.dll`, która jest częścią Visual C++ Redistributable, a nie Windowsa. Pakiet linkuje CRT statycznie (`+crt-static`).
 - **Czcionki.** Inter, Roboto i Arimo mają licencję OFL 1.1 (tabele nazw wszystkich 12 plików). Żadna nie deklaruje Reserved Font Name. Dawne zdanie w `docs/stage-7-render.md` jest już poprawione w tym samym pliku.
-- **Repozytorium jest publiczne i nie ma licencji.** Artefakty workflowu publicznego repozytorium może pobrać każdy użytkownik GitHuba. Po scaleniu do `main` zadanie `build` wydawałoby kompresor i czcionki bez informacji o licencjach, więc dostają teraz `THIRD-PARTY-NOTICES.txt`.
+- **Repozytorium jest publiczne i nie miało licencji** (od 21 grudnia 2026 ma `MIT OR Apache-2.0`, decyzja 6 niżej). Artefakty workflowu publicznego repozytorium może pobrać każdy użytkownik GitHuba. Po scaleniu do `main` zadanie `build` wydawałoby kompresor i czcionki bez informacji o licencjach, więc dostają teraz `THIRD-PARTY-NOTICES.txt`.
 
 ## Decyzje
 
@@ -39,9 +39,9 @@ Przygotowanie pakietu `moonbase-bridge-<wersja>-windows-x64.zip`. **Nic nie jest
 4. Zadanie `notices` w CI.
 5. `tools/package-win.mjs` i `tools/check-package.mjs` z testami.
 6. `just package-win` i `just assemble-win`.
-7. `tools/smoke-win.mjs` i `just smoke-win` (napisane, nieuruchomione).
+7. `tools/smoke-win.mjs` i `just smoke-win`.
 8. `release.yaml` (szkic wydania po tagu `v*`), notices w `ci.yaml`, README.
-9. Sprawdzenie na Windowsie (orkiestrator, poza tym zadaniem).
+9. Sprawdzenie na Windowsie: automatyczna część zrobiona, reszta niżej.
 10. Link do pobrania w Studio (osobne zadanie).
 
 ## Wynik na Linuksie
@@ -53,19 +53,36 @@ Kroki 1 do 8 zrobione na Linuksie (cross-build przez cargo-xwin). Nic nie urucho
 - **Celowa porażka.** Ten sam build bez `+crt-static`, potem `just assemble-win`: sprawdzenie kończy się kodem 1 z komunikatami `moonbase-bridge.exe imports vcruntime140.dll` i `imports api-ms-win-crt-*.dll (heap, locale, math, runtime, stdio, string)`. Po przywróceniu flagi pakiet przechodzi.
 - **Odstępstwo od planu.** Generator cargo-about nie znajduje plików licencji pisanych małymi literami (`license-mit` w 12 crate'ach `windows*`) ani niestandardnego pliku `libm`. Zamiast dopisywać je do ręcznej listy, `about.toml` ma dla nich wpisy `clarify` z sumą kontrolną pliku: zmieniony plik zatrzymuje generowanie. Ręcznie zostają tylko `harfrust`, `profiling` i `spirv`.
 
+## Wynik na Windows (17 grudnia 2026)
+
+`just package-win` i `just smoke-win` na Windows 11, pakiet `-dev` z rozpakowanego zipa, port 9673: wszystkie sprawdzenia przeszły.
+
+- Bridge z pakietu odpowiada z wersją `0.1.0` i znajduje `ffmpeg.exe` z własnego folderu.
+- Wbudowany adres Studio jest wpuszczany, obcy nie.
+- Druga instancja na tym samym porcie sama się kończy, a pierwsza działa dalej.
+- **Zmiana:** gdy Bridge nie może wystartować, powód trafia do logu („bridge cannot run and exits”). Wcześniej szedł tylko na stderr, którego wersja release nie pokazuje.
+
 ## Czego nie sprawdzono
 
-- Zachowania na Windowsie: podwójne kliknięcie, druga instancja, `stop-bridge.cmd`, SmartScreen dla plików ze zipa, Bridge na runnerze GitHuba bez GPU.
+- Na Windowsie: podwójne kliknięcie, `stop-bridge.cmd`, SmartScreen dla plików ze zipa, czysty komputer bez narzędzi programisty, Bridge na runnerze GitHuba bez GPU.
 - Czy każdy z 91 wpisów `scripts.d` BtbN przypina swoje źródło. Przeczytano tylko x264.
-- Nagłówków produkcyjnych Studio (`nuxt-security`: `img-src 'self' data:`, `camera: []`) w działaniu. Z konfiguracji wynika, że `/program.mjpeg` i kamery przeglądarki byłyby zablokowane. To osobne zadanie przed wydaniem.
 - Tego, jak przeglądarki pytają dziś o dostęp do sieci lokalnej.
 - Punkty GPL pochodzą z licencji, FSF FAQ i ffmpeg.org. To nie jest porada prawna.
 - Workflow `release.yaml` nigdy nie był uruchomiony.
 
+## Nagłówki produkcyjne Studio (19 grudnia 2026)
+
+Poprawione w Studio na `dev` 16 grudnia (`config/security.ts`). Sprawdzone 19 grudnia na buildzie produkcyjnym zbudowanym jak w Dockerfile (warstwa `moonbase-core` z GitHuba), uruchomionym lokalnie na porcie 3100:
+
+- `Permissions-Policy`: `camera=(self), display-capture=(self), fullscreen=(self), microphone=(self)`.
+- `Content-Security-Policy`: `img-src 'self' data: blob: https: http://127.0.0.1:9473`, bez `connect-src`, więc `fetch` i WebSocket do Bridge nie są ograniczone.
+- **`upgrade-insecure-requests` nie dotyka Bridge.** W Chromium 160 (headless) `fetch` do `/health`, obraz `/program.mjpeg` i WebSocket `/ws` na `127.0.0.1:9473` zostały na `http`/`ws`. Obraz z innego hosta (`http://example.test`) poszedł na `https`, więc dyrektywa działała.
+
+Nie sprawdzono: Firefoksa i Safari, prawdziwej strony HTTPS (strona testowa była na `http`, a przeglądarka może traktować adres lokalny inaczej ze strony HTTPS) i pytania przeglądarki o dostęp do sieci lokalnej, połączenia z Bridge, który wpuszcza adres produkcyjny.
+
 ## Poza etapem
 
 - Łagodne zamknięcie przez nazwane zdarzenie w `shutdown.rs` (wymaga `unsafe` i odbioru na Windowsie).
-- Gdy Bridge nie może wystartować (np. port zajęty), błąd idzie tylko na stderr, którego wersja release nie pokazuje. Zapis do logu to mała zmiana w `main.rs`.
 - Pakiety arm64 i Linux.
 
 ## Decyzje właściciela
@@ -75,7 +92,7 @@ Kroki 1 do 8 zrobione na Linuksie (cross-build przez cargo-xwin). Nic nie urucho
 3. **Produkcyjny adres Studio** jako zmienna `STUDIO_ORIGIN` i sprawdzenie pytania przeglądarki o sieć lokalną na tym adresie.
 4. **Podpisywanie kodu:** certyfikat lub usługa, albo zgoda na ostrzeżenia Windowsa.
 5. **Wersja:** workspace ma `0.1.0`.
-6. **Licencja samego Bridge:** repozytorium jej nie ma, więc użytkownicy nie mają określonych warunków. Nie mogą one ograniczać praw z GPL do FFmpeg.
+6. **Licencja samego Bridge:** zdecydowano 21 grudnia 2026: `MIT OR Apache-2.0` (pliki `LICENSE-MIT` i `LICENSE-APACHE`, w pakiecie jako `.txt`). Wersja v0.1.0 wychodzi niepodpisana. Licencja nie ogranicza praw z GPL do FFmpeg.
 7. **Binarka FFmpeg:** hostować przypięty zip (`FFMPEG_WIN_URL`) czy przypiąć nowszy (np. `autobuild-2026-11-30-12-45`, `n8.1.3-1018-g945159fc5b`, binarka, której etap 9 nie mierzył).
 8. **Źródła FFmpeg (GPLv3):** kto rozdaje `ffmpeg.exe`, musi dać pełne pasujące źródła, także bibliotek. Inny serwer jest dozwolony z jasnym opisem, ale musi działać tak długo, jak oferowana jest binarka. Linki zależą od osób trzecich, własne archiwum jest bezpieczniejsze. `download.sh` BtbN zbiera biblioteki, ale uruchamia ich obraz Dockera, więc żaden krok agenta tego nie robi.
 9. **Środowisko Microsoftu:** Microsoft pozwala redystrybuować je tylko licencjonowanym użytkownikom Visual Studio. Build release używa runnera Windows z GitHuba. Trzeba potwierdzić, że warunki to pokrywają.

@@ -47,6 +47,56 @@ Operator pauzuje, zatrzymuje, wznawia i restartuje film. Plan: `plans-stage10/pl
 
 `just av-check-win media-control`, `media-control-click` i `media-control-hold` (około 4 minuty razem). Granice w `tools/video-sound.mjs` to wartości początkowe: pauza ma dać nieruchomy obraz i ciszę w ciągu 200 ms, ten sam dekoder po Play, zgodność obrazu i dźwięku po Play i Restart (średnia 16 ms, para 40 ms), największy skok próbki najwyżej 1,1 raza skoku stałego tonu, Restart poniżej 500 ms, Stop i Play poniżej 100 ms (mierzone w `audio.levels`, które przychodzą co około 67 ms, więc to granica gruba). Blokada musi przeżyć zmianę suwaka, wyłączenie i włączenie dźwięku oraz 15 s w innej scenie. Trzask przy wznowieniu: wznowiony dźwięk zaczyna od próbki w fazie tonu, której pauza nie zna, więc krok przy wznowieniu może być duży. Przebieg `media-control-click` to zmierzy, a wynik trzeba obejrzeć.
 
+## Zmiana dźwięku i powrót sceny nie zrywają obrazu
+
+Błąd: gdy w warstwie wideo włączono albo wyłączono dźwięk (to inny klucz sesji, ten sam film), albo scena wracała po zamknięciu sesji, Program pokazywał na chwilę tło, a potem film skakał do starego miejsca albo do początku. Dwie przyczyny: nowa sesja startowała bez obrazu, a miejsce filmu zapisywało się dopiero przy zamknięciu sesji.
+
+- **Obraz.** `SourceManager` daje nowej sesji filmu ostatni obraz tego filmu (`LiveSink::seed_frame`): z otwartej sesji tego samego filmu (najwyższy `seq`) albo z jednego z czterech ostatnio zamkniętych filmów. Obraz z zamkniętej sesji dostaje `seq` 0, czyli starszy niż każda klatka dekodera. Stop i Restart zapominają obraz filmu, którego nikt nie pokazuje. `restart_on_activate` jest poza tym.
+- **Zamykanie.** Sesja bez odbiorców, której film pokazuje inna sesja (drugi dźwięk), zamyka się od razu przy najbliższym zamiataniu (do 250 ms), nie po 10 s. Gdy obie mają odbiorców, żadna się nie zamyka.
+- **Miejsce.** Dekoder zapisuje miejsce po każdej klatce, przy końcu filmu i przy wzięciu restartu, a nie przy zamknięciu. Stara sesja nie nadpisuje już nowszego miejsca, a film zakończony zostaje zakończony po zmianie dźwięku. `restart_on_activate` zapisuje jak dotąd przy zamknięciu.
+- **Wstrzymany film.** Pierwsza klatka sesji otwartej z zapisanego miejsca, gdy film jest wstrzymany (`Paused`) i ujście ma już obraz, nie jest publikowana: to ta sama klatka, zaokrąglona do klatek pliku. Stop publikuje zawsze.
+
+**Odstępstwo od planu.** Obraz z zamkniętej sesji ma `seq` 0, bo test `a_closed_video_resumes_where_it_stopped` czeka na pierwszą klatkę przez `next_frame(.., 0)`, a z obrazem o starym `seq` wracałby od razu, przed drugim dekodowaniem. Obraz z otwartej sesji zachowuje `seq`, więc renderer nie wgrywa go drugi raz.
+
+**Start ze środka filmu.** Windows pokazał starszy błąd, ukryty przez złe miejsce filmu. Około połowy miejsc między dwiema klatkami dawało w strumieniu AVI pustą pierwszą klatkę (140 z 288 w `ffmpeg` 6.1, 42 z 88 w 8.1.4). Bridge kończył wtedy dekodowanie, a zapisane miejsce psuło każdą następną próbę. Filtr `fps` ma teraz `start_time=0` i pustych klatek nie ma. Miejsce za ostatnią klatką, po którym `ffmpeg` 8 kończy się błędem, przenosi film na początek. Plik naprawdę zepsuty nadal daje `decode_failed`.
+
+**Wyniki na Windows (17 grudnia 2026, RX 9070 XT, drugi Bridge na porcie 9573).**
+
+| Przypadek | Przed poprawką | Po poprawce |
+| --- | --- | --- |
+| `media-control-switch`, najkrótszy odstęp błysków (limit 1933 ms) | 834 ms | 2000 ms |
+| `media-control-hold`, nieruchomy obraz (limit 36 s) | 23,0 s | 39,2 s, sam i po innych przypadkach |
+
+`media-control`, `-once`, `-click`, `video-sound-hidden` i `-idle` przeszły. `video-sound-scene` raz nie przeszedł (117 ze 118 sprawdzeń w przebiegu): cięcie trafiło 0,1 s po początku błysku, a błysk jest biały tak jak druga scena, więc test zaliczył do niej resztkę błysku z jego dźwiękiem. Dane nagrania to potwierdzają: dźwięk uciął się z obrazem. Dwa kolejne przebiegi są czyste. Testu nie zmieniono, więc może się to powtórzyć.
+
+**Pełny domyślny `av-check` na połączonej wersji (17 grudnia 2026):** 526 z 528 sprawdzeń. Oba pozostałe są wyjaśnione i nie wynikają z tej poprawki:
+
+- `media-control`, „silent while held”: pauza trafiła w błysk. Wymuszona pauza w błysku daje ten sam wynik (15,1 s i dwa piknięcia), a nagranie pokazuje jedno piknięcie przecięte pauzą: 0,08 s, ponad 11 s ciszy i reszta po Play. Film działa dobrze, myli się ocena. Testu nie zmieniono.
+- `video-sound-idle`, „a decoder runs with no renderer consumer”: dwa dekodery, gdy przypadek idzie po `video-sound-fps`. Wersja sprzed poprawki (238a764) daje to samo. Uśpiony renderer trzyma subskrypcje poprzedniej sceny do następnej klatki. Do poprawy osobno.
+
+**Oba wyjaśnione przypadki są poprawione (zmiany w kodzie, nie w limitach):**
+
+- `video-sound-idle` po `video-sound-fps`: uśpiony renderer Program puszcza teraz źródła, których bieżąca scena już nie pokazuje (`LiveTextures::retain_wanted`, `Compositor::prune_live`). Woła to `Loop::wait_for_demand` przy zasypianiu i co 250 ms, gdy zmienił się dokument lub scena. Nigdy nic nie otwiera, a źródła nadal pokazane zostają. Odzyskiwanie po utracie urządzenia (`held`, `abandon`, `recovery`) bez zmian. Testy GPU w `bridge-render/tests/program.rs`: trzy nowe, uruchomione lokalnie.
+- `media-control`, „silent while held”: `judgeHeld` dostaje dźwięk (`{ sound }`) i dwa piknięcia w przerwie liczy za jedno przecięte pauzą, gdy spełnione są wszystkie cztery warunki: pierwsze jest o okres po początku przerwy, jest krótsze niż całe, razem dają całe z dokładnością nowego limitu `cutBeepMs` (20 ms), a drugie leży tam, gdzie postawi je wznowiony film. Bez dźwięku wynik jak dawniej.
+- `video-sound-scene`, cięcie w środku błysku: dokument `cut` ma szarą drugą scenę (`#c8c8c8`, luma około 188 wobec 235 błysku). `changeInRun` znajduje pierwszą próbkę poniżej 212 po początku pasa, najwyżej 0,2 s i dwie klatki dalej, a `judgeSilence` liczy okno od tego momentu (`changedAt`). Limity bez zmian. `video-sound-hidden` ma ten sam ukryty problem (tło `Video` jest białe), jeszcze nietknięty.
+
+- `video-sound-scene`, przenikanie i powrót filmu w błysku (dopisane 20 grudnia po przebiegach na Windows): w 7 z 12 przebiegów przenikanie zaczynało się w trakcie błysku, bo polecenie zmiany sceny trafia w rytm filmu. Przejście trzyma wtedy błysk jako obraz wychodzący, a biały błysk przechodzący w białą scenę wygląda jak jeden pas, więc okno ciszy zaczynało się od początku błysku. Dźwięk urywał się przy starcie przejścia (0,011 do 0,151 s po początku błysku), czyli dobrze. Porażka była wtedy, gdy przejście zaczęło się później niż 100 ms po błysku (4 z 12). Teraz oba dokumenty mają szarą drugą scenę, pasy liczą się od 102 (połowa od czerni 16 do szarości 188, jak 126 dla bieli), a `fadeStartInRun` bierze klatkę przed tą, w której zatrzymany błysk ciemnieje o ponad 2, i dodaje połowę przenikania, jak przy przenikaniu z czerni. Przy cięciu nieudany przebieg miał okno o 166 ms (długość błysku) dłuższe niż wszystkie 17 pozostałych (7900 ms): film wrócił z błyskiem i jego piknięcie liczyło się do szarej sceny. `returnInRun` kończy okno na początku jasnego końca pasa, gdy trwa najwyżej 0,2 s i dwie klatki. Dźwięk zaczęty przed powrotem filmu nadal jest błędem.
+
+**Na Windows 20 grudnia 2026** (gałąź `fix/idle-renderer`, osobny Bridge):
+
+- `video-sound-fps video-sound-idle`: 42 z 42. Po `video-sound-fps` działa jeden dekoder.
+- `video-sound-idle video-sound-hidden video-sound-scene media-control media-control-hold`: 92 z 93, porażka to przenikanie w błysku opisane wyżej (przed jego poprawką). `media-control` i `media-control-hold`: „silent while held” przechodzi.
+- `cargo test -p bridge-render` na Windows z prawdziwą kartą: wszystkie przechodzą, w tym trzy nowe testy uśpionego renderera.
+- `video-sound-scene` 12 razy z nową oceną: 12 z 12. Siedem przenikań trafiło w błysk; ocena przesunęła start o 0,28 do 0,38 s, a okna ciszy (7299 do 7350 ms) mają tę samą długość co przy przenikaniach z czerni.
+
+Nie sprawdzono na Windows: cięcia w błysk i powrotu filmu z błyskiem przy cięciu. Żadne z 24 cięć nie trafiło w błysk, więc `changeInRun` i `returnInRun` sprawdzają tylko testy w `tools/video-sound.test.mjs`. `video-sound-hidden` ma ten sam ukryty problem z białym tłem i nie jest zmieniony. Pełnego domyślnego przebiegu na tej gałęzi nie powtórzono.
+
+**Czego nie sprawdzono.**
+- Pamięci: 1080p NV12 to około 3 MB na zachowany obraz, 4K BGRA około 33 MB, najwyżej cztery filmy (do około 133 MB). Kopia przy zamknięciu sesji dzieje się poza blokadą menedżera, ale nie mierzono jej czasu.
+- Powrotu do pierwszego dźwięku w ciągu 250 ms: stara sesja może jeszcze istnieć i film cofnie się o tyle.
+- Pierwsza pętla po starcie z zapisanego miejsca używa dawnej drogi bez `-stream_loop`, więc przy końcu pliku obraz może na chwilę stanąć (jak przy powrocie sceny przed tą zmianą).
+- Wyścigu zatrzymania w chwili zamknięcia sesji (zapis domyślnego miejsca przy oczekującym restarcie) nie da się wywołać w teście bez zegara: kod jest, testu nie ma.
+
 ## Pozycja filmu w `audio.levels` (`positionMs`, kontrakt 1.12)
 
 Kanał z dokładnie jednym filmem niesie `positionMs`: miejsce w filmie dźwięku, który właśnie wychodzi z odsłuchu. Studio prowadzi po nim swoją wyciszoną kopię filmu na płótnie.
@@ -114,7 +164,17 @@ Wszystkie pary mieszczą się w 40 ms i nic nie rośnie od pierwszej pętli do o
 
 ## Czego nie sprawdzono
 
-- Dwugodzinnego `video-sound-long` i słuchania odsłuchu (`--monitor`).
+- Słuchania odsłuchu (`--monitor`). Dwugodzinny `video-sound-long` jest sprawdzony (niżej).
 - Plików układu od właściciela (dwa prawdziwe projekty) jeszcze nie ma.
 - Testu `flash_and_beep_stay_together_when_the_sound_is_shorter_than_the_picture` nie uruchomiono na `ffmpeg` 8: lokalnie jest 6.1.1 i test się pomija z komunikatem. Na Windows z przypiętym `ffmpeg.exe` powinien się wykonać.
 - Bridge ogłasza `visual_audio` tylko z miksem, rendererem, otwartym magazynem assetów i `ffmpeg` (testy w `main.rs`), a na Linuksie miks się nie ogłasza, więc cechy nie widać poza Windows.
+
+## Dwie godziny na Windows (19 grudnia 2026)
+
+`just av-check-win video-sound-long --minutes 120 --allow-running`, wersja z `dev` (7f03dcd), osobny Bridge: **38 z 38.** Film z dźwiękiem w pętli na transmisji przez 120 minut.
+
+- Na początku, w środku i na końcu po 29 błysków z piknięciem. Średnia dźwięk minus obraz −1,3, −0,7 i −1,8 ms, najgorsza para 15,2 ms (limit 40 ms). Średnie początek do środka 0,6 ms, początek do końca −0,5 ms.
+- Pamięć prywatna Bridge 576,9 do 577,2 MB, uchwyty 469 do 471. `filledMs`, `droppedMs` i pominięte klatki: 0. Transmisja bez błędu RTMP.
+- Rdzenie: Bridge 0,07, `ffmpeg` 0,04. Prędkość kodera od 0,871 do 1, dryf zegara od −2,7 do 0,4 ppm.
+
+Log: `plans-stage10/win-logs/long-video.log` poza repozytorium.

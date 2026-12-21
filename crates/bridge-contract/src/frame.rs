@@ -52,6 +52,7 @@ pub const CLIENT_COMMANDS: &[&str] = &[
     "overlay.voice.gain",
     "recording.start",
     "recording.stop",
+    "recording.openFolder",
     "benchmark.start",
     "benchmark.cancel",
     "media.control",
@@ -131,6 +132,10 @@ pub enum ClientFrame {
     /// Finish the recording. Added in 1.9.
     #[serde(rename = "recording.stop")]
     RecordingStop { id: RequestId, payload: Empty },
+    /// Open Bridge's recording folder in the file manager of the machine Bridge runs on. Carries
+    /// nothing: Bridge opens its own folder and never one a client names. Added in 1.13.
+    #[serde(rename = "recording.openFolder")]
+    RecordingOpenFolder { id: RequestId, payload: Empty },
     /// Measure the renderer and each encoder. Carries no numbers: Bridge decides what to measure.
     /// Added in 1.10.
     #[serde(rename = "benchmark.start")]
