@@ -1,0 +1,154 @@
+
+7-Zip 23.01 (x64) : Copyright (c) 1999-2023 Igor Pavlov : 2023-06-20
+ 64-bit locale=C.UTF-8 Threads:16 OPEN_MAX:1048576
+
+Scanning the drive for archives:
+1 file, 52333714 bytes (50 MiB)
+
+Listing archive: /tmp/claude-1000/inst-out/moonbase-bridge-0.1.0-windows-x64-setup.exe
+
+--
+Path = /tmp/claude-1000/inst-out/moonbase-bridge-0.1.0-windows-x64-setup.exe
+Type = Nsis
+Physical Size = 52333714
+Method = LZMA:26
+Solid = +
+Headers Size = 61300
+Embedded Stub Size = 117248
+SubType = NSIS-3 Unicode
+
+----------
+Path = $PLUGINSDIR/System.dll
+Size = 29184
+Packed Size = 52216462
+Modified =
+Attributes =
+Method = LZMA:26
+Solid = +
+Offset = 0
+
+Path = $PLUGINSDIR/nsExec.dll
+Size = 10752
+Packed Size =
+Modified =
+Attributes =
+Method = LZMA:26
+Solid = +
+Offset = 29188
+
+Path = $PLUGINSDIR/modern-wizard.bmp
+Size = 26494
+Packed Size =
+Modified = 2023-07-14 11:13:20.0000000
+Attributes =
+Method = LZMA:26
+Solid = +
+Offset = 39944
+
+Path = $PLUGINSDIR/nsDialogs.dll
+Size = 14336
+Packed Size =
+Modified =
+Attributes =
+Method = LZMA:26
+Solid = +
+Offset = 66442
+
+Path = moonbase-bridge.exe
+Size = 21905408
+Packed Size =
+Modified = 2026-12-21 02:41:42.0000000
+Attributes =
+Method = LZMA:26
+Solid = +
+Offset = 80782
+
+Path = ffmpeg.exe
+Size = 167926272
+Packed Size =
+Modified = 2026-12-21 02:41:42.0000000
+Attributes =
+Method = LZMA:26
+Solid = +
+Offset = 21986194
+
+Path = stop-bridge.cmd
+Size = 342
+Packed Size =
+Modified = 2026-12-21 02:41:42.0000000
+Attributes =
+Method = LZMA:26
+Solid = +
+Offset = 189912470
+
+Path = README.txt
+Size = 4400
+Packed Size =
+Modified = 2026-12-21 02:41:42.0000000
+Attributes =
+Method = LZMA:26
+Solid = +
+Offset = 189912816
+
+Path = THIRD-PARTY-NOTICES.txt
+Size = 277539
+Packed Size =
+Modified = 2026-12-21 02:41:42.0000000
+Attributes =
+Method = LZMA:26
+Solid = +
+Offset = 189917220
+
+Path = LICENSE-MIT.txt
+Size = 1073
+Packed Size =
+Modified = 2026-12-21 02:41:42.0000000
+Attributes =
+Method = LZMA:26
+Solid = +
+Offset = 190194763
+
+Path = LICENSE-APACHE.txt
+Size = 9723
+Packed Size =
+Modified = 2026-12-21 02:41:42.0000000
+Attributes =
+Method = LZMA:26
+Solid = +
+Offset = 190195840
+
+Path = SHA256SUMS
+Size = 776
+Packed Size =
+Modified = 2026-12-21 02:41:42.0000000
+Attributes =
+Method = LZMA:26
+Solid = +
+Offset = 190205567
+
+Path = licenses/FFmpeg-LICENSE.txt
+Size = 35147
+Packed Size =
+Modified = 2026-12-21 02:41:42.0000000
+Attributes =
+Method = LZMA:26
+Solid = +
+Offset = 190206347
+
+Path = licenses/Rust-COPYRIGHT-library.html
+Size = 1512520
+Packed Size =
+Modified = 2026-12-21 02:41:42.0000000
+Attributes =
+Method = LZMA:26
+Solid = +
+Offset = 190241498
+
+Path = uninstall.exe
+Size =
+Packed Size =
+Modified =
+Attributes =
+Method = LZMA:26
+Solid = +
+Offset = 191754022
