@@ -32,6 +32,11 @@ const WIDTH_DEFAULT: u32 = 640;
 const WIDTH_MIN: u32 = 160;
 const WIDTH_MAX: u32 = 1280;
 
+/// The scene preview (`GET /preview.mjpeg`): the renderer draws it at most 10 times a second, so a
+/// client gets no more, and it is half the width of the largest Program preview.
+const SCENE_FPS_MAX: u32 = 10;
+const SCENE_WIDTH_MAX: u32 = 640;
+
 const BOUNDARY: &str = "frame";
 
 /// One downscaled frame, RGBA, premultiplied.
@@ -122,15 +127,52 @@ pub(crate) async fn program_mjpeg<A>(
     headers: HeaderMap,
     Query(query): Query<PreviewQuery>,
 ) -> Response {
+    let limits = StreamLimits {
+        fps_default: FPS_DEFAULT,
+        fps_max: FPS_MAX,
+        width_max: WIDTH_MAX,
+    };
+    mjpeg(&state, &headers, &query, state.preview.as_ref(), limits)
+}
+
+pub(crate) async fn scene_mjpeg<A>(
+    State(state): State<AppState<A>>,
+    headers: HeaderMap,
+    Query(query): Query<PreviewQuery>,
+) -> Response {
+    let limits = StreamLimits {
+        fps_default: SCENE_FPS_MAX,
+        fps_max: SCENE_FPS_MAX,
+        width_max: SCENE_WIDTH_MAX,
+    };
+    mjpeg(&state, &headers, &query, state.scene_preview.as_ref(), limits)
+}
+
+/// What a JPEG stream of renderer frames lets a client ask for.
+#[derive(Clone, Copy)]
+struct StreamLimits {
+    fps_default: u32,
+    fps_max: u32,
+    width_max: u32,
+}
+
+/// The stream both endpoints send, from `source`; `404` without one.
+fn mjpeg<A>(
+    state: &AppState<A>,
+    headers: &HeaderMap,
+    query: &PreviewQuery,
+    source: Option<&PreviewSource>,
+    limits: StreamLimits,
+) -> Response {
     if let OriginDecision::Reject(origin) = decide_origin(&state.origins, headers.get(axum::http::header::ORIGIN)) {
         tracing::warn!(origin, "rejected preview origin");
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Some(preview) = state.preview.clone().map(|source| source.0) else {
+    let Some(preview) = source.map(|source| Arc::clone(&source.0)) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let fps = query.fps.unwrap_or(FPS_DEFAULT).clamp(FPS_MIN, FPS_MAX);
-    let width = query.width.unwrap_or(WIDTH_DEFAULT).clamp(WIDTH_MIN, WIDTH_MAX);
+    let fps = query.fps.unwrap_or(limits.fps_default).clamp(FPS_MIN, limits.fps_max);
+    let width = query.width.unwrap_or(WIDTH_DEFAULT).clamp(WIDTH_MIN, limits.width_max);
     let watch = preview.watch(width);
     let body = axum::body::Body::from_stream(preview_chunks(watch, fps, width, state.shutdown.clone()));
     (

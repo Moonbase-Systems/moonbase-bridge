@@ -48,6 +48,13 @@ pub(crate) fn admit(shown: impl IntoIterator<Item = (u32, u32)>, page: (u32, u32
     })
 }
 
+/// Whether one more page of `page` pixels fits beside the pages `shown`, by the limits
+/// [`SourceManager`](crate::SourceManager) applies. The scene preview asks before it opens a page,
+/// so that it takes no room a Program page needs.
+pub fn pages_fit(shown: impl IntoIterator<Item = (u32, u32)>, page: (u32, u32)) -> bool {
+    admit(shown, page).is_ok()
+}
+
 /// Where the browser engine keeps its files, and which port is Bridge's own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserSettings {

@@ -3,6 +3,7 @@
 mod common;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,7 @@ use bridge_platform::{
     LiveError, LiveSink, MediaClock, Session, SessionFactory, SessionKey, SourceManager, TickHint, VideoFrame,
 };
 use bridge_project::Project;
-use bridge_render::{Compositor, Frame, FrameBus, ProgramRenderer, Size};
+use bridge_render::{Compositor, Frame, FrameBus, PreviewSubscription, ProgramHooks, ProgramRenderer, Size};
 use bridge_session::{LoadedProject, ProgramView};
 use common::{HEIGHT, WIDTH, document_with, gpu, parse, project_with, scene, transform};
 use serde_json::json;
@@ -886,4 +887,412 @@ fn a_sleeping_program_opens_nothing_and_wakes_with_the_new_source() {
         frame.pixel(100, 50) == [255, 0, 0, 255]
     });
     assert!(drawn.is_some(), "the new display is not drawn");
+}
+
+// ---- The scene preview ----
+
+const CLEAR_RED: [u8; 4] = [255, 0, 0, 255];
+const CLEAR_BLUE: [u8; 4] = [0, 0, 255, 255];
+
+/// Sessions of screens and films, with every open kept.
+#[derive(Default)]
+struct Opened(Mutex<Vec<(SessionKey, LiveSink)>>);
+
+impl Opened {
+    fn count(&self, key: &SessionKey) -> usize {
+        self.0
+            .lock()
+            .expect("opened")
+            .iter()
+            .filter(|(open, _)| open == key)
+            .count()
+    }
+
+    /// Publishes a red pixel on every session of `key`.
+    fn publish_red(&self, key: &SessionKey) {
+        for (_, sink) in self.0.lock().expect("opened").iter().filter(|(open, _)| open == key) {
+            sink.publish(VideoFrame::bgra(1, 0, 1, 1, 4, vec![0, 0, 255, 255]));
+        }
+    }
+}
+
+struct Counting(Arc<Opened>);
+
+impl SessionFactory for Counting {
+    fn open(&self, key: &SessionKey, sink: LiveSink) -> Result<Box<dyn Session>, LiveError> {
+        self.0.0.lock().expect("opened").push((key.clone(), sink));
+        Ok(Box::new(Open))
+    }
+}
+
+struct Previewing {
+    running: Running,
+    chosen: watch::Sender<Option<SceneId>>,
+    fault: Arc<AtomicBool>,
+    manager: Arc<SourceManager>,
+    opened: Arc<Opened>,
+}
+
+/// A renderer with a scene preview of `chosen`, and nobody watching yet.
+fn previewing(initial: ProgramView, chosen: Option<u32>) -> Option<Previewing> {
+    let opened = Arc::new(Opened::default());
+    let manager = Arc::new(SourceManager::manual(
+        Box::new(Counting(Arc::clone(&opened))),
+        Duration::from_secs(10),
+        Duration::from_secs(1),
+    ));
+    let mut compositor = Compositor::new(gpu()?, Size::new(WIDTH, HEIGHT));
+    compositor.set_sources(Arc::clone(&manager));
+    let (view, receiver) = watch::channel(initial);
+    let (chosen, preview_scene) = watch::channel(chosen.map(scene_id));
+    let fault = Arc::new(AtomicBool::new(false));
+    let bus = FrameBus::new();
+    let renderer = ProgramRenderer::spawn_with(
+        compositor,
+        receiver,
+        bus.clone(),
+        ProgramHooks {
+            preview_scene: Some(preview_scene),
+            preview_fault: Some(Arc::clone(&fault)),
+            ..ProgramHooks::default()
+        },
+    )
+    .expect("thread");
+    Some(Previewing {
+        running: Running { renderer, bus, view },
+        chosen,
+        fault,
+        manager,
+        opened,
+    })
+}
+
+/// Polls the scene preview until `check` holds, sweeping the sessions meanwhile.
+fn preview_until(
+    rig: &Previewing,
+    client: &PreviewSubscription,
+    check: impl Fn(Option<&Frame>) -> bool,
+    each: impl Fn(),
+) -> bool {
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until {
+        rig.manager.sweep(Instant::now());
+        each();
+        if check(client.latest().as_deref()) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+fn shows(color: [u8; 4]) -> impl Fn(Option<&Frame>) -> bool {
+    move |frame| frame.is_some_and(|frame| frame.pixel(frame.width / 2, frame.height / 2) == color)
+}
+
+#[test]
+fn the_preview_draws_another_scene_than_program() {
+    let project = two_scenes();
+    let Some(rig) = previewing(view(&project, RED), Some(BLUE)) else {
+        return;
+    };
+    let _program = rig.running.bus.subscribe();
+    let client = rig.running.bus.open_scene_preview(640);
+    assert!(
+        preview_until(&rig, &client, shows(CLEAR_BLUE), || {}),
+        "no preview of the blue scene"
+    );
+    let size = client.latest().map(|frame| (frame.width, frame.height));
+    assert_eq!(size, Some((200, 100)), "not larger than Program");
+    let program = wait_for(&rig.running.bus, Duration::from_secs(5), |_| true).expect("frame");
+    assert_eq!(program.pixel(100, 50), CLEAR_RED);
+    let frames = rig.running.renderer.stats().preview_frames();
+    std::thread::sleep(Duration::from_secs(1));
+    let drawn = rig.running.renderer.stats().preview_frames() - frames;
+    assert!(drawn <= 11, "{drawn} previews in a second");
+}
+
+#[test]
+fn without_a_reader_there_is_no_preview_and_it_opens_nothing() {
+    let project = screen_project("display-1", 1, false);
+    // Program shows no screen; the chosen scene does.
+    let Some(rig) = previewing(view(&project, BLUE), Some(RED)) else {
+        return;
+    };
+    let _program = rig.running.bus.subscribe();
+    wait_for(&rig.running.bus, Duration::from_secs(5), |_| true).expect("frame");
+    std::thread::sleep(Duration::from_millis(500));
+    rig.manager.sweep(Instant::now());
+    assert_eq!(rig.running.renderer.stats().preview_frames(), 0);
+    assert_eq!(rig.running.renderer.stats().preview_skipped(), 0);
+    assert!(
+        rig.manager.sessions().is_empty(),
+        "a source of the preview was asked for"
+    );
+}
+
+#[test]
+fn the_scene_on_program_is_not_drawn_again() {
+    let project = two_scenes();
+    let Some(rig) = previewing(view(&project, RED), Some(RED)) else {
+        return;
+    };
+    let client = rig.running.bus.open_scene_preview(640);
+    // A client of the preview alone wakes the renderer.
+    wait_for(&rig.running.bus, Duration::from_secs(5), |_| true).expect("frame");
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(client.latest().is_none());
+    assert_eq!(rig.running.renderer.stats().preview_frames(), 0);
+    rig.chosen.send_replace(Some(scene_id(BLUE)));
+    assert!(preview_until(&rig, &client, shows(CLEAR_BLUE), || {}));
+    // Back to Program's scene, or to none, or to one the document does not have: the stream stops.
+    for chosen in [Some(scene_id(RED)), None, Some(scene_id(99))] {
+        rig.chosen.send_replace(Some(scene_id(BLUE)));
+        assert!(preview_until(&rig, &client, shows(CLEAR_BLUE), || {}), "{chosen:?}");
+        rig.chosen.send_replace(chosen.clone());
+        assert!(
+            preview_until(&rig, &client, |frame| frame.is_none(), || {}),
+            "{chosen:?}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(client.latest().is_none(), "{chosen:?}: a late picture came out");
+    }
+}
+
+#[test]
+fn a_panic_in_the_preview_leaves_program_drawing() {
+    let project = two_scenes();
+    let Some(rig) = previewing(view(&project, RED), Some(BLUE)) else {
+        return;
+    };
+    rig.fault.store(true, Ordering::Relaxed);
+    let client = rig.running.bus.open_scene_preview(640);
+    wait_for(&rig.running.bus, Duration::from_secs(5), |_| true).expect("frame");
+    std::thread::sleep(Duration::from_millis(500));
+    let stats = rig.running.renderer.stats();
+    assert!(client.latest().is_none());
+    let frames = stats.frames();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(stats.frames() > frames + 5, "Program stopped");
+    assert_eq!(stats.device_resets(), 0);
+    assert!(!stats.device_lost());
+    let program = rig.running.bus.latest().expect("frame");
+    assert_eq!(program.pixel(100, 50), CLEAR_RED);
+    // It comes back after a while.
+    rig.fault.store(false, Ordering::Relaxed);
+    assert!(
+        preview_until(&rig, &client, shows(CLEAR_BLUE), || {}),
+        "no preview again"
+    );
+}
+
+#[test]
+fn a_screen_in_both_scenes_is_one_session() {
+    let project = screen_project("display-1", 1, true);
+    let Some(rig) = previewing(view(&project, RED), Some(BLUE)) else {
+        return;
+    };
+    let key = display("display-1");
+    let _program = rig.running.bus.subscribe();
+    let client = rig.running.bus.open_scene_preview(640);
+    assert!(preview_until(&rig, &client, shows(CLEAR_RED), || rig
+        .opened
+        .publish_red(&key)));
+    assert_eq!(rig.opened.count(&key), 1);
+    assert_eq!(rig.manager.sessions().len(), 1);
+    assert_eq!(rig.running.renderer.stats().live_sources().len(), 1);
+}
+
+#[test]
+fn a_screen_only_in_the_preview_opens_with_a_reader_and_closes_after_it() {
+    let project = screen_project("display-1", 1, false);
+    let Some(rig) = previewing(view(&project, BLUE), Some(RED)) else {
+        return;
+    };
+    let key = display("display-1");
+    let _program = rig.running.bus.subscribe();
+    let client = rig.running.bus.open_scene_preview(640);
+    assert!(
+        preview_until(&rig, &client, shows(CLEAR_RED), || rig.opened.publish_red(&key)),
+        "the preview does not show its screen"
+    );
+    assert!(
+        rig.running.renderer.stats().live_sources().is_empty(),
+        "a source of the preview counts as Program's"
+    );
+    let left = Instant::now();
+    drop(client);
+    // Held for a moment: a tab that was hidden opens the stream again.
+    std::thread::sleep(Duration::from_millis(1000));
+    rig.manager.sweep(Instant::now() + Duration::from_secs(11));
+    assert!(has_session(&rig.manager, &key), "let go at once");
+    assert!(sweep_until(&rig.manager, Duration::from_secs(5), |manager| {
+        !has_session(manager, &key)
+    }));
+    assert!(left.elapsed() >= Duration::from_secs(2));
+    assert_eq!(rig.opened.count(&key), 1);
+}
+
+/// The reader of the preview was the only consumer: the renderer sleeps, and still holds the
+/// sources for the same moment.
+#[test]
+fn a_sleeping_renderer_lets_the_sources_of_the_preview_go_after_the_hold() {
+    let project = screen_project("display-1", 1, false);
+    let Some(rig) = previewing(view(&project, BLUE), Some(RED)) else {
+        return;
+    };
+    let key = display("display-1");
+    let client = rig.running.bus.open_scene_preview(640);
+    assert!(preview_until(&rig, &client, shows(CLEAR_RED), || rig
+        .opened
+        .publish_red(&key)));
+    let left = Instant::now();
+    drop(client);
+    std::thread::sleep(Duration::from_millis(1000));
+    rig.manager.sweep(Instant::now() + Duration::from_secs(11));
+    assert!(has_session(&rig.manager, &key), "let go at once");
+    assert!(sweep_until(&rig.manager, Duration::from_secs(5), |manager| {
+        !has_session(manager, &key)
+    }));
+    assert!(left.elapsed() >= Duration::from_secs(2));
+    assert!(rig.running.bus.latest().is_none(), "it did not sleep");
+}
+
+#[test]
+fn a_previewed_screen_goes_on_program_without_opening_again() {
+    let project = screen_project("display-1", 1, false);
+    let Some(rig) = previewing(view(&project, BLUE), Some(RED)) else {
+        return;
+    };
+    let key = display("display-1");
+    let _program = rig.running.bus.subscribe();
+    let client = rig.running.bus.open_scene_preview(640);
+    assert!(preview_until(&rig, &client, shows(CLEAR_RED), || rig
+        .opened
+        .publish_red(&key)));
+    rig.running.view.send_replace(view(&project, RED));
+    assert!(
+        wait_for(&rig.running.bus, Duration::from_secs(5), |frame| frame.pixel(100, 50)
+            == CLEAR_RED)
+        .is_some()
+    );
+    rig.manager.sweep(Instant::now() + Duration::from_secs(11));
+    assert_eq!(rig.opened.count(&key), 1);
+    assert_eq!(rig.running.renderer.stats().live_sources().len(), 1);
+    // The preview of what is on air now is nothing.
+    assert!(preview_until(&rig, &client, |frame| frame.is_none(), || {}));
+}
+
+const FILM_SOURCE: &str = "00000000-0000-4000-8000-000000000011";
+
+/// A document whose second scene (`BLUE`) shows a film on black and whose first (`RED`) does not.
+/// A channel of the mixer lists the film.
+fn film_project() -> Arc<LoadedProject> {
+    let film = json!({
+        "id": "00000000-0000-4000-8000-000000000012",
+        "name": "Film",
+        "parentGroupId": null,
+        "transform": transform(0.0, 0.0, 200.0, 100.0),
+        "crop": { "left": 0, "right": 0, "top": 0, "bottom": 0 },
+        "appearance": { "opacity": 1 },
+        "effects": [],
+        "visibility": true,
+        "locked": false,
+        "type": "video",
+        "sourceId": FILM_SOURCE,
+        "settings": {
+            "fitMode": "fill", "cornerRadius": 0, "maskSourceId": null, "loop": true, "autoplay": true,
+            "restartOnSceneActivate": false, "playbackRate": 1, "muted": false, "volume": 1,
+            "startTime": 0, "endTime": null
+        }
+    });
+    let background = json!({ "kind": "color", "color": "#000000" });
+    let mut document = document_with(vec![
+        scene(RED, background.clone(), vec![], &[]),
+        scene(BLUE, background, vec![film], &[]),
+    ]);
+    let source = document["project"]["sources"]
+        .as_array()
+        .expect("sources")
+        .iter()
+        .find(|source| source["id"] == FILM_SOURCE)
+        .expect("film source")
+        .clone();
+    let asset = document["project"]["assets"]
+        .as_array_mut()
+        .expect("assets")
+        .iter_mut()
+        .find(|asset| asset["id"] == source["assetId"])
+        .expect("film asset");
+    asset["location"] = json!({ "kind": "storageKey", "key": "video" });
+    asset["metadata"]["sha256"] = json!("a".repeat(64));
+    let mut project = parse(document);
+    project.audio_mixer.channels[0]
+        .source_ids
+        .push(bridge_contract::SourceId::from(FILM_SOURCE));
+    Arc::new(LoadedProject {
+        revision: 1,
+        project,
+        issues: Vec::new(),
+    })
+}
+
+/// The keys of the film sessions that are open.
+fn film_sessions(manager: &SourceManager) -> Vec<(bool, bool)> {
+    let mut keys: Vec<(bool, bool)> = manager
+        .sessions()
+        .into_iter()
+        .filter_map(|(key, _)| match key {
+            SessionKey::Video(video) => Some((video.preview, video.sound)),
+            _ => None,
+        })
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+#[test]
+fn a_film_of_the_preview_has_its_own_silent_session() {
+    let project = film_project();
+    let Some(rig) = previewing(view(&project, RED), Some(BLUE)) else {
+        return;
+    };
+    let _program = rig.running.bus.subscribe();
+    let client = rig.running.bus.open_scene_preview(640);
+    let open = |wanted: &[(bool, bool)]| {
+        sweep_until(&rig.manager, Duration::from_secs(5), |manager| {
+            film_sessions(manager) == wanted
+        })
+    };
+    assert!(open(&[(true, false)]), "{:?}", film_sessions(&rig.manager));
+
+    // The scene goes on Program: a session of Program's own, with sound.
+    rig.running.view.send_replace(view(&project, BLUE));
+    assert!(
+        sweep_until(&rig.manager, Duration::from_secs(5), |manager| {
+            film_sessions(manager).contains(&(false, true))
+        }),
+        "{:?}",
+        film_sessions(&rig.manager)
+    );
+    // The preview of what is on air holds nothing, so its decoder closes.
+    std::thread::sleep(Duration::from_millis(200));
+    rig.manager.sweep(Instant::now() + Duration::from_secs(11));
+    assert_eq!(film_sessions(&rig.manager), [(false, true)]);
+
+    // And the preview of another scene closes its decoder with its reader.
+    rig.running.view.send_replace(view(&project, RED));
+    assert!(sweep_until(&rig.manager, Duration::from_secs(5), |manager| {
+        film_sessions(manager).contains(&(true, false))
+    }));
+    drop(client);
+    std::thread::sleep(Duration::from_millis(2500));
+    rig.manager.sweep(Instant::now() + Duration::from_secs(11));
+    assert!(
+        sweep_until(&rig.manager, Duration::from_secs(5), |manager| {
+            !film_sessions(manager).contains(&(true, false))
+        }),
+        "{:?}",
+        film_sessions(&rig.manager)
+    );
 }

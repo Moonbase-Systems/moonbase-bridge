@@ -302,6 +302,7 @@ fn flash_to_beep(ffmpeg: &Path, sound_seconds: f64, loops: usize) -> Option<Vec<
         restart_on_activate: false,
         autoplay: true,
         sound: true,
+        preview: false,
     };
     let (sink, live) = AudioSink::new();
     let _attachment = sounds.attach(key.clone(), sink);

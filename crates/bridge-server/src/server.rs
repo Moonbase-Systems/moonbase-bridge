@@ -27,7 +27,7 @@ use tower_http::cors::{AllowHeaders, AllowOrigin, AllowPrivateNetwork, CorsLayer
 use crate::app::Application;
 use crate::assets::{AssetStore, StoreError};
 use crate::linger::LingeringListener;
-use crate::preview::{PreviewSource, SourcePreviewSource, program_mjpeg, source_mjpeg};
+use crate::preview::{PreviewSource, SourcePreviewSource, program_mjpeg, scene_mjpeg, source_mjpeg};
 use crate::publisher::Publisher;
 use crate::socket;
 
@@ -46,6 +46,8 @@ pub struct Config {
     pub assets: Option<Arc<AssetStore>>,
     /// Program frames for `GET /program.mjpeg`. `None` answers `404` (no `program_preview` feature).
     pub preview: Option<PreviewSource>,
+    /// The chosen scene for `GET /preview.mjpeg`. `None` answers `404` (no `scene_preview` feature).
+    pub scene_preview: Option<PreviewSource>,
     /// Sources for `GET /sources/{sourceId}.mjpeg`. `None` answers `404`.
     pub source_previews: Option<SourcePreviewSource>,
 }
@@ -145,6 +147,7 @@ impl Server {
             hello,
             assets: config.assets,
             preview: config.preview,
+            scene_preview: config.scene_preview,
             source_previews: config.source_previews,
         };
         let router = router(state);
@@ -200,6 +203,7 @@ pub(crate) struct AppState<A> {
     pub(crate) hello: Arc<BridgeHello>,
     pub(crate) assets: Option<Arc<AssetStore>>,
     pub(crate) preview: Option<PreviewSource>,
+    pub(crate) scene_preview: Option<PreviewSource>,
     pub(crate) source_previews: Option<SourcePreviewSource>,
 }
 
@@ -215,6 +219,7 @@ impl<A> Clone for AppState<A> {
             hello: Arc::clone(&self.hello),
             assets: self.assets.clone(),
             preview: self.preview.clone(),
+            scene_preview: self.scene_preview.clone(),
             source_previews: self.source_previews.clone(),
         }
     }
@@ -231,6 +236,7 @@ fn router<A: Application>(state: AppState<A>) -> Router {
             put(asset_upload::<A>).layer(DefaultBodyLimit::disable()),
         )
         .route("/program.mjpeg", get(program_mjpeg::<A>))
+        .route("/preview.mjpeg", get(scene_mjpeg::<A>))
         .route("/sources/{file}", get(source_mjpeg::<A>))
         .layer(cors)
         // Added after the CORS layer, so it runs first: also for preflights, before any body is read.

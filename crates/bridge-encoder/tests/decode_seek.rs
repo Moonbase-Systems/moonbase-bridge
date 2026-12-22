@@ -45,6 +45,7 @@ fn a_film_with_sound_goes_on_from_any_place_between_two_pictures() {
         restart_on_activate: false,
         autoplay: true,
         sound: true,
+        preview: false,
     };
     // Every 3 ms over two pictures, in the middle of the film.
     for millis in (1000..1067).step_by(3) {

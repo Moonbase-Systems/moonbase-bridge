@@ -4,14 +4,14 @@
 //! The renderer never waits for a source. Each tick it takes the newest frame the session
 //! published and uploads it when it is new. A source with no frame draws nothing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bridge_contract::{SourceId, source_error_code};
 use bridge_platform::{
     BrowserKey, CameraRequest, FramePixels, GpuShare, LiveError, LiveSource, LiveStatus, PAGE_FAILED, PixelFormat,
-    Plane, SessionKey, SlotGuard, SourceManager, Subscription, element_video_key,
+    Plane, SessionKey, SlotGuard, SourceManager, Subscription, element_video_key, pages_fit,
 };
 use bridge_project::{BrowserSource, CameraSource, CaptureTarget, ElementKind, Project, Scene, SourceKind};
 
@@ -153,6 +153,55 @@ pub(crate) fn wanted(project: &Project, scene: &Scene, engine: Option<BrowserEng
     wanted
 }
 
+/// What the renderer follows: the sources of the Program scene, then those only the previewed
+/// scene shows, and which of them these are.
+///
+/// Program's come first and never change for the preview. A source both scenes show is Program's.
+/// Of the rest of the preview, a source that cannot have a session is left out (it is not reported
+/// either), a film gets its own silent decoder ([`VideoKey::for_preview`](bridge_platform::VideoKey)),
+/// and a page is taken only while it fits beside the pages listed before it, so that it takes no
+/// room a Program page needs.
+pub(crate) fn wanted_with_preview(
+    project: &Project,
+    program: Option<&Scene>,
+    preview: Option<&Scene>,
+    engine: Option<BrowserEngine>,
+) -> (Vec<(SourceId, Wanted)>, HashSet<SourceId>) {
+    let mut list = program.map(|scene| wanted(project, scene, engine)).unwrap_or_default();
+    let mut preview_only = HashSet::new();
+    let Some(preview) = preview else {
+        return (list, preview_only);
+    };
+    for (id, request) in wanted(project, preview, engine) {
+        if list.iter().any(|(listed, _)| *listed == id) {
+            continue;
+        }
+        let Wanted::Session(mut key) = request else {
+            continue;
+        };
+        match &key {
+            SessionKey::Video(video) => key = SessionKey::Video(video.for_preview()),
+            SessionKey::Browser(page) => {
+                // One session per key: a page listed already costs nothing.
+                let pages: HashMap<&BrowserKey, (u32, u32)> = list
+                    .iter()
+                    .filter_map(|(_, listed)| match listed {
+                        Wanted::Session(SessionKey::Browser(page)) => Some((page, (page.width, page.height))),
+                        _ => None,
+                    })
+                    .collect();
+                if !pages.contains_key(page) && !pages_fit(pages.into_values(), (page.width, page.height)) {
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        preview_only.insert(id.clone());
+        list.push((id, Wanted::Session(key)));
+    }
+    (list, preview_only)
+}
+
 /// What a browser source asks for. `None` when it has no address yet: nothing to draw and nothing
 /// to report.
 fn browser_wanted(project: &Project, browser: &BrowserSource, engine: Option<BrowserEngine>) -> Option<Wanted> {
@@ -225,6 +274,8 @@ struct Live {
     held: Option<(Arc<SlotGuard>, usize)>,
     /// Frames that failed the consistency check, logged once.
     bad_frame_logged: bool,
+    /// Only the scene preview shows it, so it is no source of Program.
+    preview_only: bool,
 }
 
 /// Subscriptions and textures of the sources in the Program scene.
@@ -278,14 +329,18 @@ impl LiveTextures {
         self.used.clear();
     }
 
-    /// Follows the sources of the Program scene: subscribes to new ones, releases the ones that
-    /// left (their sessions linger a while), and uploads each source's newest frame.
+    /// Follows the sources `wanted` names: subscribes to new ones, releases the ones that left
+    /// (their sessions linger a while), and uploads each source's newest frame. A source in
+    /// `preview_only` is uploaded only when `upload_preview` is set, so it costs Program nothing
+    /// in the ticks in which the preview does not draw.
     pub(crate) fn update(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         layout: &TextureLayout,
         wanted: &[(SourceId, Wanted)],
+        preview_only: &HashSet<SourceId>,
+        upload_preview: bool,
     ) {
         self.used.clear();
         self.retain_wanted(wanted);
@@ -298,7 +353,9 @@ impl LiveTextures {
                 uploaded: None,
                 held: None,
                 bad_frame_logged: false,
+                preview_only: false,
             });
+            live.preview_only = preview_only.contains(id);
             live.unavailable = None;
             match request {
                 // `retain_wanted` already reset what a changed key or an unavailable source holds.
@@ -323,7 +380,24 @@ impl LiveTextures {
                 used: &mut self.used,
                 converter: &mut self.converter,
             };
-            live.upload(device, queue, layout, &mut shared);
+            if upload_preview || !live.preview_only {
+                live.upload(device, queue, layout, &mut shared);
+            }
+        }
+    }
+
+    /// After a draw of the scene preview, which read `drawn`: returns the shared textures among
+    /// them to the common state and signals the renderer's fence again. Frees no slot.
+    pub(crate) fn finish_preview<'a>(&mut self, drawn: impl Iterator<Item = &'a SourceId>) {
+        let textures: Vec<wgpu::Texture> = drawn
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .filter_map(|id| self.sources.get(id)?.uploaded.as_ref())
+            .filter(|uploaded| uploaded.shared)
+            .map(|uploaded| uploaded.texture.clone())
+            .collect();
+        if let Some(shared) = &mut self.shared {
+            shared.finish_tick(&textures, &mut Vec::new());
         }
     }
 
@@ -388,10 +462,11 @@ impl LiveTextures {
             .collect()
     }
 
-    /// Every subscribed source with its session, for `runtime.stats`.
+    /// Every subscribed source of Program with its session, for `runtime.stats`.
     pub(crate) fn live_sources(&self) -> Vec<(SourceId, LiveSource)> {
         self.sources
             .iter()
+            .filter(|(_, live)| !live.preview_only)
             .filter_map(|(id, live)| Some((id.clone(), live.subscription.as_ref()?.source().clone())))
             .collect()
     }
@@ -646,6 +721,7 @@ mod tests {
             restart_on_activate: false,
             autoplay: true,
             sound: false,
+            preview: false,
         };
         assert_eq!(key(&source("once")), expected(false));
         assert_eq!(key(&source("loop")), expected(true));
@@ -831,6 +907,123 @@ mod tests {
             assert_eq!(error.code, bridge_contract::source_error_code::UNSUPPORTED);
             assert!(!error.message.contains("SECRET"), "{}", error.message);
         }
+    }
+
+    const SCREEN_SOURCE: &str = "00000000-0000-4000-8000-000000000007";
+
+    /// The fixture's first scene as Program and an empty copy of it as the preview, both made
+    /// from the elements `keep` picks by their source.
+    fn two_scenes(project: &Project, program: impl Fn(&str) -> bool, preview: impl Fn(&str) -> bool) -> (Scene, Scene) {
+        let pick = |keep: &dyn Fn(&str) -> bool| {
+            let mut scene = project.scenes[0].clone();
+            scene
+                .elements
+                .retain(|element| element.source_id().is_some_and(|id| keep(id.as_ref())));
+            scene
+        };
+        (pick(&program), pick(&preview))
+    }
+
+    fn ids(list: &[(SourceId, Wanted)]) -> Vec<String> {
+        list.iter().map(|(id, _)| id.to_string()).collect()
+    }
+
+    #[test]
+    fn program_comes_first_and_the_preview_adds_only_what_it_lacks() {
+        let project = project_with_url("https://example.com/chat");
+        let (program, preview) = two_scenes(&project, |id| id == SCREEN_SOURCE, |_| true);
+        let alone = wanted(&project, &program, ENGINE);
+        let (list, only) = wanted_with_preview(&project, Some(&program), Some(&preview), ENGINE);
+        assert_eq!(list[..alone.len()], alone[..], "Program's list changed");
+        assert!(!only.contains(&SourceId::from(SCREEN_SOURCE)));
+        assert!(only.contains(&SourceId::from(BROWSER_SOURCE)));
+        assert_eq!(list.len(), alone.len() + only.len());
+        assert_eq!(ids(&list).iter().filter(|id| *id == SCREEN_SOURCE).count(), 1);
+        // Without a preview the list is Program's.
+        assert_eq!(
+            wanted_with_preview(&project, Some(&program), None, ENGINE),
+            (alone, HashSet::new())
+        );
+    }
+
+    #[test]
+    fn a_film_of_the_preview_is_its_own_silent_copy_and_nothing_that_cannot_open_is_taken() {
+        let project = project_with_channels(&[&[VIDEO_SOURCE]], &[]);
+        let (program, preview) = two_scenes(&project, |_| false, |_| true);
+        let (list, only) = wanted_with_preview(&project, Some(&program), Some(&preview), None);
+        let films: Vec<&VideoKey> = list
+            .iter()
+            .filter_map(|(_, wanted)| match wanted {
+                Wanted::Session(SessionKey::Video(key)) => Some(key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(films.len(), 2);
+        assert!(films.iter().all(|key| key.preview && !key.sound), "{films:?}");
+        assert!(only.contains(&SourceId::from(VIDEO_SOURCE)));
+        // Without a browser engine the page cannot open.
+        assert!(!ids(&list).iter().any(|listed| listed == BROWSER_SOURCE));
+        assert!(list.iter().all(|(_, wanted)| matches!(wanted, Wanted::Session(_))));
+        // The same film on Program is Program's, sound and all.
+        let (list, only) = wanted_with_preview(&project, Some(&preview), Some(&preview), None);
+        assert!(only.is_empty());
+        assert!(
+            list.iter()
+                .all(|(_, wanted)| !matches!(wanted, Wanted::Session(SessionKey::Video(key)) if key.preview))
+        );
+    }
+
+    #[test]
+    fn a_preview_page_that_does_not_fit_beside_program_is_left_out() {
+        // Two pages of 4096 by 3000 fit in the pixels of the shown pages, three do not.
+        let mut project = project_with_url("https://example.com/program");
+        // Two more pages, in place of the animation and the video source.
+        let page = project
+            .source(&SourceId::from(BROWSER_SOURCE))
+            .expect("browser")
+            .kind
+            .clone();
+        for (id, url) in [
+            (ANIMATION_SOURCE, "https://example.com/second"),
+            (VIDEO_SOURCE, "https://example.com/third"),
+        ] {
+            let source = project
+                .sources
+                .iter_mut()
+                .find(|source| source.id.to_string() == id)
+                .expect("source");
+            source.kind = page.clone();
+            if let SourceKind::Browser(browser) = &mut source.kind {
+                url.clone_into(&mut browser.url);
+            }
+        }
+        for source in &mut project.sources {
+            if let SourceKind::Browser(browser) = &mut source.kind {
+                browser.width = 4096.0;
+                browser.height = 3000.0;
+            }
+        }
+        let (program, mut preview) = two_scenes(&project, |id| id == BROWSER_SOURCE, |id| id == BROWSER_SOURCE);
+        let element = preview.elements[0].clone();
+        let mut second = element.clone();
+        if let ElementKind::Browser(element) = &mut second.kind {
+            element.source_id = SourceId::from(ANIMATION_SOURCE);
+        }
+        preview.elements = vec![second.clone()];
+        let pages = |list: &[(SourceId, Wanted)]| list.len();
+        // Beside one page of Program it fits.
+        let (list, only) = wanted_with_preview(&project, Some(&program), Some(&preview), ENGINE);
+        assert_eq!((pages(&list), only.len()), (2, 1));
+        // Beside two it does not.
+        let mut program_of_two = program.clone();
+        program_of_two.elements.push(second);
+        let mut third = element;
+        if let ElementKind::Browser(element) = &mut third.kind {
+            element.source_id = SourceId::from(VIDEO_SOURCE);
+        }
+        preview.elements = vec![third];
+        let (list, only) = wanted_with_preview(&project, Some(&program_of_two), Some(&preview), ENGINE);
+        assert_eq!((pages(&list), only.len()), (2, 0));
     }
 
     #[test]

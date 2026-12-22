@@ -18,7 +18,9 @@ use crate::event::{
     AudioLevels, DevicesChanged, OverlayVoiceEnded, RuntimeStats, SourceError, SourceRecovered, WindowsListed,
 };
 use crate::hello::{BridgeHello, ClientHello};
+use crate::hotkeys::{HotkeysSet, HotkeysStatePayload};
 use crate::ids::RequestId;
+use crate::preview::PreviewSetScene;
 use crate::state::{
     BenchmarkStatePayload, MediaStatePayload, MonitorStatePayload, RecordingStatePayload, RtmpStatePayload,
     SessionStatePayload,
@@ -58,7 +60,10 @@ pub const CLIENT_COMMANDS: &[&str] = &[
     "benchmark.cancel",
     "media.control",
     "director.setMode",
+    "director.pause",
     "director.modules.install",
+    "hotkeys.set",
+    "preview.setScene",
 ];
 
 /// Payload of a command that takes no parameters.
@@ -153,12 +158,23 @@ pub enum ClientFrame {
     /// Switch the director between auto and manual. Added in 1.15.
     #[serde(rename = "director.setMode")]
     DirectorSetMode { id: RequestId, payload: DirectorSetMode },
+    /// Pause the director in `auto`: Program stays and the director does not switch
+    /// (`director.state.paused`). `director.setMode { auto }` resumes it. Added in 1.18.
+    #[serde(rename = "director.pause")]
+    DirectorPause { id: RequestId, payload: Empty },
     /// Download and install a director package. Sent with `director_modules` only. Added in 1.16.
     #[serde(rename = "director.modules.install")]
     DirectorModulesInstall {
         id: RequestId,
         payload: DirectorModulesInstall,
     },
+    /// Replace the global hotkeys and turn them on or off. Sent with `global_hotkeys` only.
+    /// Added in 1.19.
+    #[serde(rename = "hotkeys.set")]
+    HotkeysSet { id: RequestId, payload: HotkeysSet },
+    /// Choose the scene `GET /preview.mjpeg` shows. Sent with `scene_preview` only. Added in 1.20.
+    #[serde(rename = "preview.setScene")]
+    PreviewSetScene { id: RequestId, payload: PreviewSetScene },
 }
 
 /// A frame Bridge sends.
@@ -228,6 +244,9 @@ pub enum ServerFrame {
     /// Added in 1.16.
     #[serde(rename = "director.modules.state")]
     DirectorModulesState { payload: DirectorModulesStatePayload },
+    /// The global hotkeys Bridge holds. Sent with `global_hotkeys` only. Added in 1.19.
+    #[serde(rename = "hotkeys.state")]
+    HotkeysState { payload: HotkeysStatePayload },
 }
 
 /// Failure of [`parse_client_frame`].

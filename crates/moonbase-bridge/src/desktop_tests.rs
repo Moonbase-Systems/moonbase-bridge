@@ -40,6 +40,7 @@ fn test_cli(dir: &std::path::Path) -> Cli {
         "--simulate-output",
         "--no-monitor",
         "--no-tray",
+        "--no-hotkeys",
         "--port",
         &PORT.to_string(),
         "--log-dir",

@@ -20,6 +20,7 @@ mod camera;
 mod cameras;
 mod capture;
 mod displays;
+mod hotkeys;
 mod mmcss;
 mod preview_gpu;
 mod wasapi;
@@ -132,6 +133,7 @@ pub(crate) use audio_loopback::open as open_loopback;
 pub(crate) use audio_render::WasapiOutputs;
 pub(crate) use audio_volume::read as read_output_volume;
 pub(crate) use capture::WindowsSessions;
+pub(crate) use hotkeys::HotkeyThread;
 pub(crate) use mmcss::Mmcss;
 pub(crate) use window_list::list as list_windows;
 

@@ -153,6 +153,7 @@ async fn stream_through_a_loss(
             events: Some(events),
             rebuild: Some(Box::new(setup)),
             delays: None,
+            ..ProgramHooks::default()
         },
     )
     .expect("thread");
@@ -347,6 +348,7 @@ async fn repeated_resets_do_not_leak_handles() {
             events: None,
             rebuild: Some(Box::new(Triggered { setup, triggers })),
             delays: None,
+            ..ProgramHooks::default()
         },
     )
     .expect("thread");

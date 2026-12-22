@@ -70,6 +70,7 @@ fn config() -> Config {
         bridge_version: "0.0.0".to_owned(),
         assets: None,
         preview: None,
+        scene_preview: None,
         source_previews: None,
         capabilities: Capabilities {
             device_platform: DevicePlatform::None,
@@ -918,6 +919,45 @@ async fn the_session_alone_has_no_director() {
             payload: bridge_contract::DirectorSetMode {
                 mode: bridge_contract::DirectorMode::Auto,
             },
+        })
+        .await;
+    studio.expect_error(&id, ErrorCode::NotSupported).await;
+}
+
+#[tokio::test]
+async fn the_session_alone_cannot_pause_a_director() {
+    let rec = start_recording(false).await;
+    let (mut studio, _) = Client::open(&rec.running).await;
+    let id = studio
+        .send(|id| ClientFrame::DirectorPause { id, payload: Empty {} })
+        .await;
+    studio.expect_error(&id, ErrorCode::NotSupported).await;
+}
+
+#[tokio::test]
+async fn the_session_alone_has_no_global_hotkeys() {
+    let rec = start_recording(false).await;
+    let (mut studio, _) = Client::open(&rec.running).await;
+    let id = studio
+        .send(|id| ClientFrame::HotkeysSet {
+            id,
+            payload: bridge_contract::HotkeysSet {
+                enabled: true,
+                bindings: Vec::new(),
+            },
+        })
+        .await;
+    studio.expect_error(&id, ErrorCode::NotSupported).await;
+}
+
+#[tokio::test]
+async fn the_session_alone_has_no_scene_preview() {
+    let rec = start_recording(false).await;
+    let (mut studio, _) = Client::open(&rec.running).await;
+    let id = studio
+        .send(|id| ClientFrame::PreviewSetScene {
+            id,
+            payload: bridge_contract::PreviewSetScene { scene_id: None },
         })
         .await;
     studio.expect_error(&id, ErrorCode::NotSupported).await;

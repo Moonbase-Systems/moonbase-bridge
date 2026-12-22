@@ -19,6 +19,15 @@ Cecha `director_modules`, polecenie `director.modules.install { id }` i zdarzeni
 ## Kontrakt 1.17 (część J)
 `program.setScene { sceneId, keepAuto? }` i `director.state.paused`. Z `keepAuto: true` wybór sceny w trybie `auto` zostawia automat, a scena spoza realizatora go wstrzymuje. Wznowienie: `director.setMode { auto }`. Opis: `docs/contract.md`, a zachowanie: sekcja „Wybór operatora w trybie Automat (część J)” niżej.
 
+## Kontrakt 1.18 (część K6)
+`director.pause {}`: w trybie `auto` automat przestaje przełączać i zostawia Program (`paused: true`, powód `operator`, `at` bez zmian); w `manual` odpowiedź to `invalid_state`. Wznawia `director.setMode { auto }`, a po tym wstrzymaniu blokada ujęcia (`minShotMs`) liczy się dalej od ostatniej zmiany Programu. Opis: `docs/contract.md`, a zachowanie w tabeli części J niżej.
+
+## Kontrakt 1.19 (część K8b)
+Cecha `global_hotkeys`, polecenie `hotkeys.set { enabled, bindings }` i zdarzenie `hotkeys.state`. Opis: `docs/contract.md`, a zachowanie: sekcja „Skróty globalne (część K8b)” na końcu.
+
+## Kontrakt 1.20 (część K7)
+Cecha `scene_preview`, polecenie `preview.setScene { sceneId }` i `GET /preview.mjpeg`. Opis: `docs/contract.md`, a zachowanie: sekcja „Podgląd następnej sceny (część K7)” na końcu.
+
 ## Realizator na dźwięku (część E)
 Crate `crates/bridge-director`. Przepływ:
 
@@ -34,13 +43,14 @@ wątek miksera -> zadanie levels (15/s) -> publish_lossy(audio.levels) -> Studio
 
 zadanie gniazda -> App::handle
    director.setMode -> Handle::set_mode
+   director.pause -> Handle::pause
    program.setScene -> Handle::operator_scene(scene, keepAuto, || session.set_program_scene) -> manual albo wybór w auto / wstrzymanie
 App::snapshot -> Handle::repeat (po monitor.state)
 ```
 
 Kolejność blokad: bramka snapshot/polecenie serwera, potem `director.Shared`, potem `session.core`, potem `publisher.hub`. Wątek realizatora nie bierze bramki serwera.
 
-Wyścig z operatorem: wątek przełącza scenę pod blokadą `Shared` i po ponownym sprawdzeniu, że `mode == Auto && !failed && !paused && pick.is_none()`. Przyjęte `program.setScene` ustawia `manual` (albo, z `keepAuto`, wybór lub wstrzymanie) pod tą samą blokadą, więc spóźnione przełączenie automatu nie nadpisze wyboru operatora. Co tick wątek kopiuje `director.paused()` do `Shared.paused` (pomija, gdy czeka wybór albo wznowienie), więc inny projekt zdejmuje wstrzymanie także tam. `setMode auto` zawsze prosi o wznowienie, a realizator pomija prośbę, gdy nie jest wstrzymany. Wątek bierze `Shared` (wybór, wznowienie) przed odczytem widoku Programu: sesja wysyła nowy Program wewnątrz `apply`, pod tą blokadą, więc wybór widać dopiero, gdy jego scena jest już w `watch`. `Handle::evaluates` czyta `watch` przed zablokowaniem `Shared` (kolejność blokad `Shared`, `core`, `watch`). Awaria (panika) wyłącza tylko automat: `failed: true`, tryb `manual`, `decision: null`; transmisja, RTMP i nagranie idą dalej.
+Wyścig z operatorem: wątek przełącza scenę pod blokadą `Shared` i po ponownym sprawdzeniu, że `mode == Auto && !failed && !paused && pick.is_none()`. Przyjęte `program.setScene` ustawia `manual` (albo, z `keepAuto`, wybór lub wstrzymanie) pod tą samą blokadą, więc spóźnione przełączenie automatu nie nadpisze wyboru operatora. Co tick wątek kopiuje `director.paused()` do `Shared.paused` (pomija, gdy czeka wybór, wstrzymanie albo wznowienie), więc inny projekt zdejmuje wstrzymanie także tam. `setMode auto` zawsze prosi o wznowienie, a realizator pomija prośbę, gdy nie jest wstrzymany. Wątek bierze `Shared` (wybór, wstrzymanie, wznowienie) przed odczytem widoku Programu: sesja wysyła nowy Program wewnątrz `apply`, pod tą blokadą, więc wybór widać dopiero, gdy jego scena jest już w `watch`. `Handle::evaluates` czyta `watch` przed zablokowaniem `Shared` (kolejność blokad `Shared`, `core`, `watch`). Awaria (panika) wyłącza tylko automat: `failed: true`, tryb `manual`, `decision: null`; transmisja, RTMP i nagranie idą dalej.
 
 ### Reguły
 Sygnały (`speaker`): na osobę z mikrofonem `speaking` (1/0 po podtrzymaniu `speakerHoldMs`) i `audio_level` (`(rmsDb + 60) / 60`), ważne 500 ms. Kanał mówi, gdy `rmsDb >= speechThresholdDb` i `rmsDb >= najgłośniejszy mikrofon - 12 dB` (przesłuch).
@@ -70,13 +80,18 @@ Scenariusz z dwoma mikrofonami (test `two_microphones_drive_the_program`): Anna 
 | `auto` | `setScene` + `keepAuto`, scena spoza realizatora | Program, `auto`, `paused=true`, powód `operator`; sygnały i oceny dalej liczone |
 | `auto` | `setScene` bez `keepAuto` | `manual` (stare Studio) |
 | `auto`+`paused` | `setScene` + `keepAuto`, scena realizatora | `paused=false`, nowe ujęcie |
-| `auto`+`paused` | `setMode auto` | `paused=false`, ocena od razu (bez `minShotMs`; próg `switchMargin` obowiązuje, gdy na Programie jest scena realizatora) |
+| `auto`+`paused` (scena spoza realizatora) | `setMode auto` | `paused=false`, ocena od razu (bez `minShotMs`; próg `switchMargin` obowiązuje, gdy na Programie jest scena realizatora) |
 | `auto`+`paused` | `setMode manual` | `manual`, `paused=false` |
 | `auto`+`paused` | edycja albo ponowne wczytanie tego samego projektu | wstrzymanie trwa |
 | `auto`+`paused` | inny projekt | `paused=false` |
+| `auto` | `director.pause` | `paused=true`, Program i `at` bez zmian, powód `operator`; sygnały i oceny dalej liczone |
+| `auto`+`paused` | `director.pause` | `ack`, nic się nie zmienia (rodzaj wstrzymania też) |
+| `manual` | `director.pause` | `invalid_state` |
+| wstrzymany przez `director.pause` | `setMode auto` | `paused=false`, ta sama scena i `at`, zwykły powód; próg `switchMargin` i `minShotMs` od ostatniej zmiany Programu |
+| wstrzymany przez `director.pause` | `setScene` + `keepAuto` | jak wyżej dla wyboru sceny; dalej wznowienie bez blokady, gdy scena spoza realizatora |
 | dowolny | panika realizatora | `failed`, `manual`, `paused=false` |
 
-Logi: `the operator picked a scene in auto` (pola `scene`, `paused`), `the director resumes`, `the director decided`. Powód `operator` zostaje do pierwszego przełączenia automatu albo do wznowienia.
+Logi: `the operator picked a scene in auto` (pola `scene`, `paused`), `the operator paused the director`, `the director resumes`, `the director decided`. Powód `operator` zostaje do pierwszego przełączenia automatu albo do wznowienia.
 
 ## Zasłonięcie obiektywu (część G)
 Analiza `occlusion` sprawdza, czy obiektyw kamery studia nie jest zasłonięty. Tylko w trybie `auto`.
@@ -142,3 +157,65 @@ Próba J (Windows, tryb Automat, Anna mówi, Program na zbliżeniu Anny): (1) sc
 
 ## Pomiary
 (część G: obciążenie przy trzech kamerach) do uzupełnienia po próbie właściciela.
+
+## Próba K6 (Windows)
+Nie wykonana. Bridge z gałęzi `feature/stage11-k6` i Studio z tej samej gałęzi, dwa mikrofony, tryb Automat:
+
+1. Anna mówi, Program na zbliżeniu Anny. „Wstrzymaj automat”: stan „Automat wstrzymany”, zielone „Wróć do automatu”, Program zostaje na Annie.
+2. Marek mówi przez 10 s: Program się nie zmienia, rakiety dalej się ruszają, w „Powód” zdanie „Automat wstrzymany. Ujęcie zostaje…”.
+3. „Wróć do automatu”: przy dalej mówiącym Marku Program przechodzi na Marka od razu (blokada dawno minęła).
+4. Zaraz po zmianie sceny przez automat: „Wstrzymaj automat” i po sekundzie „Wróć do automatu”. Licznik „Do zmiany” pokazuje resztę tej samej blokady i zmiana następuje, gdy dojdzie do zera (±0,3 s).
+5. „Ręczne przejęcie”: przycisk „Wstrzymaj automat” znika. Powrót na „Automat”: wraca.
+6. Wstrzymanie, potem klik w satelitę („Przerwa”), potem „Wróć do automatu”: automat wybiera scenę od razu (zachowanie 1.17).
+7. Studio z `feature/stage11-k6` i wydany Bridge 0.3.0 (kontrakt 1.17): przycisk nieaktywny ze zdaniem „Ten Bridge nie wstrzymuje automatu…”.
+8. W logu Bridge: `the operator paused the director`, potem `the director resumes`.
+
+## Skróty globalne (część K8b)
+Klawisze, które działają z dowolnego programu, także przy zamkniętym Studiu. Tylko Windows, domyślnie wyłączone. Decyzja: [ADR-018](./decisions.md).
+
+- **Plik:** `%LOCALAPPDATA%\MoonBase\Bridge\hotkeys.json` (gdzie indziej `~/.local/share/moonbase/bridge/hotkeys.json`), inny przez `--hotkeys-file`. Zapis: plik `.part` i zmiana nazwy. Brak pliku albo plik nie do użycia (zły JSON, lista łamiąca reguły): lista domyślna, wyłączona; drugi przypadek zostawia `warn` w logu.
+- **Lista domyślna:** `Ctrl+Alt+1…9` dla scen realizatora (`scene.1…9`), `Ctrl+Alt+Shift+1…9` dla pozostałych (`orbit.1…9`).
+- **Reguły:** najwyżej jeden wpis na akcję; te same klawisze tylko raz; `ctrl`, `alt` albo `win` są wymagane (sam `shift` i goły klawisz zabrałyby znaki całemu komputerowi), wyjątek to `F13…F24`.
+- **AltGr:** na polskiej klawiaturze prawy Alt to `Ctrl+Alt`, więc prawy Alt z cyfrą wyzwala domyślny skrót sceny. Skrót można zmienić.
+- **Wyłączenie:** `--no-hotkeys` (testy i diagnostyka) nie startuje wątku i nie ogłasza cechy. Drugi Bridge na innym porcie czyta ten sam plik: klawisze zajęte przez pierwszy dostaje z `registered: false`.
+- **Naciśnięcie:** Bridge liczy numer w załadowanym dokumencie (`bridge_director::SceneKeys`: sceny realizatora, potem pozostałe, obie listy w kolejności dokumentu) i robi to, co `program.setScene` z `keepAuto: true` (tabela części J). Bez projektu albo bez takiej sceny nic się nie dzieje. Przytrzymanie przełącza raz (`MOD_NOREPEAT`). Dokument w Bridge wygrywa z niezapisanymi w nim zmianami w Studiu.
+- **Wątki:** `hotkeys` (`bridge-platform`) rejestruje klawisze i odbiera `WM_HOTKEY`; wysyła tylko indeks klawisza. `hotkey-press` (`moonbase-bridge`) czeka na sesję i realizator. Przy wyjściu Bridge wyrejestrowuje klawisze, zanim uruchomi się następny.
+- **Log:** `global hotkeys registered` (pola `hotkeys`, `refused`), `a global hotkey switches Program` (pole `scene`), `a global hotkey could not switch Program`.
+
+## Próba K8b (Windows)
+Nie wykonana. Bridge i Studio z gałęzi `feature/stage11-k8`; projekt ze studiem:
+
+1. Opcje → Skróty → „Skróty globalne”: wyłączone, 18 wierszy z domyślnymi klawiszami.
+2. Włączenie: żaden wiersz nie jest „Zajęty przez inny program” (jeśli jest, zanotować program).
+3. Automat, inne okno (Notatnik): `Ctrl+Alt+2` daje drugą scenę realizatora, stan „Automat”.
+4. `Ctrl+Alt+Shift+1`: pierwsza scena spoza realizatora, „Automat wstrzymany”.
+5. W Notatniku `1 2 3` i `! @ #` wpisują się normalnie.
+6. Prawy Alt+2: zanotować, czy przełącza (spodziewane: tak).
+7. Skrót sceny 1 zmieniony na `Ctrl+Alt+F1`: nowy działa bez restartu, stary nie.
+8. Skrót trzymany przez inny program: wiersz pokazuje „Zajęty przez inny program”.
+9. Zamknięta karta Studia: `Ctrl+Alt+2` nadal przełącza (`just logs-win`).
+10. Restart Bridge: po załadowaniu projektu skróty działają od razu; plik `hotkeys.json` istnieje.
+11. Wyłączenie: `Ctrl+Alt+2` nic nie robi, a kombinacja wraca do innych programów.
+12. Test rejestracji: `just test-win` nie uruchamia go; `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER=env cargo xwin test --target x86_64-pc-windows-msvc -p bridge-platform --lib -- --ignored registers_a_real_hotkey`.
+
+## Podgląd następnej sceny (część K7)
+Monitor „Następna” w Studiu pokazuje całą scenę, którą Bridge rysuje drugi raz w pętli Programu (`bridge-render/src/scene_preview.rs`).
+
+- **Rysowanie:** po klatce Programu, osobnym `submit`, do drugiego celu w rozmiarze Programu, potem zmniejszenie do 640 px. Najwyżej 10 razy na sekundę.
+- **Pierwszeństwo Programu:** przebieg jest pomijany, gdy Program się spóźnił (i 500 ms po tym), gdy do następnej klatki zostało mniej niż `max(2 ms, min(2 × ostatni przebieg, pół okresu))` albo poprzedni odczyt nie wrócił. Panika w przebiegu wyłącza podgląd na 5 s, po trzech do restartu Bridge, bez przebudowy urządzenia GPU.
+- **Źródła:** wspólne z Programem. Tylko dla podglądu są otwarte przy czytelniku i 2 s po nim; ich klatki są wgrywane tylko w taktach, w których rusza przebieg. Scena podglądana nie trafia do miksera.
+- **Filmy:** film, którego Program nie pokazuje, ma w podglądzie drugi, zawsze niemy dekoder (`VideoKey::preview`). Zaczyna od miejsca filmu Programu, nie zapisuje miejsca i nie ma go w `media.state`. Stan `media.control` bierze przy otwarciu; późniejsze polecenie nie dociera do otwartej już kopii.
+- **Wybór sceny:** każde połączenie ma własne życzenie (`preview.setScene`), które znika z rozłączeniem. Strumień jest jeden, więc rysowana jest scena wybrana najpóźniej spośród połączeń, które jakąś mają.
+- **Wyłączenie:** `--no-scene-preview` (punkt odniesienia w pomiarze i wyłącznik awaryjny).
+- **Log (`debug`, co 10 s):** `scene preview` z polami `frames`, `skipped`, `max_ms`.
+
+### Pomiar K7 (Windows)
+Nie wykonany. Każdy przebieg 5 minut, Program 1080p60, trzy kamery, transmisja albo nagranie.
+
+| Układ | `renderLateFrames` (przyrost) | `renderFps` | CPU | `skipped` | `max_ms` |
+| --- | --- | --- | --- | --- | --- |
+| Bez podglądu (`--no-scene-preview`) | | | | | |
+| Następna: scena z kamerą | | | | | |
+| Następna: scena z filmem 1080p | | | | | |
+| Następna: scena ze stroną | | | | | |
+| Następna: kamera, `fade` co ok. 20 s | | | | | |

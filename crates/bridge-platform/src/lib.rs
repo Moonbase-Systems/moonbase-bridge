@@ -28,6 +28,7 @@ mod clock;
 mod film;
 mod folder;
 mod frame;
+mod hotkeys;
 mod list;
 mod live;
 mod loopback_state;
@@ -58,7 +59,7 @@ pub use audio_output_fake::{FAKE_DEFAULT_ENDPOINT, FakeOutputScript, FakeOutputs
 pub use audio_thread::{AudioThreadPriority, pro_audio_thread};
 pub use browser::{
     AddressError, BROWSER_CRASHED, BrowserKey, BrowserSettings, MAX_ADDRESS_LEN, MAX_PAGE_SIDE, PAGE_FAILED,
-    PageAddress, check_address, check_frame_address, page_size, process_failure,
+    PageAddress, check_address, check_frame_address, page_size, pages_fit, process_failure,
 };
 pub use browser_runtime::browser_runtime_installed;
 pub use camera::{CameraFormat, CameraMode, CameraRequest, nv12_to_bgra, pick_mode, yuy2_to_bgra};
@@ -69,6 +70,7 @@ pub use frame::{
     ColorInfo, ColorMatrix, ColorRange, FramePixels, GpuShare, NtHandle, PixelFormat, Plane, SLOTS, SharedFrame,
     SlotGuard, VideoFrame,
 };
+pub use hotkeys::{Chord, Hotkeys, OnPress, can_register_hotkeys, is_bare_function_key, virtual_key};
 pub use list::{DeviceBackend, DeviceError, DeviceWatcher, NoDevices, POLL_INTERVAL, order};
 pub use live::{CapturePath, CpuReason, LiveError, LiveSink, LiveSource, LiveStatus, PathChoice, choose_path};
 pub use loopback_state::LoopbackState;

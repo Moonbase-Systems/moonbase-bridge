@@ -595,6 +595,7 @@ fn a_video_element_draws_the_frames_of_its_session() {
             restart_on_activate: false,
             autoplay: true,
             sound: false,
+            preview: false,
         })
     );
     // Red as a decoder writes it: NV12, BT.709, limited range.
@@ -738,6 +739,7 @@ fn animation_key(looping: bool) -> SessionKey {
         restart_on_activate: false,
         autoplay: true,
         sound: false,
+        preview: false,
     })
 }
 

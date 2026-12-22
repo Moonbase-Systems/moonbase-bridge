@@ -91,8 +91,12 @@ impl VideoSounds {
         }
     }
 
-    /// The sink registered for `key` now, if any.
+    /// The sink registered for `key` now, if any. The scene preview's copy of a film never has
+    /// one: its sound must not reach the mix.
     pub fn target(&self, key: &VideoKey) -> Option<SoundTarget> {
+        if key.preview {
+            return None;
+        }
         self.inner.lock().get(key).map(|attached| SoundTarget {
             sink: attached.sink.clone(),
             generation: attached.generation,
@@ -202,6 +206,7 @@ mod tests {
             restart_on_activate: false,
             autoplay: true,
             sound: true,
+            preview: false,
         }
     }
 
@@ -220,6 +225,24 @@ mod tests {
         drop(attachment);
         assert!(sounds.target(&key("a")).is_none());
         assert!(sounds.is_empty());
+    }
+
+    /// A film open in the scene preview adds nothing to the mix, also while Program's copy of it
+    /// has a sink.
+    #[test]
+    fn the_preview_copy_of_a_film_never_has_a_sink() {
+        let sounds = VideoSounds::default();
+        let (sink, _live) = AudioSink::new();
+        let _attachment = sounds.attach(key("a"), sink);
+        assert!(sounds.target(&key("a")).is_some());
+        assert!(sounds.target(&key("a").for_preview()).is_none());
+        let (sink, _live) = AudioSink::new();
+        let preview = VideoKey {
+            preview: true,
+            ..key("a")
+        };
+        let _attachment = sounds.attach(preview.clone(), sink);
+        assert!(sounds.target(&preview).is_none());
     }
 
     #[test]

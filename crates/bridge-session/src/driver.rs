@@ -437,7 +437,7 @@ impl<O: Output> Shared<O> {
                 details: None,
             });
         }
-        if let ClientFrame::DirectorSetMode { .. } = frame {
+        if let ClientFrame::DirectorSetMode { .. } | ClientFrame::DirectorPause { .. } = frame {
             // The director belongs to Bridge's executable, which answers this before it gets here.
             return Err(ErrorPayload {
                 code: ErrorCode::NotSupported,
@@ -450,6 +450,22 @@ impl<O: Output> Shared<O> {
             return Err(ErrorPayload {
                 code: ErrorCode::NotSupported,
                 message: "this Bridge does not download packages".to_owned(),
+                details: None,
+            });
+        }
+        if let ClientFrame::HotkeysSet { .. } = frame {
+            // Bridge's executable answers this when it has global hotkeys; without them it lands here.
+            return Err(ErrorPayload {
+                code: ErrorCode::NotSupported,
+                message: "this Bridge has no global hotkeys".to_owned(),
+                details: None,
+            });
+        }
+        if let ClientFrame::PreviewSetScene { .. } = frame {
+            // Bridge's executable answers this when it has a scene preview; without it it lands here.
+            return Err(ErrorPayload {
+                code: ErrorCode::NotSupported,
+                message: "this Bridge has no scene preview".to_owned(),
                 details: None,
             });
         }

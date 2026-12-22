@@ -311,3 +311,15 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 - **A panic stays in the tray.** Every window procedure runs inside `catch_unwind`; on a panic the icon is removed, the tray thread ends and Bridge keeps serving.
 - **A second start** finds the running Bridge by its hidden window and exits after showing a balloon there. A fatal start error (for example a busy port) leaves an error icon with "Restart" and "Quit" instead of a silent exit.
 - **Not checked by a person yet:** the visible icon, menus, message boxes and balloons, real HTTPS and proxies, and an update between two published versions (see [stage-11-tray.md](./stage-11-tray.md)).
+
+## ADR-018: Global hotkeys are Bridge's, registered on a thread of their own
+
+**Decision:** Bridge registers the scene hotkeys with `RegisterHotKey` on Windows and keeps the list in its own file. The thread `hotkeys` in `bridge-platform` registers without a window (`hwnd = NULL`), so `WM_HOTKEY` arrives in the thread's own queue. It only sends the index of the pressed key over a channel; the thread `hotkey-press` in `moonbase-bridge` counts the scene in the loaded project and switches Program the way `program.setScene { keepAuto: true }` does.
+
+**Why:** The keys must work while Studio is closed, so the list cannot live in the browser. A binding names a number and not a scene, so a change of project needs nothing from Studio.
+
+**Alternatives rejected:**
+
+- **The tray thread:** `--no-tray` turns it off, a panic in its window procedure ends it, and `bridge-tray` depends on `bridge-platform`, not the other way.
+- **A low-level keyboard hook:** it sees every key the user types, and security software treats it as a keylogger. `RegisterHotKey` receives only the registered chords and says when another program holds one.
+- **Switching on the message thread:** it would wait for the locks of the session and the director.

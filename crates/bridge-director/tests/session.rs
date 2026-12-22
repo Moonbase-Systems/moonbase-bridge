@@ -49,6 +49,7 @@ fn config() -> Config {
         bridge_version: "0.0.0".to_owned(),
         assets: None,
         preview: None,
+        scene_preview: None,
         source_previews: None,
         capabilities: Capabilities {
             device_platform: DevicePlatform::None,
@@ -315,4 +316,40 @@ async fn a_studio_pick_outside_the_director_pauses_it_and_auto_resumes() {
         rig.program() == Some(SceneId::from(HOST_SCENE))
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_studio_pause_holds_program_and_auto_resumes() {
+    let rig = Rig::new().await;
+    rig.load().await;
+    let director = bridge_director::spawn(rig.ports()).expect("spawn");
+    director.set_mode(DirectorMode::Auto).expect("auto");
+    rig.speak(&director, "Program moves to the host", |rig| {
+        rig.program() == Some(SceneId::from(HOST_SCENE))
+    })
+    .await;
+    director.pause().expect("pause");
+    rig.until("the pause is published", |rig| {
+        rig.states
+            .lock()
+            .expect("states")
+            .last()
+            .is_some_and(|(payload, _)| payload.mode == DirectorMode::Auto && payload.paused)
+    })
+    .await;
+    // Silence takes an active director back to the wide scene once the shot lock of the fixture
+    // (4 s) is over, so it lasts longer than that.
+    let paused = std::time::Instant::now();
+    while paused.elapsed() < Duration::from_secs(5) {
+        director.push_levels(levels(-60.0));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(rig.program(), Some(SceneId::from(HOST_SCENE)));
+    director.set_mode(DirectorMode::Auto).expect("resume");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while rig.program() == Some(SceneId::from(HOST_SCENE)) {
+        assert!(std::time::Instant::now() < deadline, "Program never left the host");
+        director.push_levels(levels(-60.0));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
 }

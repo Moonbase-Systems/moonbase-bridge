@@ -18,6 +18,11 @@ pub struct Snapshot {
     pub devices: DevicesChanged,
 }
 
+/// One WebSocket that finished `hello`, for what Bridge keeps per connection. Never reused while
+/// the server runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ConnectionId(pub(crate) u64);
+
 /// Behavior Bridge supplies to the transport.
 ///
 /// `hello` never reaches [`Application::handle`]. The transport answers it and then asks for a
@@ -31,4 +36,17 @@ pub trait Application: Send + Sync + 'static {
     /// `Ok` becomes `ack`. `Err` becomes `error` with the command's id. The socket stays open
     /// either way.
     fn handle(&self, command: ClientFrame) -> impl Future<Output = Result<(), ErrorPayload>> + Send;
+
+    /// [`Application::handle`] with the connection the command came from. The transport calls
+    /// this one; override it for a command that belongs to its connection.
+    fn handle_from(
+        &self,
+        _connection: ConnectionId,
+        command: ClientFrame,
+    ) -> impl Future<Output = Result<(), ErrorPayload>> + Send {
+        self.handle(command)
+    }
+
+    /// The connection closed, for whatever reason. Called once, after its last command.
+    fn disconnected(&self, _connection: ConnectionId) {}
 }

@@ -36,4 +36,6 @@ pub use runner::{
 };
 pub use signal::{Observation, SignalBoard};
 pub use speaker::{CROSSTALK_DB, SIGNAL_TTL_MS, SPEAKER, SpeakerAnalyzer};
-pub use stage::{CandidateScene, Limits, MAX_WATCHED_CAMERAS, Microphone, Shot, Stage, StageCamera, WatchedCamera};
+pub use stage::{
+    CandidateScene, Limits, MAX_WATCHED_CAMERAS, Microphone, SceneKeys, Shot, Stage, StageCamera, WatchedCamera,
+};

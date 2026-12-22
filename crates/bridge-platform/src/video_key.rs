@@ -63,6 +63,7 @@ fn video(project: &Project, source: &VideoSource, settings: &VideoSettings) -> R
         restart_on_activate: settings.restart_on_scene_activate,
         autoplay: settings.autoplay,
         sound: false,
+        preview: false,
     })
 }
 
@@ -80,6 +81,7 @@ pub fn animation_key(source: &AnimationSource, sha256: &str, fps: Rate) -> Video
         restart_on_activate: false,
         autoplay: true,
         sound: false,
+        preview: false,
     }
 }
 
