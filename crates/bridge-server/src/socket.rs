@@ -1,7 +1,8 @@
 //! One WebSocket: handshake, command replies, and event forwarding.
 //!
 //! Losing the socket does not call [`Application::handle`](crate::Application::handle) and does not
-//! change the snapshot. A socket that falls behind its event queue is closed with `1008`.
+//! change the snapshot. It calls [`Application::disconnected`](crate::Application::disconnected),
+//! which drops what belonged to the connection. A socket that falls behind its event queue is closed with `1008`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,7 +15,7 @@ use bridge_contract::{
 };
 use tokio::sync::watch;
 
-use crate::app::Application;
+use crate::app::{Application, ConnectionId};
 use crate::publisher::Subscription;
 use crate::server::AppState;
 
@@ -37,6 +38,10 @@ pub(crate) async fn run<A: Application>(mut socket: WebSocket, state: AppState<A
 
     let Some(subscription) = until_subscribed(&mut socket, &state, &mut shutdown, &origin).await else {
         return;
+    };
+    let _connected = Connected {
+        app: Arc::clone(&state.app),
+        id: ConnectionId(subscription.id()),
     };
     forward(&mut socket, &state, &mut shutdown, subscription, &origin).await;
 }
@@ -284,7 +289,7 @@ async fn on_text_after<A: Application>(
     };
     match frame {
         ClientFrame::Hello { id, payload } => greet_again(state, subscription, origin, id, payload).await,
-        other => dispatch(state, other).await,
+        other => dispatch(state, ConnectionId(subscription.id()), other).await,
     }
 }
 
@@ -350,12 +355,12 @@ fn reject_contract(id: &RequestId, payload: &ClientHello) -> Option<Step> {
     })
 }
 
-async fn dispatch<A: Application>(state: &AppState<A>, frame: ClientFrame) -> Step {
+async fn dispatch<A: Application>(state: &AppState<A>, connection: ConnectionId, frame: ClientFrame) -> Step {
     let id = request_id(&frame).clone();
     tracing::debug!(command = command_name(&frame), %id, "command");
     let result = {
         let _guard = state.lock.lock().await;
-        state.app.handle(frame).await
+        state.app.handle_from(connection, frame).await
     };
     match result {
         Ok(()) => Step::Reply(vec![ServerFrame::Ack { id, payload: Empty {} }]),
@@ -541,6 +546,18 @@ fn closed(origin: &str, reason: &str) {
 fn is_too_large(error: &Error) -> bool {
     let text = error.to_string().to_ascii_lowercase();
     text.contains("too long") || text.contains("too large")
+}
+
+/// Tells the application when a socket that could send commands is gone, however its task ends.
+struct Connected<A: Application> {
+    app: Arc<A>,
+    id: ConnectionId,
+}
+
+impl<A: Application> Drop for Connected<A> {
+    fn drop(&mut self) {
+        self.app.disconnected(self.id);
+    }
 }
 
 struct OpenSocket(Arc<AtomicUsize>);

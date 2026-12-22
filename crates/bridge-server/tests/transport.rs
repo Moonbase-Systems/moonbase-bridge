@@ -3,21 +3,23 @@
 use std::fmt::Write as _;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bridge_contract::{
     AudioLevels, CLOSE_CONTRACT_MISMATCH, CONTRACT_VERSION, ChannelLevel, ClientFrame, ClientHello, ClientInfo,
-    DevicePlatform, DevicesChanged, Empty, ErrorCode, LevelReading, MAX_FRAME_BYTES, ServerFrame, SessionState,
-    Version,
+    DevicePlatform, DevicesChanged, Empty, ErrorCode, LevelReading, MAX_FRAME_BYTES, PreviewSetScene, SceneId,
+    ServerFrame, SessionState, Version,
 };
-use bridge_server::{Application, AssetStore, BindError, Config, Connections, Publisher, Server, Snapshot};
+use bridge_server::{
+    Application, AssetStore, BindError, Config, ConnectionId, Connections, Publisher, SceneChoice, Server, Snapshot,
+};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -44,6 +46,8 @@ struct ProbeState {
     release: Notify,
     /// Set by a test: `snapshot` publishes an event, as an output report racing a new client would.
     publish_on_snapshot: std::sync::Mutex<Option<Publisher>>,
+    /// Set by a test: `preview.setScene` goes here, per connection.
+    scene_choice: OnceLock<SceneChoice>,
 }
 
 impl Probe {
@@ -57,6 +61,7 @@ impl Probe {
                 entered: Notify::new(),
                 release: Notify::new(),
                 publish_on_snapshot: std::sync::Mutex::new(None),
+                scene_choice: OnceLock::new(),
             }),
         }
     }
@@ -102,6 +107,26 @@ impl Application for Probe {
             });
         }
         std::future::ready(snapshot)
+    }
+
+    async fn handle_from(
+        &self,
+        connection: ConnectionId,
+        command: ClientFrame,
+    ) -> Result<(), bridge_contract::ErrorPayload> {
+        if let ClientFrame::PreviewSetScene { payload, .. } = &command
+            && let Some(choice) = self.inner.scene_choice.get()
+        {
+            choice.set(connection, payload.scene_id.clone());
+            return Ok(());
+        }
+        self.handle(command).await
+    }
+
+    fn disconnected(&self, connection: ConnectionId) {
+        if let Some(choice) = self.inner.scene_choice.get() {
+            choice.set(connection, None);
+        }
     }
 
     async fn handle(&self, _command: ClientFrame) -> Result<(), bridge_contract::ErrorPayload> {
@@ -714,6 +739,60 @@ async fn one_client_disconnect_does_not_call_handle_or_change_the_snapshot() {
 
     let health = http(running.addr, "GET", "/health", &[]).await;
     assert_eq!(health.status, 200);
+}
+
+#[tokio::test]
+async fn the_preview_scene_is_kept_per_connection_and_leaves_with_it() {
+    async fn choose(socket: &mut Ws, scene: Option<&str>) {
+        send_client(
+            socket,
+            &ClientFrame::PreviewSetScene {
+                id: "c-preview".into(),
+                payload: PreviewSetScene {
+                    scene_id: scene.map(SceneId::from),
+                },
+            },
+        )
+        .await;
+        match expect_frame(socket).await {
+            ServerFrame::Ack { id, .. } => assert_eq!(id.0, "c-preview"),
+            other => panic!("expected ack, got {other:?}"),
+        }
+    }
+
+    let running = start().await;
+    let (drawn, mut seen) = watch::channel(None);
+    assert!(running.probe.inner.scene_choice.set(SceneChoice::new(drawn)).is_ok());
+    let mut first = open(running.addr, None).await;
+    let mut second = open(running.addr, None).await;
+    send_hello(&mut first, "c-first", CONTRACT_VERSION.minor).await;
+    send_hello(&mut second, "c-second", CONTRACT_VERSION.minor).await;
+    let _ = read_frames(&mut first, 4).await;
+    let _ = read_frames(&mut second, 4).await;
+
+    choose(&mut first, Some("a")).await;
+    choose(&mut second, None).await;
+    assert_eq!(*seen.borrow(), Some(SceneId::from("a")));
+    choose(&mut second, Some("b")).await;
+    assert_eq!(*seen.borrow_and_update(), Some(SceneId::from("b")));
+
+    second.send(Message::Close(None)).await.expect("close");
+    drop(second);
+    timeout(
+        Duration::from_secs(2),
+        seen.wait_for(|scene| *scene == Some(SceneId::from("a"))),
+    )
+    .await
+    .expect("the wish of the closed socket is gone")
+    .expect("open");
+
+    // A socket that vanishes without a close frame counts too.
+    drop(first);
+    timeout(Duration::from_secs(2), seen.wait_for(Option::is_none))
+        .await
+        .expect("no wishes left")
+        .expect("open");
+    assert_eq!(running.probe.handles(), 0);
 }
 
 #[tokio::test]

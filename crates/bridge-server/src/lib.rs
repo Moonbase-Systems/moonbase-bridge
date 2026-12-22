@@ -10,14 +10,16 @@ pub mod assets;
 mod linger;
 mod preview;
 mod publisher;
+mod scene_choice;
 mod server;
 mod socket;
 
-pub use app::{Application, Snapshot};
+pub use app::{Application, ConnectionId, Snapshot};
 pub use assets::AssetStore;
 pub use preview::{
     PreviewMeter, PreviewPixels, PreviewSource, PreviewWatch, ProgramPreview, SourcePreviewError, SourcePreviewSource,
     SourcePreviews, SourceWatch,
 };
 pub use publisher::Publisher;
+pub use scene_choice::SceneChoice;
 pub use server::{BindError, Config, Connections, Server};

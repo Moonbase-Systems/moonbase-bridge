@@ -52,8 +52,8 @@ use bridge_render::{
     SoftwareAdapter, SourceEvent,
 };
 use bridge_server::{
-    Application as _, AssetStore, Config, PreviewMeter, PreviewPixels, PreviewSource, PreviewWatch, ProgramPreview,
-    Publisher, Server,
+    Application as _, AssetStore, Config, ConnectionId, PreviewMeter, PreviewPixels, PreviewSource, PreviewWatch,
+    ProgramPreview, Publisher, SceneChoice, Server,
 };
 use bridge_session::{Clock, Output, ProgramView, SessionApp, SimulatedOutput};
 use bridge_tray::api::Exit;
@@ -555,8 +555,9 @@ struct App {
     director: Option<bridge_director::Handle>,
     /// The global hotkeys. `None` when Bridge does not advertise `global_hotkeys`.
     hotkeys: Option<HotkeysService>,
-    /// The scene of the scene preview. `None` when Bridge does not advertise `scene_preview`.
-    scene_preview: Option<watch::Sender<Option<SceneId>>>,
+    /// The scene of the scene preview, chosen among the connections. `None` when Bridge does not
+    /// advertise `scene_preview`.
+    scene_preview: Option<SceneChoice>,
     /// Dropping it stops the device polling thread.
     _devices: Option<DeviceWatcher>,
 }
@@ -796,7 +797,7 @@ impl App {
             modules,
             director,
             hotkeys,
-            scene_preview,
+            scene_preview: scene_preview.map(SceneChoice::new),
             _devices: devices,
         }
     }
@@ -842,6 +843,28 @@ impl bridge_server::Application for App {
         snapshot
     }
 
+    async fn handle_from(
+        &self,
+        connection: ConnectionId,
+        command: bridge_contract::ClientFrame,
+    ) -> Result<(), bridge_contract::ErrorPayload> {
+        // The renderer's own. Only it may hear of the scene: the mixer follows Program alone.
+        // Without a preview the session answers `not_supported`.
+        if let bridge_contract::ClientFrame::PreviewSetScene { payload, .. } = &command
+            && let Some(preview) = &self.scene_preview
+        {
+            preview.set(connection, payload.scene_id.clone());
+            return Ok(());
+        }
+        self.handle(command).await
+    }
+
+    fn disconnected(&self, connection: ConnectionId) {
+        if let Some(preview) = &self.scene_preview {
+            preview.set(connection, None);
+        }
+    }
+
     async fn handle(&self, command: bridge_contract::ClientFrame) -> Result<(), bridge_contract::ErrorPayload> {
         // The packages are Bridge's own and do not depend on the director. Without them the command
         // goes on to the session, which answers `not_supported`.
@@ -855,14 +878,6 @@ impl bridge_server::Application for App {
             && let Some(hotkeys) = &self.hotkeys
         {
             return hotkeys.set(payload);
-        }
-        // The renderer's own. Only it may hear of the scene: the mixer follows Program alone.
-        // Without a preview the session answers `not_supported`.
-        if let bridge_contract::ClientFrame::PreviewSetScene { payload, .. } = &command
-            && let Some(preview) = &self.scene_preview
-        {
-            preview.send_replace(payload.scene_id.clone());
-            return Ok(());
         }
         // The director first: `director.setMode` and `director.pause` are Bridge's own, and an accepted `program.setScene`
         // from Studio turns the director to manual (or, with `keepAuto`, keeps or pauses `auto`)
