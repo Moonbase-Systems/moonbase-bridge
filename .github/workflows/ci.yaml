@@ -203,8 +203,8 @@ jobs:
       # The permission that README.txt of the package gives one program. The engine keeps its sandbox.
       - name: Let programs make user namespaces, as most systems do
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Rules for a page
-        run: just test-browser --profile ci browser_rules_tests
+      - name: Rules for a page, reloads and failures
+        run: just test-browser --profile ci -- --skip an_animated_page_delivers_sixty_frames_a_second
 
   # Each target is built on a native runner, like the image matrix in moonbase-studio-web.
   build:
