@@ -334,6 +334,7 @@ mod imp {
         commands: mpsc::UnboundedSender<bridge_tray::api::Command>,
         port: u16,
         poller: Mutex<Option<JoinHandle<()>>>,
+        #[cfg(target_os = "linux")]
         claim: Mutex<Option<os::Claim>>,
     }
 
@@ -421,6 +422,7 @@ mod imp {
                 commands: command_tx,
                 port: settings.port,
                 poller: Mutex::new(None),
+                #[cfg(target_os = "linux")]
                 claim: Mutex::new(None),
             })
         }
@@ -506,6 +508,7 @@ mod imp {
         pub(crate) fn finish(self, exit: Exit) {
             let tray = self.tray.0.lock().unwrap_or_else(PoisonError::into_inner).take();
             drop(tray);
+            #[cfg(target_os = "linux")]
             drop(self.claim.lock().unwrap_or_else(PoisonError::into_inner).take());
             if exit == Exit::Restart
                 && let Err(error) = self.system.relaunch()

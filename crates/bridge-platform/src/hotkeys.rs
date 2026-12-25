@@ -206,10 +206,6 @@ impl Hotkeys {
 
     /// Calls `on_change` whenever [`Hotkeys::current`] changes by itself. Linux only; it is
     /// also called at once.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        expect(clippy::needless_pass_by_value, clippy::unused_self, reason = "Linux keeps it")
-    )]
     pub fn watch(&self, on_change: OnChange) {
         #[cfg(target_os = "linux")]
         self.thread.watch(on_change);
