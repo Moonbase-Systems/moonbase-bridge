@@ -1,10 +1,20 @@
-Windows x64 packages of MoonBase Bridge:
+Packages of MoonBase Bridge for Windows x64 and for Linux x64 and arm64.
+
+Windows:
 
 - `moonbase-bridge-<version>-windows-x64-setup.exe`: the installer, recommended. It installs for
   the current user in `%LOCALAPPDATA%\Programs\MoonBase Bridge`, needs no administrator rights,
   and adds Start menu shortcuts (optionally a desktop shortcut and starting with Windows).
 - `moonbase-bridge-<version>-windows-x64.zip`: the portable option. Extract the whole zip to a
   permanent folder, then read `README.txt` in it.
+
+Linux (glibc 2.39 or newer: Ubuntu 24.04, Fedora 40, Debian 13, current Arch; PipeWire and
+Vulkan):
+
+- `moonbase-bridge-<version>-linux-x64.tar.gz` and `-linux-arm64.tar.gz`: unpack and run
+  `./install.sh`, without sudo. It installs into `~/.local` and `--uninstall` removes it again.
+- FFmpeg is not in the package. Install `ffmpeg` 6.0 or newer from your system. On Fedora take it
+  from RPM Fusion: Fedora's `ffmpeg-free` cannot encode with libx264.
 
 ## New in the next version
 
@@ -31,9 +41,15 @@ Get-FileHash .\moonbase-bridge-<version>-windows-x64.zip -Algorithm SHA256
 Each hash must equal the one in the `.sha256` file next to the download (`-setup.exe.sha256`
 and `.zip.sha256`).
 
+On Linux, in the folder with the two files:
+
+```bash
+sha256sum -c moonbase-bridge-<version>-linux-x64.tar.gz.sha256
+```
+
 ## FFmpeg
 
-The package contains `ffmpeg.exe`, FFmpeg n8.1.4, a static GPL build by BtbN made with
+Each Windows package contains `ffmpeg.exe`, FFmpeg n8.1.4, a static GPL build by BtbN made with
 `--enable-gpl --enable-version3`. It is licensed under the GNU General Public License version 3
 (`licenses/FFmpeg-LICENSE.txt`). It is a separate program that Bridge starts, and it is not
 modified. Its source, and the build scripts and patches with which the libraries in it were built:

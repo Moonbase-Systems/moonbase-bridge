@@ -341,3 +341,20 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 **Alternatives rejected:** DMA-BUF into Vulkan (much more code, and the copy through memory costs a few milliseconds at most); an X11 capture path (a second backend, and it does not work on Wayland).
 
 **Consequences:** a document with a portal screen moved to another computer has to pick the screen again. A portal that needs more than 5 s after login is missed, and Bridge offers no screens until it is restarted. Not checked on a real desktop yet: the dialog itself, restoring without a dialog on GNOME and KDE, and the pictures their compositors send.
+
+## ADR-021: The Linux package is a tar.gz with a shell script, per user
+
+**Decision:** Bridge ships for Linux as `moonbase-bridge-{version}-linux-{x64,arm64}.tar.gz` with `install.sh` (POSIX sh). The script installs into `~/.local` without root: the program, a menu entry `pl.moonbasestudio.Bridge.desktop` with its icon, and its own copy under `$XDG_DATA_HOME/moonbase-bridge` for `--uninstall`. It downloads nothing. The same script upgrades, by renaming each new file over the old one, and removes. Builds are native, on Ubuntu 24.04, so the program needs glibc 2.39.
+
+**Why:** one file works on Ubuntu, Fedora and Arch. Bridge uses the system's `ffmpeg` (ADR-003), PipeWire, the screen portal, cameras and the tray, which a sandbox would have to be opened for one by one.
+
+**Rules:**
+
+- By default no service is made: the switch in the tray menu starts Bridge at login. `--service` installs and enables the user unit `moonbase-bridge.service` and removes the entry of that switch, so there is never both. An upgrade never restarts a running Bridge, because that would cut a stream; it says to restart.
+- The glibc version written into the script is read from the program when the package is made. The check of the package fails on a shared library that is not on its list, and on glibc newer than 2.39.
+- `--uninstall` keeps data and logs; `--purge` removes Bridge's two folders. Neither removes a recording (`*.mkv`), also one inside those folders.
+- A missing or weak `ffmpeg` is a warning. A wrong architecture, an old glibc or a missing PipeWire library stops the script.
+
+**Alternatives rejected:** `.deb` and `.rpm` with an AUR recipe (three formats and repositories to keep, and installing needs root); AppImage (no menu entry or unit by itself, and FUSE is not everywhere); Flatpak (the sandbox against a system `ffmpeg`, devices and a systemd unit).
+
+**Consequences:** no updates through the system's package manager; the tray only opens the release page. The files are not signed, and the `.sha256` file shows damage only. Not tried yet on Fedora, Arch, Debian, arm64 or a real desktop.
