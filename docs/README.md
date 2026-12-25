@@ -31,7 +31,7 @@ Outside `crates/`:
 | `schema/` | JSON Schema for Studio, written by `just schema`. Never edit it by hand |
 | `tools/` | Node scripts without npm packages. `av-check.mjs` tests a real Bridge on Windows (picture, sound, recording, pages); `package-win`, `installer-win`, `smoke-win`, `installer-check-win` make and check a Windows release, `package-linux`, `check-package-linux`, `smoke-linux` a Linux one; `notices.mjs` writes the licence notices; `pins.mjs` holds pinned versions |
 | `packaging/` | Icons, installer script (`windows/installer/installer.nsi`), Linux install script (`linux/install.sh`), files for the packages, notices, release notes template |
-| `.github/workflows/` | `ci.yaml` (pull requests to `main` and `main`), `release.yaml` (tags `v*`, see [releasing.md](./releasing.md)) |
+| `.github/workflows/` | `ci.yaml` (pull requests to `main` or `dev`, and `main`), `release.yaml` (tags `v*`, see [releasing.md](./releasing.md)) |
 | `justfile` | Every command. `just` lists them |
 
 ## Main flows
