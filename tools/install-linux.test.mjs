@@ -3,7 +3,7 @@
 // home of this computer are never touched.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test, { after } from 'node:test';
@@ -35,7 +35,8 @@ function setup({ version = '0.1.0', homeName = 'my home', fakes = {} } = {}) {
   const template = readFileSync(path.join(root, 'packaging/linux/install.sh'), 'utf8');
   writeFileSync(path.join(pkg, 'install.sh'), fillScript(template, { version, arch: 'x64', glibc: '2.39' }), { mode: 0o755 });
   // A real program that runs for a while when asked to, so that "Bridge runs" can be tried.
-  copyFileSync(which('sleep'), path.join(pkg, 'moonbase-bridge'));
+  // The shell, not `sleep`: where the coreutils are one program, a copy with another name ends at once.
+  copyFileSync(realpathSync(which('sh')), path.join(pkg, 'moonbase-bridge'));
   copyFileSync(path.join(root, 'packaging/linux', `${APP_ID}.desktop`), path.join(pkg, `${APP_ID}.desktop`));
   copyFileSync(path.join(root, 'docs', UNIT), path.join(pkg, UNIT));
   for (const n of ICON_SIZES) writeFileSync(path.join(pkg, `icons/${n}x${n}/${APP_ID}.png`), 'png');
@@ -210,7 +211,8 @@ test('replaces the program while it runs', { skip }, async () => {
   const t = setup();
   t.ok();
   const bin = t.at('.local/bin/moonbase-bridge');
-  const running = spawn(bin, ['30'], { argv0: 'sleep' });
+  // Reads commands until its input is closed.
+  const running = spawn(bin, [], { stdio: ['pipe', 'ignore', 'inherit'] });
   try {
     await new Promise((resolve) => running.once('spawn', resolve));
     const before = statSync(bin).ino;
@@ -224,6 +226,7 @@ test('replaces the program while it runs', { skip }, async () => {
     assert.match(purge.err, /Bridge is running/);
     assert.ok(existsSync(bin));
     assert.match(t.ok(['--uninstall']).err, /still running/);
+    assert.equal(running.exitCode, null, 'the program ran all the time');
   } finally {
     running.kill();
   }
