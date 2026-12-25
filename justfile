@@ -433,6 +433,14 @@ av-check-linux *args:
     cp target/release/moonbase-bridge tools/av-check.mjs tools/linux-processes.mjs tools/video-sound.mjs tools/recording-checks.mjs tools/browser-check.mjs \
         crates/bridge-project/tests/fixtures/studio/elements-all.json "$dir/"
     ln -sf "$(command -v ffmpeg)" "$dir/ffmpeg"
+    # The `browser` case needs the engine from `just fetch-browser-engine`. Without it the case fails.
+    if [ "$(uname -m)" = x86_64 ]; then
+        cargo build --release --locked -p moonbase-bridge-browser
+        cp target/release/moonbase-bridge-browser "$dir/"
+    fi
+    if [ -d {{ browser_engine_dir }}/browser ]; then
+        export MOONBASE_BRIDGE_MODULES_DIR="${MOONBASE_BRIDGE_MODULES_DIR:-$(realpath {{ browser_engine_dir }})}"
+    fi
     cd "$dir" && node av-check.mjs --rtmp "${MOONBASE_BRIDGE_CHECK_RTMP:-rtmp://127.0.0.1:1935/live}" {{ args }}
 
 # Kill a Bridge process left running on Windows
