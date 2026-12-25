@@ -86,7 +86,7 @@ The details are in [`docs/contract.md`](./docs/contract.md).
 
 Bridge publishes with `ffmpeg` (ADR-003). It looks for `--ffmpeg` / `MOONBASE_BRIDGE_FFMPEG`, then `ffmpeg` next to its own executable, then `PATH`. At start it test-encodes with each H.264 encoder the system may have (NVENC, QSV, AMF on Windows; NVENC, VA-API on Linux; `libx264` everywhere) and reports the ones that work in `capabilities.encoders`. Without a working `ffmpeg`, `stream.start` answers `not_supported`. The stream carries Program Output and the program mix. `--test-pattern` sends a test pattern instead.
 
-- Linux: `sudo apt install ffmpeg` (6.0 or newer).
+- Linux: `sudo apt install ffmpeg` (6.0 or newer). VA-API uses the first card under `/dev/dri` that encodes; `--vaapi-device` / `MOONBASE_BRIDGE_VAAPI_DEVICE` names another, such as `/dev/dri/renderD129`.
 - Windows from WSL: `just fetch-ffmpeg-win` downloads a pinned build; `just run-win` copies it next to the `.exe`.
 
 The RTMP address, key, bitrate, and encoder come from the project (`settings.output`, set in Studio under Options → Transmission). The key never appears in logs. While the stream runs, Bridge sends `runtime.stats` once a second.
@@ -130,6 +130,13 @@ Logs go to stderr and to a daily file:
 - Linux: `$XDG_STATE_HOME/moonbase/bridge/logs` (usually `~/.local/state/...`)
 
 Use `--log-dir` / `MOONBASE_BRIDGE_LOG_DIR` and `--log-filter` / `MOONBASE_BRIDGE_LOG` to change them. On Linux you can run Bridge as a user service, see [`docs/moonbase-bridge.service`](./docs/moonbase-bridge.service).
+
+### The Linux desktop
+
+- Tray icon: a StatusNotifierItem. GNOME shows it only with the AppIndicator extension; without a tray host Bridge runs without an icon. While a stream or recording is live, Quit and Restart are submenus, so cutting it off takes a second click.
+- Updates: Bridge checks GitHub and opens the release page. It never downloads or installs.
+- "Start at login" writes `~/.config/autostart/moonbase-bridge.desktop`. It is off for a Bridge that runs as the `moonbase-bridge.service` user unit.
+- Global hotkeys need the GlobalShortcuts portal (KDE Plasma, GNOME 48 or newer). The system assigns the keys and may ask in a dialog.
 
 ### Windows from WSL
 
@@ -236,7 +243,7 @@ crates
 ├── bridge-director  # automatic director
 ├── bridge-modules   # download of the optional face package
 ├── bridge-faces     # face detection (ONNX Runtime)
-├── bridge-tray      # tray icon and updates (Windows)
+├── bridge-tray      # tray icon and updates (Windows, Linux)
 └── moonbase-bridge  # the executable: CLI, logging, wiring
 schema               # JSON Schema generated from bridge-contract (`just schema`)
 tools                # Node scripts: checks on Windows, packages, installer, notices
