@@ -307,6 +307,7 @@ impl HotkeysService {
                 action: binding.action.clone(),
                 keys: binding.keys.clone(),
                 registered: registration.registered,
+                system_keys: registration.system_keys.clone(),
             })
             .collect();
         (self.inner.publish)(HotkeysStatePayload {
@@ -674,6 +675,7 @@ mod tests {
         let states = published.lock().unwrap();
         assert_eq!(states.len(), 2);
         assert!(states[1].bindings[0].registered);
+        assert_eq!(states[1].bindings[0].system_keys.as_deref(), Some("Super+1"));
     }
 
     #[test]

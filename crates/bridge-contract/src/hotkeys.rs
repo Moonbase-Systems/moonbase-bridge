@@ -56,8 +56,14 @@ pub struct HotkeyBindingState {
     pub action: String,
     /// The keys.
     pub keys: HotkeyKeys,
-    /// `false` while `enabled` is off, and when another program holds the keys.
+    /// The hotkey works. `false` while `enabled` is off, and when the system did not give it: on
+    /// Windows another program holds the keys, on Linux the system assigned none.
     pub registered: bool,
+    /// The keys the system assigned, in its own words, for display only. Sent only where the
+    /// system decides the keys (Linux), where they may differ from `keys`, the ones asked for.
+    /// At most 80 characters, no control characters. Added in 1.22.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_keys: Option<String>,
 }
 
 /// Body of `hotkeys.state`. Added in 1.19.
