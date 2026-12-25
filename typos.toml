@@ -32,3 +32,7 @@ ignore-hidden = false
 # Level of detail, in the Direct3D sampler fields (MipLODBias, MinLOD, MaxLOD).
 LOD = "LOD"
 lod = "lod"
+
+[default.extend-identifiers]
+# The buffer planes of the PipeWire crate.
+datas_mut = "datas_mut"

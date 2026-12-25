@@ -155,6 +155,33 @@ pub fn capture_support() -> CaptureSupport {
     }
 }
 
+/// The folder where capture keeps what it needs after a restart: on Linux the permissions of the
+/// picked screens. Call it once, before any source opens. Without it they last as long as the
+/// process. Windows keeps nothing.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(clippy::needless_pass_by_value, reason = "Linux keeps the folder")
+)]
+pub fn configure_state_dir(dir: std::path::PathBuf) {
+    #[cfg(target_os = "linux")]
+    linux::configure_state_dir(dir);
+    #[cfg(not(target_os = "linux"))]
+    let _ = dir;
+}
+
+/// The system's own dialog that picks a screen or a window, where there is one (the Linux
+/// portal). Capture then opens the id it returns.
+pub fn screen_picker() -> Option<std::sync::Arc<dyn ScreenPicker>> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::screen_picker()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Opens capture sessions on this operating system.
 ///
 /// `share` is what the renderer gives capture so that frames stay on the GPU. Without it, and
