@@ -65,7 +65,7 @@ pub(super) struct Bus {
 }
 
 impl Bus {
-    fn new(address: Option<String>) -> Arc<Self> {
+    pub(super) fn new(address: Option<String>) -> Arc<Self> {
         Arc::new(Self {
             address,
             connection: OnceCell::new(),
@@ -399,6 +399,12 @@ mod tests {
         let _bus = PrivateBus(daemon);
         assert!(printed.unwrap() > 0, "dbus-daemon did not start");
         assert!(refused(address.trim().to_owned(), PROBE_TIMEOUT) < AT_ONCE);
+        let bus = Bus::new(Some(address.trim().to_owned()));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(runtime.block_on(crate::linux::hotkeys::connect(&bus)).is_err());
     }
 
     #[test]
