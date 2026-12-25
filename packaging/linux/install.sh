@@ -1,6 +1,8 @@
 #!/bin/sh
 # Installs, upgrades and removes MoonBase Bridge for the current user. No root, no downloads.
 # See README.txt beside this file. The values below are filled in when the package is built.
+# The Polish quotation marks inside the texts are meant.
+# shellcheck disable=SC1111
 set -eu
 
 VERSION='{{VERSION}}'
