@@ -105,11 +105,11 @@ Portal daje token, który działa raz. Każde `Start` zwraca nowy. Gdyby token b
 
 - byłby nieaktualny po każdym otwarciu sesji przez Bridge, także bez połączonego Studio;
 - dwie sesje tego samego ekranu (z kursorem i bez) walczyłyby o jeden token;
-- document zmienia tylko Studio, a token zmienia Bridge.
+- dokument zmienia tylko Studio, a token zmienia Bridge.
 
-Katalog opcji Studio (`.ai/docs/ustawienia-dostepnosc.md:130`) już mówi „Token portalu należy do Bridge na Linuxie”. Document trzyma stały `displayId = "portal:<32 znaki hex>"`, a Bridge mapuje go na najnowszy token w pliku z prawami 0600. Wyłączona opcja `restoreToken` w Studio znika. Zapisać w `decisions.md`.
+Katalog opcji Studio (`.ai/docs/ustawienia-dostepnosc.md:130`) już mówi „Token portalu należy do Bridge na Linuxie”. Dokument trzyma stały `displayId = "portal:<32 znaki hex>"`, a Bridge mapuje go na najnowszy token w pliku z prawami 0600. Wyłączona opcja `restoreToken` w Studio znika. Zapisać w `decisions.md`.
 
-To zmienia text kroku H („Studio zapisuje token w `restoreToken`”), więc wymaga zgody operatora przed implementacją.
+To zmienia tekst kroku H („Studio zapisuje token w `restoreToken`”), więc wymaga zgody operatora przed implementacją.
 
 ## Zależności
 
@@ -161,8 +161,8 @@ cargo tree -p bridge-platform --target x86_64-pc-windows-msvc | grep -E 'pipewir
    - `system_sessions_with(slot)` na Linuksie zwraca `linux::LinuxSessions::shared()` i ignoruje `slot`.
    - `NoSessions` dostaje `cfg(not(any(windows, target_os = "linux")))`.
    - `device_platform()` na Linuksie to `V4l2`.
-   - Now: `configure_state_dir(dir: PathBuf)` (raz, przed otwarciem sesji), `screen_picker() -> Option<Arc<dyn ScreenPicker>>`, `capture_support() -> CaptureSupport`. Windows: wszystko `true` poza `pick`. Linux pyta portal z limitem 1 s.
-   - Stan procesu w `OnceLock<Arc<LinuxCapture>>`: wątek portalu, magazyn tokenów, zaparkowane sesje. Portal i take jest jeden na process, a sygnatury z kroku J zostają.
+   - Nowe: `configure_state_dir(dir: PathBuf)` (raz, przed otwarciem sesji), `screen_picker() -> Option<Arc<dyn ScreenPicker>>`, `capture_support() -> CaptureSupport`. Windows: wszystko `true` poza `pick`. Linux pyta portal z limitem 1 s.
+   - Stan procesu w `OnceLock<Arc<LinuxCapture>>`: wątek portalu, magazyn tokenów, zaparkowane sesje. Portal i tak jest jeden na proces, a sygnatury z kroku J zostają.
 
 ## `src/linux/` (tylko Linux)
 
@@ -191,7 +191,7 @@ Ten sam kształt co `CameraCapture` na Windows: wątek, kanał `ready`, `Drop` z
 - Otwarcie urządzenia, `pick_mode(request)` spośród NV12/YUYV/MJPG, `S_FMT`, odczyt `G_FMT` (`bytesperline` i pola koloru), potem ustawienie klatkażu (ioctl parametrów strumienia).
 - `MmapStream::with_buffers(&dev, Type::VideoCapture, 4)` z limitem 500 ms (`set_timeout`), żeby sprawdzać flagę zatrzymania.
 - NV12 zostaje NV12 (płaszczyzny `[0, stride*h]`) i idzie do shadera. YUYV przez `yuy2_to_bgra`. MJPEG dekoduje zune-jpeg do BGRA jako `ColorInfo::RGB`. Zepsuty JPEG jest pomijany i logowany raz.
-- Ścieżka `Cpu(DeviceMemory)`. Podgląd CPU take jak w `windows/camera.rs`.
+- Ścieżka `Cpu(DeviceMemory)`. Podgląd CPU tak jak w `windows/camera.rs`.
 - `captured_ns = MediaClock::now_ns() - (CLOCK_MONOTONIC teraz - znacznik bufora)`. `Instant` na Linuksie to CLOCK_MONOTONIC.
 - Mapowanie errno jako czysta funkcja `v4l_error_code(errno)` z testami:
 
@@ -251,7 +251,7 @@ Jeden wątek z runtime tokio `current_thread`, jednym proxy `ashpd::desktop::scr
   - `dequeue_buffer`, `data[0]`; pominięcie, gdy rozmiar chunka to 0 albo chunk jest oznaczony jako uszkodzony;
   - stride z `chunk.stride()`, a gdy 0, `width*4`; offset z `chunk.offset()`;
   - `xrgb_to_bgra`, potem `VideoFrame::bgra(seq, MediaClock::now_ns(), ..)`, podgląd CPU, `publish`. Bufor wraca do PipeWire przy zwolnieniu.
-- **Zmiana rozmiaru:** now `param_changed` ustawia rozmiar, renderer już odtwarza teksturę.
+- **Zmiana rozmiaru:** nowe `param_changed` ustawia rozmiar, renderer już odtwarza teksturę.
 - **Stan strumienia:** `Error` albo `Unconnected` po starcie daje `Failed(device_lost)`, a menedżer otwiera ponownie z tokenem. Nieruchomy ekran to nie błąd: nie ma limitu czasu na klatkę.
 - Ścieżka `Cpu(GpuPathDisabled)`. Kursor w trybie Embedded, a bez niego jeden wpis w logu i brak kursora.
 
@@ -330,7 +330,7 @@ Repo `moonbase-studio-web`, ta sama gałąź.
 | H3 | 1–1,25 d | Linux z pulpitem | Wątek portalu, strumień PipeWire, `screen.pick` w kontrakcie i driverze, cechy, `main.rs` |
 | H4 | 0,5 d | Vitest w WSL | Przycisk w Studio, identyfikatory portalu, i18n, usunięcie `restoreToken` |
 
-H1 i H4 można robić równolegle. H3 wymaga H1. Now przepisy w `justfile` (tylko Linux): `devices-linux` (`examples/devices.rs`), `camera-linux` (`examples/camera.rs`), `screen-linux` (nowy `examples/pick.rs`: wybór, otwarcie, `screen.png`, klatkaż) i opcjonalny `pw-test`.
+H1 i H4 można robić równolegle. H3 wymaga H1. Nowe przepisy w `justfile` (tylko Linux): `devices-linux` (`examples/devices.rs`), `camera-linux` (`examples/camera.rs`), `screen-linux` (nowy `examples/pick.rs`: wybór, otwarcie, `screen.png`, klatkaż) i opcjonalny `pw-test`.
 
 ## Sprawdzenie
 
@@ -373,12 +373,12 @@ ffmpeg -re -f lavfi -i testsrc2=size=1280x720:rate=30 -pix_fmt yuyv422 -f v4l2 /
 
 ## Otwarte pytania z zaleceniami
 
-1. **Token w dokumencie czy w Bridge?** Zalecenie: Bridge (rozdział „Decyzje”). Wymaga zgody operatora, bo zmienia text kroku H.
+1. **Token w dokumencie czy w Bridge?** Zalecenie: Bridge (rozdział „Decyzje”). Wymaga zgody operatora, bo zmienia tekst kroku H.
 2. **Czy jest Linux z pulpitem do sprawdzenia?** Jeśli nie, H kończy się jako „zbudowane i przetestowane bez urządzeń”, a niesprawdzone punkty trafiają do „Do sprawdzenia”, jak przy Windows.
 3. **`screen.pick` w 1.5 czy 1.7?** Wersja 1.6 to dźwięk (etap 9), więc `screen.pick` idzie do 1.7. Studio używa go tylko przy cesze.
 4. **Lista audio na Linuksie w H?** Zalecenie: nie, do etapu 9 razem z miksem. Krok F już obsługuje pustą listę.
 5. **Kamery bez linku by-id?** Zalecenie: pozwolić na `/dev/videoN` i zapisać w kontrakcie. Inaczej v4l2loopback, najprostszy test, nie zadziała.
-6. **Binarka wymaga `libpipewire`.** Zalecenie: take, Bridge na Linuksie to aplikacja pulpitu. Zapisać w README i notach wydania.
+6. **Binarka wymaga `libpipewire`.** Zalecenie: tak, Bridge na Linuksie to aplikacja pulpitu. Zapisać w README i notach wydania.
 7. **Kursor przy wyborze.** Wybór używa Embedded. Sesja z drugim ustawieniem kursora przywraca się z tokenu, bez okna. Zalecenie: bez pola `cursor` w `screen.pick`.
 
 ## Poza zakresem
