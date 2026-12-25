@@ -10,7 +10,7 @@ use bridge_project::{
     AssetId, AudioChannel, AudioEffect, AudioEffectKind, ChannelId, Compressor, EffectId, ElementKind, EqBand,
     EqFilter, HighPass, Limiter, NoiseGate, Project, Scene, SourceKind,
 };
-use bridge_session::ProgramView;
+use bridge_session::{LiveMix, ProgramView};
 
 use crate::gain::db_to_gain;
 use crate::routing::{ChannelRouteInput, OverlayRouteInput, route_channel, route_overlay_bus, scene_has_solo};
@@ -191,11 +191,52 @@ const fn send(on: bool) -> f64 {
     if on { 1.0 } else { 0.0 }
 }
 
+fn trim_gain(db: f64) -> f64 {
+    db_to_gain(db.clamp(-24.0, 24.0))
+}
+
+fn fader_gain(db: f64) -> f64 {
+    db_to_gain(db.clamp(-60.0, 12.0))
+}
+
 impl MixPlan {
     /// The plan for what Program shows now. `None` before the first `session.load`.
     pub fn from_view(view: &ProgramView) -> Option<Self> {
         let loaded = view.project.as_ref()?;
         Some(Self::new(&loaded.project, view.scene()))
+    }
+
+    /// Puts the values of `mixer.set` over those of the document.
+    pub(crate) fn apply_live(&mut self, live: &LiveMix) {
+        for channel in &mut self.channels {
+            let Some(strip) = live.channel(&channel.id) else {
+                continue;
+            };
+            if let Some(db) = strip.trim_db() {
+                channel.trim = trim_gain(db);
+            }
+            if let Some(db) = strip.level() {
+                channel.fader = fader_gain(db);
+            }
+            if let Some(pan) = strip.pan() {
+                channel.pan = pan.clamp(-1.0, 1.0);
+            }
+            if let Some(muted) = strip.muted() {
+                channel.mute = send(!muted);
+            }
+        }
+        if let Some(volume) = live.master().level() {
+            self.master.volume = volume.clamp(0.0, 1.0);
+        }
+        if let Some(muted) = live.master().muted() {
+            self.master.mute = send(!muted);
+        }
+        if let Some(db) = live.overlay().level() {
+            self.overlay.fader = fader_gain(db);
+        }
+        if let Some(muted) = live.overlay().muted() {
+            self.overlay.mute = send(!muted);
+        }
     }
 
     /// `program` is the Program scene. `None` (no scenes) enables only `global` channels.
@@ -259,9 +300,9 @@ impl MixPlan {
             channels.push(ChannelPlan {
                 id: channel.id.clone(),
                 sources,
-                trim: db_to_gain(channel.trim_db.clamp(-24.0, 24.0)),
+                trim: trim_gain(channel.trim_db),
                 effects: effects(&channel.effects, &Chain::Channel(channel.id.clone()), &mut issues),
-                fader: db_to_gain(channel.fader_db.clamp(-60.0, 12.0)),
+                fader: fader_gain(channel.fader_db),
                 pan: channel.pan.clamp(-1.0, 1.0),
                 mute: send(!channel.muted),
                 program_send: send(route.program),
@@ -284,7 +325,7 @@ impl MixPlan {
         });
         let overlay = OverlayBusPlan {
             effects: effects(&bus.effects, &Chain::Overlay, &mut issues),
-            fader: db_to_gain(bus.fader_db.clamp(-60.0, 12.0)),
+            fader: fader_gain(bus.fader_db),
             mute: send(!bus.muted),
             program_send: send(bus_route.program),
             monitor_send: send(bus_route.monitor),

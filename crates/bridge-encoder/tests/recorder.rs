@@ -681,6 +681,7 @@ async fn mixer(stream: &PcmBus, record: &PcmBus) -> Mixer {
     let sessions = AudioManager::spawn(Box::new(fake)).expect("sessions");
     let mixer = Mixer::spawn(MixerConfig {
         view: watch::channel(ProgramView::default()).1,
+        live: watch::channel(bridge_session::LiveMix::default()).1,
         sessions: Arc::new(sessions),
         pcm: stream.clone(),
         record: Some(record.clone()),

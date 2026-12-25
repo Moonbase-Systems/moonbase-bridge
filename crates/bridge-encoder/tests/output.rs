@@ -336,6 +336,7 @@ async fn mixer_with_tone() -> (Mixer, PcmBus) {
     let pcm = PcmBus::new();
     let mixer = Mixer::spawn(MixerConfig {
         view: watch::channel(ProgramView::default()).1,
+        live: watch::channel(bridge_session::LiveMix::default()).1,
         sessions: std::sync::Arc::new(sessions),
         pcm: pcm.clone(),
         record: None,

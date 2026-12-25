@@ -101,6 +101,14 @@ pub const FEATURE_GLOBAL_HOTKEYS: &str = "global_hotkeys";
 /// chosen scene. Added in 1.20.
 pub const FEATURE_SCENE_PREVIEW: &str = "scene_preview";
 
+/// `capabilities.features` value: `mixer.set` changes a strip of the mix without a document
+/// revision. Sent only with `audio_mix`. Added in 1.21.
+pub const FEATURE_MIXER_CONTROL: &str = "mixer_control";
+
+/// `capabilities.features` value: `GET /sources/{sourceId}.jpg` serves one square picture of a
+/// source. Sent with `source_preview`. Added in 1.21.
+pub const FEATURE_SOURCE_STILL: &str = "source_still";
+
 /// A GPU adapter Bridge can render with. Added in 1.5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

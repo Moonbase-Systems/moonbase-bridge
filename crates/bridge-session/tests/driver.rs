@@ -14,8 +14,8 @@ use bridge_contract::{
 };
 use bridge_server::{Config, Server};
 use bridge_session::{
-    Clock, Films, NoOutput, OverlayVoices, ProgramView, RecorderCommand, RecorderEvent, RecorderReporter, SessionApp,
-    SimulatedOutput, VoiceRequest,
+    Clock, Films, LiveMix, NoOutput, OverlayVoices, ProgramView, RecorderCommand, RecorderEvent, RecorderReporter,
+    SessionApp, SimulatedOutput, VoiceRequest,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -53,6 +53,8 @@ struct Running {
     addr: std::net::SocketAddr,
     stop: Option<oneshot::Sender<()>>,
     program: Option<watch::Receiver<ProgramView>>,
+    /// What the mixer would read.
+    live_mix: Option<watch::Receiver<LiveMix>>,
 }
 
 impl Drop for Running {
@@ -125,7 +127,17 @@ async fn start_with(simulate: bool, overlay: Option<Arc<Recorder>>) -> Running {
 }
 
 async fn start_all(simulate: bool, overlay: Option<Arc<Recorder>>, films: Option<Arc<FakeFilms>>) -> Running {
+    start_mixing(simulate, overlay, films, false).await
+}
+
+async fn start_mixing(
+    simulate: bool,
+    overlay: Option<Arc<Recorder>>,
+    films: Option<Arc<FakeFilms>>,
+    mixing: bool,
+) -> Running {
     let mut program = None;
+    let mut live_mix = None;
     let (server, _) = if simulate {
         let (server, publisher) = Server::bind(config(), |publisher| {
             let app = SessionApp::new(publisher, test_clock(), |reporter| {
@@ -138,6 +150,7 @@ async fn start_all(simulate: bool, overlay: Option<Arc<Recorder>>, films: Option
                 app.set_films(films);
             }
             program = Some(app.program());
+            live_mix = mixing.then(|| app.live_mix());
             app
         })
         .await
@@ -163,6 +176,7 @@ async fn start_all(simulate: bool, overlay: Option<Arc<Recorder>>, films: Option
         addr,
         stop: Some(stop),
         program,
+        live_mix,
     }
 }
 
@@ -670,6 +684,7 @@ async fn the_device_list_reaches_the_snapshot_the_answer_and_the_events() {
         addr,
         stop: Some(stop),
         program: None,
+        live_mix: None,
     };
 
     let (mut studio, snapshot) = Client::open(&running).await;
@@ -734,6 +749,7 @@ async fn windows_list_answers_with_what_the_lister_finds() {
         addr,
         stop: Some(stop),
         program: None,
+        live_mix: None,
     };
     let (mut studio, _) = Client::open(&running).await;
     let id = studio
@@ -806,6 +822,7 @@ async fn start_recording(with_recorder: bool) -> Recording {
             addr,
             stop: Some(stop),
             program: None,
+            live_mix: None,
         },
         recorder,
         reporter,
@@ -1154,4 +1171,99 @@ async fn a_new_socket_and_a_new_document_get_the_films_that_do_not_play() {
         ["retain 2 sources", "retain 2 sources"],
         "each document is offered to the port"
     );
+}
+
+const HOST_CHANNEL: &str = "00000000-0000-4000-8000-000000000005";
+
+fn audio_document() -> Value {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../bridge-project/tests/fixtures/studio/audio-mixer.json");
+    serde_json::from_str(&fs::read_to_string(path).expect("fixture")).expect("json")
+}
+
+/// `mixer.set` with a payload as Studio writes it.
+fn mixer_set(payload: Value) -> impl FnOnce(bridge_contract::RequestId) -> ClientFrame {
+    let payload = serde_json::from_value(payload).expect("payload");
+    move |id| ClientFrame::MixerSet { id, payload }
+}
+
+fn host_fader(live: &watch::Receiver<LiveMix>) -> Option<f64> {
+    live.borrow().channel(&HOST_CHANNEL.into())?.level()
+}
+
+#[tokio::test]
+async fn without_a_mixer_mixer_set_is_not_supported() {
+    let running = start(true).await;
+    let (mut studio, _) = Client::open(&running).await;
+    studio.command(load(1, audio_document())).await;
+    studio.session().await;
+    let id = studio
+        .send(mixer_set(serde_json::json!({ "target": "master", "volume": 0.5 })))
+        .await;
+    studio.expect_error(&id, ErrorCode::NotSupported).await;
+}
+
+#[tokio::test]
+async fn mixer_set_needs_a_document_and_a_strip_that_has_the_field() {
+    let running = start_mixing(true, None, None, true).await;
+    let live = running.live_mix.clone().expect("live values");
+    let (mut studio, _) = Client::open(&running).await;
+    let master = serde_json::json!({ "target": "master", "volume": 0.5 });
+    let id = studio.send(mixer_set(master)).await;
+    studio.expect_error(&id, ErrorCode::InvalidState).await;
+
+    studio.command(load(1, audio_document())).await;
+    studio.session().await;
+    for payload in [
+        serde_json::json!({ "target": "master" }),
+        serde_json::json!({ "target": "master", "faderDb": -3.0 }),
+        serde_json::json!({ "target": "master", "channelId": HOST_CHANNEL, "muted": true }),
+        serde_json::json!({ "target": "overlay", "volume": 0.5 }),
+        serde_json::json!({ "target": "channel", "faderDb": -3.0 }),
+        serde_json::json!({ "target": "channel", "channelId": "nobody", "faderDb": -3.0 }),
+        serde_json::json!({ "target": "channel", "channelId": HOST_CHANNEL, "volume": 0.5 }),
+    ] {
+        let id = studio.send(mixer_set(payload)).await;
+        studio.expect_error(&id, ErrorCode::InvalidPayload).await;
+    }
+    assert_eq!(*live.borrow(), LiveMix::default(), "nothing reached the mixer");
+}
+
+#[tokio::test]
+async fn a_live_fader_holds_until_the_document_changes_it() {
+    let running = start_mixing(true, None, None, true).await;
+    let live = running.live_mix.clone().expect("live values");
+    let (mut studio, _) = Client::open(&running).await;
+    let mut doc = audio_document();
+    studio.command(load(1, doc.clone())).await;
+    studio.session().await;
+
+    for db in [-1.0, -2.0, -3.0] {
+        let set = serde_json::json!({ "target": "channel", "channelId": HOST_CHANNEL, "faderDb": db });
+        studio.command(mixer_set(set)).await;
+    }
+    let mute = serde_json::json!({ "target": "channel", "channelId": HOST_CHANNEL, "muted": true });
+    studio.command(mixer_set(mute)).await;
+    assert_eq!(host_fader(&live), Some(-3.0));
+
+    // Somebody renames the channel while the hand is on the fader.
+    doc["project"]["audioMixer"]["channels"][0]["name"] = "Anna".into();
+    studio.command(update(1, 2, doc.clone())).await;
+    studio.session().await;
+    assert_eq!(host_fader(&live), Some(-3.0));
+
+    // The hand lets go: the document gets the value, and only this value is the document's again.
+    doc["project"]["audioMixer"]["channels"][0]["faderDb"] = (-3.0).into();
+    studio.command(update(2, 3, doc.clone())).await;
+    studio.session().await;
+    assert_eq!(host_fader(&live), None);
+    let muted = live
+        .borrow()
+        .channel(&HOST_CHANNEL.into())
+        .and_then(bridge_session::LiveStrip::muted);
+    assert_eq!(muted, Some(true));
+
+    studio.command(load(4, doc)).await;
+    studio.session().await;
+    assert_eq!(*live.borrow(), LiveMix::default(), "a load starts from the document");
 }

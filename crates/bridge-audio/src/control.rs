@@ -13,13 +13,13 @@ use bridge_platform::{
     AudioKey, AudioManager, AudioSubscription, FilmClock, LiveStatus, LoopbackState, scene_video_key,
 };
 use bridge_project::{AssetId, ChannelId, Project, Scene};
-use bridge_session::ProgramView;
+use bridge_session::{LiveMix, ProgramView};
 use tokio::sync::mpsc;
 
 use crate::block::MAX_INPUTS;
 use crate::drift::{DriftCompensator, InputStats};
 use crate::engine::{Command, Garbage, MixCounters};
-use crate::graph::{MixGraph, build_graph};
+use crate::graph::{Levels, MixGraph, Strip, build_graph, plan_levels};
 use crate::meter::MeterBoard;
 use crate::mixer::{AudioSourceEvent, MixStats};
 use crate::pcm::PcmBus;
@@ -144,6 +144,10 @@ pub(crate) struct Control {
     free_slots: Vec<usize>,
     sources: Vec<SourceRef>,
     graph_channels: Vec<ChannelId>,
+    /// What `mixer.set` changed over the document.
+    live: LiveMix,
+    /// The gains the mixer was told last, for the strips of the graph queued last.
+    levels: Vec<(Strip, Levels)>,
     revision: u64,
     reports: AudioReports,
     stats: MixStats,
@@ -189,6 +193,8 @@ impl Control {
             free_slots: (0..MAX_INPUTS).rev().collect(),
             sources: Vec::new(),
             graph_channels: Vec::new(),
+            live: LiveMix::default(),
+            levels: Vec::new(),
             revision: 0,
             reports,
             stats,
@@ -268,6 +274,41 @@ impl Control {
         self.publish_stats();
     }
 
+    /// Takes new live values. They play from the next rebuild or [`Self::send_levels`].
+    pub(crate) fn take_live(&mut self, live: LiveMix) {
+        self.live = live;
+    }
+
+    /// Tells the mixer the gains the live values changed. `view` is the one of the last
+    /// [`Self::tick`]; a newer one rebuilds the graph there instead.
+    pub(crate) fn send_levels(&mut self, view: &ProgramView) {
+        let Some(plan) = self.plan(view) else {
+            return;
+        };
+        let levels = plan_levels(&plan);
+        if levels.len() != self.levels.len() {
+            // Not the graph the mixer has: the rebuild is on its way.
+            return;
+        }
+        for (&(strip, now), &(_, before)) in levels.iter().zip(&self.levels) {
+            if now != before {
+                self.pending.push_back(Command::Levels { strip, levels: now });
+            }
+        }
+        self.levels = levels;
+        self.flush_commands();
+    }
+
+    /// What the mixer should play now.
+    fn plan(&self, view: &ProgramView) -> Option<MixPlan> {
+        let mut plan = MixPlan::from_view(view)?;
+        plan.apply_live(&self.live);
+        if self.on_fallback {
+            keep_system_out_of_the_monitor(&mut plan);
+        }
+        Some(plan)
+    }
+
     /// Whether "too many audio sources" was logged, for tests.
     #[cfg(test)]
     pub(crate) fn slots_full_logged(&self) -> bool {
@@ -275,12 +316,8 @@ impl Control {
     }
 
     fn rebuild(&mut self, view: &ProgramView) {
-        let mut plan = MixPlan::from_view(view);
-        if self.on_fallback
-            && let Some(plan) = &mut plan
-        {
-            keep_system_out_of_the_monitor(plan);
-        }
+        let plan = self.plan(view);
+        self.levels = plan.as_ref().map(plan_levels).unwrap_or_default();
         self.revision = view.project.as_ref().map_or(0, |loaded| loaded.revision);
         if let Some(plan) = &plan {
             self.log_plan(plan);

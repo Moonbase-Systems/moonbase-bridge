@@ -32,6 +32,52 @@ pub(crate) struct ReductionMeter {
     pub(crate) cell: ReductionCell,
 }
 
+/// A strip of the graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Strip {
+    /// A channel by its place in the plan.
+    Channel(usize),
+    Overlay,
+    Master,
+}
+
+/// The gains of a strip that change without a new graph. What a strip does not have is 1 or 0 and
+/// is not read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Levels {
+    trim: f32,
+    level: f32,
+    pan: f32,
+    mute: f32,
+}
+
+/// The gains of every strip of `plan`.
+pub(crate) fn plan_levels(plan: &MixPlan) -> Vec<(Strip, Levels)> {
+    let bus = |level: f64, mute: f64| Levels {
+        trim: 1.0,
+        level: gain(level),
+        pan: 0.0,
+        mute: gain(mute),
+    };
+    plan.channels
+        .iter()
+        .enumerate()
+        .map(|(index, channel)| {
+            let levels = Levels {
+                trim: gain(channel.trim),
+                level: gain(channel.fader),
+                pan: gain(channel.pan),
+                mute: gain(channel.mute),
+            };
+            (Strip::Channel(index), levels)
+        })
+        .chain([
+            (Strip::Overlay, bus(plan.overlay.fader, plan.overlay.mute)),
+            (Strip::Master, bus(plan.master.volume, plan.master.mute)),
+        ])
+        .collect()
+}
+
 /// One mixer channel: sources → trim → effects → fader → pan → mute → sends.
 #[derive(Debug)]
 pub(crate) struct ChannelStrip {
@@ -377,6 +423,28 @@ impl MixGraph {
     /// delays an overlay sound in the headphones by the same 30 to 80 ms, which is accepted.
     pub(crate) fn voice_wait_frames(&self) -> usize {
         BASE_LATENCY_FRAMES + self.longest_chain() - self.overlay.latency
+    }
+
+    /// Runs the gains of one strip to new targets, on the mixer thread.
+    pub(crate) fn set_levels(&mut self, strip: Strip, levels: Levels) {
+        match strip {
+            Strip::Channel(index) => {
+                if let Some(channel) = self.channels.get_mut(index) {
+                    channel.trim.set(levels.trim);
+                    channel.fader.set(levels.level);
+                    channel.pan.set(levels.pan);
+                    channel.mute.set(levels.mute);
+                }
+            }
+            Strip::Overlay => {
+                self.overlay.fader.set(levels.level);
+                self.overlay.mute.set(levels.mute);
+            }
+            Strip::Master => {
+                self.master.volume.set(levels.level);
+                self.master.mute.set(levels.mute);
+            }
+        }
     }
 
     /// The channels, for the control thread to keep for the next build.

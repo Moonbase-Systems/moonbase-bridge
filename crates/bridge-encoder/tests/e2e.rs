@@ -519,6 +519,7 @@ fn tone_mixer_with(
     let pcm = PcmBus::new();
     let mixer = Mixer::spawn(MixerConfig {
         view,
+        live: tokio::sync::watch::channel(bridge_session::LiveMix::default()).1,
         sessions: Arc::new(sessions),
         pcm: pcm.clone(),
         record,

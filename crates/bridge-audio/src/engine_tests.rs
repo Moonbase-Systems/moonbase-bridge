@@ -942,6 +942,7 @@ fn mixer_threads_start_and_stop() {
     let (view_tx, view_rx) = tokio::sync::watch::channel(view(&fixture(), 1));
     let mixer = Mixer::spawn(MixerConfig {
         view: view_rx,
+        live: tokio::sync::watch::channel(bridge_session::LiveMix::default()).1,
         sessions,
         pcm: bus.clone(),
         record: None,
@@ -956,6 +957,7 @@ fn mixer_threads_start_and_stop() {
     assert!(
         Mixer::spawn(MixerConfig {
             view: view_tx.subscribe(),
+            live: tokio::sync::watch::channel(bridge_session::LiveMix::default()).1,
             sessions: Arc::new(AudioManager::manual(
                 Box::new(FakeAudioSessions::manual()),
                 Duration::ZERO,
@@ -1009,6 +1011,7 @@ fn the_monitor_thread_starts_plays_and_stops_with_the_mixer() {
     let (view_tx, view_rx) = tokio::sync::watch::channel(view(&fixture(), 1));
     let mixer = Mixer::spawn(MixerConfig {
         view: view_rx,
+        live: tokio::sync::watch::channel(bridge_session::LiveMix::default()).1,
         sessions,
         pcm: PcmBus::new(),
         record: None,
@@ -1107,6 +1110,68 @@ fn a_fader_drag_leaves_the_meter_steady() {
         let (_, rms) = channel(&levels, HOST_CHANNEL);
         assert!((rms + 12.04).abs() < 0.2, "step {step}: host RMS {rms}");
     }
+}
+
+/// The values of one `mixer.set` over the document of `harness`, sent as the control thread does
+/// between two passes.
+fn set_live(harness: &mut Harness, live: &mut bridge_session::LiveMix, payload: Value) {
+    let set = serde_json::from_value(payload).expect("payload");
+    let loaded = harness.view.project.clone().expect("a document");
+    live.set(&loaded.project.audio_mixer, &set)
+        .expect("a strip that has it");
+    harness.control.take_live(live.clone());
+    harness.control.send_levels(&harness.view);
+}
+
+#[test]
+fn a_live_fader_plays_without_a_new_graph_and_the_document_takes_over() {
+    let mut harness = Harness::with_doc(fixture());
+    harness.run(1.0);
+    let plain = rms(left(harness.program(0.9, 1.0)));
+    let mut live = bridge_session::LiveMix::default();
+    assert_eq!(harness.core.queued_commands(), 0);
+
+    let down = json!({ "target": "channel", "channelId": HOST_CHANNEL, "faderDb": -20.0 });
+    set_live(&mut harness, &mut live, down);
+    assert_eq!(harness.core.queued_commands(), 1, "one strip changed");
+    harness.run(0.1);
+    // The first block after it is the 10 ms ramp, the second one is quiet.
+    let tap = harness.core.tap.as_ref().expect("tap");
+    let last_loud = tap
+        .as_chunks::<960>()
+        .0
+        .iter()
+        .rposition(|block| rms(left(block)) > plain * 0.15)
+        .expect("a loud block");
+    assert!(
+        (99..=101).contains(&last_loud),
+        "the fader came down in block {last_loud}"
+    );
+    assert_close(rms(left(harness.program(1.04, 1.08))), plain * 0.1, 0.02);
+
+    let same = json!({ "target": "channel", "channelId": HOST_CHANNEL, "faderDb": -20.0 });
+    set_live(&mut harness, &mut live, same);
+    assert_eq!(harness.core.queued_commands(), 0, "nothing changed");
+
+    let half = json!({ "target": "master", "volume": 0.4 });
+    set_live(&mut harness, &mut live, half);
+    harness.run(0.2);
+    assert_close(rms(left(harness.program(1.18, 1.28))), plain * 0.1 * 0.5, 0.02);
+
+    // Another edit builds a new graph. The live values are in it.
+    harness.edit(|doc| mixer(doc)["channels"][0]["name"] = json!("Anna"));
+    harness.run(0.3);
+    assert_close(rms(left(harness.program(1.35, 1.58))), plain * 0.1 * 0.5, 0.02);
+
+    // The document gets the values, and the live ones go.
+    harness.edit(|doc| {
+        mixer(doc)["channels"][0]["faderDb"] = json!(-20.0);
+        mixer(doc)["master"]["volume"] = json!(0.4);
+    });
+    harness.control.take_live(bridge_session::LiveMix::default());
+    harness.run(0.4);
+    assert_close(rms(left(harness.program(1.65, 1.98))), plain * 0.1 * 0.5, 0.02);
+    assert_eq!(harness.stats.late_blocks(), 0);
 }
 
 fn live(levels: &AudioLevels, id: &str) -> bool {
@@ -1822,6 +1887,7 @@ fn a_mixer_fills_the_record_bus_and_gives_it_back() {
 
     let config = |view, record: Option<PcmBus>, pcm: PcmBus| MixerConfig {
         view,
+        live: tokio::sync::watch::channel(bridge_session::LiveMix::default()).1,
         sessions: Arc::new(AudioManager::manual(
             Box::new(FakeAudioSessions::manual()),
             Duration::ZERO,

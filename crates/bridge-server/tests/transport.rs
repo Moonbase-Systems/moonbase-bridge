@@ -419,7 +419,9 @@ fn assert_error(frame: ServerFrame, id: Option<&str>, code: ErrorCode) {
 struct HttpResponse {
     status: u16,
     headers: Vec<(String, String)>,
+    /// Empty when the body is not text.
     body: String,
+    bytes: Vec<u8>,
 }
 
 impl HttpResponse {
@@ -452,14 +454,18 @@ async fn http_body(addr: SocketAddr, method: &str, path: &str, headers: &[(&str,
     // The server may answer before reading the whole body (`413`); a refused write is fine.
     let _ = stream.write_all(body).await;
     let mut raw = Vec::new();
-    timeout(Duration::from_secs(2), stream.read_to_end(&mut raw))
+    // A still of a closed source takes 2 seconds to give up.
+    timeout(Duration::from_secs(5), stream.read_to_end(&mut raw))
         .await
         .expect("http response")
         .expect("read");
-    let text = String::from_utf8(raw).expect("utf-8");
-    let (head, body) = text
-        .split_once("\r\n\r\n")
-        .unwrap_or_else(|| panic!("no header end: {text}"));
+    let end = raw
+        .windows(4)
+        .position(|four| four == b"\r\n\r\n")
+        .unwrap_or_else(|| panic!("no header end: {}", String::from_utf8_lossy(&raw)));
+    let bytes = raw.split_off(end + 4);
+    raw.truncate(end);
+    let head = String::from_utf8(raw).expect("utf-8");
     let mut lines = head.lines();
     let status_line = lines.next().expect("status");
     let status = status_line
@@ -477,7 +483,8 @@ async fn http_body(addr: SocketAddr, method: &str, path: &str, headers: &[(&str,
     HttpResponse {
         status,
         headers,
-        body: body.to_owned(),
+        body: String::from_utf8(bytes.clone()).unwrap_or_default(),
+        bytes,
     }
 }
 
@@ -1217,6 +1224,40 @@ impl bridge_server::SourcePreviews for CountingSources {
             asked: Arc::clone(&self.asked),
         }))
     }
+
+    fn still(&self, source_id: &str, _width: u32) -> Option<Box<dyn bridge_server::SourceWatch>> {
+        match source_id {
+            "known" => Some(Box::new(StillWatch(Some(7)))),
+            "closed" => Some(Box::new(StillWatch(None))),
+            _ => None,
+        }
+    }
+}
+
+/// A source that does not change: a wide picture, red in its middle square and blue beside it.
+/// `None` is a source that never gives a frame.
+struct StillWatch(Option<u64>);
+
+impl bridge_server::SourceWatch for StillWatch {
+    fn newest(&self) -> Option<u64> {
+        self.0
+    }
+
+    fn latest(&self, width: u32) -> Option<(u64, bridge_server::PreviewPixels)> {
+        let height = width * 9 / 16;
+        let margin = (width - height) / 2;
+        let rgba = (0..height)
+            .flat_map(|_| 0..width)
+            .flat_map(|x| {
+                if (margin..width - margin).contains(&x) {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                }
+            })
+            .collect();
+        Some((self.0?, bridge_server::PreviewPixels::memory(width, height, rgba)))
+    }
 }
 
 fn source_config(
@@ -1325,6 +1366,43 @@ async fn an_unknown_source_is_404_and_a_ninth_preview_is_503_with_retry_after() 
     assert_eq!(busy.status, 503);
     assert_eq!(busy.header("retry-after"), Some("1"));
     drop(first);
+}
+
+#[tokio::test]
+async fn a_still_is_the_middle_square_and_takes_no_preview_place() {
+    let (config, open, _, _) = source_config(1);
+    let running = start_with(config).await;
+    let _stream = open_source_stream(running.addr, "/sources/known.mjpeg").await;
+    while open.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for (path, side) in [
+        ("/sources/known.jpg", 128),
+        ("/sources/known.jpg?size=96", 96),
+        ("/sources/known.jpg?size=1", 64),
+        ("/sources/known.jpg?size=9999", 512),
+    ] {
+        let response = http(running.addr, "GET", path, &[]).await;
+        assert_eq!(response.status, 200, "{path}");
+        assert_eq!(response.header("content-type"), Some("image/jpeg"));
+        assert_eq!(response.header("cache-control"), Some("no-store"));
+        let picture = image::load_from_memory(&response.bytes).expect("jpeg").into_rgb8();
+        assert_eq!(picture.dimensions(), (side, side), "{path}");
+        for (x, y) in [(2, 2), (side / 2, side / 2), (side - 3, side - 3)] {
+            let [red, _, blue] = picture.get_pixel(x, y).0;
+            assert!(red > 200 && blue < 60, "{path}: {red} {blue} at {x}, {y}");
+        }
+    }
+    assert_eq!(http(running.addr, "GET", "/sources/other.jpg", &[]).await.status, 404);
+}
+
+#[tokio::test]
+async fn a_still_of_a_source_without_a_picture_is_503() {
+    let (config, _, _, _) = source_config(1);
+    let running = start_with(config).await;
+    let response = http(running.addr, "GET", "/sources/closed.jpg", &[]).await;
+    assert_eq!(response.status, 503);
+    assert_eq!(response.header("retry-after"), Some("1"));
 }
 
 #[tokio::test]
