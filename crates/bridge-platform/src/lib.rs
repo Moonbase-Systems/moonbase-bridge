@@ -3,7 +3,8 @@
 //! Everything except device access is platform-neutral. [`order`] and [`DeviceWatcher`] are plain
 //! code with tests on every system. The operating system sits behind [`DeviceBackend`]:
 //! Windows lists displays (`QueryDisplayConfig`), cameras (Media Foundation), and audio
-//! endpoints (`MMDevice`). Other systems get [`NoDevices`] until their backend lands.
+//! endpoints (`MMDevice`). Linux has its own module, filled area by area; [`capture_support`]
+//! says what is built. Other systems get [`NoDevices`].
 //!
 //! Audio capture (stage 9) follows the same shape: [`AudioManager`] shares one session per
 //! [`AudioKey`], and a session writes an SPSC ring the mixer reads ([`AudioLive`]).
@@ -29,10 +30,13 @@ mod film;
 mod folder;
 mod frame;
 mod hotkeys;
+#[cfg(target_os = "linux")]
+mod linux;
 mod list;
 mod live;
 mod loopback_state;
 mod manager;
+mod pick;
 mod preview;
 mod share;
 mod sync_test;
@@ -68,13 +72,14 @@ pub use film::{FilmAction, FilmHold, FilmShared, FilmState};
 pub use folder::{can_open_folders, open_folder};
 pub use frame::{
     ColorInfo, ColorMatrix, ColorRange, FramePixels, GpuShare, NtHandle, PixelFormat, Plane, SLOTS, SharedFrame,
-    SlotGuard, VideoFrame,
+    SlotGuard, VideoFrame, xrgb_to_bgra,
 };
 pub use hotkeys::{Chord, Hotkeys, OnPress, can_register_hotkeys, is_bare_function_key, virtual_key};
 pub use list::{DeviceBackend, DeviceError, DeviceWatcher, NoDevices, POLL_INTERVAL, order};
 pub use live::{CapturePath, CpuReason, LiveError, LiveSink, LiveSource, LiveStatus, PathChoice, choose_path};
 pub use loopback_state::LoopbackState;
 pub use manager::{LINGER, RECOVERY_DELAYS, RETRY, Session, SessionFactory, SessionKey, SourceManager, Subscription};
+pub use pick::{CaptureSupport, PORTAL_ID_PREFIX};
 pub use preview::{PreviewDemand, PreviewLease, PreviewPace, PreviewPath, PreviewPicture, preview_size};
 pub use share::{GpuShareSlot, is_device_removed};
 pub use sync_test::{
@@ -92,7 +97,11 @@ pub fn system_backend() -> Box<dyn DeviceBackend> {
     {
         Box::new(windows::WindowsDevices::default())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(linux::LinuxDevices::default())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Box::new(NoDevices)
     }
@@ -113,10 +122,36 @@ pub fn list_windows() -> Vec<bridge_contract::WindowInfo> {
 
 /// What `capabilities.devicePlatform` says about this build.
 pub const fn device_platform() -> DevicePlatform {
+    #[cfg(target_os = "linux")]
+    if linux::cameras_supported() {
+        return DevicePlatform::V4l2;
+    }
     if cfg!(windows) {
         DevicePlatform::MediaFoundation
     } else {
         DevicePlatform::None
+    }
+}
+
+/// What this build captures on this system.
+pub fn capture_support() -> CaptureSupport {
+    #[cfg(windows)]
+    {
+        CaptureSupport {
+            screen: true,
+            window: true,
+            pick: false,
+            camera: true,
+            audio: true,
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::capture_support()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        CaptureSupport::default()
     }
 }
 
@@ -139,7 +174,12 @@ pub fn system_sessions_with(slot: GpuShareSlot) -> Box<dyn SessionFactory> {
     {
         Box::new(windows::WindowsSessions::new(slot))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = slot;
+        Box::new(linux::LinuxSessions)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = slot;
         Box::new(NoSessions)
@@ -157,7 +197,12 @@ pub fn system_sessions_with_browser(slot: GpuShareSlot, browser: BrowserSettings
     {
         Box::new(windows::WindowsSessions::new(slot).with_browser(browser))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (slot, browser);
+        Box::new(linux::LinuxSessions)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (slot, browser);
         Box::new(NoSessions)
@@ -165,11 +210,11 @@ pub fn system_sessions_with_browser(slot: GpuShareSlot, browser: BrowserSettings
 }
 
 /// A system without capture: every session fails as unsupported.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 #[derive(Debug, Default, Clone, Copy)]
 struct NoSessions;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 impl SessionFactory for NoSessions {
     fn open(&self, _: &SessionKey, _: LiveSink) -> Result<Box<dyn Session>, LiveError> {
         Err(LiveError {
@@ -180,7 +225,8 @@ impl SessionFactory for NoSessions {
 }
 
 /// Opens audio capture sessions on this operating system: microphones through WASAPI on Windows
-/// (system audio through process loopback, files in step J). Elsewhere every session is unsupported.
+/// (system audio through process loopback, files in step J), `linux/audio_capture.rs` on Linux.
+/// Elsewhere every session is unsupported.
 pub fn system_audio_sessions() -> Box<dyn AudioSessionFactory> {
     system_audio_sessions_with(LoopbackState::default())
 }
@@ -192,21 +238,29 @@ pub fn system_audio_sessions_with(state: LoopbackState) -> Box<dyn AudioSessionF
     {
         Box::new(windows::WasapiSessions::new(state))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(linux::LinuxAudioSessions::new(state))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = state;
         Box::new(NoAudioSessions)
     }
 }
 
-/// Opens audio outputs on this operating system: WASAPI on Windows. Elsewhere every open is
-/// unsupported.
+/// Opens audio outputs on this operating system: WASAPI on Windows, `linux/audio_render.rs` on
+/// Linux. Elsewhere every open is unsupported.
 pub fn system_audio_outputs() -> Box<dyn AudioOutputFactory> {
     #[cfg(windows)]
     {
         Box::new(windows::WasapiOutputs)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(linux::LinuxAudioOutputs)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Box::new(NoAudioOutputs)
     }
@@ -231,7 +285,11 @@ pub fn open_loopback(source: LoopbackSource, sink: AudioSink) -> Result<Box<dyn 
     {
         windows::open_loopback(source, sink)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::open_loopback(source, sink)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (source, sink);
         Err(LiveError {
@@ -249,7 +307,11 @@ pub fn output_volume(endpoint: &str, pid: u32) -> Result<tone_check::OutputVolum
     {
         windows::read_output_volume(endpoint, pid)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::output_volume(endpoint, pid)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (endpoint, pid);
         Err(LiveError {

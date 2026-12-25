@@ -1,0 +1,238 @@
+//! Linux: cameras through V4L2, screens and windows through the desktop portal and PipeWire,
+//! audio through PipeWire.
+//!
+//! This module only routes. Each area is one submodule that says in its own `*supported`
+//! functions whether it is built; until then it answers like a system without it: an empty list,
+//! or an `unsupported` [`LiveError`].
+
+mod audio_capture;
+mod audio_list;
+mod audio_render;
+mod camera;
+mod cameras;
+mod screen;
+
+use bridge_contract::{Device, source_error_code};
+
+use crate::tone_check::OutputVolume;
+use crate::{
+    AudioKey, AudioOutput, AudioOutputFactory, AudioSession, AudioSessionFactory, AudioSink, CaptureSupport,
+    DeviceBackend, DeviceError, FeedBuilder, LiveError, LiveSink, LoopbackSource, LoopbackState, OutputTarget, Session,
+    SessionFactory, SessionKey,
+};
+
+/// What each area can do.
+pub(crate) fn capture_support() -> CaptureSupport {
+    CaptureSupport {
+        screen: screen::screen_supported(),
+        window: screen::window_supported(),
+        pick: screen::pick_supported(),
+        camera: camera::supported(),
+        audio: audio_capture::supported(),
+    }
+}
+
+/// Whether cameras are captured, for [`crate::device_platform`].
+pub(crate) const fn cameras_supported() -> bool {
+    camera::supported()
+}
+
+fn unsupported(message: &str) -> LiveError {
+    LiveError {
+        code: source_error_code::UNSUPPORTED,
+        message: message.to_owned(),
+    }
+}
+
+/// The device lists of a Linux machine. Displays are not listed: the portal picks them.
+#[derive(Debug, Default)]
+pub(crate) struct LinuxDevices {
+    camera_list: cameras::Cameras,
+    audio_list: audio_list::AudioList,
+    cameras: Vec<Device>,
+    audio: Vec<Device>,
+}
+
+impl DeviceBackend for LinuxDevices {
+    fn list(&mut self) -> Result<Vec<Device>, DeviceError> {
+        let cameras = self.camera_list.list();
+        let audio = self.audio_list.list();
+        self.merge(cameras, audio)
+    }
+}
+
+impl LinuxDevices {
+    /// Joins what each kind answered. A failing kind keeps its previous entries.
+    fn merge(
+        &mut self,
+        cameras: Result<Vec<Device>, DeviceError>,
+        audio: Result<Vec<Device>, DeviceError>,
+    ) -> Result<Vec<Device>, DeviceError> {
+        let mut failures = Vec::new();
+        keep("cameras", cameras, &mut self.cameras, &mut failures);
+        keep("audio", audio, &mut self.audio, &mut failures);
+        // Report only when nothing at all could be read.
+        if failures.len() == 2 {
+            return Err(DeviceError(failures.join("; ")));
+        }
+        for failure in &failures {
+            tracing::debug!(%failure, "one device kind kept its previous list");
+        }
+        Ok(self.cameras.iter().chain(&self.audio).cloned().collect())
+    }
+}
+
+fn keep(what: &str, result: Result<Vec<Device>, DeviceError>, slot: &mut Vec<Device>, failures: &mut Vec<String>) {
+    match result {
+        Ok(devices) => *slot = devices,
+        Err(error) => failures.push(format!("{what}: {}", error.0)),
+    }
+}
+
+/// Capture sessions of screens, windows and cameras.
+///
+/// The renderer's GPU share is not used: every Linux frame goes through memory. Video files are
+/// decoded by the `ffmpeg` factory in front of this one, as on Windows.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct LinuxSessions;
+
+impl SessionFactory for LinuxSessions {
+    fn open(&self, key: &SessionKey, sink: LiveSink) -> Result<Box<dyn Session>, LiveError> {
+        match key {
+            SessionKey::Display { id, cursor } | SessionKey::Window { id, cursor, .. } => {
+                screen::open(id, *cursor, &sink)
+            }
+            SessionKey::Camera { id, request } => camera::open(id, *request, &sink),
+            SessionKey::Video(_) => Err(unsupported("video files are not devices")),
+            SessionKey::Browser(_) => Err(unsupported("this system cannot capture screens yet")),
+        }
+    }
+}
+
+/// Audio capture sessions: microphones and system audio.
+#[derive(Debug)]
+pub(crate) struct LinuxAudioSessions {
+    state: LoopbackState,
+}
+
+impl LinuxAudioSessions {
+    pub(crate) fn new(state: LoopbackState) -> Self {
+        Self { state }
+    }
+}
+
+impl AudioSessionFactory for LinuxAudioSessions {
+    fn open(&self, key: &AudioKey, sink: AudioSink) -> Result<Box<dyn AudioSession>, LiveError> {
+        match key {
+            AudioKey::Input { endpoint } => audio_capture::open_input(endpoint, sink),
+            AudioKey::System => audio_capture::open_system(sink, &self.state),
+            // Files and the sound of videos have their own factories in front of this one.
+            AudioKey::File { .. } | AudioKey::Video(_) => Err(unsupported("this Bridge cannot capture audio yet")),
+        }
+    }
+}
+
+/// Audio outputs.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct LinuxAudioOutputs;
+
+impl AudioOutputFactory for LinuxAudioOutputs {
+    fn open(&self, target: &OutputTarget, feed: FeedBuilder) -> Result<Box<dyn AudioOutput>, LiveError> {
+        audio_render::open(target, feed)
+    }
+}
+
+/// Captures what an output plays, for [`crate::open_loopback`].
+pub(crate) fn open_loopback(source: LoopbackSource, sink: AudioSink) -> Result<Box<dyn AudioSession>, LiveError> {
+    audio_capture::open_loopback(source, sink)
+}
+
+/// The volume of an output, for [`crate::output_volume`].
+pub(crate) fn output_volume(endpoint: &str, pid: u32) -> Result<OutputVolume, LiveError> {
+    audio_render::volume(endpoint, pid)
+}
+
+#[cfg(test)]
+mod tests {
+    use bridge_contract::DeviceKind;
+
+    use super::*;
+    use crate::{BrowserKey, VideoKey};
+
+    fn device(kind: DeviceKind, id: &str) -> Device {
+        Device {
+            id: id.to_owned().into(),
+            kind,
+            name: id.to_owned(),
+            is_default: false,
+            video: None,
+            formats: None,
+        }
+    }
+
+    fn broken() -> Result<Vec<Device>, DeviceError> {
+        Err(DeviceError("broken".to_owned()))
+    }
+
+    #[test]
+    fn a_failing_kind_keeps_its_previous_entries() {
+        let mut devices = LinuxDevices::default();
+        let camera = device(DeviceKind::Camera, "cam");
+        let mic = device(DeviceKind::AudioInput, "mic");
+        let first = devices.merge(Ok(vec![camera.clone()]), Ok(vec![mic.clone()])).unwrap();
+        assert_eq!(first, vec![camera.clone(), mic.clone()]);
+        assert_eq!(devices.merge(broken(), Ok(Vec::new())).unwrap(), vec![camera.clone()]);
+        assert_eq!(devices.merge(Ok(Vec::new()), broken()).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn the_list_fails_only_when_no_kind_could_be_read() {
+        let error = LinuxDevices::default().merge(broken(), broken()).unwrap_err();
+        assert_eq!(error.0, "cameras: broken; audio: broken");
+    }
+
+    fn video_key() -> VideoKey {
+        VideoKey {
+            sha256: "ab".repeat(32),
+            start_ms: 0,
+            end_ms: None,
+            looping: false,
+            rate_milli: 1000,
+            fps: bridge_project::Rate::from_fps(30.0),
+            restart_on_activate: false,
+            autoplay: true,
+            sound: false,
+            preview: false,
+        }
+    }
+
+    fn refusal(key: &SessionKey) -> LiveError {
+        let (sink, _source) = LiveSink::new();
+        let Err(error) = LinuxSessions.open(key, sink) else {
+            panic!("opened {key:?}");
+        };
+        assert_eq!(error.code, source_error_code::UNSUPPORTED, "{key:?}");
+        error
+    }
+
+    #[test]
+    fn a_video_file_is_left_to_the_decoder_in_front() {
+        assert_eq!(
+            refusal(&SessionKey::Video(video_key())).message,
+            "video files are not devices"
+        );
+    }
+
+    #[test]
+    fn a_web_page_is_unsupported() {
+        let settings = serde_json::from_value(serde_json::json!({
+            "url": "https://example.org",
+            "width": 800.0,
+            "height": 600.0,
+            "refreshSettings": { "intervalMs": null, "refreshOnActivate": false, "bypassCache": false }
+        }))
+        .unwrap();
+        let page = BrowserKey::new(&settings, (1920, 1080), 9473).unwrap().unwrap();
+        refusal(&SessionKey::Browser(page));
+    }
+}
