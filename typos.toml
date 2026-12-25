@@ -38,3 +38,5 @@ lod = "lod"
 datas_mut = "datas_mut"
 datas = "datas"
 n_datas = "n_datas"
+# A function of the Chromium Embedded Framework.
+cef_display_get_alls = "cef_display_get_alls"
