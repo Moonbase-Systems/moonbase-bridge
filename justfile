@@ -57,6 +57,11 @@ run *args:
 hooks:
     prek run --all-files
 
+# Linux: open a camera, print its formats and the real frame rate, and save the last frame as camera.png
+[linux]
+camera-linux camera="0" seconds="15" width="1920" height="1080" fps="30":
+    cargo run -p bridge-platform --example camera -- {{ camera }} {{ seconds }} {{ width }} {{ height }} {{ fps }}
+
 # --- Windows from WSL ---------------------------------------------------------
 # WSL cannot see cameras, screens or WASAPI devices. These recipes cross-compile
 # with cargo-xwin and start the .exe through WSL interop, so Bridge runs as a
