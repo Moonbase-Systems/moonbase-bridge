@@ -140,22 +140,26 @@ impl ColorInfo {
     }
 
     /// The color of a V4L2 format from its `colorspace`, `ycbcr_enc` and `quantization`. An
-    /// explicit encoding wins over the colorspace; a default or unknown value falls back to
-    /// [`Self::camera_default`].
+    /// explicit encoding wins over the colorspace. The default encoding is the one the kernel
+    /// gives that colorspace (`V4L2_MAP_YCBCR_ENC_DEFAULT`): most USB cameras say sRGB and
+    /// nothing else, which is BT.601 at every size. A driver that names no colorspace, or one
+    /// Bridge has no matrix for, falls back to [`Self::camera_default`].
     pub const fn from_v4l2(colorspace: u32, ycbcr_enc: u32, quantization: u32, height: u32) -> Self {
         let default = Self::camera_default(height);
         Self {
             matrix: match (ycbcr_enc, colorspace) {
-                // V4L2_YCBCR_ENC_709 and _XV709, or the default encoding of V4L2_COLORSPACE_REC709.
-                (2 | 4, _) | (0, 3) => ColorMatrix::Bt709,
-                // V4L2_YCBCR_ENC_601 and _XV601, or the default encoding of V4L2_COLORSPACE_SMPTE170M.
-                (1 | 3, _) | (0, 1) => ColorMatrix::Bt601,
+                // V4L2_YCBCR_ENC_709 and _XV709, or the default encoding of V4L2_COLORSPACE_REC709
+                // and _DCI_P3.
+                (2 | 4, _) | (0, 3 | 12) => ColorMatrix::Bt709,
+                // V4L2_YCBCR_ENC_601 and _XV601, or the default encoding of V4L2_COLORSPACE_SMPTE170M,
+                // _470_SYSTEM_M, _470_SYSTEM_BG, _JPEG, _SRGB and _OPRGB.
+                (1 | 3, _) | (0, 1 | 5..=9) => ColorMatrix::Bt601,
                 _ => default.matrix,
             },
-            range: match quantization {
-                // V4L2_QUANTIZATION_FULL_RANGE, then _LIM_RANGE.
-                1 => ColorRange::Full,
-                2 => ColorRange::Limited,
+            range: match (quantization, colorspace) {
+                // V4L2_QUANTIZATION_FULL_RANGE, or the default of V4L2_COLORSPACE_JPEG, then _LIM_RANGE.
+                (1, _) | (0, 7) => ColorRange::Full,
+                (2, _) => ColorRange::Limited,
                 _ => default.range,
             },
         }
@@ -337,8 +341,15 @@ mod tests {
         // An explicit encoding wins over the colorspace.
         assert_eq!(ColorInfo::from_v4l2(3, 1, 1, 1080), bt601_full);
         assert_eq!(ColorInfo::from_v4l2(1, 2, 2, 480), bt709);
-        // SRGB, BT.2020 and nonsense values.
-        for (colorspace, encoding, quantization) in [(8, 0, 0), (10, 6, 0), (99, 99, 99)] {
+        // What most USB cameras say: sRGB and the defaults. BT.601 also at 1080 lines.
+        let bt601 = color(ColorMatrix::Bt601, ColorRange::Limited);
+        assert_eq!(ColorInfo::from_v4l2(8, 0, 0, 1080), bt601);
+        assert_eq!(ColorInfo::from_v4l2(8, 2, 0, 1080), bt709);
+        // JPEG is BT.601 over the full range, unless the driver says otherwise.
+        assert_eq!(ColorInfo::from_v4l2(7, 0, 0, 1080), bt601_full);
+        assert_eq!(ColorInfo::from_v4l2(7, 0, 2, 1080), bt601);
+        // No colorspace, BT.2020 and nonsense values.
+        for (colorspace, encoding, quantization) in [(0, 0, 0), (10, 6, 0), (99, 99, 99)] {
             for height in [480, 1080] {
                 assert_eq!(
                     ColorInfo::from_v4l2(colorspace, encoding, quantization, height),
