@@ -10,16 +10,50 @@ mod audio_list;
 mod audio_render;
 mod camera;
 mod cameras;
+mod pipewire_video;
+mod portal;
+mod portal_dbus;
 mod screen;
+mod tokens;
+
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 use bridge_contract::{Device, source_error_code};
 
 use crate::tone_check::OutputVolume;
 use crate::{
     AudioKey, AudioOutput, AudioOutputFactory, AudioSession, AudioSessionFactory, AudioSink, CaptureSupport,
-    DeviceBackend, DeviceError, FeedBuilder, LiveError, LiveSink, LoopbackSource, LoopbackState, OutputTarget, Session,
-    SessionFactory, SessionKey,
+    DeviceBackend, DeviceError, FeedBuilder, LiveError, LiveSink, LoopbackSource, LoopbackState, OutputTarget,
+    ScreenPicker, Session, SessionFactory, SessionKey,
 };
+
+/// Where Bridge keeps its files of this system, set by [`configure_state_dir`].
+static STATE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Keeps the screen capture permissions in `dir`. Only the first call counts, and only before
+/// the first screen is asked for.
+pub(crate) fn configure_state_dir(dir: PathBuf) {
+    let _ = STATE_DIR.set(dir);
+}
+
+/// The one portal of the process, with its tokens.
+fn broker() -> &'static Arc<portal::Broker> {
+    static BROKER: OnceLock<Arc<portal::Broker>> = OnceLock::new();
+    BROKER.get_or_init(|| {
+        let file = STATE_DIR.get().map(|dir| dir.join(tokens::FILE_NAME));
+        portal::Broker::new(
+            Box::new(portal_dbus::DbusPortal::default()),
+            tokens::TokenStore::open(file),
+            portal::PARK,
+        )
+    })
+}
+
+/// The system's dialog, when there is a portal.
+pub(crate) fn screen_picker() -> Option<Arc<dyn ScreenPicker>> {
+    screen::pick_supported().then(|| Arc::new(portal::Picker(Arc::clone(broker()))) as Arc<dyn ScreenPicker>)
+}
 
 /// What each area can do.
 pub(crate) fn capture_support() -> CaptureSupport {

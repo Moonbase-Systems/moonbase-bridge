@@ -63,6 +63,10 @@ windows-core.workspace = true
 
 # Linux cameras (V4L2), screens (portal and PipeWire) and audio (PipeWire).
 [target.'cfg(target_os = "linux")'.dependencies]
+# The restore tokens of the portal.
+serde.workspace = true
+serde_json.workspace = true
+futures-util.workspace = true
 ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "screencast", "global_shortcuts"] }
 # Ubuntu 24.04 ships PipeWire 1.0.5: never enable `v1_2_0`.
 pipewire = { version = "0.10.1", features = ["v1_0_0"] }
