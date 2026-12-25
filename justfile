@@ -24,6 +24,27 @@ test:
     cargo nextest run --workspace --locked
     cargo test --workspace --doc --locked
 
+browser_engine_dir := justfile_directory() + "/target/browser-engine"
+
+# Install the browser engine of Linux into target/browser-engine, as Bridge does it: 340 MB once, every file checked
+[linux]
+fetch-browser-engine:
+    MOONBASE_KEEP_DIR="{{ browser_engine_dir }}" cargo nextest run --locked -p bridge-modules --run-ignored only \
+        -E 'test(the_browser_engine_downloads)'
+
+# Run the tests of browser sources on Linux with the real engine: pictures, reloads, failures, and every rule for a page. Nothing opens a window
+[linux]
+test-browser *args: fetch-browser-engine
+    cargo build --locked -p moonbase-bridge-browser
+    MOONBASE_BROWSER_ENGINE="$(echo {{ browser_engine_dir }}/browser/*)" \
+        cargo nextest run --locked -p bridge-platform --run-ignored only -E 'test(/linux::browser_(rules_)?tests::/)' {{ args }}
+
+# Check web pages with a real Bridge on Linux from the outside: without the engine, the picture on Program, a killed helper, the processes and logs left behind, CPU and memory. `--install` downloads the engine into the running Bridge. Nothing opens a window
+[linux]
+check-browser-linux *args: fetch-browser-engine
+    cargo build --locked -p moonbase-bridge -p moonbase-bridge-browser
+    node tools/browser-linux.mjs {{ args }}
+
 # Check licenses, advisories, bans and sources
 deny:
     cargo deny --locked check
@@ -65,7 +86,13 @@ package-linux origins="":
     rustflags="CARGO_TARGET_$(echo "${target}" | tr 'a-z-' 'A-Z_')_RUSTFLAGS"
     export "${rustflags}=--remap-path-prefix=${HOME}=/build --remap-path-prefix=${PWD}=/src"
     cargo build --release --locked -p moonbase-bridge --target "${target}"
-    node tools/package-linux.mjs --exe "target/${target}/release/moonbase-bridge" --origins "{{ origins }}" --out target/package
+    helper=()
+    if [[ "${target}" == x86_64-* ]]; then
+        # Shows web pages. Its engine is not part of the build or the package: Bridge downloads it.
+        cargo build --release --locked -p moonbase-bridge-browser --target "${target}"
+        helper=(--helper "target/${target}/release/moonbase-bridge-browser")
+    fi
+    node tools/package-linux.mjs --exe "target/${target}/release/moonbase-bridge" "${helper[@]}" --origins "{{ origins }}" --out target/package
 
 # Install the newest Linux package of this architecture into a temporary HOME, start Bridge, upgrade and remove it. Give the origins it was built with
 [linux]
