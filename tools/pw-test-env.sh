@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Usage: tools/pw-test-env.sh <command...>
-# Runs the command with a private session bus, PipeWire and WirePlumber, so the audio tests never
+# Runs the command with a private session bus, PipeWire and WirePlumber, so the PipeWire tests never
 # touch the desktop's sound: no hardware, no bluetooth, no state kept. Needs `pipewire`,
 # `wireplumber` and `dbus-run-session` in PATH.
 set -euo pipefail
@@ -35,21 +35,23 @@ wireplumber.profiles = {
 CONF
   export XDG_RUNTIME_DIR="$root/runtime" PIPEWIRE_RUNTIME_DIR="$root/runtime"
   export XDG_STATE_HOME="$root/state" XDG_CONFIG_HOME="$root/config"
-  export WIREPLUMBER_CONFIG_DIR="$root/wireplumber" MOONBASE_PW_LOG="$root/log"
-  export MOONBASE_PW_TEST=1
+  export WIREPLUMBER_CONFIG_DIR="$root/wireplumber" BRIDGE_PIPEWIRE_LOG="$root/log"
+  # The tests of screen capture run against any daemon that is asked for; those of audio make
+  # devices, move the defaults and play, so they ask for a private one.
+  export BRIDGE_PIPEWIRE_TEST=1 BRIDGE_PIPEWIRE_PRIVATE=1
   unset PIPEWIRE_REMOTE PULSE_SERVER
   dbus-run-session -- "${BASH_SOURCE[0]}" --inside "$@"
   exit
 fi
 shift
 
-pipewire > "$MOONBASE_PW_LOG" 2>&1 &
+pipewire > "$BRIDGE_PIPEWIRE_LOG" 2>&1 &
 daemon=$!
 for _ in $(seq 50); do
   [[ -S $PIPEWIRE_RUNTIME_DIR/pipewire-0 ]] && break
   sleep 0.1
 done
-wireplumber >> "$MOONBASE_PW_LOG" 2>&1 &
+wireplumber >> "$BRIDGE_PIPEWIRE_LOG" 2>&1 &
 manager=$!
 stop() {
   kill "$manager" "$daemon" 2> /dev/null || true
@@ -63,7 +65,7 @@ for _ in $(seq 50); do
 done
 if ! kill -0 "$daemon" "$manager" 2> /dev/null; then
   echo "pw-test-env: PipeWire did not start:" >&2
-  cat "$MOONBASE_PW_LOG" >&2
+  cat "$BRIDGE_PIPEWIRE_LOG" >&2
   exit 1
 fi
 "$@"

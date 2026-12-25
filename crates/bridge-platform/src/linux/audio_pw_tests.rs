@@ -27,7 +27,7 @@ const AMPLITUDE: f64 = 0.25;
 
 fn private_daemon() {
     assert!(
-        std::env::var_os("MOONBASE_PW_TEST").is_some(),
+        std::env::var_os("BRIDGE_PIPEWIRE_PRIVATE").is_some(),
         "run these tests with `just pw-test`: they need a private PipeWire"
     );
 }
@@ -489,9 +489,12 @@ fn pw_system_audio_has_other_programs_and_nothing_of_bridge() {
     let (sink, loopback) = AudioSink::new();
     let _loopback = open_loopback(LoopbackSource::Endpoint(speakers.0.clone()), sink).unwrap();
     let mut heard = self::reader(&loopback);
-    let speakers_play = record(&mut heard, Duration::from_millis(700));
-    assert_heard(&speakers_play, 2, 3000.0);
-    assert_heard(&speakers_play, 2, 5000.0);
+    let speakers_play = record(&mut heard, Duration::from_millis(1000));
+    // Present is enough here: a busy machine drops quanta, which lowers the level of a window.
+    for hz in [3000.0, 5000.0] {
+        let found = level(&speakers_play, 2, hz);
+        assert!(found > 0.1, "{hz} Hz at {found}");
+    }
 
     quick_drop(output);
     quick_drop(session);

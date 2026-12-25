@@ -1,8 +1,7 @@
 //! A `PipeWire` video source for the capture to read, and the tests that need a daemon.
 //!
 //! They run only with `BRIDGE_PIPEWIRE_TEST` set, against a `PipeWire` and `WirePlumber` that may
-//! be private to the test: `BRIDGE_PIPEWIRE_TEST=1 cargo nextest run -p bridge-platform
-//! --run-ignored only -E 'test(pipewire)'`.
+//! be private to the test: `just pw-test` starts such a pair and runs them.
 
 #![allow(unsafe_code, reason = "the test source writes the metadata pipewire-rs only reads")]
 
