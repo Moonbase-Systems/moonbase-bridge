@@ -944,7 +944,8 @@ fn closing_the_session_ends_the_threads_and_the_child() {
     let alive = |bench: &Bench| {
         std::fs::read_to_string(bench.dir.path().join(format!("{}.alive", digest('a')))).unwrap_or_default()
     };
-    assert!(!alive(&bench).is_empty(), "the child writes");
+    // The child empties the file each time it writes it, so one look can find nothing.
+    wait_until("the child writes", || !alive(&bench).is_empty());
 
     drop(video);
     let (done, closed) = std::sync::mpsc::channel();
