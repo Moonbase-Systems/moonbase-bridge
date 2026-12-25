@@ -335,6 +335,7 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 
 - Without a token the source fails with `permission_denied` and the portal is not asked, so a retry cannot show a dialog again and again. A cancelled dialog or a stopped share deletes the token.
 - Sources open on one thread, so opening never waits for the portal: each session asks on a thread of its own.
+- The portal of Hyprland (1.5.0) restores a session with the cursor setting of its pick and ignores the one in the request, so the cursor switch of Studio would do nothing. For this portal Bridge keeps a second token for the picture without the cursor. The first time a screen is shown without it, the system's dialog appears once more. When that dialog is cancelled, the picture keeps the cursor and Bridge does not ask again until it is restarted.
 - One pick at a time. The session of a pick waits 30 s for the source that uses it, so the first open needs no second `Start`.
 - Screen features are advertised only when the portal answered, within 5 s, asked once. The question starts early in the start of Bridge, so the rest of the start runs beside it. Without a bus or without the service the answer is an error at once; only a portal that is still being activated after login takes long.
 

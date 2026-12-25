@@ -7,9 +7,11 @@
 //!   that is tried again every few seconds cannot show a dialog again and again.
 //! - Every `Start` returns a new token, stored before the next `Start` of that id can read it.
 //! - A cancelled dialog or a stopped share deletes the token.
+//! - A portal that ignores the cursor setting of a restore ([`PortalInfo::keeps_cursor`]) gets a
+//!   second token for the picture without the cursor. Its dialog is shown once per screen and run.
 //! - One pick at a time. The session of a pick waits [`PARK`] for the source that uses it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::fs::File;
 use std::io::{self, Read as _};
@@ -21,7 +23,7 @@ use std::time::Duration;
 
 use bridge_contract::source_error_code;
 
-use super::tokens::{Token, TokenStore};
+use super::tokens::{Entry, Token, TokenStore};
 use crate::{LiveError, PORTAL_ID_PREFIX, PickError, PickTarget, PickedScreen, ScreenPicker};
 
 /// How long the open session of a pick waits to be used.
@@ -32,6 +34,9 @@ pub(super) const PARK: Duration = Duration::from_secs(30);
 pub(super) struct PortalInfo {
     pub(super) screen: bool,
     pub(super) window: bool,
+    /// A restored session has the cursor setting of its pick, whatever the request says. So does
+    /// xdg-desktop-portal-hyprland (seen in 1.5.0).
+    pub(super) keeps_cursor: bool,
 }
 
 /// Why the portal did not do it.
@@ -196,6 +201,8 @@ pub(super) struct Broker {
     picking: AtomicBool,
     /// One lock for each id, held from reading its token to storing the next one.
     restoring: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// The ids whose picture without the cursor was asked for in a dialog.
+    asked_hidden: Mutex<HashSet<String>>,
     info: OnceLock<PortalInfo>,
 }
 
@@ -207,6 +214,17 @@ impl fmt::Debug for Broker {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Where the token of the picture without the cursor is, for a portal that keeps the setting.
+fn hidden_key(id: &str) -> String {
+    format!("{id}:no-cursor")
+}
+
+/// Deletes every token of `id`.
+fn forget(tokens: &TokenStore, id: &str) {
+    tokens.forget(id);
+    tokens.forget(&hidden_key(id));
 }
 
 /// Clears the flag of the running pick, also when the pick panics.
@@ -228,6 +246,7 @@ impl Broker {
             serial: AtomicU64::new(0),
             picking: AtomicBool::new(false),
             restoring: Mutex::new(HashMap::new()),
+            asked_hidden: Mutex::new(HashSet::new()),
             info: OnceLock::new(),
         })
     }
@@ -268,6 +287,12 @@ impl Broker {
         if let Some(connection) = self.take_parked(id, cursor) {
             return Ok(connection);
         }
+        if !cursor
+            && self.info().keeps_cursor
+            && let Some(connection) = self.connect_hidden(id, cancelled)
+        {
+            return Ok(connection);
+        }
         let one_at_a_time = Arc::clone(lock(&self.restoring).entry(id.to_owned()).or_default());
         let _restoring = lock(&one_at_a_time);
         if cancelled() {
@@ -286,33 +311,77 @@ impl Broker {
             Ok(started) => {
                 // The old token is spent. Without a new one the screen has to be picked again.
                 if started.token.is_none() {
-                    self.tokens.forget(id);
+                    forget(&self.tokens, id);
                 }
-                self.settle(id, target, started).map_err(PortalFailure::error)
+                self.settle(id, id, target, started).map_err(PortalFailure::error)
             }
             Err(failure) => {
                 if matches!(failure, PortalFailure::Cancelled | PortalFailure::Denied) {
-                    self.tokens.forget(id);
+                    forget(&self.tokens, id);
                 }
                 Err(failure.error())
             }
         }
     }
 
-    /// Stores the token of a started session, then looks at its stream.
-    fn settle(&self, id: &str, target: PickTarget, started: Started) -> Result<Connection, PortalFailure> {
+    /// `id` without the cursor, from a portal that keeps the setting of the pick: restored with a
+    /// token of its own, or picked in the dialog. `None` when that did not work; the screen with
+    /// the cursor is better than none.
+    fn connect_hidden(&self, id: &str, cancelled: &dyn Fn() -> bool) -> Option<Connection> {
+        let key = hidden_key(id);
+        let one_at_a_time = Arc::clone(lock(&self.restoring).entry(key.clone()).or_default());
+        let _restoring = lock(&one_at_a_time);
+        // Without the pick itself there is nothing to ask about.
+        let pick = self.tokens.get(id)?;
+        if cancelled() {
+            return None;
+        }
+        let stored = self.tokens.get(&key);
+        if stored.is_none() && !lock(&self.asked_hidden).insert(id.to_owned()) {
+            return None;
+        }
+        let target = stored.as_ref().map_or_else(|| pick.target(), Entry::target);
+        let request = StartRequest {
+            target,
+            cursor: false,
+            token: stored.map(|entry| entry.token),
+        };
+        match self.portal.start(request) {
+            Ok(started) => {
+                if started.token.is_none() {
+                    self.tokens.forget(&key);
+                }
+                self.settle(id, &key, target, started).ok()
+            }
+            Err(failure) => {
+                tracing::info!(
+                    source = id,
+                    ?failure,
+                    "no picture without the cursor; it is captured with one"
+                );
+                if matches!(failure, PortalFailure::Cancelled | PortalFailure::Denied) {
+                    self.tokens.forget(&key);
+                    lock(&self.asked_hidden).insert(id.to_owned());
+                }
+                None
+            }
+        }
+    }
+
+    /// Stores the token of a started session of `id` under `key`, then looks at its stream.
+    fn settle(&self, id: &str, key: &str, target: PickTarget, started: Started) -> Result<Connection, PortalFailure> {
         let stream = started.stream.as_ref().ok();
         let size = stream.and_then(|stream| stream.size);
         let picked = stream.and_then(|stream| stream.target).unwrap_or(target);
         if let Some(token) = started.token {
-            self.tokens.put(id, token, picked, size);
+            self.tokens.put(key, token, picked, size);
         }
         // Registered after the token is stored: a share stopped already deletes it at once.
         let tokens = Arc::clone(&self.tokens);
         let owned = id.to_owned();
         started.closed.on_fire(move || {
             tracing::info!(source = %owned, "screen sharing was stopped in the system");
-            tokens.forget(&owned);
+            forget(&tokens, &owned);
         });
         Ok(Connection {
             stream: started.stream?,
@@ -382,7 +451,7 @@ impl Broker {
             cursor,
             token: None,
         });
-        let connection = started.and_then(|started| self.settle(&id, target, started));
+        let connection = started.and_then(|started| self.settle(&id, &id, target, started));
         let connection = connection.map_err(|failure| {
             self.tokens.forget(&id);
             match failure {

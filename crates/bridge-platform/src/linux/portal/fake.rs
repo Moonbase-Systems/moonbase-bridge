@@ -31,6 +31,7 @@ struct Script {
     sessions: Vec<Arc<Closed>>,
     /// `start` waits while this is set, like a dialog nobody has answered.
     held: bool,
+    keeps_cursor: bool,
     issued: usize,
 }
 
@@ -79,6 +80,12 @@ impl FakePortal {
         closed.fire();
     }
 
+    /// Like the portal of Hyprland: a restore ignores the cursor setting. Set it before the first
+    /// question.
+    pub(in crate::linux) fn keep_cursor(&self) {
+        lock(&self.0.script).keeps_cursor = true;
+    }
+
     pub(in crate::linux) fn hold(&self, held: bool) {
         lock(&self.0.script).held = held;
         self.0.changed.notify_all();
@@ -90,6 +97,7 @@ impl Portal for FakePortal {
         Ok(PortalInfo {
             screen: true,
             window: true,
+            keeps_cursor: lock(&self.0.script).keeps_cursor,
         })
     }
 
