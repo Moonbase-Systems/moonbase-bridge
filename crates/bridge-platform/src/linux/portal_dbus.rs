@@ -45,6 +45,12 @@ const HYPRLAND_PORTAL: &str = "org.freedesktop.impl.portal.desktop.hyprland";
 /// Whether the missing cursor was logged.
 static CURSOR_SAID: AtomicBool = AtomicBool::new(false);
 
+/// Held while a source gets its picture from the portal. `xdg-desktop-portal` 1.21.1 can block
+/// itself for half a minute when two do so at once: the thread that opens `PipeWire` asks the
+/// service itself for a real time priority while the service waits for that thread. A source that
+/// is opened again holds this from its first call; a pick, which waits for the user, only at the end.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::const_new(());
+
 /// The portal of this session.
 #[derive(Debug)]
 pub(super) struct DbusPortal {
@@ -317,6 +323,10 @@ async fn cursor_mode(proxy: &Screencast, cursor: bool) -> Option<CursorMode> {
 }
 
 async fn start(bus: Arc<Bus>, request: StartRequest) -> Result<Started, PortalFailure> {
+    let mut turn = match &request.token {
+        Some(_) => Some(ONE_AT_A_TIME.lock().await),
+        None => None,
+    };
     let proxy = screencast(&bus).await?;
     let session = Arc::new(
         proxy
@@ -367,6 +377,9 @@ async fn start(bus: Arc<Bus>, request: StartRequest) -> Result<Started, PortalFa
                 Some(SourceType::WINDOW) => Some(PickTarget::Window),
                 _ => None,
             };
+            if turn.is_none() {
+                turn = Some(ONE_AT_A_TIME.lock().await);
+            }
             proxy
                 .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
                 .await
@@ -379,6 +392,7 @@ async fn start(bus: Arc<Bus>, request: StartRequest) -> Result<Started, PortalFa
                 .map_err(|error| failure(&error))
         }
     };
+    drop(turn);
     Ok(Started {
         token,
         stream,
