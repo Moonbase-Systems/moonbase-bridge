@@ -110,6 +110,8 @@ The recipe deletes only its own download after it unpacks. Keep the archived cop
 
 `just package-linux URL` builds the program of this computer's architecture, packs it and checks the result with [`tools/check-package-linux.mjs`](../tools/check-package-linux.mjs): the files and their modes, the architecture, the shared libraries (a new one fails the check), the newest glibc symbol (at most 2.39), the origins, the notices. Without an origin it makes a `-dev` package. `just smoke-linux URL` installs it into a temporary HOME, starts it, upgrades and removes it; it needs no desktop and does not touch your own HOME or systemd. What the package does on a computer is in its `README.txt` and in [`packaging/linux/install.sh`](../packaging/linux/install.sh); the reasons are in ADR-021.
 
+The package for x64 has a second program, `moonbase-bridge-browser`, which shows web pages. Its engine is not in the package and not needed for the build ([ADR-022](./decisions.md)); its licence texts come with the download. Before a release look for a newer engine and follow "Changing the engine" in [stage-10-browser.md](./stage-10-browser.md#on-linux).
+
 Not tried yet: Fedora, Arch and Debian, a real arm64 machine, a real systemd user session, and a desktop (menu entry, icon, tray).
 
 ## Open decisions of the owner

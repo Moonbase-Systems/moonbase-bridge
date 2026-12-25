@@ -114,7 +114,17 @@ Z repozytorium: `just screen-linux display` i `just screen-linux window` zapisuj
 - [ ] Wykrywanie twarzy pobiera się i działa.
   - Pobiera się (12,7 MB) i działa: mówi, że na obrazie testowym nie ma twarzy. Prawdziwej twarzy przed kamerą nie było.
 
-## 7. Zasobnik i skróty
+## 7. Strony internetowe
+
+Tylko x64. Dopóki Studio nie ma przycisku, pakiet `browser` instaluje polecenie `director.modules.install` albo `just check-browser-linux --install` (na próbę, we własnym folderze).
+
+- [ ] Bez silnika źródło „Przeglądarka” mówi, że nie jest obsługiwane, a reszta działa.
+- [ ] Po pobraniu silnika strona pojawia się bez restartu Bridge.
+- [ ] Prawdziwa nakładka (StreamElements albo Streamlabs) ma przezroczyste tło i animuje się płynnie.
+- [ ] **Ubuntu 23.10 lub nowsze:** log mówi o piaskownicy. Po dodaniu zgody z `README.txt` i restarcie Bridge strona działa.
+- [ ] Po zamknięciu Bridge program `moonbase-bridge-browser` też się kończy.
+
+## 8. Zasobnik i skróty
 
 - [x] Ikona i menu w KDE. W GNOME z rozszerzeniem AppIndicator. W GNOME bez rozszerzenia Bridge działa bez ikony.
   - Pasek Omarchy: ikona i menu są, działają wszystkie sprawdzone pozycje. KDE i GNOME: działa. Ubuntu ma potrzebne rozszerzenie od razu; po jego wyłączeniu Bridge działa bez ikony.
@@ -127,7 +137,7 @@ Z repozytorium: `just screen-linux display` i `just screen-linux window` zapisuj
 - [x] Start przy logowaniu włączony w menu działa po ponownym zalogowaniu, a ekran nadal da się przechwycić.
   - KDE i GNOME: działa, ekran i skróty wracają bez pytania. Hyprland: wpis powstaje i systemd go widzi, ponownego logowania nie było.
 
-## 8. Usługa, aktualizacja i usunięcie
+## 9. Usługa, aktualizacja i usunięcie
 
 - [x] `./install.sh --service` uruchamia usługę. Zasobnik, ekran i dźwięk działają także wtedy.
 - [x] Ponowne `./install.sh` przy działającym Bridge nie przerywa nagrania.
