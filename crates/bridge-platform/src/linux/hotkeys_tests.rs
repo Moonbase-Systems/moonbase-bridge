@@ -173,7 +173,7 @@ async fn until(what: &str, mut check: impl FnMut() -> bool) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a session bus without a portal: dbus-run-session"]
+#[ignore = "needs a session bus without a portal: just dbus-test"]
 async fn the_portal_is_asked_once_per_new_action_and_presses_arrive() {
     let portal = Portal::default();
     let server = serve(portal.clone()).await;
@@ -227,7 +227,7 @@ async fn the_portal_is_asked_once_per_new_action_and_presses_arrive() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a session bus without a portal: dbus-run-session"]
+#[ignore = "needs a session bus without a portal: just dbus-test"]
 async fn a_refusal_is_not_asked_about_again_until_switched_off_and_on() {
     let portal = Portal {
         refuse: true,

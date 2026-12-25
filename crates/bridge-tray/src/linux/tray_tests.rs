@@ -180,7 +180,7 @@ async fn wait_for<T>(mut check: impl FnMut() -> Option<T>) -> T {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a session bus without a tray host: dbus-run-session"]
+#[ignore = "needs a session bus without a tray host: just dbus-test"]
 async fn the_icon_appears_when_a_host_starts_later_and_its_menu_works() {
     let (commands, mut sent) = mpsc::unbounded_channel();
     let tray = Tray::start(
