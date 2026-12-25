@@ -2305,9 +2305,9 @@
       "type": "object"
     }
   },
-  "$id": "bridge-contract://server-frame/1.22",
+  "$id": "bridge-contract://server-frame/1.23",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Frames Bridge sends to Studio. Contract 1.22.",
+  "description": "Frames Bridge sends to Studio. Contract 1.23.",
   "oneOf": [
     {
       "description": "The command was accepted. The effect arrives later as an event.",

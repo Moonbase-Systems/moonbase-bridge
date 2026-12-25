@@ -571,9 +571,9 @@
       "type": "object"
     }
   },
-  "$id": "bridge-contract://client-frame/1.22",
+  "$id": "bridge-contract://client-frame/1.23",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Commands Studio sends to Bridge. Contract 1.22.",
+  "description": "Commands Studio sends to Bridge. Contract 1.23.",
   "oneOf": [
     {
       "description": "Studio introduces itself. Required before any other command.",

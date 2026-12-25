@@ -209,6 +209,7 @@ fn test_config(port: u16) -> Config {
         preview: None,
         scene_preview: None,
         source_previews: None,
+        late_features: bridge_server::LateFeatures::default(),
         capabilities: bridge_contract::Capabilities {
             device_platform: DevicePlatform::None,
             encoders: Vec::new(),
@@ -647,6 +648,25 @@ async fn different_major_closes_with_4001() {
     );
     assert_eq!(expect_close(&mut socket).await, CLOSE_CONTRACT_MISMATCH);
     assert_eq!(running.probe.snapshots(), 0);
+}
+
+/// The browser engine of Linux may arrive while Bridge runs.
+#[tokio::test]
+async fn a_late_feature_is_in_the_hello_of_later_connections() {
+    let config = test_config(0);
+    let late = config.late_features.clone();
+    let running = start_with(config).await;
+    let mut before = open(running.addr, None).await;
+    late.add("browser_source");
+    late.add("browser_source");
+    let mut after = connect(running.addr, None).await.expect("connect");
+    let ServerFrame::BridgeHello { payload } = expect_frame(&mut after).await else {
+        panic!("expected bridge.hello");
+    };
+    assert_eq!(payload.capabilities.features, ["browser_source"]);
+    // The connection that was there goes on.
+    send_text(&mut before, "not-json").await;
+    assert_error(expect_frame(&mut before).await, None, ErrorCode::InvalidFrame);
 }
 
 #[tokio::test]

@@ -22,4 +22,4 @@ pub use preview::{
 };
 pub use publisher::Publisher;
 pub use scene_choice::SceneChoice;
-pub use server::{BindError, Config, Connections, Server};
+pub use server::{BindError, Config, Connections, LateFeatures, Server};
