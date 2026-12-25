@@ -14,12 +14,24 @@ allow = ["Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "MIT", "MPL-2.0", 
 # Build-only, so it is not in the notices: the build script of `pipewire` reads target triples
 # with it (through `system-deps`). The LLVM exception only adds permissions to Apache-2.0.
 # `ksni` (the tray on Linux) is dedicated to the public domain.
+# `libbz2-rs-sys` is in the program: `bridge-modules` unpacks the browser engine of Linux with it,
+# which comes as .tar.bz2. The licence of bzip2 is permissive, like BSD-3-Clause, and its text is in
+# the notices.
+# Build-only, so it is not in the notices: `webpki-roots` holds root certificates for the downloader in
+# the build script of `cef`, which this project does not let download anything. The licence is a
+# permissive one for data.
 exceptions = [
   { crate = "target-lexicon", allow = [
     "Apache-2.0 WITH LLVM-exception",
   ] },
   { crate = "ksni", allow = [
     "Unlicense",
+  ] },
+  { crate = "libbz2-rs-sys", allow = [
+    "bzip2-1.0.6",
+  ] },
+  { crate = "webpki-roots", allow = [
+    "CDLA-Permissive-2.0",
   ] },
 ]
 
