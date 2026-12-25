@@ -70,11 +70,6 @@ camera-linux camera="0" seconds="15" width="1920" height="1080" fps="30":
 screen-linux target="display" seconds="10":
     cargo run -p bridge-platform --example pick -- {{ target }} {{ seconds }}
 
-# The PipeWire tests of screen capture. Needs a running PipeWire and WirePlumber, not a portal
-[linux]
-pw-test-screen:
-    BRIDGE_PIPEWIRE_TEST=1 cargo nextest run -p bridge-platform --run-ignored only -E 'test(pipewire_)'
-
 # --- Windows from WSL ---------------------------------------------------------
 # WSL cannot see cameras, screens or WASAPI devices. These recipes cross-compile
 # with cargo-xwin and start the .exe through WSL interop, so Bridge runs as a
@@ -572,6 +567,8 @@ rtmp-play path=rtmp_path:
 rtmp-play-hls path=rtmp_path:
     ffplay -hide_banner "http://127.0.0.1:8888/{{ path }}/index.m3u8"
 
-# The audio tests of Linux on a private PipeWire and WirePlumber (needs both installed).
+# The ignored tests of screen and audio capture on a private PipeWire and WirePlumber (needs both
+# installed; no portal). Their names start with `pipewire_` (screen) or `pw_` (audio).
+[linux]
 pw-test:
-    tools/pw-test-env.sh cargo nextest run -p bridge-platform --locked --run-ignored ignored-only --test-threads 1 -E 'test(/::pw_tests::/)'
+    tools/pw-test-env.sh cargo nextest run -p bridge-platform --locked --run-ignored ignored-only --test-threads 1 -E 'test(/::(pipewire|pw)_[a-z0-9_]*$/)'
