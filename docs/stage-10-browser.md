@@ -133,7 +133,21 @@ Pictures, reloads, failures and the watchdog: `linux/browser_tests.rs`. A real B
 
 ### Measured on Linux
 
-@@MEASURED@@
+On 25 December 2026, a PC with Arch, 32 threads, a GTX 1660 Ti and ffmpeg 9.1, release builds, while other programs used about half of the processor.
+
+| What | Result |
+| --- | --- |
+| A real stream, page 640x360 | 59.4 different pictures a second at 60 fps, 30.0 at 30 fps, no gap over one frame. `av-check browser`: 47 of 47 at both |
+| Colours and the half transparent patch | Within 2 levels of the expected value on the stream |
+| A page of 1920x1080, every pixel new with every frame | 58.8 and 59.5 pictures a second in two runs; 51 in a run with the computer busier |
+| The engine for that page | 72 to 84 % of one core, 372 to 380 MB in 11 processes. Bridge itself 39 to 44 % and 261 to 266 MB, with a viewer of `program.mjpeg` |
+| Bridge answers after its start, engine installed | 0.5 to 0.6 s |
+| The page runs after its scene is asked for | About 0.2 s, engine start included |
+| A killed page process, a killed helper | `browser_crashed` after 16 to 36 ms, the page is back after 2.3 to 2.7 s (2 s of it is the wait). The stream has no gap |
+| Bridge ends or is killed | No process of the engine is left after 0.3 to 0.9 s |
+| Installing the engine | 340 MB in 18 s here, ready after 50 s |
+
+The stream above went live only in a part of the starts at 60 fps. That is a fault in how Bridge starts `ffmpeg` 9.1, also without a page, and not one of the engine.
 
 ## Not checked
 
