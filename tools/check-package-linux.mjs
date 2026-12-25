@@ -11,13 +11,15 @@ import {
   APP_ID,
   ARCHES,
   BINARY,
+  ENGINE_LIB,
   EXECUTABLES,
+  HELPER,
   ICON_SIZES,
-  LINUX_FILES,
   MAX_GLIBC,
   UNIT,
   compareVersions,
   elfInfo,
+  linuxFiles,
   readTarGz,
 } from './package-linux-common.mjs';
 
@@ -25,10 +27,10 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const NAME = /^moonbase-bridge-(\d+\.\d+\.\d+[\w.+-]*?)-linux-(x64|arm64)(-dev)?\.tar\.gz$/;
 const HOME_PATH = /\/(?:home|root|Users)\/[\w.-]+/;
 
-// What the binary alone must satisfy.
-export function checkBinary(binary, { arch, origins }) {
+// What a program alone must satisfy: Bridge, or with `name` the helper that shows web pages.
+export function checkBinary(binary, { arch, origins, name = BINARY }) {
   const found = [];
-  const bad = (msg) => found.push(`${BINARY}: ${msg}`);
+  const bad = (msg) => found.push(`${name}: ${msg}`);
   let info;
   try {
     info = elfInfo(binary);
@@ -38,15 +40,17 @@ export function checkBinary(binary, { arch, origins }) {
   }
   if (info.machine !== ARCHES[arch].machine) bad(`is not ${arch} (machine ${info.machine})`);
   if (info.interpreter !== ARCHES[arch].interpreter) bad(`wants the loader "${info.interpreter}"`);
+  const helper = name === HELPER;
+  if (helper && info.needed[0] !== ENGINE_LIB) bad(`asks for ${info.needed[0]} before ${ENGINE_LIB}`);
   for (const lib of info.needed) {
-    if (!ALLOWED_LIBS.has(lib)) bad(`needs ${lib}, which is not on the list of allowed libraries`);
+    if (!ALLOWED_LIBS.has(lib) && !(helper && lib === ENGINE_LIB)) bad(`needs ${lib}, which is not on the list of allowed libraries`);
   }
   if (info.runPaths.length) bad(`has a run path: ${info.runPaths.join(', ')}`);
   if (compareVersions(info.glibc, MAX_GLIBC) > 0) bad(`needs glibc ${info.glibc}, newer than ${MAX_GLIBC}`);
   if (info.symbols) bad('still has its symbol table (not stripped)');
   const text = binary.toString('latin1');
   const wanted = origins === '' ? DEV_ORIGINS : origins;
-  if (!text.includes(wanted)) bad(`does not contain the origins ${wanted}`);
+  if (!helper && !text.includes(wanted)) bad(`does not contain the origins ${wanted}`);
   if (origins !== '' && text.includes('http://localhost:3000')) bad('contains http://localhost:3000 in a real package');
   const home = text.match(HOME_PATH);
   if (home) bad(`contains a home path: ${home[0]}`);
@@ -70,6 +74,7 @@ export function checkLinuxPackage({
   const m = base.match(NAME);
   if (!m) return [`${base}: the name is not moonbase-bridge-<version>-linux-{x64,arm64}[-dev].tar.gz`];
   const [, version, arch, dev] = m;
+  const wantedFiles = linuxFiles(arch);
   const folder = base.replace(/\.tar\.gz$/, '');
   const real = origins !== '';
   if (real === Boolean(dev)) bad(real ? 'a real package must not be named -dev' : 'a dev package must be named -dev');
@@ -107,8 +112,8 @@ export function checkLinuxPackage({
   }
   const names = entries.map((e) => e.name);
   if (names.some((n, i) => i > 0 && !(names[i - 1] < n))) bad('the entries are not sorted');
-  for (const f of LINUX_FILES) if (!files.has(f)) bad(`missing file: ${f}`);
-  for (const f of files.keys()) if (!LINUX_FILES.includes(f)) bad(`unexpected file: ${f}`);
+  for (const f of wantedFiles) if (!files.has(f)) bad(`missing file: ${f}`);
+  for (const f of files.keys()) if (!wantedFiles.includes(f)) bad(`unexpected file: ${f}`);
   const text = (f) => files.get(f)?.toString() ?? '';
 
   if (files.has('SHA256SUMS')) {
@@ -118,11 +123,11 @@ export function checkLinuxPackage({
         .filter(Boolean)
         .map((line) => [line.slice(66), line.slice(0, 64)]),
     );
-    for (const f of LINUX_FILES.filter((x) => x !== 'SHA256SUMS')) {
+    for (const f of wantedFiles.filter((x) => x !== 'SHA256SUMS')) {
       if (!listed.has(f)) bad(`SHA256SUMS does not cover ${f}`);
       else if (files.has(f) && listed.get(f) !== sha256(files.get(f))) bad(`SHA256SUMS does not match ${f}`);
     }
-    for (const f of listed.keys()) if (!LINUX_FILES.includes(f) || f === 'SHA256SUMS') bad(`SHA256SUMS lists ${f}`);
+    for (const f of listed.keys()) if (!wantedFiles.includes(f) || f === 'SHA256SUMS') bad(`SHA256SUMS lists ${f}`);
   }
 
   let info;
@@ -131,6 +136,8 @@ export function checkLinuxPackage({
     found.push(...result.found);
     info = result.info;
   }
+
+  if (files.has(HELPER)) found.push(...checkBinary(files.get(HELPER), { arch, origins, name: HELPER }).found);
 
   if (files.has('install.sh')) {
     const script = text('install.sh');

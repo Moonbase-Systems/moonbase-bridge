@@ -11,6 +11,8 @@ GLIBC='{{GLIBC}}'
 
 APP=pl.moonbasestudio.Bridge
 NAME=moonbase-bridge
+# Shows web pages. Only in the package for x64.
+HELPER=moonbase-bridge-browser
 UNIT_NAME=moonbase-bridge.service
 ICON_SIZES='16 32 48 64 256'
 MARKER='# Installed by install.sh of Moonbase Bridge.'
@@ -100,6 +102,7 @@ STATE=$(xdg "${XDG_STATE_HOME:-}" "$HOME_DIR/.local/state")
 
 BIN_DIR="$HOME_DIR/.local/bin"
 BIN="$BIN_DIR/$NAME"
+HELPER_BIN="$BIN_DIR/$HELPER"
 SHARE="$DATA/$NAME"
 DESKTOP="$DATA/applications/$APP.desktop"
 UNIT="$CONFIG/systemd/user/$UNIT_NAME"
@@ -182,7 +185,7 @@ uninstall() {
                 "Leaving a unit this script did not write: $UNIT"
         fi
     fi
-    rm -f "$BIN" "$DESKTOP" "$AUTOSTART"
+    rm -f "$BIN" "$HELPER_BIN" "$DESKTOP" "$AUTOSTART"
     for size in $ICON_SIZES; do
         rm -f "$DATA/icons/hicolor/${size}x${size}/apps/$APP.png"
     done
@@ -299,6 +302,44 @@ if [ -n "$ldconfig" ]; then
     esac
 fi
 
+# Web pages. Their engine is not in the package: Bridge downloads it when Studio asks, so ldd cannot
+# say what it needs. Without these there are no web pages, and the rest works.
+ENGINE_LIBS='libasound.so.2 libatk-1.0.so.0 libatk-bridge-2.0.so.0 libatspi.so.0 libcairo.so.2 libcups.so.2
+    libdbus-1.so.3 libexpat.so.1 libgbm.so.1 libgio-2.0.so.0 libglib-2.0.so.0 libgobject-2.0.so.0 libnspr4.so
+    libnss3.so libnssutil3.so libpango-1.0.so.0 libsmime3.so libudev.so.1 libX11.so.6 libxcb.so.1
+    libXcomposite.so.1 libXdamage.so.1 libXext.so.6 libXfixes.so.3 libxkbcommon.so.0 libXrandr.so.2'
+RESTRICTED=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+if [ -f "$SRC/$HELPER" ]; then
+    lacking=
+    if [ -n "${libraries:-}" ]; then
+        for library in $ENGINE_LIBS; do
+            case "$libraries" in
+                *"$library "*) ;;
+                *) lacking="$lacking $library" ;;
+            esac
+        done
+    fi
+    if [ -n "$lacking" ]; then
+        warn "brak bibliotek dla stron internetowych:$lacking
+  Ubuntu 24.04, Debian 13:  sudo apt install libnss3 libatk-bridge2.0-0t64 libcups2t64 libxcomposite1 libxdamage1 libxrandr2 libgbm1 libxkbcommon0 libpango-1.0-0 libcairo2 libasound2t64
+  Fedora:                   sudo dnf install nss at-spi2-atk cups-libs libXcomposite libXdamage libXrandr mesa-libgbm libxkbcommon pango cairo alsa-lib
+  Arch:                     sudo pacman -S nss at-spi2-core libcups libxcomposite libxdamage libxrandr mesa libxkbcommon pango cairo alsa-lib
+Reszta Bridge działa bez nich." \
+            "libraries for web pages are missing:$lacking
+  Ubuntu 24.04, Debian 13:  sudo apt install libnss3 libatk-bridge2.0-0t64 libcups2t64 libxcomposite1 libxdamage1 libxrandr2 libgbm1 libxkbcommon0 libpango-1.0-0 libcairo2 libasound2t64
+  Fedora:                   sudo dnf install nss at-spi2-atk cups-libs libXcomposite libXdamage libXrandr mesa-libgbm libxkbcommon pango cairo alsa-lib
+  Arch:                     sudo pacman -S nss at-spi2-core libcups libxcomposite libxdamage libxrandr mesa libxkbcommon pango cairo alsa-lib
+The rest of Bridge works without them."
+    fi
+    # Ubuntu since 23.10. The engine never runs without its sandbox, so it needs a permission.
+    if [ "$(cat "$RESTRICTED" 2>/dev/null || true)" = 1 ] && [ ! -e "/etc/apparmor.d/$HELPER" ]; then
+        warn "ten system nie pozwala silnikowi stron internetowych na jego piaskownicę, więc strony nie zadziałają.
+  README.txt podaje, jak na to pozwolić (rozdział „Strony internetowe”). Reszta Bridge działa." \
+            "this system does not allow the engine of web pages its sandbox, so web pages will not work.
+  README.txt says how to allow it (\"Web pages\"). The rest of Bridge works."
+    fi
+fi
+
 # Fedora's own ffmpeg-free has no libx264; the full ffmpeg comes from RPM Fusion.
 # shellcheck disable=SC2016
 RPMFUSION='sudo dnf install https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm'
@@ -388,6 +429,9 @@ running=0
 active=0
 ! service_active || active=1
 
+if [ -f "$SRC/$HELPER" ]; then
+    put "$SRC/$HELPER" "$HELPER_BIN" 755
+fi
 put "$SRC/$NAME" "$BIN" 755
 for size in $ICON_SIZES; do
     put "$SRC/icons/${size}x${size}/$APP.png" "$DATA/icons/hicolor/${size}x${size}/apps/$APP.png" 644

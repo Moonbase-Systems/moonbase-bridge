@@ -8,7 +8,7 @@ import { inflateSync } from 'node:zlib';
 
 import { checkLinuxPackage } from './check-package-linux.mjs';
 import { DEV_ORIGINS, sha256File } from './package-common.mjs';
-import { LINUX_FILES, compareVersions, elfInfo, icoPng, readTarGz } from './package-linux-common.mjs';
+import { HELPER, compareVersions, elfInfo, icoPng, linuxFiles, readTarGz } from './package-linux-common.mjs';
 import { archive, fillScript, packageFiles } from './package-linux.mjs';
 
 const tmp = mkdtempSync(path.join(os.tmpdir(), 'package-linux-test-'));
@@ -76,12 +76,17 @@ mkdirSync(path.join(sysroot, 'share/doc/rust'), { recursive: true });
 writeFileSync(path.join(sysroot, 'share/doc/rust/COPYRIGHT-library.html'), '<html>');
 
 // Builds a package with the real packaging files and a fake binary, then returns its problems.
-function problems({ elf = {}, origins = ORIGIN, change = () => {}, repack = archive, rename = (n) => n, sum = true } = {}) {
+function problems({ elf = {}, helperElf = {}, origins = ORIGIN, change = () => {}, repack = archive, rename = (n) => n, sum = true } = {}) {
   const dir = path.join(tmp, String(counter++));
   mkdirSync(dir);
   const exe = path.join(dir, 'exe');
   writeFileSync(exe, fakeElf({ extra: origins || DEV_ORIGINS, ...elf }));
-  const { files, arch } = packageFiles({ exe, origins, version: '0.1.0', sysroot });
+  let helper;
+  if ((elf.machine ?? 62) === 62) {
+    helper = path.join(dir, 'helper');
+    writeFileSync(helper, fakeElf({ needed: ['libcef.so', 'libgcc_s.so.1', 'libc.so.6'], extra: 'pages', ...helperElf }));
+  }
+  const { files, arch } = packageFiles({ exe, helper, origins, version: '0.1.0', sysroot });
   change(files);
   const name = rename(`moonbase-bridge-0.1.0-linux-${arch}${origins ? '' : '-dev'}`);
   const tar = path.join(dir, `${name}.tar.gz`);
@@ -128,6 +133,15 @@ test('rejects a binary that does not fit', () => {
     assert.match(problems({ elf }), message);
   }
   assert.throws(() => problems({ elf: { machine: 3 } }), /unknown machine/);
+  for (const [helperElf, message] of [
+    // Chromium ends the program when the C library comes before it.
+    [{ needed: ['libc.so.6', 'libcef.so'] }, /moonbase-bridge-browser: asks for libc\.so\.6 before libcef\.so/],
+    [{ needed: ['libcef.so', 'libgtk-3.so.0'] }, /moonbase-bridge-browser: needs libgtk-3\.so\.0/],
+    [{ symtab: true }, /moonbase-bridge-browser: still has its symbol table/],
+  ]) {
+    assert.match(problems({ helperElf }), message);
+  }
+  assert.match(problems({ elf: { needed: ['libcef.so', 'libc.so.6'] } }), /moonbase-bridge: needs libcef\.so/);
 });
 
 test('rejects a package that does not fit', () => {
@@ -143,7 +157,9 @@ test('rejects a package that does not fit', () => {
 });
 
 test('the list of files and the script placeholders', () => {
-  assert.equal(new Set(LINUX_FILES).size, LINUX_FILES.length);
+  for (const arch of ['x64', 'arm64']) assert.equal(new Set(linuxFiles(arch)).size, linuxFiles(arch).length);
+  // The engine of web pages is for x64 only.
+  assert.ok(linuxFiles('x64').includes(HELPER) && !linuxFiles('arm64').includes(HELPER));
   assert.equal(fillScript("V='{{VERSION}}' A='{{ARCH}}' G='{{GLIBC}}'", { version: '1', arch: 'x64', glibc: '2.39' }), "V='1' A='x64' G='2.39'");
 });
 

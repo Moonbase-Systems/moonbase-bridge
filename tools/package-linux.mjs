@@ -1,6 +1,7 @@
-// Builds a Linux package: node tools/package-linux.mjs --exe <binary> --origins <list> --out <dir>
+// Builds a Linux package: node tools/package-linux.mjs --exe <binary> [--helper <binary>] --origins <list> --out <dir>
 //   --origins ''         a dev package (named -dev, works only with localhost:3000)
 //   --check-origins <l>  only checks a list, for the justfile
+//   --helper             the program that shows web pages: needed for x64, refused for arm64
 // The architecture and the needed glibc are read from the binary.
 // Output: <out>/moonbase-bridge-<version>-linux-{x64,arm64}[-dev].tar.gz and the same name + .sha256.
 // Sorted names, fixed owner, the commit date as every time: the same input gives the same archive.
@@ -16,11 +17,13 @@ import {
   ARCHES,
   BINARY,
   EXECUTABLES,
+  HELPER,
+  HELPER_ARCH,
   ICON_SIZES,
-  LINUX_FILES,
   UNIT,
   elfInfo,
   icoPng,
+  linuxFiles,
   tarGz,
 } from './package-linux-common.mjs';
 import { fillReadme, readVersion } from './package-win.mjs';
@@ -38,10 +41,11 @@ export function archOf(machine) {
 }
 
 // The files of a package as a Map from the path inside its folder to the content.
-export function packageFiles({ exe, origins, version, sysroot }) {
+export function packageFiles({ exe, helper, origins, version, sysroot }) {
   const binary = readFileSync(exe);
   const info = elfInfo(binary);
   const arch = archOf(info.machine);
+  if ((arch === HELPER_ARCH) !== Boolean(helper)) throw new Error(`a package for ${arch} ${helper ? 'has no' : 'needs'} ${HELPER}`);
   const dev = origins === '';
   const from = (...p) => readFileSync(path.join(root, ...p));
   const ico = from('packaging/icons/moonbase-bridge.ico');
@@ -53,6 +57,7 @@ export function packageFiles({ exe, origins, version, sysroot }) {
   const script = fillScript(from('packaging/linux/install.sh').toString(), { version, arch, glibc: info.glibc });
   const files = new Map([
     [BINARY, binary],
+    ...(helper ? [[HELPER, readFileSync(helper)]] : []),
     ['install.sh', Buffer.from(script)],
     [`${APP_ID}.desktop`, from('packaging/linux', `${APP_ID}.desktop`)],
     [UNIT, from('docs', UNIT)],
@@ -83,19 +88,19 @@ export function archive(name, files, mtime) {
   return tarGz(entries, mtime);
 }
 
-function build({ exe, origins, out }) {
+function build({ exe, helper, origins, out }) {
   const dev = origins === '';
   if (!dev) checkOrigins(origins);
   const version = readVersion(readFileSync(path.join(root, 'Cargo.toml'), 'utf8'));
   const mtime = Number(execFileSync('git', ['log', '-1', '--format=%ct'], { cwd: root, encoding: 'utf8' }));
   const sysroot = execFileSync('rustc', ['--print', 'sysroot'], { encoding: 'utf8' }).trim();
-  const { files, arch } = packageFiles({ exe, origins, version, sysroot });
+  const { files, arch } = packageFiles({ exe, helper, origins, version, sysroot });
   const name = `moonbase-bridge-${version}-linux-${arch}${dev ? '-dev' : ''}`;
   const tar = path.join(out, `${name}.tar.gz`);
   writeFileSync(tar, archive(name, files, mtime));
   writeFileSync(`${tar}.sha256`, `${sha256File(tar)}  ${name}.tar.gz\n`);
 
-  if (LINUX_FILES.length !== files.size) throw new Error('the list of files does not match what was packed');
+  if (linuxFiles(arch).length !== files.size) throw new Error('the list of files does not match what was packed');
   const problems = checkLinuxPackage({ tar, origins });
   for (const p of problems) console.error(`package-linux: ${p}`);
   if (problems.length) process.exit(1);
@@ -109,10 +114,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     if (args.includes('--check-origins')) {
       checkOrigins(opt('--check-origins'));
     } else {
-      const [exe, origins, out] = ['--exe', '--origins', '--out'].map(opt);
-      if (!exe || origins === undefined || !out) throw new Error('usage: --exe <binary> --origins <list> --out <dir>');
+      const [exe, helper, origins, out] = ['--exe', '--helper', '--origins', '--out'].map(opt);
+      if (!exe || origins === undefined || !out) throw new Error('usage: --exe <binary> [--helper <binary>] --origins <list> --out <dir>');
       mkdirSync(out, { recursive: true });
-      build({ exe, origins, out: path.resolve(out) });
+      build({ exe, helper, origins, out: path.resolve(out) });
     }
   } catch (e) {
     console.error(`package-linux: ${e.message}`);
