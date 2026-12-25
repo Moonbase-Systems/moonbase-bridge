@@ -44,6 +44,24 @@ fn chords_are_written_as_the_specification_says() {
 }
 
 #[test]
+fn the_keys_of_gnome_are_written_as_people_write_them() {
+    for (description, shown) in [
+        ("Press <Control><Alt>1", "Ctrl+Alt+1"),
+        ("Naciśnij <Primary><Shift>F5", "Ctrl+Shift+F5"),
+        ("<Super>space", "Super+space"),
+        // KDE and anything unknown stay as they are.
+        ("Meta+1", "Meta+1"),
+        ("Press F9", "Press F9"),
+        ("Press <Control>1 or <Alt>2", "Press <Control>1 or <Alt>2"),
+        ("Press <Strange>1", "Press <Strange>1"),
+        ("Press <Control>", "Press <Control>"),
+        ("", ""),
+    ] {
+        assert_eq!(readable(description), shown);
+    }
+}
+
+#[test]
 fn an_action_is_registered_when_the_system_names_keys_for_it() {
     let shared = Shared {
         wanted: vec![hotkey("a", "Digit1"), hotkey("b", "Digit2"), hotkey("c", "Digit3")],

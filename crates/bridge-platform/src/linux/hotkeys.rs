@@ -245,8 +245,32 @@ struct Worker {
 fn assignments(shortcuts: &[Shortcut]) -> HashMap<String, String> {
     shortcuts
         .iter()
-        .map(|shortcut| (shortcut.id().to_owned(), shortcut.trigger_description().to_owned()))
+        .map(|shortcut| (shortcut.id().to_owned(), readable(shortcut.trigger_description())))
         .collect()
+}
+
+/// The keys as people write them. GNOME describes a shortcut as `Press <Control><Alt>1`, with the
+/// first word in the user's language: this makes `Ctrl+Alt+1` of it. Any other text stays as it is.
+fn readable(description: &str) -> String {
+    let gtk = || {
+        let mut rest = &description[description.find('<')?..];
+        let mut keys = Vec::new();
+        while let Some(tail) = rest.strip_prefix('<') {
+            let (name, after) = tail.split_once('>')?;
+            keys.push(match name {
+                "Control" | "Primary" => "Ctrl",
+                "Alt" | "Shift" | "Super" | "Meta" | "Hyper" => name,
+                _ => return None,
+            });
+            rest = after;
+        }
+        let one_key = !rest.is_empty() && !rest.contains(|c: char| c.is_whitespace() || matches!(c, '<' | '>'));
+        one_key.then(|| {
+            keys.push(rest);
+            keys.join("+")
+        })
+    };
+    gtk().unwrap_or_else(|| description.to_owned())
 }
 
 impl Worker {
