@@ -147,6 +147,18 @@ jobs:
           BRIDGE_REQUIRE_GPU: '1'
       - name: Doc tests
         run: cargo test --workspace --doc --locked
+      - name: Install PipeWire and WirePlumber
+        if: matrix.os == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y pipewire pipewire-bin wireplumber dbus
+      - name: Install just
+        if: matrix.os == 'linux'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      # Against a private daemon and session manager, started by the recipe.
+      - name: PipeWire tests
+        if: matrix.os == 'linux'
+        run: just pw-test
       - name: Upload test report
         if: always()
         uses: actions/upload-artifact@v7
