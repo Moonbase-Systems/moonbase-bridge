@@ -8,6 +8,13 @@
 mod audio_capture;
 mod audio_list;
 mod audio_render;
+mod browser;
+#[cfg(test)]
+mod browser_rig;
+#[cfg(test)]
+mod browser_rules_tests;
+#[cfg(test)]
+mod browser_tests;
 mod camera;
 mod cameras;
 pub(crate) mod hotkeys;
@@ -27,9 +34,9 @@ use bridge_contract::{Device, source_error_code};
 
 use crate::tone_check::OutputVolume;
 use crate::{
-    AudioKey, AudioOutput, AudioOutputFactory, AudioSession, AudioSessionFactory, AudioSink, CaptureSupport,
-    DeviceBackend, DeviceError, FeedBuilder, LiveError, LiveSink, LoopbackSource, LoopbackState, OutputTarget,
-    ScreenPicker, Session, SessionFactory, SessionKey,
+    AudioKey, AudioOutput, AudioOutputFactory, AudioSession, AudioSessionFactory, AudioSink, BrowserSettings,
+    CaptureSupport, DeviceBackend, DeviceError, FeedBuilder, LiveError, LiveSink, LoopbackSource, LoopbackState,
+    OutputTarget, ScreenPicker, Session, SessionFactory, SessionKey,
 };
 
 /// Where Bridge keeps its files of this system, set by [`configure_state_dir`].
@@ -137,12 +144,27 @@ fn keep(what: &str, result: Result<Vec<Device>, DeviceError>, slot: &mut Vec<Dev
     }
 }
 
-/// Capture sessions of screens, windows and cameras.
+/// Capture sessions of screens, windows and cameras, and web pages.
 ///
 /// The renderer's GPU share is not used: every Linux frame goes through memory. Video files are
 /// decoded by the `ffmpeg` factory in front of this one, as on Windows.
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct LinuxSessions;
+#[derive(Debug, Default)]
+pub(crate) struct LinuxSessions {
+    browser: Option<browser::BrowserHost>,
+}
+
+impl LinuxSessions {
+    /// Opens web pages too. Without its thread they are unsupported, and the rest works.
+    pub(crate) fn with_browser(mut self, settings: BrowserSettings) -> Self {
+        match browser::BrowserHost::start(settings, browser::Timing::default()) {
+            Ok(host) => self.browser = Some(host),
+            Err(error) => tracing::warn!(%error, "the browser thread did not start; no web pages"),
+        }
+        self
+    }
+}
+
+pub(crate) use browser::check_engine;
 
 impl SessionFactory for LinuxSessions {
     fn open(&self, key: &SessionKey, sink: LiveSink) -> Result<Box<dyn Session>, LiveError> {
@@ -152,7 +174,10 @@ impl SessionFactory for LinuxSessions {
             }
             SessionKey::Camera { id, request } => camera::open(id, *request, &sink),
             SessionKey::Video(_) => Err(unsupported("video files are not devices")),
-            SessionKey::Browser(_) => Err(unsupported("this system cannot capture screens yet")),
+            SessionKey::Browser(page) => match &self.browser {
+                Some(browser) => browser.open(page, sink),
+                None => Err(unsupported("this Bridge has no browser engine")),
+            },
         }
     }
 }
@@ -256,7 +281,7 @@ mod tests {
 
     fn refusal(key: &SessionKey) -> LiveError {
         let (sink, _source) = LiveSink::new();
-        let Err(error) = LinuxSessions.open(key, sink) else {
+        let Err(error) = LinuxSessions::default().open(key, sink) else {
             panic!("opened {key:?}");
         };
         assert_eq!(error.code, source_error_code::UNSUPPORTED, "{key:?}");

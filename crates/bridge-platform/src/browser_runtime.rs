@@ -1,12 +1,40 @@
-//! Whether the `WebView2` runtime is installed. Without it Bridge keeps the browser engine off, so a
-//! browser source is reported once as `unsupported`.
+//! Whether the browser engine can run: the installed `WebView2` runtime on Windows, the downloaded
+//! engine and its helper on Linux. Without it Bridge keeps browser sources off, and each one is
+//! reported once as `unsupported`.
 
 #![cfg_attr(windows, allow(unsafe_code))]
 
-/// `true` when Windows has an installed `WebView2` runtime (`GetAvailableCoreWebView2BrowserVersionString`
-/// with no fixed folder finds a version). Always `false` off Windows.
-#[must_use]
-pub fn browser_runtime_installed() -> bool {
+#[cfg(not(target_os = "linux"))]
+use bridge_contract::source_error_code::UNSUPPORTED;
+
+use crate::browser::BrowserSettings;
+use crate::live::LiveError;
+
+/// `Ok` when web pages can be shown, else why not, for the log. On Linux it starts the helper for a
+/// moment, so ask once.
+pub fn check_browser_engine(settings: &BrowserSettings) -> Result<(), LiveError> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::check_engine(settings)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = settings;
+        if runtime_installed() {
+            Ok(())
+        } else {
+            Err(LiveError {
+                code: UNSUPPORTED,
+                message: "no WebView2 runtime".to_owned(),
+            })
+        }
+    }
+}
+
+/// Whether Windows has an installed `WebView2` runtime (`GetAvailableCoreWebView2BrowserVersionString`
+/// with no fixed folder finds a version). Never on other systems.
+#[cfg(not(target_os = "linux"))]
+fn runtime_installed() -> bool {
     #[cfg(windows)]
     {
         use webview2_com::Microsoft::Web::WebView2::Win32::GetAvailableCoreWebView2BrowserVersionString;

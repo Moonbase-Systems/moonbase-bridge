@@ -75,13 +75,13 @@ pub enum SessionKey {
 
 impl SessionKey {
     /// Whether the session draws through the renderer's GPU share, and so must reopen when the
-    /// renderer is rebuilt on a new device. Displays, windows and web pages do; cameras and video
-    /// files go through memory. So do screens and windows of the Linux portal, and reopening one
-    /// would spend its restore token.
+    /// renderer is rebuilt on a new device. Displays, windows and web pages do on Windows; cameras
+    /// and video files go through memory. So does everything on Linux: reopening a screen of the
+    /// portal would spend its restore token, and a page would load again for nothing.
     pub fn shares_with_renderer(&self) -> bool {
         match self {
             Self::Display { id, .. } | Self::Window { id, .. } => !id.starts_with(PORTAL_ID_PREFIX),
-            Self::Browser(_) => true,
+            Self::Browser(_) => !cfg!(target_os = "linux"),
             Self::Camera { .. } | Self::Video(_) => false,
         }
     }
@@ -1464,7 +1464,7 @@ mod tests {
     }
 
     #[test]
-    fn a_browser_shares_with_the_renderer() {
+    fn a_browser_shares_with_the_renderer_on_windows() {
         let address = crate::check_address("https://example.com/overlay", 9473).expect("address");
         let key = SessionKey::Browser(BrowserKey {
             url: address,
@@ -1474,10 +1474,8 @@ mod tests {
             interval_ms: None,
             bypass_cache: false,
         });
-        assert!(
-            key.shares_with_renderer(),
-            "a page is captured on the renderer's device"
-        );
+        // Windows captures a page on the renderer's device. On Linux it comes through memory.
+        assert_eq!(key.shares_with_renderer(), !cfg!(target_os = "linux"));
     }
 
     #[test]
