@@ -52,6 +52,11 @@ pub(crate) struct Cli {
     #[arg(long, env = "MOONBASE_BRIDGE_ASSET_DIR")]
     pub(crate) asset_dir: Option<PathBuf>,
 
+    /// The card VA-API encodes on, a render node such as `/dev/dri/renderD129` (Linux). Without
+    /// it Bridge takes the first card that encodes.
+    #[arg(long, env = "MOONBASE_BRIDGE_VAAPI_DEVICE")]
+    pub(crate) vaapi_device: Option<PathBuf>,
+
     /// Where the downloaded director packages go. Defaults to the per-user data directory.
     #[arg(long, env = "MOONBASE_BRIDGE_MODULES_DIR")]
     pub(crate) modules_dir: Option<PathBuf>,

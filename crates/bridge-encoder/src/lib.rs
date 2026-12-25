@@ -27,6 +27,7 @@ mod progress;
 mod recorder;
 mod recording_file;
 mod target;
+mod vaapi;
 
 pub use args::{EncoderJob, Input, build_args, redacted_args};
 pub use bench::{BenchError, BenchFrames, BenchTiming, encoder_fps};
@@ -51,3 +52,4 @@ pub use recorder::{
 };
 pub use recording_file::file_name as recording_file_name;
 pub use target::{Destination, MASK, NotUtf8Path, Target};
+pub use vaapi::force_vaapi_device;

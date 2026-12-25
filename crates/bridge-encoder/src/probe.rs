@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use bridge_contract::EncoderInfo;
 use tokio::task::JoinSet;
 
-use crate::encoders::{global_args, info, spec, upload_filter, video_args};
+use crate::encoders::{global_args_on, info, spec, upload_filter, video_args};
 use crate::process::ffmpeg_command;
+use crate::vaapi;
 
 /// The first line of `ffmpeg -version`, for example `ffmpeg version 7.1 ...`.
 pub async fn version(ffmpeg: &Path, timeout: Duration) -> Option<String> {
@@ -39,7 +40,7 @@ pub async fn probe_encoders(ffmpeg: &Path, candidates: &[&str], timeout: Duratio
             continue;
         }
         let ffmpeg = ffmpeg.to_owned();
-        tasks.spawn(async move { (index, spec, test_encode(&ffmpeg, spec.id, timeout).await) });
+        tasks.spawn(async move { (index, spec, probe_one(&ffmpeg, spec.id, timeout).await) });
     }
 
     let mut working = Vec::new();
@@ -80,11 +81,25 @@ pub(crate) fn parse_encoder_list(text: &str) -> Vec<String> {
         .collect()
 }
 
-async fn test_encode(ffmpeg: &Path, id: &str, timeout: Duration) -> Result<(), String> {
+/// One test encode. VA-API tries every card and keeps the first that works.
+async fn probe_one(ffmpeg: &Path, id: &str, timeout: Duration) -> Result<(), String> {
+    if id != "h264_vaapi" {
+        return test_encode(ffmpeg, id, "", timeout).await;
+    }
+    let node = vaapi::first_working(vaapi::to_probe(), |node| async move {
+        test_encode(ffmpeg, id, &node.to_string_lossy(), timeout).await
+    })
+    .await?;
+    tracing::info!(node = %node.display(), "VA-API card chosen");
+    vaapi::keep(&node);
+    Ok(())
+}
+
+async fn test_encode(ffmpeg: &Path, id: &str, node: &str, timeout: Duration) -> Result<(), String> {
     let mut command = ffmpeg_command(ffmpeg);
     command
         .args(["-hide_banner", "-loglevel", "error"])
-        .args(global_args(id))
+        .args(global_args_on(id, node))
         .args([
             "-f",
             "lavfi",
