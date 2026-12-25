@@ -27,7 +27,7 @@ use ashpd::desktop::{CreateSessionOptions, Session};
 use futures_util::{Stream, StreamExt as _};
 use tokio::sync::mpsc;
 
-use super::portal_dbus::{self, Bus};
+use super::portal_dbus::{self, Bus, PROBE_TIMEOUT};
 use crate::hotkeys::{Chord, Hotkey, OnChange, OnPress, Registration};
 
 /// Quiet time before a new list is bound, so that a list edited key by key asks once.
@@ -52,7 +52,7 @@ fn probe() -> &'static Probe {
         let (sender, answer) = std_mpsc::channel();
         if let Some((runtime, bus)) = portal_dbus::session() {
             runtime.spawn(async move {
-                let found = connect(&bus)
+                let found = connect_within(&bus, PROBE_TIMEOUT)
                     .await
                     .inspect_err(
                         |error| tracing::info!(%error, "no global shortcuts portal; there are no global hotkeys"),
@@ -81,13 +81,17 @@ pub(crate) fn available() -> bool {
     *probe.available.get_or_init(|| {
         let answer = probe.answer.lock().unwrap_or_else(PoisonError::into_inner);
         answer
-            .recv_timeout(ANSWER_TIMEOUT.saturating_sub(probe.started.elapsed()))
+            .recv_timeout(PROBE_TIMEOUT.saturating_sub(probe.started.elapsed()))
             .unwrap_or(false)
     })
 }
 
 /// The portal on the connection of the process.
 pub(super) async fn connect(bus: &Bus) -> io::Result<GlobalShortcuts> {
+    connect_within(bus, ANSWER_TIMEOUT).await
+}
+
+async fn connect_within(bus: &Bus, limit: Duration) -> io::Result<GlobalShortcuts> {
     let connect = async {
         let connection = bus.connection().await.map_err(io::Error::other)?;
         // `ashpd` makes its proxy also where the portal lacks the interface; only an answer of
@@ -107,7 +111,7 @@ pub(super) async fn connect(bus: &Bus) -> io::Result<GlobalShortcuts> {
             .await
             .map_err(io::Error::other)
     };
-    tokio::time::timeout(ANSWER_TIMEOUT, connect)
+    tokio::time::timeout(limit, connect)
         .await
         .map_err(|_| io::Error::other("the portal did not answer in time"))?
 }

@@ -29,9 +29,10 @@ use super::tokens::Token;
 use crate::PickTarget;
 
 /// How long the question whether there is a portal may take. Only a slow start takes long: the
-/// portal may have to be activated just after login. A desktop without a bus or without the
-/// service answers with an error at once.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// portal may have to be activated just after login, and on a cold disk that took more than 5 s.
+/// It is asked once, so giving up early costs the capture of screens until Bridge starts again.
+/// A desktop without a bus or without the service answers with an error at once.
+pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// App id Bridge registers with the portal; the menu entry of the package has the same name.
 const APP_ID: &str = "pl.moonbasestudio.Bridge";
