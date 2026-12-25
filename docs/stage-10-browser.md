@@ -68,7 +68,7 @@ just av-check-win browser --mutation opaque-page  # mutation: white page backgro
 
 ## Life cycle and failures
 
-- **Reload:** a page that comes back (0 to 1 consumers) with `refreshOnActivate` reloads, a first open does not.
+- **Reload:** a page that comes back (0 to 1 consumers) with `refreshOnActivate` reloads, a first open does not. A page that was hidden before its first document came stays dark and reloads too.
   The last consumer leaving clears the picture at once, in `consumers_changed(0)`, and blocks frames. The block
   ends when the new document has drawn two frames (not at `DOMContentLoaded` itself: the browser still shows
   the old document then). `intervalMs` (at least 1 s) reloads a shown page, pauses without consumers, and keeps
@@ -116,13 +116,14 @@ Tests in `linux/browser_rules_tests.rs`, all with the real engine and small site
 | `alert`, `confirm`, `prompt` (two layers) | `script_dialogs_return_at_once` |
 | Login, wrong certificate | `a_login_request_is_cancelled`, `a_wrong_certificate_is_refused` |
 | Bridge's port: requests, WebSocket, worker, redirect (two layers) | `bridges_port_cannot_be_reached_by_a_page`, `a_websocket_cannot_reach_bridges_port`, `a_worker_cannot_reach_bridges_port`, `a_redirect_to_bridges_port_is_not_followed` |
+| A foreign name that leads to this computer: Bridge refuses the host of the request (ADR-022) | `a_foreign_name_for_this_computer_keeps_its_name`, and `a_foreign_host_name_is_refused` of `bridge-server` |
 | Developer tools, the desktop | `the_engine_opens_no_port_and_knows_no_desktop` |
 | Sandbox | `the_engine_runs_in_its_sandbox` |
 | User data | `nothing_is_kept_between_runs`, `a_foreign_data_folder_is_refused` |
 | Crash dumps | `a_crash_writes_and_sends_no_report` |
 | Logs | `the_log_holds_no_address` |
 
-Pictures, reloads, failures and the watchdog: `linux/browser_tests.rs`. A real Bridge from the outside: `just check-browser-linux` (with `--install` it downloads the engine into the running Bridge), and `av-check browser`.
+Pictures, reloads, failures, the watchdog and an upgrade under a running Bridge: `linux/browser_tests.rs`. CI runs all of them but the one that measures 60 frames a second at 1920x1080, because its machines draw on a few slow cores. What needs no engine, such as the limits for what a helper may write and send, is in `linux/browser.rs`. A real Bridge from the outside: `just check-browser-linux` (with `--install` it downloads the engine into the running Bridge), and `av-check browser`.
 
 ### Changing the engine
 
@@ -146,8 +147,6 @@ On 25 December 2026, a PC with Arch, 32 threads, a GTX 1660 Ti and ffmpeg 9.1, r
 | A killed page process, a killed helper | `browser_crashed` after 16 to 36 ms, the page is back after 2.3 to 2.7 s (2 s of it is the wait). The stream has no gap |
 | Bridge ends or is killed | No process of the engine is left after 0.3 to 0.9 s |
 | Installing the engine | 340 MB in 18 s here, ready after 50 s |
-
-The stream above went live only in a part of the starts at 60 fps. That is a fault in how Bridge starts `ffmpeg` 9.1, also without a page, and not one of the engine.
 
 ## Not checked
 
