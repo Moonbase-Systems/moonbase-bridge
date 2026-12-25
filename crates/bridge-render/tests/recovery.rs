@@ -586,7 +586,7 @@ fn a_rebuilt_renderer_keeps_the_browser_engine() {
     ));
     let mut setup = RendererSetup::new(None, false);
     setup.sources = Some(Arc::clone(&manager));
-    setup.browser_engine = Some(BrowserEngine { bridge_port: 9473 });
+    setup.browser_engine = std::sync::Arc::new(BrowserEngine { bridge_port: 9473 }.into());
     let size = Size::new(WIDTH, HEIGHT);
     // The device is lost: the Program loop asks the setup for another compositor.
     bridge_render::Rebuild::lost(&mut setup);

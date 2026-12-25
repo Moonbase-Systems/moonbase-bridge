@@ -12,7 +12,9 @@ use bridge_platform::{
     Session, SessionFactory, SessionKey, SourceManager, VideoFrame, VideoKey,
 };
 use bridge_project::{Project, Rate};
-use bridge_render::{BrowserEngine, Compositor, Frame, FrameBus, ProgramRenderer, Size, SourceEvent, layout};
+use bridge_render::{
+    BrowserEngine, BrowserEngineSlot, Compositor, Frame, FrameBus, ProgramRenderer, Size, SourceEvent, layout,
+};
 use bridge_session::{LoadedProject, ProgramView};
 use common::{HEIGHT, WIDTH, assert_pixel, document_with, gpu, parse, scene, transform};
 use serde_json::{Value, json};
@@ -858,12 +860,19 @@ const BRIDGE_PORT: u16 = 9473;
 /// Half red, premultiplied, in BGRA byte order.
 const HALF_RED: [u8; 4] = [0, 0, 128, 128];
 
+fn engine_slot() -> BrowserEngineSlot {
+    Arc::new(
+        BrowserEngine {
+            bridge_port: BRIDGE_PORT,
+        }
+        .into(),
+    )
+}
+
 /// A bench whose Bridge has a browser engine.
 fn bench_with_engine() -> Option<Bench> {
     let mut bench = bench()?;
-    bench.compositor.set_browser_engine(Some(BrowserEngine {
-        bridge_port: BRIDGE_PORT,
-    }));
+    bench.compositor.set_browser_engine(engine_slot());
     Some(bench)
 }
 
