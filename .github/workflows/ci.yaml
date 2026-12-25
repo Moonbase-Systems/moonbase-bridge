@@ -172,6 +172,40 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # The rules for web pages with the real engine. It is 340 MB to download, so it is kept in the cache
+  # until its pinned version changes. The other jobs neither need nor download it.
+  pages:
+    name: Web pages (linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install --no-self-update
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Browser engine from the cache
+        uses: actions/cache@v6
+        with:
+          path: target/browser-engine
+          key: browser-engine-${{ hashFiles('crates/bridge-modules/src/catalog.rs') }}
+      - name: Install nextest and just
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,just
+      - name: Install PipeWire headers, libclang and the libraries of the engine
+        run: >-
+          sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev libclang-dev pkg-config libnss3
+          libatk-bridge2.0-0t64 libcups2t64 libxcomposite1 libxdamage1 libxrandr2 libgbm1 libxkbcommon0
+          libpango-1.0-0 libcairo2 libasound2t64
+      # The permission that README.txt of the package gives one program. The engine keeps its sandbox.
+      - name: Let programs make user namespaces, as most systems do
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Rules for a page
+        run: just test-browser --profile ci browser_rules_tests
+
   # Each target is built on a native runner, like the image matrix in moonbase-studio-web.
   build:
     name: Build (${{ matrix.os }}-${{ matrix.arch }})
