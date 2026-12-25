@@ -31,10 +31,20 @@ use crate::{
 /// Where Bridge keeps its files of this system, set by [`configure_state_dir`].
 static STATE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// Keeps the screen capture permissions in `dir`. Only the first call counts, and only before
-/// the first screen is asked for.
+/// Keeps the screen capture permissions in `dir`, and starts asking for the portal, so that a
+/// slow one is waited for while Bridge does the rest of its start. Only the first call counts,
+/// and only before the first screen is asked for.
 pub(crate) fn configure_state_dir(dir: PathBuf) {
-    let _ = STATE_DIR.set(dir);
+    if STATE_DIR.set(dir).is_err() {
+        return;
+    }
+    let asked = std::thread::Builder::new()
+        .name("portal-probe".to_owned())
+        .spawn(|| broker().info());
+    if let Err(error) = asked {
+        // The first question for a capture feature asks then.
+        tracing::debug!(%error, "cannot ask for the portal ahead of time");
+    }
 }
 
 /// The one portal of the process, with its tokens.

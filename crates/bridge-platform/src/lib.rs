@@ -157,7 +157,8 @@ pub fn capture_support() -> CaptureSupport {
 
 /// The folder where capture keeps what it needs after a restart: on Linux the permissions of the
 /// picked screens. Call it once, before any source opens. Without it they last as long as the
-/// process. Windows keeps nothing.
+/// process. On Linux it also starts asking for the portal, which [`capture_support`] then waits
+/// for: up to 5 s when the portal is still starting. Windows keeps nothing.
 #[cfg_attr(
     not(target_os = "linux"),
     allow(clippy::needless_pass_by_value, reason = "Linux keeps the folder")
