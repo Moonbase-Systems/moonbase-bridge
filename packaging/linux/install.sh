@@ -321,12 +321,12 @@ if [ -f "$SRC/$HELPER" ]; then
     fi
     if [ -n "$lacking" ]; then
         warn "brak bibliotek dla stron internetowych:$lacking
-  Ubuntu 24.04, Debian 13:  sudo apt install libnss3 libatk-bridge2.0-0t64 libcups2t64 libxcomposite1 libxdamage1 libxrandr2 libgbm1 libxkbcommon0 libpango-1.0-0 libcairo2 libasound2t64
+  Ubuntu 24.04, Debian 13:  sudo apt install libnss3 libatk-bridge2.0-0t64 libcups2t64 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libxkbcommon0 libpango-1.0-0 libcairo2 libasound2t64
   Fedora:                   sudo dnf install nss at-spi2-atk cups-libs libXcomposite libXdamage libXrandr mesa-libgbm libxkbcommon pango cairo alsa-lib
   Arch:                     sudo pacman -S nss at-spi2-core libcups libxcomposite libxdamage libxrandr mesa libxkbcommon pango cairo alsa-lib
 Reszta Bridge działa bez nich." \
             "libraries for web pages are missing:$lacking
-  Ubuntu 24.04, Debian 13:  sudo apt install libnss3 libatk-bridge2.0-0t64 libcups2t64 libxcomposite1 libxdamage1 libxrandr2 libgbm1 libxkbcommon0 libpango-1.0-0 libcairo2 libasound2t64
+  Ubuntu 24.04, Debian 13:  sudo apt install libnss3 libatk-bridge2.0-0t64 libcups2t64 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libxkbcommon0 libpango-1.0-0 libcairo2 libasound2t64
   Fedora:                   sudo dnf install nss at-spi2-atk cups-libs libXcomposite libXdamage libXrandr mesa-libgbm libxkbcommon pango cairo alsa-lib
   Arch:                     sudo pacman -S nss at-spi2-core libcups libxcomposite libxdamage libxrandr mesa libxkbcommon pango cairo alsa-lib
 The rest of Bridge works without them."

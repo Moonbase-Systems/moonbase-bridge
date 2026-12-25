@@ -198,7 +198,7 @@ jobs:
       - name: Install PipeWire headers, libclang and the libraries of the engine
         run: >-
           sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev libclang-dev pkg-config libnss3
-          libatk-bridge2.0-0t64 libcups2t64 libxcomposite1 libxdamage1 libxrandr2 libgbm1 libxkbcommon0
+          libatk-bridge2.0-0t64 libcups2t64 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libxkbcommon0
           libpango-1.0-0 libcairo2 libasound2t64
       # The permission that README.txt of the package gives one program. The engine keeps its sandbox.
       - name: Let programs make user namespaces, as most systems do
