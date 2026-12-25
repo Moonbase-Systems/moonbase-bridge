@@ -58,6 +58,7 @@ The two systems do **not** have the same features. All device code is for Window
   ```
 
   The Linux program will load `libpipewire-0.3.so.0` at run time once it captures screens or audio; a desktop with PipeWire has it.
+- On Linux, to use cameras the user that runs Bridge must be able to open `/dev/video*`, which usually means being in the `video` group: `sudo usermod -aG video "$USER"`, then sign in again. Without access the camera is not listed and the log says why.
 
 ### Running
 
