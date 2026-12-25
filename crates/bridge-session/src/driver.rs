@@ -10,9 +10,10 @@ use std::time::Duration;
 
 use bridge_contract::{
     ClientFrame, Device, DevicesChanged, ErrorCode, ErrorPayload, MediaFilm, MediaStatePayload, MixerSet,
-    ProgramSetScene, RecordingState, RequestId, SceneId, ServerFrame, SessionState, SourceId, WindowInfo,
-    WindowsListed,
+    ProgramSetScene, RecordingState, RequestId, SceneId, ScreenPickOutcome, ScreenPickTarget, ScreenPickedPayload,
+    ServerFrame, SessionState, SourceId, WindowInfo, WindowsListed,
 };
+use bridge_platform::{PickError, PickTarget, PickedScreen, ScreenPicker};
 use bridge_project::{AssetId, AssetKind, AssetLocation, MediaKind, Project, Scene, SourceKind};
 use bridge_server::{Application, Publisher, Snapshot};
 use tokio::sync::{mpsc, watch};
@@ -192,6 +193,8 @@ struct Shared<O> {
     devices: OnceLock<watch::Receiver<Vec<Device>>>,
     /// Lists windows for `windows.list`. Without it the list is empty.
     windows: OnceLock<WindowLister>,
+    /// Shows the system's dialog for `screen.pick`. Without it the command is `not_supported`.
+    screen_picker: OnceLock<Arc<dyn ScreenPicker>>,
     /// Plays overlay sounds. Without it `overlay.voice.*` is `not_supported`.
     overlay: OnceLock<Arc<dyn OverlayVoices>>,
     /// Writes Program to a file. Without it `recording.*` is `not_supported`.
@@ -252,6 +255,7 @@ impl<O: Output> SessionApp<O> {
             clock,
             devices: OnceLock::new(),
             windows: OnceLock::new(),
+            screen_picker: OnceLock::new(),
             overlay: OnceLock::new(),
             recorder: OnceLock::new(),
             films: OnceLock::new(),
@@ -317,6 +321,14 @@ impl<O: Output> SessionApp<O> {
     #[must_use]
     pub fn with_windows(self, list: WindowLister) -> Self {
         let _ = self.shared.windows.set(list);
+        self
+    }
+
+    /// Answers `screen.pick` with the dialog `picker` shows. Call it once, right after
+    /// [`SessionApp::new`]. Without it Bridge answers `screen.pick` with `not_supported`.
+    #[must_use]
+    pub fn with_screen_picker(self, picker: Arc<dyn ScreenPicker>) -> Self {
+        let _ = self.shared.screen_picker.set(picker);
         self
     }
 
@@ -437,6 +449,9 @@ impl<O: Output> Shared<O> {
                 });
             });
             return Ok(());
+        }
+        if let ClientFrame::ScreenPick { id, payload } = &frame {
+            return self.screen_pick(id.clone(), payload.target);
         }
         if let ClientFrame::OverlayVoiceStart { .. }
         | ClientFrame::OverlayVoiceStop { .. }
@@ -577,6 +592,37 @@ impl<O: Output> Shared<O> {
         }
         self.live_mix.send_replace(live);
         Ok(())
+    }
+
+    /// `screen.pick`. The `ack` goes out first and `screen.picked` follows when the operator has
+    /// answered the dialog.
+    fn screen_pick(&self, command_id: RequestId, target: ScreenPickTarget) -> Result<(), ErrorPayload> {
+        let not_supported = |message: &str| ErrorPayload {
+            code: ErrorCode::NotSupported,
+            message: message.to_owned(),
+            details: None,
+        };
+        let Some(picker) = self.screen_picker.get().cloned() else {
+            return Err(not_supported("this Bridge cannot pick screens"));
+        };
+        let publisher = self.publisher.clone();
+        let target = match target {
+            ScreenPickTarget::Display => PickTarget::Display,
+            ScreenPickTarget::Window => PickTarget::Window,
+        };
+        // A thread of its own, not the blocking pool: the dialog can stay open for minutes, and
+        // the runtime waits for its pool when Bridge exits.
+        std::thread::Builder::new()
+            .name("screen-pick".to_owned())
+            .spawn(move || {
+                let payload = screen_picked(command_id, picker.pick(target));
+                publisher.publish(&ServerFrame::ScreenPicked { payload });
+            })
+            .map(drop)
+            .map_err(|error| {
+                tracing::error!(%error, "cannot start the screen pick thread");
+                not_supported("this Bridge cannot show the dialog now")
+            })
     }
 
     /// `media.control`. The session finds the source in the document, and the port finds its film.
@@ -723,6 +769,39 @@ impl<O: Output> Shared<O> {
             self.publish_films(true);
         }
     }
+}
+
+/// The `screen.picked` that tells how the pick of command `command_id` ended.
+fn screen_picked(command_id: RequestId, result: Result<PickedScreen, PickError>) -> ScreenPickedPayload {
+    let mut payload = ScreenPickedPayload {
+        command_id,
+        outcome: ScreenPickOutcome::Picked,
+        display_id: None,
+        capture_target: None,
+        width: None,
+        height: None,
+        code: None,
+        message: None,
+    };
+    match result {
+        Ok(picked) => {
+            payload.capture_target = Some(match picked.target {
+                PickTarget::Display => ScreenPickTarget::Display,
+                PickTarget::Window => ScreenPickTarget::Window,
+            });
+            payload.display_id = Some(picked.id);
+            payload.width = picked.width;
+            payload.height = picked.height;
+        }
+        Err(PickError::Cancelled) => payload.outcome = ScreenPickOutcome::Cancelled,
+        Err(PickError::Busy) => payload.outcome = ScreenPickOutcome::Busy,
+        Err(PickError::Failed(error)) => {
+            payload.outcome = ScreenPickOutcome::Failed;
+            payload.code = Some(error.code.to_owned());
+            payload.message = Some(error.message);
+        }
+    }
+    payload
 }
 
 /// Why the session cannot answer a command Bridge's executable answers before it gets here: this

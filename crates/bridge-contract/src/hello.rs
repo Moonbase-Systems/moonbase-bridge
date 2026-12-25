@@ -109,6 +109,10 @@ pub const FEATURE_MIXER_CONTROL: &str = "mixer_control";
 /// source. Sent with `source_preview`. Added in 1.21.
 pub const FEATURE_SOURCE_STILL: &str = "source_still";
 
+/// `capabilities.features` value: `screen.pick` opens the system's own dialog for a screen or a
+/// window, and Bridge captures what was picked. Linux with a screen cast portal. Added in 1.22.
+pub const FEATURE_SCREEN_PICK: &str = "screen_pick";
+
 /// A GPU adapter Bridge can render with. Added in 1.5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
