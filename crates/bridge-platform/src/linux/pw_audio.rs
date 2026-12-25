@@ -457,6 +457,85 @@ fn bind_defaults(
     });
 }
 
+/// The calling thread in the real-time class PipeWire gives its own threads, asked through its
+/// `module-rt` (directly, or through `rtkit`). Dropping it gives the class back.
+pub(crate) struct RealtimeThread {
+    utils: std::ptr::NonNull<spa_sys::spa_thread_utils>,
+    // The module lives in the context, and the context in its loop.
+    _context: ContextRc,
+    _mainloop: MainLoopRc,
+}
+
+impl std::fmt::Debug for RealtimeThread {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("RealtimeThread").finish_non_exhaustive()
+    }
+}
+
+#[expect(unsafe_code, reason = "pipewire-rs does not wrap the thread utilities")]
+mod rt {
+    use std::ffi::{c_int, c_ulong, c_void};
+    use std::ptr::NonNull;
+
+    use super::{ContextRc, MainLoopRc, RealtimeThread, pw, spa_sys};
+
+    unsafe extern "C" {
+        // `pthread_t` is an `unsigned long` in the C libraries of Linux.
+        safe fn pthread_self() -> c_ulong;
+    }
+
+    type Change = unsafe extern "C" fn(*mut c_void, *mut spa_sys::spa_thread, c_int) -> c_int;
+
+    fn methods(utils: NonNull<spa_sys::spa_thread_utils>) -> Option<(spa_sys::spa_thread_utils_methods, *mut c_void)> {
+        // SAFETY: `utils` is the interface a live context handed out; its table is a
+        // `spa_thread_utils_methods`.
+        unsafe {
+            let callbacks = utils.as_ref().iface.cb;
+            let table = callbacks.funcs.cast::<spa_sys::spa_thread_utils_methods>();
+            Some((*table.as_ref()?, callbacks.data))
+        }
+    }
+
+    fn this_thread() -> *mut spa_sys::spa_thread {
+        std::ptr::without_provenance_mut(usize::try_from(pthread_self()).unwrap_or_default())
+    }
+
+    impl RealtimeThread {
+        /// `None` when the system does not allow it; the thread keeps its priority.
+        pub(crate) fn acquire() -> Option<Self> {
+            pw::init();
+            let mainloop = MainLoopRc::new(None).ok()?;
+            let context = ContextRc::new(&mainloop, None).ok()?;
+            // SAFETY: a live context and a NUL-terminated type name.
+            let object = unsafe {
+                pw::sys::pw_context_get_object(context.as_raw_ptr(), c"Spa:Pointer:Interface:ThreadUtils".as_ptr())
+            };
+            let utils = NonNull::new(object.cast::<spa_sys::spa_thread_utils>())?;
+            let (methods, data) = methods(utils)?;
+            let acquire: Change = methods.acquire_rt?;
+            // SAFETY: the calling thread, with the priority the module is configured with (-1).
+            let result = unsafe { acquire(data, this_thread(), -1) };
+            (result >= 0).then_some(Self {
+                utils,
+                _context: context,
+                _mainloop: mainloop,
+            })
+        }
+    }
+
+    impl Drop for RealtimeThread {
+        fn drop(&mut self) {
+            let Some((methods, data)) = methods(self.utils) else {
+                return;
+            };
+            if let Some(release) = methods.drop_rt {
+                // SAFETY: the thread that acquired the class: `RealtimeThread` is not `Send`.
+                unsafe { release(data, this_thread()) };
+            }
+        }
+    }
+}
+
 pub(super) const SOURCE: &str = "Audio/Source";
 pub(super) const VIRTUAL_SOURCE: &str = "Audio/Source/Virtual";
 pub(super) const SINK: &str = "Audio/Sink";

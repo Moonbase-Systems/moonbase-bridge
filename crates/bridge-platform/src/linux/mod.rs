@@ -21,6 +21,8 @@ mod tokens;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
+pub(crate) use pw_audio::RealtimeThread;
+
 use bridge_contract::{Device, source_error_code};
 
 use crate::tone_check::OutputVolume;
