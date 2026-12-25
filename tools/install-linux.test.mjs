@@ -199,7 +199,7 @@ test('an upgrade keeps the service and only says to restart it', { skip }, () =>
   const log = path.join(t.dir, 'calls');
   t.ok(['--service']);
   writeFileSync(path.join(t.bin, 'systemctl'), `#!/bin/sh\necho "$*" >>'${log}'\n`, { mode: 0o755 });
-  writeFileSync(t.at('.config/systemd/user', UNIT), '# Installed by install.sh of MoonBase Bridge.\nold\n');
+  writeFileSync(t.at('.config/systemd/user', UNIT), '# Installed by install.sh of Moonbase Bridge.\nold\n');
   const result = t.ok();
   assert.match(result.out, /upgraded to 0\.2\.0/);
   assert.match(result.out, /systemctl --user restart moonbase-bridge\.service/);
@@ -241,7 +241,7 @@ function use(t) {
     '.local/share/moonbase/bridge/inside/kept.mkv': 'recording',
     '.local/state/moonbase/bridge/logs/bridge.log': 'x',
     '.config/autostart/moonbase-bridge.desktop': 'entry',
-    'Filmy moje/MoonBase/show.mkv': 'recording',
+    'Filmy moje/Moonbase/show.mkv': 'recording',
     '.config/user-dirs.dirs': 'XDG_VIDEOS_DIR="$HOME/Filmy moje"\n',
     '.local/share/other/keep': 'x',
   };
@@ -260,7 +260,7 @@ test('--uninstall removes what was installed and leaves data and recordings', { 
   const result = t.ok(['--uninstall'], {}, t.at('.local/share/moonbase-bridge/install.sh'));
   assert.ok(t.systemctl().includes(`--user disable --now ${UNIT}`));
   assert.ok(result.out.includes(t.at('.local/share/moonbase/bridge')));
-  assert.ok(result.out.includes(t.at('Filmy moje/MoonBase')), result.out);
+  assert.ok(result.out.includes(t.at('Filmy moje/Moonbase')), result.out);
   assert.deepEqual(filesUnder(t.home), [
     '.config/user-dirs.dirs',
     '.local/share/moonbase/bridge/assets/ab/file',
@@ -269,7 +269,7 @@ test('--uninstall removes what was installed and leaves data and recordings', { 
     '.local/share/moonbase/bridge/portal-tokens.json',
     '.local/share/other/keep',
     '.local/state/moonbase/bridge/logs/bridge.log',
-    'Filmy moje/MoonBase/show.mkv',
+    'Filmy moje/Moonbase/show.mkv',
   ]);
 });
 
@@ -283,7 +283,7 @@ test('--purge removes data and logs, never a recording', { skip }, () => {
     '.config/user-dirs.dirs',
     '.local/share/moonbase/bridge/inside/kept.mkv',
     '.local/share/other/keep',
-    'Filmy moje/MoonBase/show.mkv',
+    'Filmy moje/Moonbase/show.mkv',
   ]);
 });
 

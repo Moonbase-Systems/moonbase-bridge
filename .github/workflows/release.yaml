@@ -205,5 +205,5 @@ jobs:
           path: dist
       - name: Create the draft
         run: |
-          gh release create "$TAG" --draft --verify-tag --title "MoonBase Bridge $TAG" \
+          gh release create "$TAG" --draft --verify-tag --title "Moonbase Bridge $TAG" \
             --notes-file packaging/release-notes.md dist/*.zip dist/*-setup.exe dist/*.tar.gz dist/*.sha256

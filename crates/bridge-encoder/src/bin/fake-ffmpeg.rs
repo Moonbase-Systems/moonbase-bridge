@@ -154,7 +154,7 @@ struct AudioSeen {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "-version") {
-        println!("ffmpeg version fake-7.1 Copyright (c) the MoonBase tests");
+        println!("ffmpeg version fake-7.1 Copyright (c) the Moonbase tests");
         return ExitCode::SUCCESS;
     }
     if args.iter().any(|arg| arg == "-encoders") {

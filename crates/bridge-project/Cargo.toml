@@ -1,6 +1,6 @@
 [package]
 name = "bridge-project"
-description = "Read-only model of the MoonBase Studio project file"
+description = "Read-only model of the Moonbase Studio project file"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

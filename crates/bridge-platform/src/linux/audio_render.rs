@@ -257,7 +257,7 @@ fn play(
         "media.category" => "Playback",
         "media.role" => "Production",
         "node.name" => "moonbase-bridge-monitor",
-        "application.name" => "MoonBase Bridge",
+        "application.name" => "Moonbase Bridge",
         "node.latency" => LATENCY,
         "state.restore-target" => "false",
         "state.restore-props" => "false",
@@ -273,7 +273,7 @@ fn play(
     }
 
     let open_failed = |error: pw::Error| failed(name, "could not be opened", &error);
-    let stream = StreamRc::new(connection.core.clone(), "MoonBase Bridge monitor", props).map_err(open_failed)?;
+    let stream = StreamRc::new(connection.core.clone(), "Moonbase Bridge monitor", props).map_err(open_failed)?;
     let error: std::rc::Rc<std::cell::RefCell<Option<LiveError>>> = std::rc::Rc::default();
     let state_listener = stream
         .add_local_listener::<()>()

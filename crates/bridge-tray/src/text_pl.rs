@@ -5,8 +5,8 @@
 /// `{version}`, `{percent}` and `{port}` are replaced by the caller.
 pub fn polish(key: &str) -> Option<&'static str> {
     Some(match key {
-        "header" => "MoonBase Bridge {version}",
-        "header.zip" => "MoonBase Bridge {version} (wersja z zipa)",
+        "header" => "Moonbase Bridge {version}",
+        "header.zip" => "Moonbase Bridge {version} (wersja z zipa)",
         "status.starting" => "Uruchamianie…",
         "status.running.connected" => "Działa na porcie {port} · Studio połączone",
         "status.running.disconnected" => "Działa na porcie {port} · Studio niepołączone",
@@ -18,7 +18,7 @@ pub fn polish(key: &str) -> Option<&'static str> {
         "status.failed.other" => "Nie działa: nie udało się uruchomić",
         "stop_stream" => "Zatrzymaj transmisję",
         "stop_recording" => "Zatrzymaj nagrywanie",
-        "open_studio" => "Otwórz MoonBase Studio",
+        "open_studio" => "Otwórz Moonbase Studio",
         "check" => "Sprawdź aktualizacje",
         "checking" => "Sprawdzanie aktualizacji…",
         "up_to_date" => "Masz najnowszą wersję",
@@ -35,13 +35,13 @@ pub fn polish(key: &str) -> Option<&'static str> {
         "quit" => "Zakończ",
         "confirm.live" => "Trwa transmisja lub nagranie. Zamknięcie Bridge przerwie je od razu.\n\nZakończyć mimo to?",
         "refuse.install" => {
-            "Trwa transmisja lub nagranie. Zatrzymaj je w MoonBase Studio, a potem zainstaluj aktualizację."
+            "Trwa transmisja lub nagranie. Zatrzymaj je w Moonbase Studio, a potem zainstaluj aktualizację."
         }
         "notice.update_found.title" => "Dostępna aktualizacja Bridge",
         "notice.update_found.text" => {
-            "Wersja {version} jest gotowa. Kliknij ikonę MoonBase Bridge w zasobniku, aby ją pobrać."
+            "Wersja {version} jest gotowa. Kliknij ikonę Moonbase Bridge w zasobniku, aby ją pobrać."
         }
-        "notice.up_to_date.text" => "MoonBase Bridge {version} jest aktualny.",
+        "notice.up_to_date.text" => "Moonbase Bridge {version} jest aktualny.",
         "notice.check_failed.text" => "Sprawdź połączenie z internetem i spróbuj ponownie za chwilę.",
         "notice.download_failed.title" => "Nie udało się pobrać aktualizacji",
         "notice.download_failed.text" => "Pobieranie wersji {version} nie powiodło się. Spróbuj ponownie za chwilę.",
@@ -57,18 +57,18 @@ pub fn polish(key: &str) -> Option<&'static str> {
         "notice.install_failed.text" => {
             "Instalator się nie uruchomił. Bridge nadal działa. Spróbuj ponownie albo pobierz wersję ze strony."
         }
-        "notice.already_running.title" => "MoonBase Bridge już działa",
-        "notice.already_running.text" => "MoonBase Bridge już działa — ikona jest tutaj, w zasobniku.",
-        "notice.start_failed.title" => "MoonBase Bridge nie wystartował",
+        "notice.already_running.title" => "Moonbase Bridge już działa",
+        "notice.already_running.text" => "Moonbase Bridge już działa — ikona jest tutaj, w zasobniku.",
+        "notice.start_failed.title" => "Moonbase Bridge nie wystartował",
         "notice.start_failed.port" => {
             "Port {port} jest zajęty przez inny program. Zamknij go albo uruchom Bridge na innym porcie."
         }
         "notice.start_failed.other" => "Wystąpił błąd podczas uruchamiania. Szczegóły są w folderze z logami.",
         "autostart.linux" => "Uruchamiaj po zalogowaniu",
         "notice.update_found.linux" => {
-            "Wyszła wersja {version}. Otwórz menu ikony MoonBase Bridge, aby pobrać ją ze strony."
+            "Wyszła wersja {version}. Otwórz menu ikony Moonbase Bridge, aby pobrać ją ze strony."
         }
-        "notice.already_running.linux" => "MoonBase Bridge już działa.",
+        "notice.already_running.linux" => "Moonbase Bridge już działa.",
         "confirm.menu.info" => "Trwa transmisja lub nagrywanie",
         "confirm.menu.quit" => "Przerwij i zakończ",
         "confirm.menu.restart" => "Przerwij i uruchom ponownie",

@@ -1,4 +1,4 @@
-# Architectural Decisions — MoonBase Bridge
+# Architectural Decisions — Moonbase Bridge
 
 ## ADR-001: Rust process without an operator window, on Windows and Linux
 
@@ -215,7 +215,7 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 
 **Why:**
 
-- Without them `ffmpeg` converts RGB to YUV with the BT.601 matrix and leaves the stream untagged. Players read untagged HD video as BT.709, so colors shift: MoonBase green (33, 255, 136) reached a viewer as (14, 225, 133), and pure red picked up 23 of green. With the arguments it arrives as (32, 254, 135).
+- Without them `ffmpeg` converts RGB to YUV with the BT.601 matrix and leaves the stream untagged. Players read untagged HD video as BT.709, so colors shift: Moonbase green (33, 255, 136) reached a viewer as (14, 225, 133), and pure red picked up 23 of green. With the arguments it arrives as (32, 254, 135).
 - The e2e test `publishes_colors_in_bt709` decodes with an explicit BT.709 matrix and checks the tag, so it holds whichever way a player treats a tag.
 - RTMP arguments are therefore not byte-identical to those before this change; they are stable from here on, and the golden tests pin them.
 
@@ -223,7 +223,7 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 
 **Decision:** Bridge records Program (picture and the mixed sound) to a Matroska file with its own `ffmpeg` process (`FfmpegRecorder` in `bridge-encoder`). The recorder has its own subscription to the frame bus, its own `PcmBus` (a second output of the mixer), its own frame writer and its own encode at constant quality. It shares no queue, clock or pipe with the stream. Recording is a third state machine next to the session and RTMP (`recording.state`: `idle`, `starting`, `recording`, `stopping`, `error`), and with only a recording the session stays `ready`.
 
-- **Only Bridge picks the folder.** `--recording-dir` or `MOONBASE_BRIDGE_RECORDING_DIR`, default `MoonBase` in the user's Videos folder (the home folder when there is none). No command carries a path, so a page on an allowed origin, or a client without an `Origin` (ADR-007), cannot write video anywhere else, probe paths, or reach a network share. This follows ADR-010: no paths in the document, no file dialog. The folder is made when a recording starts.
+- **Only Bridge picks the folder.** `--recording-dir` or `MOONBASE_BRIDGE_RECORDING_DIR`, default `Moonbase` in the user's Videos folder (the home folder when there is none). No command carries a path, so a page on an allowed origin, or a client without an `Origin` (ADR-007), cannot write video anywhere else, probe paths, or reach a network share. This follows ADR-010: no paths in the document, no file dialog. The folder is made when a recording starts.
 - **File name** `{project}-{YYYYMMDD}-{HHMMSS}.mkv` in the user's local time. The project name is untrusted text and is cleaned. A name that exists gets `-2`, `-3`. `ffmpeg -n` is the last guard, and Bridge never overwrites.
 - **Matroska with 1 s clusters,** because a hard kill is a normal way for Bridge to end (the child guard kills `ffmpeg` with Bridge, and the Windows release has no console). A plain MP4 would lose everything. A kill loses about the last second.
 - **One recording at a time, one project.** While one is active, `session.load` and `project.update` with another `project.id` are `invalid_state`. A change of the output size or rate of the same project restarts the recording into a new file: the renderer changes size at once, and the writer would otherwise repeat a frame of the old size.
@@ -245,7 +245,7 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 **Risk:** A fault in the client library, or in a callback of it, runs in Bridge's process and could end Bridge, and with it the stream. The channel keeps the code that touches WebView2 in one place, so it can move into a helper process later without a change in the contract. **The owner was to confirm this decision before public use.** Bridge has been published with it since 0.1.0; a separate confirmation is not recorded, so the choice between this and a helper process stays open.
 
 - **SmartScreen stays on.** Only the owner turns it off.
-- **Rules for the page** (new window, download, permission, screen capture, dialog, login, Bridge's own port, other programs) are listed in [stage-10-browser.md](./stage-10-browser.md#rules-for-the-page) and tested one by one. User data is `{local data}/MoonBase/Bridge/browser/{port}`, private, and emptied at start. Crash reports are not sent.
+- **Rules for the page** (new window, download, permission, screen capture, dialog, login, Bridge's own port, other programs) are listed in [stage-10-browser.md](./stage-10-browser.md#rules-for-the-page) and tested one by one. User data is `{local data}/Moonbase/Bridge/browser/{port}`, private, and emptied at start. Crash reports are not sent.
 - **No runtime, no engine.** Bridge asks the loader for the installed runtime at start. Without one a browser source costs one `unsupported`.
 - **No sound yet.** The page is always muted. `browser_audio` is a later feature.
 - **Life cycle and failures.** A page that reloads (back on screen with `refreshOnActivate`, or `intervalMs`) blocks its frames, reloads, and lets them through when the new document has drawn two frames; a page that must not show its old picture is cleared directly in `consumers_changed(0)` and again on the browser thread after the copier's lock. A failed page waits 2 to 60 s per key before it opens again. A lost browser process fails every page of its environment and the next page makes one new environment (an event of an older one is ignored). A panic on the browser thread fails all pages and not Bridge. A watch thread pings the browser thread and, after 10 s of silence, fails all pages and ends the browser process. A page whose script never returns is failed by a script check. Limits: 8 shown pages, 33 177 600 pixels together, 8 idle pages.
@@ -259,7 +259,7 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 
 ## ADR-015: The Windows installer is NSIS, built on Linux, per user, without administrator rights
 
-**Decision:** The installer is one `setup.exe` made with NSIS 3.09 (`makensis`) on Linux, in WSL and on `ubuntu-24.04` in CI. The version of NSIS is pinned (package version and the hash of the stub) and the build stops when it differs. The installer runs as the user (`RequestExecutionLevel user`) and installs into `%LOCALAPPDATA%\Programs\MoonBase Bridge`. It writes only to `HKCU`, so it never asks for administrator rights. Pages and texts are in English and Polish, chosen by the language of Windows. The zip stays as a second way to get Bridge, and the files of the installer are checked byte for byte against that zip.
+**Decision:** The installer is one `setup.exe` made with NSIS 3.09 (`makensis`) on Linux, in WSL and on `ubuntu-24.04` in CI. The version of NSIS is pinned (package version and the hash of the stub) and the build stops when it differs. The installer runs as the user (`RequestExecutionLevel user`) and installs into `%LOCALAPPDATA%\Programs\Moonbase Bridge`. It writes only to `HKCU`, so it never asks for administrator rights. Pages and texts are in English and Polish, chosen by the language of Windows. The zip stays as a second way to get Bridge, and the files of the installer are checked byte for byte against that zip.
 
 **Alternatives rejected:**
 
@@ -308,7 +308,7 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 
 - **Unsigned.** The installer Bridge downloads is not signed. The `.sha256` file comes from the same release, so it catches a damaged download and not a changed release. TLS protects the path. A stolen GitHub account could ship code to every user who clicks "Install update".
 - **No Mark-of-the-Web.** A file that Bridge downloads has no zone mark, so SmartScreen does not check it. Authenticode with `WinVerifyTrust` and a pinned publisher, or an ed25519 signature with the public key inside Bridge, would close both gaps. This is an owner decision, together with code signing.
-- **Privacy.** Once a day GitHub sees the IP address and the Bridge version (`User-Agent: MoonBase-Bridge/{version}`). No token, cookie or identifier is sent. `--no-update-check` turns it off, `--no-tray` turns off the tray and every check.
+- **Privacy.** Once a day GitHub sees the IP address and the Bridge version (`User-Agent: Moonbase-Bridge/{version}`). No token, cookie or identifier is sent. `--no-update-check` turns it off, `--no-tray` turns off the tray and every check.
 - **A panic stays in the tray.** Every window procedure runs inside `catch_unwind`; on a panic the icon is removed, the tray thread ends and Bridge keeps serving.
 - **A second start** finds the running Bridge by its hidden window and exits after showing a balloon there. A fatal start error (for example a busy port) leaves an error icon with "Restart" and "Quit" instead of a silent exit.
 - **Not checked by a person yet:** the visible icon, menus, message boxes and balloons, real HTTPS and proxies, and an update between two published versions (see [stage-11-tray.md](./stage-11-tray.md)).

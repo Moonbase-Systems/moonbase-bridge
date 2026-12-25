@@ -1,4 +1,4 @@
-//! MoonBase Bridge: local execution engine for MoonBase Studio.
+//! Moonbase Bridge: local execution engine for Moonbase Studio.
 //!
 //! The process has no operator window. Studio shows its state.
 
@@ -1778,7 +1778,7 @@ mod tests {
     #[test]
     fn asking_for_the_recorder_makes_no_folder() {
         let root = std::env::temp_dir().join(format!("moonbase-no-folder-{}", std::process::id()));
-        let dir = root.join("Videos").join("MoonBase");
+        let dir = root.join("Videos").join("Moonbase");
         let mut features = Vec::new();
         let path = PathBuf::from("ffmpeg");
         let record = PcmBus::new();

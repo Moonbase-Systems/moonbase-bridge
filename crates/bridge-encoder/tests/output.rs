@@ -252,7 +252,7 @@ async fn the_probe_keeps_only_encoders_that_encode() {
         bridge_encoder::version(&fake(), Duration::from_secs(5))
             .await
             .as_deref(),
-        Some("ffmpeg version fake-7.1 Copyright (c) the MoonBase tests")
+        Some("ffmpeg version fake-7.1 Copyright (c) the Moonbase tests")
     );
 }
 

@@ -319,7 +319,7 @@ async fn video_line(ffmpeg: &std::path::Path, url: &str, key: &str) -> String {
     panic!("no video stream from RTMP: {last}");
 }
 
-/// MoonBase green goes through the encoder and the RTMP server and arrives as the same color for a
+/// Moonbase green goes through the encoder and the RTMP server and arrives as the same color for a
 /// viewer who reads HD video as BT.709. Needs no GPU: the frames are drawn here.
 #[tokio::test]
 #[ignore = "needs ffmpeg and an RTMP server; run with `just e2e-rtmp`"]

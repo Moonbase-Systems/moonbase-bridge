@@ -185,7 +185,7 @@ static FOLDERS: AtomicU32 = AtomicU32::new(0);
 
 fn scratch(name: &str) -> PathBuf {
     PathBuf::from(std::env::var("LOCALAPPDATA").expect("LOCALAPPDATA"))
-        .join("MoonBase")
+        .join("Moonbase")
         .join("Bridge")
         .join("browser-test")
         .join(format!(

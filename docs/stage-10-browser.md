@@ -33,7 +33,7 @@ Set by `protect` in `browser_guard.rs` before the first navigation. A rule that 
 | Login window, client certificate, wrong server certificate | Cancelled |
 | Bridge's port | Answered with 403 (two known gaps: ADR-014) |
 | Developer tools, context menu, browser keys, autofill, passwords, error page, host objects, web messages | Off |
-| User data | InPrivate. The folder `{local data}/MoonBase/Bridge/browser/{port}` is emptied at start. A folder with files but without Bridge's marker `.moonbase-browser-data` is refused, and links are not followed |
+| User data | InPrivate. The folder `{local data}/Moonbase/Bridge/browser/{port}` is emptied at start. A folder with files but without Bridge's marker `.moonbase-browser-data` is refused, and links are not followed |
 | Crash dumps | Stay on this computer |
 | Logs | Only the scheme and the host of an address, because overlay addresses hold a token |
 

@@ -1,6 +1,6 @@
 [package]
 name = "bridge-platform"
-description = "Devices of MoonBase Bridge: the list of displays, cameras and audio devices per operating system"
+description = "Devices of Moonbase Bridge: the list of displays, cameras and audio devices per operating system"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

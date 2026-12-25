@@ -1,6 +1,6 @@
-MoonBase Bridge: third-party notices
+Moonbase Bridge: third-party notices
 
-MoonBase Bridge is made by Moonbase Systems. It includes software and fonts written by others.
+Moonbase Bridge is made by Moonbase Systems. It includes software and fonts written by others.
 This file lists them with their licenses. It ships with every package, with and without
 ffmpeg.exe.
 
@@ -21,7 +21,7 @@ ffmpeg.exe is FFmpeg n8.1.4, a static GPL build made by BtbN
 and so it is licensed under the GNU General Public License version 3. The full text is in
 licenses/FFmpeg-LICENSE.txt.
 
-ffmpeg.exe is a separate program that MoonBase Bridge starts. It is not modified, and FFmpeg is not
+ffmpeg.exe is a separate program that Moonbase Bridge starts. It is not modified, and FFmpeg is not
 owned by Moonbase Systems.
 
 Binary: ffmpeg-n8.1.4-win64-gpl-8.1.zip
@@ -35,7 +35,7 @@ https://github.com/BtbN/FFmpeg-Builds/tree/451e14d68f79cb7aa7916ff7f50961fc306ff
 
 2. Chromium
 
-The audio compressor of MoonBase Bridge is a port of Chromium's dynamics_compressor.cc. Its
+The audio compressor of Moonbase Bridge is a port of Chromium's dynamics_compressor.cc. Its
 copyright notice and license follow, as they stand in the source file.
 
 Ported from Chromium: third_party/blink/renderer/platform/audio/dynamics_compressor.cc
@@ -71,7 +71,7 @@ under the same terms.
 
 3. Fonts
 
-MoonBase Bridge draws text with these fonts. All three are under the SIL Open Font License 1.1.
+Moonbase Bridge draws text with these fonts. All three are under the SIL Open Font License 1.1.
 
   - Inter 4.001, https://github.com/rsms/inter
   - Roboto 3.015, https://github.com/googlefonts/roboto-classic

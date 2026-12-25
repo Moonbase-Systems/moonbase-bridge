@@ -20,7 +20,7 @@ use crate::update::{self, CheckOutcome, InstallFailure, UpdateError, UpdateEvent
 pub struct ControllerConfig {
     /// Running version.
     pub version: String,
-    /// First `--origin`, opened by "Open MoonBase Studio".
+    /// First `--origin`, opened by "Open Moonbase Studio".
     pub studio_url: Option<String>,
     /// Logs folder.
     pub log_dir: PathBuf,

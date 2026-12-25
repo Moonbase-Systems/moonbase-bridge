@@ -8,11 +8,11 @@ use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 const LOG_FILE_PREFIX: &str = "bridge";
 
 /// The folder of the browser engine's user data for the Bridge on `port`:
-/// `{local data}/MoonBase/Bridge/browser/{port}` on Windows. The engine empties it at start.
+/// `{local data}/Moonbase/Bridge/browser/{port}` on Windows. The engine empties it at start.
 pub(crate) fn browser_data_dir(port: u16) -> Result<PathBuf> {
     let dirs = BaseDirs::new().context("cannot determine the user's home directory")?;
     let base = if cfg!(windows) {
-        dirs.data_local_dir().join("MoonBase").join("Bridge")
+        dirs.data_local_dir().join("Moonbase").join("Bridge")
     } else {
         dirs.data_local_dir().join("moonbase").join("bridge")
     };
@@ -25,7 +25,7 @@ const NOISY_GPU_TARGETS: [&str; 4] = ["wgpu_core", "wgpu_hal", "naga", "wgpu"];
 
 /// Per-user log directory.
 ///
-/// - Windows: `%LOCALAPPDATA%\MoonBase\Bridge\logs`
+/// - Windows: `%LOCALAPPDATA%\Moonbase\Bridge\logs`
 /// - Linux: `$XDG_STATE_HOME/moonbase/bridge/logs` (`~/.local/state/...`)
 /// - Elsewhere: the local data directory with the Linux layout
 pub(crate) fn default_log_dir() -> Result<PathBuf> {
@@ -36,12 +36,12 @@ pub(crate) fn default_log_dir() -> Result<PathBuf> {
 /// Per-user directory for what Bridge keeps between runs: on Linux the permissions of the picked
 /// screens.
 ///
-/// - Windows: `%LOCALAPPDATA%\MoonBase\Bridge`
+/// - Windows: `%LOCALAPPDATA%\Moonbase\Bridge`
 /// - Elsewhere: `$XDG_DATA_HOME/moonbase/bridge` (`~/.local/share/...`)
 pub(crate) fn default_state_dir() -> Result<PathBuf> {
     let dirs = BaseDirs::new().context("cannot determine the user's home directory")?;
     Ok(if cfg!(windows) {
-        dirs.data_local_dir().join("MoonBase").join("Bridge")
+        dirs.data_local_dir().join("Moonbase").join("Bridge")
     } else {
         dirs.data_local_dir().join("moonbase").join("bridge")
     })
@@ -49,12 +49,12 @@ pub(crate) fn default_state_dir() -> Result<PathBuf> {
 
 /// Per-user directory for copies of Studio's files (ADR-010).
 ///
-/// - Windows: `%LOCALAPPDATA%\MoonBase\Bridge\assets`
+/// - Windows: `%LOCALAPPDATA%\Moonbase\Bridge\assets`
 /// - Elsewhere: `$XDG_DATA_HOME/moonbase/bridge/assets` (`~/.local/share/...`)
 pub(crate) fn default_asset_dir() -> Result<PathBuf> {
     let dirs = BaseDirs::new().context("cannot determine the user's home directory")?;
     Ok(if cfg!(windows) {
-        dirs.data_local_dir().join("MoonBase").join("Bridge").join("assets")
+        dirs.data_local_dir().join("Moonbase").join("Bridge").join("assets")
     } else {
         dirs.data_local_dir().join("moonbase").join("bridge").join("assets")
     })
@@ -62,12 +62,12 @@ pub(crate) fn default_asset_dir() -> Result<PathBuf> {
 
 /// Per-user directory for the downloaded director packages (stage 11, part H).
 ///
-/// - Windows: `%LOCALAPPDATA%\MoonBase\Bridge\modules`
+/// - Windows: `%LOCALAPPDATA%\Moonbase\Bridge\modules`
 /// - Elsewhere: `$XDG_DATA_HOME/moonbase/bridge/modules` (`~/.local/share/...`)
 pub(crate) fn default_modules_dir() -> Result<PathBuf> {
     let dirs = BaseDirs::new().context("cannot determine the user's home directory")?;
     Ok(if cfg!(windows) {
-        dirs.data_local_dir().join("MoonBase").join("Bridge").join("modules")
+        dirs.data_local_dir().join("Moonbase").join("Bridge").join("modules")
     } else {
         dirs.data_local_dir().join("moonbase").join("bridge").join("modules")
     })
@@ -75,13 +75,13 @@ pub(crate) fn default_modules_dir() -> Result<PathBuf> {
 
 /// The file of the global hotkeys.
 ///
-/// - Windows: `%LOCALAPPDATA%\MoonBase\Bridge\hotkeys.json`
+/// - Windows: `%LOCALAPPDATA%\Moonbase\Bridge\hotkeys.json`
 /// - Elsewhere: `$XDG_DATA_HOME/moonbase/bridge/hotkeys.json` (`~/.local/share/...`)
 pub(crate) fn default_hotkeys_file() -> Result<PathBuf> {
     let dirs = BaseDirs::new().context("cannot determine the user's home directory")?;
     Ok(if cfg!(windows) {
         dirs.data_local_dir()
-            .join("MoonBase")
+            .join("Moonbase")
             .join("Bridge")
             .join("hotkeys.json")
     } else {
@@ -93,18 +93,18 @@ pub(crate) fn default_hotkeys_file() -> Result<PathBuf> {
 }
 
 /// Per-user folder for downloaded installers (the tray's updater):
-/// `%LOCALAPPDATA%\MoonBase\Bridge\updates` on Windows, the Linux layout elsewhere.
+/// `%LOCALAPPDATA%\Moonbase\Bridge\updates` on Windows, the Linux layout elsewhere.
 #[cfg_attr(not(windows), allow(dead_code, reason = "only the Windows tray stores downloads"))]
 pub(crate) fn update_dir() -> Result<PathBuf> {
     let dirs = BaseDirs::new().context("cannot determine the user's home directory")?;
     Ok(if cfg!(windows) {
-        dirs.data_local_dir().join("MoonBase").join("Bridge").join("updates")
+        dirs.data_local_dir().join("Moonbase").join("Bridge").join("updates")
     } else {
         dirs.data_local_dir().join("moonbase").join("bridge").join("updates")
     })
 }
 
-/// Where recordings go: `MoonBase` in the user's Videos folder, or in the home folder when the
+/// Where recordings go: `Moonbase` in the user's Videos folder, or in the home folder when the
 /// system names no Videos folder. The folder is made when a recording starts.
 pub(crate) fn default_recording_dir() -> Result<PathBuf> {
     let dirs = UserDirs::new().context("cannot determine the user's home directory")?;
@@ -112,12 +112,12 @@ pub(crate) fn default_recording_dir() -> Result<PathBuf> {
 }
 
 fn recording_dir_in(video: Option<&Path>, home: &Path) -> PathBuf {
-    video.unwrap_or(home).join("MoonBase")
+    video.unwrap_or(home).join("Moonbase")
 }
 
 #[cfg(windows)]
 fn log_dir_under(dirs: &BaseDirs) -> PathBuf {
-    dirs.data_local_dir().join("MoonBase").join("Bridge").join("logs")
+    dirs.data_local_dir().join("Moonbase").join("Bridge").join("logs")
 }
 
 #[cfg(not(windows))]
@@ -189,9 +189,9 @@ mod tests {
         let home = Path::new("/home/ola");
         assert_eq!(
             recording_dir_in(Some(Path::new("/home/ola/Wideo")), home),
-            Path::new("/home/ola/Wideo/MoonBase")
+            Path::new("/home/ola/Wideo/Moonbase")
         );
-        assert_eq!(recording_dir_in(None, home), Path::new("/home/ola/MoonBase"));
+        assert_eq!(recording_dir_in(None, home), Path::new("/home/ola/Moonbase"));
     }
 
     #[test]

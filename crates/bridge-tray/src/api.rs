@@ -115,7 +115,7 @@ pub struct TrayView {
 /// What a menu click asks the controller to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
-    /// Open MoonBase Studio in the browser.
+    /// Open Moonbase Studio in the browser.
     OpenStudio,
     /// Check for updates now.
     CheckForUpdates,

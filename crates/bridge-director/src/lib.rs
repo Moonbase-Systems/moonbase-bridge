@@ -1,4 +1,4 @@
-//! The automatic director of MoonBase Bridge.
+//! The automatic director of Moonbase Bridge.
 //!
 //! Analyses read what the machine knows (today the microphone levels) and make signals. Rules
 //! turn the live signals into a score for each scene the operator made available. The decision

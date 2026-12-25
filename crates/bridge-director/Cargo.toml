@@ -1,6 +1,6 @@
 [package]
 name = "bridge-director"
-description = "Automatic scene choice of MoonBase Bridge: analyses, signals, rules and the decision"
+description = "Automatic scene choice of Moonbase Bridge: analyses, signals, rules and the decision"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -398,7 +398,7 @@ fn stream_properties(name: &str) -> PropertiesBox {
         "media.type" => "Audio",
         "media.category" => "Capture",
         "media.role" => "Production",
-        "application.name" => "MoonBase Bridge",
+        "application.name" => "Moonbase Bridge",
         "node.latency" => LATENCY,
         "state.restore-target" => "false",
         "state.restore-props" => "false",
@@ -498,7 +498,7 @@ impl Running {
             channels: out_channels,
         };
         let open_failed = |error: pw::Error| failed(device, "could not be opened", &error);
-        let stream = StreamRc::new(connection.core.clone(), "MoonBase Bridge", props).map_err(open_failed)?;
+        let stream = StreamRc::new(connection.core.clone(), "Moonbase Bridge", props).map_err(open_failed)?;
         let shared = Rc::new(Shared {
             error: RefCell::new(None),
             watch: Cell::new(InputWatch::new(MediaClock::now_ns())),

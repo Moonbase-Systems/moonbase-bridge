@@ -26,7 +26,7 @@ Brak wolnej sesji kodera to `encoder_failed`. Bridge nie przechodzi po cichu na 
 
 ### D3. Folder i nazwa
 
-- `--recording-dir` albo `MOONBASE_BRIDGE_RECORDING_DIR`. Domyślnie `MoonBase` w folderze Wideo użytkownika, a gdy go nie ma, w folderze domowym.
+- `--recording-dir` albo `MOONBASE_BRIDGE_RECORDING_DIR`. Domyślnie `Moonbase` w folderze Wideo użytkownika, a gdy go nie ma, w folderze domowym.
 - Folder powstaje dopiero przy starcie nagrywania. Bridge, który nie nagrywa, niczego nie tworzy. Skrypty `tools/av-check.mjs` i `tools/smoke-win.mjs` same podają folder w swoim katalogu roboczym.
 - Żadna komenda nie niesie ścieżki (ADR-013). `recording.openFolder` (1.13) otwiera ten folder w Eksploratorze: bez danych od klienta, po sprawdzeniu, że to folder, przez `explorer.exe` z katalogu Windows (bez powłoki), z limitem jednego uruchomienia na 2 s dla wszystkich kart. Folder, którego jeszcze nie ma, to `recording_failed` z `folder_unavailable`.
 - Nazwa `{projekt}-{RRRRMMDD}-{GGMMSS}.mkv` w czasie lokalnym użytkownika. Gdzie strefy nie da się odczytać, jest UTC. Nazwa projektu to tekst z dokumentu, więc jest czyszczona. Zajęta nazwa dostaje `-2`, `-3`.

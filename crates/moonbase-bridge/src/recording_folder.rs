@@ -132,7 +132,7 @@ mod tests {
 
     fn fixture() -> Fixture {
         let root = tempfile::tempdir().expect("temp dir");
-        let dir = root.path().join("MoonBase");
+        let dir = root.path().join("Moonbase");
         std::fs::create_dir(&dir).expect("folder");
         let launches = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&launches);

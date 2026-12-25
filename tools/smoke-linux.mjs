@@ -96,7 +96,7 @@ async function main(tar, origins) {
     const folder = path.join(unpacked, path.basename(tar).replace(/\.tar\.gz$/, ''));
     const bin = path.join(home, '.local/bin/moonbase-bridge');
     const share = path.join(home, '.local/share');
-    const recording = path.join(home, 'MoonBase/show.mkv');
+    const recording = path.join(home, 'Moonbase/show.mkv');
     fs.mkdirSync(path.dirname(recording), { recursive: true });
     fs.writeFileSync(recording, 'a recording');
 
@@ -148,7 +148,7 @@ async function main(tar, origins) {
     check(fs.existsSync(path.join(share, 'moonbase/bridge')), 'the data folder stays');
     check(run(path.join(folder, 'install.sh'), ['--uninstall', '--purge']).status === 0, '--uninstall --purge runs');
     const left = filesUnder(home);
-    check(left.length === 1 && left[0] === 'MoonBase/show.mkv', `only the recording is left (found: ${left.join(', ')})`);
+    check(left.length === 1 && left[0] === 'Moonbase/show.mkv', `only the recording is left (found: ${left.join(', ')})`);
     check(!fs.existsSync(path.join(tmp, 'systemctl.log')), 'systemctl was not called (no service was installed)');
   } catch (e) {
     check(false, e.message);

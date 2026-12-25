@@ -1,6 +1,6 @@
 2. Chromium
 
-The audio compressor of MoonBase Bridge is a port of Chromium's dynamics_compressor.cc. Its
+The audio compressor of Moonbase Bridge is a port of Chromium's dynamics_compressor.cc. Its
 copyright notice and license follow, as they stand in the source file.
 
 {{COMPRESSOR_HEADER}}

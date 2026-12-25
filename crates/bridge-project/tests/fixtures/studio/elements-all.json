@@ -235,7 +235,7 @@
             "type": "text",
             "sourceId": "00000000-0000-4000-8000-000000000013",
             "settings": {
-              "text": "MoonBase",
+              "text": "Moonbase",
               "fontFamily": "Roboto",
               "fontSize": 48,
               "fontWeight": 400,
@@ -479,7 +479,7 @@
         "id": "00000000-0000-4000-8000-000000000013",
         "name": "Title",
         "type": "text",
-        "content": "MoonBase"
+        "content": "Moonbase"
       },
       {
         "id": "00000000-0000-4000-8000-000000000015",

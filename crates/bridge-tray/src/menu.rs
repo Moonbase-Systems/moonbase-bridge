@@ -10,7 +10,7 @@ pub const BALLOON_TITLE_MAX: usize = 63;
 /// Longest balloon text, in UTF-16 units.
 pub const BALLOON_TEXT_MAX: usize = 255;
 
-/// Menu id of "Open MoonBase Studio".
+/// Menu id of "Open Moonbase Studio".
 pub const ID_OPEN_STUDIO: u16 = 1;
 /// Menu id of "Check for updates".
 pub const ID_CHECK_FOR_UPDATES: u16 = 2;
@@ -149,7 +149,7 @@ fn status_line(view: &TrayView, language: Language) -> String {
     fill(language, key, &[("port", &port.to_string())])
 }
 
-/// The update items of the menu, between "Open MoonBase Studio" and the logs.
+/// The update items of the menu, between "Open Moonbase Studio" and the logs.
 fn update_entries(view: &TrayView, language: Language) -> Vec<Entry> {
     let text = |key: &str, version: &str| fill(language, key, &[("version", version)]);
     let default = |mut entry: Entry| {
@@ -194,7 +194,7 @@ fn update_entries(view: &TrayView, language: Language) -> Vec<Entry> {
 /// Header, status, "Stop stream" and "Stop recording" while live, separator, Open Studio, the
 /// update items, separator, logs, autostart, separator, Restart, Quit. Disabled lines have no id.
 /// At most one item is bold: the first stop item while live, else the update action when there is
-/// one, else "Open MoonBase Studio" (when it works; none while Bridge is not running).
+/// one, else "Open Moonbase Studio" (when it works; none while Bridge is not running).
 pub fn entries(view: &TrayView, language: Language) -> Vec<Entry> {
     let header_key = if view.portable { "header.zip" } else { "header" };
     let mut out = vec![
@@ -298,7 +298,7 @@ pub fn icon_state(view: &TrayView) -> IconState {
 
 /// Tooltip: version line and status line, cut to 127 UTF-16 units.
 pub fn tooltip(view: &TrayView, language: Language) -> String {
-    let text = format!("MoonBase Bridge {}\n{}", view.version, status_line(view, language));
+    let text = format!("Moonbase Bridge {}\n{}", view.version, status_line(view, language));
     cut_utf16(&text, TOOLTIP_MAX)
 }
 
@@ -463,10 +463,10 @@ mod tests {
         assert_eq!(
             labels(&view(), Language::Polish),
             [
-                "MoonBase Bridge 0.1.1",
+                "Moonbase Bridge 0.1.1",
                 "Działa na porcie 9473 · Studio połączone",
                 "-",
-                "Otwórz MoonBase Studio",
+                "Otwórz Moonbase Studio",
                 "Sprawdź aktualizacje",
                 "-",
                 "Otwórz folder z logami",
@@ -488,7 +488,7 @@ mod tests {
             ..view()
         };
         let list = entries(&v, Language::Polish);
-        assert_eq!(list[3].label, "Otwórz MoonBase Studio");
+        assert_eq!(list[3].label, "Otwórz Moonbase Studio");
         assert!(!list[3].default);
         assert_eq!(list[4].label, "Zainstaluj aktualizację 0.1.2");
         assert!(list[4].default && list[4].enabled);
@@ -623,11 +623,11 @@ mod tests {
         };
         assert_eq!(
             entries(&v, Language::Polish)[0].label,
-            "MoonBase Bridge 0.1.1 (wersja z zipa)"
+            "Moonbase Bridge 0.1.1 (wersja z zipa)"
         );
         assert_eq!(
             entries(&v, Language::English)[0].label,
-            "MoonBase Bridge 0.1.1 (zip version)"
+            "Moonbase Bridge 0.1.1 (zip version)"
         );
         let list = entries(&v, Language::English);
         let auto = list.iter().find(|e| e.label == "Start with Windows").unwrap();
@@ -733,7 +733,7 @@ mod tests {
         let Click::Refuse { text } = click(Command::InstallUpdate, &v, Language::English) else {
             panic!("expected a refusal");
         };
-        assert!(text.contains("Stop it in MoonBase Studio"));
+        assert!(text.contains("Stop it in Moonbase Studio"));
         // Other commands are never held back.
         assert_eq!(
             click(Command::OpenLogs, &v, Language::English),
@@ -800,7 +800,7 @@ mod tests {
     fn tooltip_has_two_lines() {
         assert_eq!(
             tooltip(&view(), Language::English),
-            "MoonBase Bridge 0.1.1\nRunning on port 9473 · Studio connected"
+            "Moonbase Bridge 0.1.1\nRunning on port 9473 · Studio connected"
         );
     }
 
@@ -819,7 +819,7 @@ mod tests {
 
     #[test]
     fn tooltip_cut_keeps_surrogate_pairs_whole() {
-        // "MoonBase Bridge " is 16 units; the version fills up to unit 126, then a 2-unit emoji
+        // "Moonbase Bridge " is 16 units; the version fills up to unit 126, then a 2-unit emoji
         // would end at 128 and must go.
         let version = format!("{}😀", "v".repeat(126 - 16));
         let tip = tooltip(&TrayView { version, ..view() }, Language::English);
@@ -873,8 +873,8 @@ mod tests {
         );
         assert!(text.contains("9473"));
         let (title, text) = notice_text(&Notice::AlreadyRunning, Language::Polish);
-        assert_eq!(title, "MoonBase Bridge już działa");
-        assert_eq!(text, "MoonBase Bridge już działa — ikona jest tutaj, w zasobniku.");
+        assert_eq!(title, "Moonbase Bridge już działa");
+        assert_eq!(text, "Moonbase Bridge już działa — ikona jest tutaj, w zasobniku.");
         let (title, _) = notice_text(
             &Notice::UpToDate {
                 version: "0.1.1".into(),
@@ -906,7 +906,7 @@ mod tests {
         assert_eq!(list[2].label, "Zatrzymaj transmisję");
         assert!(list[2].enabled && list[2].default);
         assert!(list[3].separator);
-        assert_eq!(list[4].label, "Otwórz MoonBase Studio");
+        assert_eq!(list[4].label, "Otwórz Moonbase Studio");
         assert!(!list[4].default);
         assert_eq!(stop_items(&list), [(Command::StopStream, true)]);
     }

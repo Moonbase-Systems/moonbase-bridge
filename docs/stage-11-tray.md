@@ -14,7 +14,7 @@ Decyzja techniczna: ADR-017 w [decisions.md](./decisions.md). ADR-001 dalej obow
 - `crates/moonbase-bridge/src/desktop.rs` łączy to z Bridge: co jest na żywo (reguła `benchmark::busy`), ile połączeń ze Studio (co sekundę), zatrzymanie transmisji i nagrania tą samą drogą co Studio (`stream.stop`, `recording.stop`), wyjście kontrolera (zakończ, uruchom ponownie, aktualizuj) jako zamknięcie serwera. Na Linuksie nic się nie uruchamia.
 - Ikony: `tools/icon-win.mjs` rysuje je w kilku rozmiarach (normalna, aktualizacja z pomarańczową kropką, na żywo z czerwoną, błąd w szarości). `build.rs` wkłada ikonę i dane wersji (`VERSIONINFO`) do `moonbase-bridge.exe`. `setup.exe` i `uninstall.exe` mają tę samą ikonę.
 - Dwa wybory w `win/tray.rs`: ikona nie ma stałego GUID, bo Windows wiąże go ze ścieżką programu, a zip i instalacja mogą być na jednym komputerze. Ukryte okno jest zwykłym oknem najwyższego poziomu, nie `HWND_MESSAGE`, bo inaczej nie dostałoby `TaskbarCreated` po restarcie Eksploratora i ikona by nie wróciła.
-- Drugi start na tym samym porcie znajduje działający Bridge po ukrytym oknie, pokazuje tam dymek „MoonBase Bridge już działa” i kończy się z kodem 0. Gdy start się nie uda (na przykład port zajęty), zostaje ikona błędu z „Uruchom ponownie” i „Zakończ” zamiast cichego zniknięcia.
+- Drugi start na tym samym porcie znajduje działający Bridge po ukrytym oknie, pokazuje tam dymek „Moonbase Bridge już działa” i kończy się z kodem 0. Gdy start się nie uda (na przykład port zajęty), zostaje ikona błędu z „Uruchom ponownie” i „Zakończ” zamiast cichego zniknięcia.
 - Awaria w oknie ikony (panika) kończy tylko wątek ikony. Bridge dalej służy transmisji.
 
 ## Menu
@@ -23,17 +23,17 @@ Polska lub angielska wersja zależy od języka interfejsu Windows. Kolejność o
 
 | Polski | English | Uwagi |
 |---|---|---|
-| MoonBase Bridge 0.1.1 (wersja z zipa) | MoonBase Bridge 0.1.1 (zip version) | nagłówek, wyłączony; dopisek tylko dla zipa |
+| Moonbase Bridge 0.1.1 (wersja z zipa) | Moonbase Bridge 0.1.1 (zip version) | nagłówek, wyłączony; dopisek tylko dla zipa |
 | Działa na porcie 9473 · Studio połączone / niepołączone | Running on port 9473 · Studio connected / not connected | stan, wyłączony |
 | Na żywo: transmisja / nagrywanie / transmisja i nagrywanie | Live: streaming / recording / streaming and recording | zamiast poprzedniego, gdy coś trwa |
 | Uruchamianie… / Zamykanie… / Nie działa: port 9473 jest zajęty | Starting… / Shutting down… / Not running: port 9473 is in use | inne stany |
 | Zatrzymaj transmisję | Stop stream | tylko podczas transmisji, bez potwierdzenia, pogrubiona |
 | Zatrzymaj nagrywanie | Stop recording | tylko podczas nagrywania, bez potwierdzenia; pogrubiona, gdy nie ma transmisji |
-| Otwórz MoonBase Studio | Open MoonBase Studio | pierwszy adres z `--origin` |
+| Otwórz Moonbase Studio | Open Moonbase Studio | pierwszy adres z `--origin` |
 | Sprawdź aktualizacje | Check for updates | zależnie od stanu poniżej |
 | Zakończ / Uruchom ponownie | Quit / Restart | podczas transmisji lub nagrywania pytają o potwierdzenie (domyślnie Nie) |
 
-Pozycje stop są pod linią stanu, przed „Otwórz MoonBase Studio”, i są w każdym stanie aktualizacji. Pierwsza z nich jest pogrubiona. Dalej, po separatorze, pozycje aktualizacji, potem „Otwórz folder z logami” / Open logs folder, „Uruchamiaj razem z Windows” / Start with Windows (zaznaczane pole, tylko dla zainstalowanej kopii), separator, „Uruchom ponownie” i „Zakończ”.
+Pozycje stop są pod linią stanu, przed „Otwórz Moonbase Studio”, i są w każdym stanie aktualizacji. Pierwsza z nich jest pogrubiona. Dalej, po separatorze, pozycje aktualizacji, potem „Otwórz folder z logami” / Open logs folder, „Uruchamiaj razem z Windows” / Start with Windows (zaznaczane pole, tylko dla zainstalowanej kopii), separator, „Uruchom ponownie” i „Zakończ”.
 
 Pozycje aktualizacji zależą od stanu:
 
@@ -49,7 +49,7 @@ Ikona zmienia kolor: szara przy błędzie, czerwona na żywo, z pomarańczową k
 Okna i dymki:
 
 - Zakończenie lub ponowne uruchomienie na żywo: „Trwa transmisja lub nagranie. Zamknięcie Bridge przerwie je od razu. Zakończyć mimo to?” (Tak/Nie, domyślnie Nie).
-- Instalacja na żywo jest odrzucona oknem z samym OK: „Zatrzymaj je w MoonBase Studio, a potem zainstaluj aktualizację.”
+- Instalacja na żywo jest odrzucona oknem z samym OK: „Zatrzymaj je w Moonbase Studio, a potem zainstaluj aktualizację.”
 - Dymki: znaleziono aktualizację (raz na wersję w jednym uruchomieniu i nigdy na żywo), aktualny lub błąd sprawdzenia (tylko po ręcznym sprawdzeniu), błąd pobrania, uszkodzony plik, pobrane i czeka na koniec transmisji, instalator się nie uruchomił, Bridge już działa, start się nie udał.
 
 ## Zatrzymanie transmisji i nagrywania z ikony
@@ -60,11 +60,11 @@ Okna i dymki:
 ## Jak działa aktualizacja, krok po kroku
 
 1. Pierwsze sprawdzenie 2 minuty po starcie, potem co 24 godziny według zegara ściennego (tyknięcie co 10 minut, więc uśpienie komputera nie psuje terminu). Po błędzie ponowienie po godzinie, z podwajaniem do najwyżej 24 godzin. Ręczne sprawdzenie działa zawsze; kliknięcia w trakcie sprawdzania są ignorowane.
-2. `GET https://api.github.com/repos/Moonbase-Systems/moonbase-bridge/releases/latest` z nagłówkami `User-Agent: MoonBase-Bridge/{wersja}`, `Accept` i `X-GitHub-Api-Version`. Bez tokenu, ciasteczek i pamięci podręcznej. Limit GitHub (403 lub 429 z `x-ratelimit-remaining: 0`) odkłada następną próbę co najmniej o godzinę.
+2. `GET https://api.github.com/repos/Moonbase-Systems/moonbase-bridge/releases/latest` z nagłówkami `User-Agent: Moonbase-Bridge/{wersja}`, `Accept` i `X-GitHub-Api-Version`. Bez tokenu, ciasteczek i pamięci podręcznej. Limit GitHub (403 lub 429 z `x-ratelimit-remaining: 0`) odkłada następną próbę co najmniej o godzinę.
 3. Porównanie wersji własnym kodem (semver): oferowana jest tylko nowsza. Tag, którego nie da się odczytać, jest pomijany, a pre-release nie jest oferowany.
 4. Z wydania wybierany jest plik `moonbase-bridge-{wersja}-windows-{x64|arm64}-setup.exe` w stanie `uploaded` oraz `.sha256` z tego samego wydania. Plik sum to jedna linia `<64 znaki hex>  <nazwa>` (najwyżej 1 KiB, nazwa musi się zgadzać); jeśli zasób ma pole `digest`, musi się zgadzać z nim też. Zip i `-dev` są pomijane.
 5. Dymek „Dostępna aktualizacja” (raz na wersję, nigdy na żywo). Nic nie jest pobierane do czasu kliknięcia.
-6. Po kliknięciu „Zainstaluj aktualizację”: na żywo okno odmowy; inaczej pobieranie do `%LOCALAPPDATA%\MoonBase\Bridge\updates\{nazwa}.part`, z sumą liczoną w trakcie. Adresy: https, domyślny port, bez danych użytkownika, host z listy (`api.github.com`, `github.com`, `release-assets.githubusercontent.com`, `objects.githubusercontent.com`), ścieżka z `/Moonbase-Systems/moonbase-bridge/releases/`; przekierowania ręcznie, najwyżej 5, każdy adres sprawdzany. Limity: JSON 1 MiB, instalator do 256 MiB i dokładnie rozmiar z zasobu, API 20 s, brak danych przez 60 s przerywa pobieranie.
+6. Po kliknięciu „Zainstaluj aktualizację”: na żywo okno odmowy; inaczej pobieranie do `%LOCALAPPDATA%\Moonbase\Bridge\updates\{nazwa}.part`, z sumą liczoną w trakcie. Adresy: https, domyślny port, bez danych użytkownika, host z listy (`api.github.com`, `github.com`, `release-assets.githubusercontent.com`, `objects.githubusercontent.com`), ścieżka z `/Moonbase-Systems/moonbase-bridge/releases/`; przekierowania ręcznie, najwyżej 5, każdy adres sprawdzany. Limity: JSON 1 MiB, instalator do 256 MiB i dokładnie rozmiar z zasobu, API 20 s, brak danych przez 60 s przerywa pobieranie.
 7. Gdy suma się zgadza, `.part` zmienia nazwę na `-setup.exe`; gdy nie, plik jest usuwany i pojawia się dymek o uszkodzonym pliku. Przy starcie Bridge kasuje stare `*-setup.exe` i `*.part` z tego folderu.
 8. Tuż przed startem instalatora suma jest sprawdzana jeszcze raz, a stan „na żywo” czytany ponownie. Jeśli w międzyczasie ruszyła transmisja, plik zostaje jako „pobrany”, a dymek mówi, że instalacja będzie po transmisji.
 9. Instalator startuje odłączony (`CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB`, a przy odmowie dostępu bez breakaway) z argumentami `/S /LAUNCH=1 /WAITPID={pid} /D={folder}`. Jeśli skończy się w ciągu 2 sekund, uznajemy, że go zablokowano: dymek o błędzie, Bridge działa dalej.
@@ -77,7 +77,7 @@ Okna i dymki:
 - `/LAUNCH=1`: po cichej instalacji instalator uruchamia Bridge (`.onInstSuccess`); po nieudanej uruchamia stary (`.onInstFailed`). Interaktywny przebieg zostaje ze stroną końcową.
 - `/WAITPID=<pid>`: tylko liczba dodatnia. Przed zatrzymywaniem Bridge instalator czeka na proces (`OpenProcess` z `SYNCHRONIZE`, `WaitForSingleObject` do 30 s), potem działa dotychczasowe zatrzymanie.
 - Nowa wartość klucza odinstalowania `BridgeRunCommand` = `"<folder>\moonbase-bridge.exe"` z argumentami skrótu. Z niej menu bierze polecenie dla „Uruchamiaj razem z Windows”, żeby zapisywało dokładnie to, co instalator.
-- Odinstalowanie zawsze usuwa `%LOCALAPPDATA%\MoonBase\Bridge\updates`.
+- Odinstalowanie zawsze usuwa `%LOCALAPPDATA%\Moonbase\Bridge\updates`.
 - Teksty strony końcowej wspominają ikonę w zasobniku i „Zakończ”.
 
 ## Opcje

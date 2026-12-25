@@ -23,8 +23,8 @@ import {
 import { PACKAGE_FILES } from './package-common.mjs';
 
 const REG = `
-HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\MoonBaseBridgeInstallerCheck
-    DisplayName    REG_SZ    MoonBase Bridge installer check
+HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\MoonbaseBridgeInstallerCheck
+    DisplayName    REG_SZ    Moonbase Bridge installer check
     NoModify    REG_DWORD    0x1
     EstimatedSize    REG_DWORD    0x1f4a
     QuietUninstallString    REG_SZ    "C:\\Users\\a b\\app\\uninstall.exe" /S
@@ -37,7 +37,7 @@ test('parseRegQuery reads names, types and data', () => {
   const keys = parseRegQuery(REG);
   assert.equal(Object.keys(keys).length, 1);
   const v = regValues(REG);
-  assert.deepEqual(v.DisplayName, { type: 'REG_SZ', data: 'MoonBase Bridge installer check' });
+  assert.deepEqual(v.DisplayName, { type: 'REG_SZ', data: 'Moonbase Bridge installer check' });
   assert.deepEqual(v.NoModify, { type: 'REG_DWORD', data: '0x1' });
   assert.equal(v.QuietUninstallString.data, '"C:\\Users\\a b\\app\\uninstall.exe" /S');
   assert.equal(v.Empty.data, '');
@@ -96,17 +96,17 @@ test('parseSha256Sums reads both separators and rejects junk', () => {
 test('identity table', () => {
   const base = 'C:\\Users\\u\\AppData\\Local';
   const c = identityFor('check', base);
-  assert.equal(c.appId, 'MoonBaseBridgeInstallerCheck');
-  assert.equal(c.appName, 'MoonBase Bridge installer check');
-  assert.equal(c.installDir, `${base}\\MoonBase\\Bridge\\installer-check\\app`);
-  assert.equal(c.dataDir, `${base}\\MoonBase\\Bridge\\installer-check\\data`);
+  assert.equal(c.appId, 'MoonbaseBridgeInstallerCheck');
+  assert.equal(c.appName, 'Moonbase Bridge installer check');
+  assert.equal(c.installDir, `${base}\\Moonbase\\Bridge\\installer-check\\app`);
+  assert.equal(c.dataDir, `${base}\\Moonbase\\Bridge\\installer-check\\data`);
   assert.equal(c.extraArgs, ' --port 9773 --no-monitor');
   assert.equal(c.port, 9773);
   const r = identityFor('release', base);
   assert.equal(r.appId, 'MoonBaseBridge');
-  assert.equal(r.appName, 'MoonBase Bridge');
-  assert.equal(r.installDir, `${base}\\Programs\\MoonBase Bridge`);
-  assert.equal(r.dataDir, `${base}\\MoonBase\\Bridge`);
+  assert.equal(r.appName, 'Moonbase Bridge');
+  assert.equal(r.installDir, `${base}\\Programs\\Moonbase Bridge`);
+  assert.equal(r.dataDir, `${base}\\Moonbase\\Bridge`);
   assert.equal(r.extraArgs, '');
   assert.throws(() => identityFor('dev', base));
   assert.ok(APPROVED_KEY.endsWith('StartupApproved\\Run'));

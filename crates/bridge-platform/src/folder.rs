@@ -168,8 +168,8 @@ mod tests {
 
     #[test]
     fn a_comma_in_the_path_stays_inside_the_quotes() {
-        let argument = explorer_argument(Path::new("C:\\Videos\\a,b\\MoonBase"));
-        assert_eq!(argument, OsString::from("\"C:\\Videos\\a,b\\MoonBase\""));
+        let argument = explorer_argument(Path::new("C:\\Videos\\a,b\\Moonbase"));
+        assert_eq!(argument, OsString::from("\"C:\\Videos\\a,b\\Moonbase\""));
     }
 
     #[test]

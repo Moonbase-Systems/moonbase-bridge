@@ -1,8 +1,8 @@
-# MoonBase Bridge
+# Moonbase Bridge
 
-## Local execution engine for MoonBase Studio
+## Local execution engine for Moonbase Studio
 
-MoonBase Bridge is a separate process that the operator downloads and runs next to [MoonBase Studio](https://github.com/Moonbase-Systems/moonbase-studio-web). It has no operator window; on Windows it shows an icon in the tray. Studio edits the project document. Bridge executes it.
+Moonbase Bridge is a separate process that the operator downloads and runs next to [Moonbase Studio](https://github.com/Moonbase-Systems/moonbase-studio-web). It has no operator window; on Windows it shows an icon in the tray. Studio edits the project document. Bridge executes it.
 
 - It opens cameras, microphones, screens, and media files.
 - It renders **one Program Output** in `scene.elements` order.
@@ -13,7 +13,7 @@ Studio works on its own (**Standalone**): edit, undo, and save. With Bridge runn
 
 From stage 11, Bridge also runs the automatic director: it picks one of the scenes the operator marked in Studio, from microphone levels and camera frames. The director does not write the project. Its failure turns automatic switching off and does not stop the program.
 
-> **Status (25 December 2026):** [release 0.3.0](https://github.com/Moonbase-Systems/moonbase-bridge/releases/latest) for Windows x64 is out (contract 1.17). The code is at contract 1.22. On Windows Bridge renders and mixes the program, streams, records, plays web pages and runs the director. On Linux everything but web pages is built and passes automated tests; it has not been tried with real devices and desktops yet. What is left is in [`docs/plan.md`](./docs/plan.md) (Polish). Work is tracked in Linear, project **MoonBase Bridge**.
+> **Status (25 December 2026):** [release 0.3.0](https://github.com/Moonbase-Systems/moonbase-bridge/releases/latest) for Windows x64 is out (contract 1.17). The code is at contract 1.22. On Windows Bridge renders and mixes the program, streams, records, plays web pages and runs the director. On Linux everything but web pages is built and passes automated tests; it has not been tried with real devices and desktops yet. What is left is in [`docs/plan.md`](./docs/plan.md) (Polish). Work is tracked in Linear, project **Moonbase Bridge**.
 >
 > **New to the code?** Start with the map: [`docs/README.md`](./docs/README.md).
 
@@ -138,7 +138,7 @@ Default publish URL: `rtmp://127.0.0.1:1935/live/moonbase`.
 
 Logs go to stderr and to a daily file:
 
-- Windows: `%LOCALAPPDATA%\MoonBase\Bridge\logs`
+- Windows: `%LOCALAPPDATA%\Moonbase\Bridge\logs`
 - Linux: `$XDG_STATE_HOME/moonbase/bridge/logs` (usually `~/.local/state/...`)
 
 Use `--log-dir` / `MOONBASE_BRIDGE_LOG_DIR` and `--log-filter` / `MOONBASE_BRIDGE_LOG` to change them. On Linux you can run Bridge as a user service, see [`docs/moonbase-bridge.service`](./docs/moonbase-bridge.service).
@@ -165,7 +165,7 @@ cargo install --locked cargo-xwin watchexec-cli
 | `just run-win` | builds and starts Bridge on Windows once, with debug logs |
 | `just stop-win` | kills **every** `moonbase-bridge.exe` on Windows (`taskkill`), also an installed one. `run-win` and `watch-win` do it first |
 | `just test-win` | runs the tests as Windows binaries |
-| `just logs-win` | follows the newest log file in `%LOCALAPPDATA%\MoonBase\Bridge\logs` |
+| `just logs-win` | follows the newest log file in `%LOCALAPPDATA%\Moonbase\Bridge\logs` |
 | `just build-win-release` | Windows release binary |
 
 The same recipes are VS Code tasks (`Terminal → Run Task → Bridge: …`). `Bridge: watch on Windows` is the default build task (`Ctrl+Shift+B`).
@@ -300,7 +300,7 @@ Recommended extensions are in [`.vscode/extensions.json`](./.vscode/extensions.j
 
 ## License
 
-MoonBase Bridge is licensed under either of [MIT](./LICENSE-MIT) or [Apache-2.0](./LICENSE-APACHE), at your option.
+Moonbase Bridge is licensed under either of [MIT](./LICENSE-MIT) or [Apache-2.0](./LICENSE-APACHE), at your option.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project, as defined in the Apache-2.0 license, is dual licensed as above, without any additional terms or conditions.
 

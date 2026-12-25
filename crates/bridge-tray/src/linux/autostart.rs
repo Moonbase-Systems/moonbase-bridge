@@ -63,7 +63,7 @@ pub fn exec_value(program: &str) -> Option<String> {
 /// The whole entry.
 fn entry(exec: &str) -> String {
     format!(
-        "[Desktop Entry]\nType=Application\nName=MoonBase Bridge\nExec={exec}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+        "[Desktop Entry]\nType=Application\nName=Moonbase Bridge\nExec={exec}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
     )
 }
 

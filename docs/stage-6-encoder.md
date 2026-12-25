@@ -115,7 +115,7 @@ Koder wideo:
 | `h264_amf` | `-c:v h264_amf -usage lowlatency -quality speed -rc cbr -profile:v high -pix_fmt yuv420p` |
 | `h264_vaapi` | `-vaapi_device /dev/dri/renderD128 -c:v h264_vaapi -rc_mode CBR` (filtr `format=nv12,hwupload` idzie za `scale` w tym samym `-vf`) |
 
-- Kolor: `ffmpeg` bez tych opcji liczy RGB→YUV macierzą BT.601 i nie znakuje strumienia, a odtwarzacze czytają nieoznaczone HD jako BT.709. Zieleń MoonBase (33, 255, 136) docierała jako (14, 225, 133). Z `scale=out_color_matrix=bt709:out_range=tv` i znacznikami dociera jako (32, 254, 135). Jeden `-vf` (VA-API dokłada upload po `scale`). ADR-012.
+- Kolor: `ffmpeg` bez tych opcji liczy RGB→YUV macierzą BT.601 i nie znakuje strumienia, a odtwarzacze czytają nieoznaczone HD jako BT.709. Zieleń Moonbase (33, 255, 136) docierała jako (14, 225, 133). Z `scale=out_color_matrix=bt709:out_range=tv` i znacznikami dociera jako (32, 254, 135). Jeden `-vf` (VA-API dokłada upload po `scale`). ADR-012.
 - Budowanie argumentów to czysta funkcja `build_args(&EncoderJob) -> Vec<OsString>`. Testy snapshotów (`insta`) dla każdego kodera i 29.97.
 - Złączenie adresu: `url` bez końcowego `/`, potem `/{key}`. Pusty klucz: sam `url`.
 - Argumenty dostrajamy przy pierwszym teście na NVENC i QSV. Tabela w tym dokumencie zostaje źródłem prawdy.

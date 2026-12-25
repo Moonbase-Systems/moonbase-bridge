@@ -1,4 +1,4 @@
-//! Publishes the MoonBase Bridge program over RTMP with `ffmpeg` as a child process (ADR-003).
+//! Publishes the Moonbase Bridge program over RTMP with `ffmpeg` as a child process (ADR-003).
 //!
 //! The pure parts (command line, `-progress` parser, failure classification, encoder choice)
 //! are tested without a process. [`FfmpegOutput`] runs them behind the session's `Output` port.

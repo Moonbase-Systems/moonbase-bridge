@@ -1,6 +1,6 @@
 [package]
 name = "bridge-tray"
-description = "Tray icon, menu and one-click update of MoonBase Bridge"
+description = "Tray icon, menu and one-click update of Moonbase Bridge"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

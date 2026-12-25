@@ -122,7 +122,7 @@ fn count_session_events(effects: &[Effect]) -> usize {
 
 fn opening() -> RecorderEvent {
     RecorderEvent::Opening {
-        folder: "/v/MoonBase".to_owned(),
+        folder: "/v/Moonbase".to_owned(),
         file: "Show-20260101-000000.mkv".to_owned(),
     }
 }
@@ -157,7 +157,7 @@ fn a_recording_without_a_stream_leaves_the_session_ready() {
 
     session.on_recorder(opening(), T1);
     let payload = session.recording_payload();
-    assert_eq!(payload.folder.as_deref(), Some("/v/MoonBase"));
+    assert_eq!(payload.folder.as_deref(), Some("/v/Moonbase"));
     assert_eq!(payload.file.as_deref(), Some("Show-20260101-000000.mkv"));
     let effects = session.on_recorder(RecorderEvent::Started, T2);
     assert_eq!(session.recording_state(), RecordingState::Recording);
@@ -473,7 +473,7 @@ fn a_second_tab_reads_the_same_recording_payload() {
     let session = recording();
     let payload = session.recording_payload();
     assert_eq!(payload.state, RecordingState::Recording);
-    assert_eq!(payload.folder.as_deref(), Some("/v/MoonBase"));
+    assert_eq!(payload.folder.as_deref(), Some("/v/Moonbase"));
     assert!(!payload.low_disk);
 }
 

@@ -19,7 +19,7 @@ use crate::menu::{self, Click, Entry};
 use crate::text::lookup;
 
 /// Name of the program in menus of the tray host and in notifications.
-const APP_NAME: &str = "MoonBase Bridge";
+const APP_NAME: &str = "Moonbase Bridge";
 /// Longest wait for the notification service.
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 

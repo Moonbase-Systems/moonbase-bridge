@@ -216,7 +216,7 @@ impl Rig {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let folder = PathBuf::from(std::env::var("LOCALAPPDATA").expect("LOCALAPPDATA"))
-            .join("MoonBase")
+            .join("Moonbase")
             .join("Bridge")
             .join("browser-test")
             .join(format!(

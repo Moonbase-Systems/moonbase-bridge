@@ -117,7 +117,7 @@ fn notices_speak_of_no_tray_download() {
     assert!(text.contains("0.3.0") && text.contains("ze strony"), "{text}");
     assert_eq!(
         notice_text(&Notice::AlreadyRunning, Language::English).1,
-        "MoonBase Bridge is already running."
+        "Moonbase Bridge is already running."
     );
 }
 

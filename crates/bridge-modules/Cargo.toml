@@ -1,6 +1,6 @@
 [package]
 name = "bridge-modules"
-description = "Downloadable analysis packages of the MoonBase Bridge director: pinned download, check and install"
+description = "Downloadable analysis packages of the Moonbase Bridge director: pinned download, check and install"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
