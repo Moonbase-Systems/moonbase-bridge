@@ -25,17 +25,43 @@ use super::portal::{Closed, Portal, PortalFailure, PortalInfo, PortalStream, Sta
 use super::tokens::Token;
 use crate::PickTarget;
 
-/// How long the question whether there is a portal may take.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long the question whether there is a portal may take. Only a slow start takes long: the
+/// portal may have to be activated just after login. A desktop without a bus or without the
+/// service answers with an error at once.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Whether the missing cursor was logged.
 static CURSOR_SAID: AtomicBool = AtomicBool::new(false);
 
 /// The portal of this session.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct DbusPortal {
     runtime: OnceLock<Option<Handle>>,
-    bus: Arc<OnceCell<zbus::Connection>>,
+    bus: Arc<Bus>,
+    probe_timeout: Duration,
+}
+
+impl Default for DbusPortal {
+    fn default() -> Self {
+        Self::new(None, PROBE_TIMEOUT)
+    }
+}
+
+/// The one connection to the bus.
+#[derive(Debug)]
+struct Bus {
+    /// `None` is the session bus of the user.
+    address: Option<String>,
+    connection: OnceCell<zbus::Connection>,
+}
+
+impl Bus {
+    async fn connect(&self) -> Result<zbus::Connection, zbus::Error> {
+        match &self.address {
+            Some(address) => zbus::connection::Builder::address(address.as_str()).build().await,
+            None => zbus::Connection::session().await,
+        }
+    }
 }
 
 /// Runs a runtime on a thread of its own for the life of the process.
@@ -49,6 +75,17 @@ fn start_runtime() -> io::Result<Handle> {
 }
 
 impl DbusPortal {
+    fn new(address: Option<String>, probe_timeout: Duration) -> Self {
+        Self {
+            runtime: OnceLock::new(),
+            bus: Arc::new(Bus {
+                address,
+                connection: OnceCell::new(),
+            }),
+            probe_timeout,
+        }
+    }
+
     fn handle(&self) -> Result<Handle, PortalFailure> {
         self.runtime
             .get_or_init(|| {
@@ -73,15 +110,18 @@ impl DbusPortal {
     }
 }
 
-async fn screencast(bus: &OnceCell<zbus::Connection>) -> Result<(zbus::Connection, Screencast), PortalFailure> {
-    let connection = bus.get_or_try_init(zbus::Connection::session).await.map_err(|error| {
-        tracing::debug!(%error, "no session bus");
-        PortalFailure::Unsupported
-    })?;
-    let proxy = Screencast::with_connection(connection.clone())
+async fn screencast(bus: &Bus) -> Result<Screencast, PortalFailure> {
+    let connection = bus
+        .connection
+        .get_or_try_init(|| bus.connect())
         .await
-        .map_err(|error| failure(&error))?;
-    Ok((connection.clone(), proxy))
+        .map_err(|error| {
+            tracing::debug!(%error, "no session bus");
+            PortalFailure::Unsupported
+        })?;
+    Screencast::with_connection(connection.clone())
+        .await
+        .map_err(|error| failure(&error))
 }
 
 /// Logs the error and says what it means. No error of `ashpd` carries a token.
@@ -97,8 +137,8 @@ fn failure(error: &Error) -> PortalFailure {
     }
 }
 
-async fn probe(bus: Arc<OnceCell<zbus::Connection>>) -> Result<PortalInfo, PortalFailure> {
-    let (_, proxy) = screencast(&bus).await?;
+async fn probe(bus: Arc<Bus>) -> Result<PortalInfo, PortalFailure> {
+    let proxy = screencast(&bus).await?;
     // Also the answer to "is the service there": whatever fails here, there is no portal to use.
     let types = proxy.available_source_types().await.map_err(|error| {
         failure(&error);
@@ -166,8 +206,8 @@ async fn cursor_mode(proxy: &Screencast, cursor: bool) -> Option<CursorMode> {
     None
 }
 
-async fn start(bus: Arc<OnceCell<zbus::Connection>>, request: StartRequest) -> Result<Started, PortalFailure> {
-    let (_, proxy) = screencast(&bus).await?;
+async fn start(bus: Arc<Bus>, request: StartRequest) -> Result<Started, PortalFailure> {
+    let proxy = screencast(&bus).await?;
     let session = Arc::new(
         proxy
             .create_session(CreateSessionOptions::default())
@@ -234,7 +274,7 @@ async fn start(bus: Arc<OnceCell<zbus::Connection>>, request: StartRequest) -> R
 impl Portal for DbusPortal {
     fn probe(&self) -> Result<PortalInfo, PortalFailure> {
         let answer = self.spawn(probe(Arc::clone(&self.bus)))?;
-        match answer.recv_timeout(PROBE_TIMEOUT) {
+        match answer.recv_timeout(self.probe_timeout) {
             Ok(info) => info,
             Err(RecvTimeoutError::Timeout) => {
                 tracing::warn!("the screen cast portal did not answer in time");
@@ -248,5 +288,84 @@ impl Portal for DbusPortal {
         self.spawn(start(Arc::clone(&self.bus), request))?
             .recv()
             .unwrap_or(Err(PortalFailure::Failed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead as _, BufReader};
+    use std::os::unix::net::UnixListener;
+    use std::process::{Child, Command, Stdio};
+    use std::time::Instant;
+
+    use super::*;
+
+    /// Far under [`PROBE_TIMEOUT`], far over what a refusal takes on a busy machine.
+    const AT_ONCE: Duration = Duration::from_secs(2);
+
+    fn refused(address: String, limit: Duration) -> Duration {
+        let start = Instant::now();
+        let answer = DbusPortal::new(Some(address), limit).probe();
+        assert_eq!(answer, Err(PortalFailure::Unsupported));
+        start.elapsed()
+    }
+
+    #[test]
+    fn without_a_bus_the_probe_answers_at_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let address = format!("unix:path={}", folder.path().join("no-bus").display());
+        assert!(refused(address, PROBE_TIMEOUT) < AT_ONCE);
+    }
+
+    /// A bus of the test's own, without any service to activate.
+    struct PrivateBus(Child);
+
+    impl Drop for PrivateBus {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn on_a_bus_without_the_portal_the_probe_answers_at_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let config = folder.path().join("bus.conf");
+        let socket = folder.path().join("bus");
+        std::fs::write(
+            &config,
+            format!(
+                r#"<busconfig><type>session</type><listen>unix:path={}</listen>
+                <policy context="default"><allow send_destination="*" eavesdrop="true"/>
+                <allow eavesdrop="true"/><allow own="*"/></policy></busconfig>"#,
+                socket.display()
+            ),
+        )
+        .unwrap();
+        let daemon = Command::new("dbus-daemon")
+            .arg(format!("--config-file={}", config.display()))
+            .args(["--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .spawn();
+        let Ok(mut daemon) = daemon else {
+            // Without `dbus-daemon` there is nothing to ask.
+            return;
+        };
+        let mut address = String::new();
+        let printed = BufReader::new(daemon.stdout.take().unwrap()).read_line(&mut address);
+        let _bus = PrivateBus(daemon);
+        assert!(printed.unwrap() > 0, "dbus-daemon did not start");
+        assert!(refused(address.trim().to_owned(), PROBE_TIMEOUT) < AT_ONCE);
+    }
+
+    #[test]
+    fn a_bus_that_never_answers_is_given_up_after_the_limit() {
+        let folder = tempfile::tempdir().unwrap();
+        let socket = folder.path().join("silent");
+        // Connecting succeeds, and nothing ever answers.
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let limit = Duration::from_millis(200);
+        let waited = refused(format!("unix:path={}", socket.display()), limit);
+        assert!(waited >= limit && waited < AT_ONCE, "{waited:?}");
     }
 }

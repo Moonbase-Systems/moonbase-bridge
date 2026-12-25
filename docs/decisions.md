@@ -336,8 +336,8 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 - Without a token the source fails with `permission_denied` and the portal is not asked, so a retry cannot show a dialog again and again. A cancelled dialog or a stopped share deletes the token.
 - Sources open on one thread, so opening never waits for the portal: each session asks on a thread of its own.
 - One pick at a time. The session of a pick waits 30 s for the source that uses it, so the first open needs no second `Start`.
-- Screen features are advertised only when the portal answered, within 1 s, asked once.
+- Screen features are advertised only when the portal answered, within 5 s, asked once. The question starts early in the start of Bridge, so the rest of the start runs beside it. Without a bus or without the service the answer is an error at once; only a portal that is still being activated after login takes long.
 
 **Alternatives rejected:** DMA-BUF into Vulkan (much more code, and the copy through memory costs a few milliseconds at most); an X11 capture path (a second backend, and it does not work on Wayland).
 
-**Consequences:** a document with a portal screen moved to another computer has to pick the screen again. A Bridge that starts before the portal does (autostart) offers no screens until it is restarted. Not checked on a real desktop yet: the dialog itself, restoring without a dialog on GNOME and KDE, and the pictures their compositors send.
+**Consequences:** a document with a portal screen moved to another computer has to pick the screen again. A portal that needs more than 5 s after login is missed, and Bridge offers no screens until it is restarted. Not checked on a real desktop yet: the dialog itself, restoring without a dialog on GNOME and KDE, and the pictures their compositors send.
