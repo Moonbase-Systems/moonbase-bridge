@@ -1,8 +1,10 @@
 //! What a camera delivers and which mode to ask for (D7), without any operating system calls.
 //!
-//! The Windows session in `windows/camera.rs` reads the modes from Media Foundation and calls
-//! [`pick_mode`]. Colors are converted here so the same arithmetic serves the CPU path (YUY2, the
+//! The sessions in `windows/camera.rs` and `linux/camera.rs` read the modes from the system and
+//! call [`pick_mode`]. Colors are converted here so the same arithmetic serves the CPU path (YUY2, the
 //! editor preview) and the test that checks the GPU shader.
+
+use bridge_contract::VideoMode;
 
 use crate::frame::{ColorInfo, ColorMatrix, ColorRange, PixelFormat, Plane, VideoFrame};
 
@@ -69,6 +71,38 @@ pub fn pick_mode(modes: &[CameraMode], request: CameraRequest) -> Option<CameraM
         let rate = rate as u64;
         (size, rate, mode.format)
     })
+}
+
+/// The modes the contract lists: one per size and rate whatever the format, largest first.
+#[cfg_attr(
+    not(any(windows, target_os = "linux")),
+    allow(dead_code, reason = "used by the camera lists; tested on every system")
+)]
+pub(crate) fn video_modes(modes: &[CameraMode]) -> Vec<VideoMode> {
+    let mut list: Vec<VideoMode> = Vec::new();
+    for mode in modes {
+        let rate = (mode.frame_rate > 0.0).then(|| (mode.frame_rate * 100.0).round() / 100.0);
+        if !list
+            .iter()
+            .any(|known| known.width == mode.width && known.height == mode.height && known.frame_rate == rate)
+        {
+            list.push(VideoMode {
+                width: mode.width,
+                height: mode.height,
+                frame_rate: rate,
+            });
+        }
+    }
+    list.sort_by(|a, b| {
+        (u64::from(b.width) * u64::from(b.height))
+            .cmp(&(u64::from(a.width) * u64::from(a.height)))
+            .then(
+                b.frame_rate
+                    .partial_cmp(&a.frame_rate)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+    });
+    list
 }
 
 impl ColorInfo {
@@ -260,6 +294,36 @@ mod tests {
             height,
             frame_rate,
         }
+    }
+
+    #[test]
+    fn the_contract_lists_each_size_and_rate_once_largest_first() {
+        let mode = |width, height, frame_rate, format| CameraMode {
+            width,
+            height,
+            frame_rate,
+            format,
+        };
+        let list = video_modes(&[
+            mode(640, 480, 30.0, CameraFormat::Yuy2),
+            mode(1920, 1080, 30.0, CameraFormat::Mjpeg),
+            mode(1920, 1080, 30.0, CameraFormat::Nv12),
+            mode(1920, 1080, 60.0, CameraFormat::Mjpeg),
+            mode(1280, 720, 29.97003, CameraFormat::Nv12),
+        ]);
+        let sizes: Vec<_> = list
+            .iter()
+            .map(|mode| (mode.width, mode.height, mode.frame_rate))
+            .collect();
+        assert_eq!(
+            sizes,
+            vec![
+                (1920, 1080, Some(60.0)),
+                (1920, 1080, Some(30.0)),
+                (1280, 720, Some(29.97)),
+                (640, 480, Some(30.0)),
+            ]
+        );
     }
 
     #[test]
