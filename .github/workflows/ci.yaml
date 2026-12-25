@@ -60,6 +60,10 @@ jobs:
       - name: Third-party notices
         if: matrix.os == 'linux'
         run: node tools/notices.mjs --check
+      # The runner images ship shellcheck.
+      - name: Shellcheck the Linux install script
+        if: matrix.os == 'linux'
+        run: shellcheck --severity=warning packaging/linux/install.sh
       - name: Install NSIS and 7-Zip for the installer test
         if: matrix.os == 'linux'
         run: sudo apt-get update && sudo apt-get install -y nsis 7zip
