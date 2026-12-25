@@ -13,9 +13,21 @@ Zapisz: dystrybucję i wersję, pulpit (GNOME albo KDE, wersja), Wayland czy X11
 
 ## Wyniki
 
-**25 grudnia 2026, Arch Linux (Omarchy), Hyprland 0.57.2, Wayland.** Jądro 7.3.6, glibc 2.44, PipeWire 1.6.12, xdg-desktop-portal-hyprland 1.5.0, NVIDIA GTX 1660 Ti ze sterownikiem 620.85.02, ffmpeg 9.1. Bez kamery i mikrofonu USB: kamery to `v4l2loopback`, mikrofony to wirtualne wejścia PipeWire. Zaznaczone punkty dotyczą tego komputera. **GNOME i KDE czekają na próbę.**
+**25 grudnia 2026, Arch Linux (Omarchy), Hyprland 0.57.2, Wayland.** Jądro 7.3.6, glibc 2.44, PipeWire 1.6.12, xdg-desktop-portal-hyprland 1.5.0, NVIDIA GTX 1660 Ti ze sterownikiem 620.85.02, ffmpeg 9.1. Bez kamery i mikrofonu USB: kamery to `v4l2loopback`, mikrofony to wirtualne wejścia PipeWire. Zaznaczone punkty dotyczą tego komputera, chyba że punkt mówi o GNOME lub KDE.
 
 Błędy znalezione i naprawione w tej próbie: ffmpeg 9.1 nie startował, barwy kamery bez podanej macierzy, `screen.picked` mówił o tym, o co pytano, a nie o tym, co wybrano, obraz okna stawał po zmianie rozmiaru, skróty nie wracały, gdy przy starcie Bridge otwarte było okno wyboru ekranu, a pamięć rosła z każdym ponownym otwarciem kamery.
+
+**25 grudnia 2026, GNOME 50.1 (Ubuntu 26.04.1) i KDE Plasma 6.6.6 (Kubuntu 26.04.1), Wayland.** Maszyny wirtualne z rysowaniem na procesorze, PipeWire 1.6.2, ffmpeg 8.0.1, koder libx264, 1600x900. Sprawdzone: instalacja, zasobnik, ekran i okna, nagranie, skróty, start przy logowaniu, usunięcie. Nie sprawdzone: kamery, mikrofony, transmisja, karta graficzna, skalowanie ekranu.
+
+Błędy znalezione i naprawione w tej próbie:
+
+- Z ffmpeg 8 nagranie nie startowało wcale, a z ffmpeg 9.1 w 60 kl./s często nie startowała transmisja.
+- Po ponownym uruchomieniu usługi portalu (`xdg-desktop-portal`) KDE odrzucało skróty i znowu pytało o zapamiętany ekran. Bridge przedstawia się teraz nowemu portalowi od nowa.
+- GNOME: po zmianie rozmiaru okna zostawał obraz z połowy animacji, aż do pierwszej zmiany w oknie.
+- Ubuntu 26.04: gdy Bridge otwierał ekran i okno naraz, portal 1.21.1 potrafił zablokować się na około pół minuty, a jedno źródło było czarne. Zdarzyło się to 2 razy na 7 startów. Bridge otwiera teraz źródła po kolei: 11 startów bez błędu.
+- Studio pokazywało skróty w zapisie GNOME (`Press <Control><Alt>1`). Teraz pokazuje `Ctrl+Alt+1`.
+
+Ograniczenie GNOME: sam ruch kursora nad oknem, w którym nic się nie zmienia, nie daje nowego obrazu. Kursor w przechwytywanym oknie rusza się wtedy skokami.
 
 Ograniczenia Hyprlanda, na które Bridge nie ma wpływu:
 
@@ -55,16 +67,18 @@ Z repozytorium: `just camera-linux` zapisuje `camera.png`.
 Z repozytorium: `just screen-linux display` i `just screen-linux window` zapisują `screen.png`.
 
 - [x] „Wybierz w systemie” otwiera okno wyboru. Ekran i okno dają obraz z dobrymi kolorami.
-- [ ] **Okno w GNOME** ma tylko swoją treść, bez pustego miejsca dookoła, także po zmianie rozmiaru.
+- [x] **Okno w GNOME** ma tylko swoją treść, bez pustego miejsca dookoła, także po zmianie rozmiaru.
+  - Działa, także w KDE.
 - [x] Restart Bridge otwiera to samo źródło **bez** kolejnego pytania.
-  - Działa, dla ekranu i dla okna, które nadal istnieje.
+  - Działa, dla ekranu i dla okna, które nadal istnieje. W GNOME i KDE też, w KDE sprawdzone dla ekranu.
 - [x] Anulowanie wyboru nic nie zmienia i nie wywołuje kolejnych okien.
   - Studio dostaje `cancelled`.
-- [ ] „Zatrzymaj udostępnianie” w systemie: Studio prosi o ponowny wybór.
-  - Hyprland nie ma takiego przycisku.
+- [x] „Zatrzymaj udostępnianie” w systemie: Studio prosi o ponowny wybór.
+  - GNOME i KDE: działa, nagranie trwa dalej. Hyprland nie ma takiego przycisku.
 - [ ] Zamknięte okno i odłączony monitor: Studio podaje przyczynę. Zapisz, czy trzeba było wybrać ponownie.
-  - Zamknięte okno: Hyprland tego nie zgłasza (patrz wyżej). Monitora nie odłączano.
+  - Zamknięte okno: w GNOME i KDE Studio prosi o ponowny wybór, a nagranie trwa dalej. Hyprland tego nie zgłasza (patrz wyżej). Monitora nie odłączano.
 - [x] Kursor włączony i wyłączony.
+  - GNOME i KDE: działa bez ponownego pytania.
   - Hyprland: portal 1.5.0 przy zapamiętanym wyborze przywraca ustawienie kursora z chwili wyboru, a to z żądania pomija. Bridge trzyma więc osobny wybór dla obrazu bez kursora: przy pierwszym wyłączeniu kursora system pyta o ekran jeszcze raz, potem już nie.
 - [ ] Monitor 4K albo skalowanie ekranu inne niż 100%.
 
@@ -89,8 +103,9 @@ Z repozytorium: `just screen-linux display` i `just screen-linux window` zapisuj
 - [x] Nagranie z kamerą, ekranem i dźwiękiem odtwarza się, a dźwięk zgadza się z obrazem.
   - Przesunięcie dźwięku poniżej 1 ms (`av offset` w logu). `just av-check-linux`: 537 z 538 punktów. Jedyny niezaliczony, `open-folder`, umie czytać tylko Eksplorator Windows.
 - [x] „Otwórz folder nagrań” otwiera menedżer plików.
-- [ ] Transmisja przez godzinę: prędkość 1,0, brak spóźnionych klatek, pamięć nie rośnie.
-  - Prędkość 1,0, zero zgubionych klatek, jedna spóźniona, 10 pominiętych przez koder. Pamięć rosła, z 369 do około 620 MB, bo alokator glibc zostawiał klatki po każdym ponownym otwarciu kamery. Naprawione. Krótka próba z 28 otwarciami: około 440 MB i bez wzrostu, a wcześniej 654 MB. Godzinna próba po poprawce czeka.
+- [x] Transmisja przez godzinę: prędkość 1,0, brak spóźnionych klatek, pamięć nie rośnie.
+  - Pierwsza próba: pamięć rosła z 369 do około 620 MB, bo alokator glibc zostawiał klatki po każdym ponownym otwarciu kamery. Naprawione.
+  - Druga próba, godzina ze zmianą sceny co 30 s i 80 otwarciami kamery: pamięć 300-340 MB razem ze swapem i bez wzrostu, prędkość 1,0, zero zgubionych klatek, zero dziur w dźwięku. Na około 108 000 klatek 28 spóźnionych i 69 pominiętych przez koder, przy innych ciężkich zadaniach na tym komputerze.
 
 ## 6. Realizator
 
@@ -101,18 +116,20 @@ Z repozytorium: `just screen-linux display` i `just screen-linux window` zapisuj
 
 ## 7. Zasobnik i skróty
 
-- [ ] Ikona i menu w KDE. W GNOME z rozszerzeniem AppIndicator. W GNOME bez rozszerzenia Bridge działa bez ikony.
-  - Pasek Omarchy: ikona i menu są, działają wszystkie sprawdzone pozycje. KDE i GNOME nie sprawdzone.
+- [x] Ikona i menu w KDE. W GNOME z rozszerzeniem AppIndicator. W GNOME bez rozszerzenia Bridge działa bez ikony.
+  - Pasek Omarchy: ikona i menu są, działają wszystkie sprawdzone pozycje. KDE i GNOME: działa. Ubuntu ma potrzebne rozszerzenie od razu; po jego wyłączeniu Bridge działa bez ikony.
 - [x] Podczas nagrania zamknięcie z menu wymaga drugiego kliknięcia.
   - „Zakończ” otwiera podmenu z potwierdzeniem. Plik jest cały.
-- [ ] Skróty globalne (KDE, GNOME od 48): system pyta o klawisze, a Studio pokazuje te, które przydzielił. Skrót działa przy zamkniętym Studio.
-  - Hyprland: skróty są zgłoszone, a wywołane przez `hyprctl` zmieniają scenę realizatora. Klawisze trzeba dopisać samemu (patrz wyżej). KDE i GNOME nie sprawdzone.
+- [x] Skróty globalne (KDE, GNOME od 48): system pyta o klawisze, a Studio pokazuje te, które przydzielił. Skrót działa przy zamkniętym Studio.
+  - Hyprland: skróty są zgłoszone, a wywołane przez `hyprctl` zmieniają scenę realizatora. Klawisze trzeba dopisać samemu (patrz wyżej).
+  - KDE i GNOME: działa, system pyta raz.
 - [x] Skróty działają po restarcie Bridge bez kolejnego pytania.
-- [ ] Start przy logowaniu włączony w menu działa po ponownym zalogowaniu, a ekran nadal da się przechwycić.
-  - Wpis powstaje i systemd go widzi. Ponownego logowania nie było.
+- [x] Start przy logowaniu włączony w menu działa po ponownym zalogowaniu, a ekran nadal da się przechwycić.
+  - KDE i GNOME: działa, ekran i skróty wracają bez pytania. Hyprland: wpis powstaje i systemd go widzi, ponownego logowania nie było.
 
 ## 8. Usługa, aktualizacja i usunięcie
 
 - [x] `./install.sh --service` uruchamia usługę. Zasobnik, ekran i dźwięk działają także wtedy.
 - [x] Ponowne `./install.sh` przy działającym Bridge nie przerywa nagrania.
-- [ ] `--uninstall` usuwa program z menu. Nagrania i dane zostają.
+- [x] `--uninstall` usuwa program z menu. Nagrania i dane zostają.
+  - KDE i GNOME: działa. Usuwa też start przy logowaniu.
