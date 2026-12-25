@@ -98,7 +98,7 @@ Bridge                                         moonbase-bridge-browser (the help
 
 - `crates/bridge-pages` holds what both sides share: the rules for addresses, the messages (`wire.rs`) and the ring of frames (`frames.rs`).
 - `crates/moonbase-bridge-browser` is the helper and the program of CEF's processes (`--type=renderer`, `gpu-process`, `utility`, `zygote`, `broker`). `--check` says whether the engine can run here.
-- `crates/bridge-platform/src/linux/browser.rs` starts the helper with the first page, watches it, and ends it 30 s after the last page is gone. When Bridge ends, also when it is killed, the socket closes and the helper goes with it.
+- `crates/bridge-platform/src/linux/browser.rs` starts the helper with the first page, watches it, and ends it 30 s after the last page is gone. An engine that never ran here is started once before that, right after its check (the file `{port}.engine` beside the data folder names the one that did): its first start reads every font of the system into `~/.cache/fontconfig`, which can take many seconds. The start of the helper has a limit of its own, 90 s, and the 20 s of a page begin when the engine is ready. When Bridge ends, also when it is killed, the socket closes and the helper goes with it.
 - Limits, waits after a failure, reloads, `refreshOnActivate`, `intervalMs` and idle pages are those of "Life cycle and failures", by the same shared code. Instead of a browser process that is lost, it is the helper; a killed page process fails its page alone.
 
 ### The rules and their tests
@@ -147,6 +147,17 @@ On 25 December 2026, a PC with Arch, 32 threads, a GTX 1660 Ti and ffmpeg 9.1, r
 | A killed page process, a killed helper | `browser_crashed` after 15 to 36 ms, the page is back after 2.2 to 2.7 s (2 s of it is the wait). The stream has no gap |
 | Bridge ends or is killed | No process of the engine is left after 0.2 to 0.9 s |
 | Installing the engine | 340 MB in 18 s here, ready after 50 s |
+| The first start of the engine, 2485 fonts, no font cache | Ready after 1.8 s, and the first page 0.07 s after that. With the cache 0.13 s |
+
+On Ubuntu 26.04.1 started from a USB image, with AppArmor's restriction of user namespaces, 688 font files:
+
+| What | Result |
+| --- | --- |
+| Without the permission of `README.txt` | The package says `load_failed` with the reason. With the permission and a restart of Bridge it works |
+| Installing the engine | Ready after 38 s |
+| A page | 60 pictures a second, Polish letters right |
+| The first start of the engine | 11 s, once more than 20 s, before it was moved in front of the first page. Later starts 0.1 to 0.6 s |
+| An upgrade under a running Bridge | The page goes on. A helper that has to start after it gets no permission, and the page says to restart Bridge |
 
 ## Not checked
 
@@ -154,7 +165,7 @@ On 25 December 2026, a PC with Arch, 32 threads, a GTX 1660 Ti and ffmpeg 9.1, r
 - Two graphics cards, and Windows on arm64.
 - A locked computer and a display that is off.
 - Any outside address.
-- Linux: Ubuntu with its restriction of user namespaces and the permission for it, and client certificates that the user installed.
+- Linux: client certificates that the user installed.
 
 ## Wyniki na Windows (21 grudnia 2026)
 

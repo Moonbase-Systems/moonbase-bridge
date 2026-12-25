@@ -49,7 +49,7 @@ Start przy logowaniu: przełącznik w menu ikony. Bez zasobnika: ./install.sh --
 (usługa systemd użytkownika; wtedy przełącznika nie ma).
 
 Aktualizacja: rozpakuj nową paczkę i uruchom ./install.sh. Dane i ustawienia zostają.
-Potem uruchom Bridge ponownie.
+Potem uruchom Bridge ponownie. Na Ubuntu nowe strony internetowe do tego czasu się nie otworzą.
 
 Usuwanie: ~/.local/share/moonbase-bridge/install.sh --uninstall
 (dane zostają; z --purge znikają też dane i logi Bridge, nagrania nigdy).
@@ -105,6 +105,7 @@ Start at login: the switch in the menu of the icon. Without a tray: ./install.sh
 (a systemd user service; it has no switch).
 
 Upgrade: unpack the new package and run ./install.sh. Data and settings stay. Then restart Bridge.
+Until then new web pages do not open on Ubuntu.
 
 Remove: ~/.local/share/moonbase-bridge/install.sh --uninstall
 (data stays; --purge also removes Bridge's data and logs, never recordings).

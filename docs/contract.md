@@ -292,7 +292,7 @@ A newer Bridge may add reasons; Studio shows an unknown one as a general failure
 | `device_busy` | Another program holds the camera, or holds the microphone in exclusive mode. |
 | `permission_denied` | The operating system does not let Bridge use the device, for example the Windows camera or microphone privacy setting. On Linux also a cancelled system dialog, a screen sharing stopped in the system, or a screen that has to be picked again. |
 | `window_ambiguous` | Several windows match the saved one and none is certain. Studio asks the operator to pick again. |
-| `page_failed` | A browser page cannot open or load: the address is refused, no `DOMContentLoaded` within 20 s, or an error page. The message never holds the address. Added in 1.14. |
+| `page_failed` | A browser page cannot open or load: the address is refused, no `DOMContentLoaded` within 20 s (on Linux counted from when the engine is ready, which may take 90 s more), or an error page. The message never holds the address. Added in 1.14. |
 | `browser_crashed` | The browser process or the process of the page was lost. Bridge reopens the page after a wait that grows from 2 s to 60 s. Added in 1.14. |
 
 A newer Bridge may add codes. Studio shows an unknown code as a generic source failure. Bridge sends `source.error` once per source and cause, not every frame. `source.recovered` follows when the source draws again, for example after the missing file arrives. The snapshot carries no errors, so after it Bridge repeats every open `source.error` whose source is in the loaded document, and a Studio that reconnects sees a source that is still broken. A repeat is not a new failure: Studio replaces what it has for that source.
