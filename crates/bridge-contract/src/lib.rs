@@ -22,6 +22,7 @@ mod hotkeys;
 mod ids;
 mod mixer;
 mod preview;
+mod screen;
 mod state;
 mod version;
 
@@ -50,14 +51,15 @@ pub use hello::{
     FEATURE_AUDIO_MIX, FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_BROWSER_SOURCE, FEATURE_CAMERA_CAPTURE,
     FEATURE_DIRECTOR, FEATURE_DIRECTOR_MODULES, FEATURE_GLOBAL_HOTKEYS, FEATURE_MEDIA_CONTROL, FEATURE_MIXER_CONTROL,
     FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING, FEATURE_RECORDING_OPEN_FOLDER,
-    FEATURE_SCENE_PREVIEW, FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW,
-    FEATURE_SOURCE_STILL, FEATURE_SYSTEM_AUDIO, FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE, HealthResponse,
-    RendererInfo,
+    FEATURE_SCENE_PREVIEW, FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE, FEATURE_SCREEN_PICK,
+    FEATURE_SOURCE_PREVIEW, FEATURE_SOURCE_STILL, FEATURE_SYSTEM_AUDIO, FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE,
+    HealthResponse, RendererInfo,
 };
 pub use hotkeys::{HotkeyBinding, HotkeyBindingState, HotkeyKeys, HotkeyModifier, HotkeysSet, HotkeysStatePayload};
 pub use ids::{DeviceId, RequestId, SceneId, SourceId};
 pub use mixer::{MixerSet, MixerTarget};
 pub use preview::PreviewSetScene;
+pub use screen::{ScreenPick, ScreenPickOutcome, ScreenPickTarget, ScreenPickedPayload};
 pub use state::{
     BenchmarkKind, BenchmarkProgress, BenchmarkResult, BenchmarkState, BenchmarkStatePayload, EncoderSpeed, MediaFilm,
     MediaFilmState, MediaStatePayload, MonitorState, MonitorStatePayload, RecordingState, RecordingStatePayload,

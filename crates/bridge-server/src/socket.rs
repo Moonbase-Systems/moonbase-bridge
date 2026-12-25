@@ -433,7 +433,8 @@ fn request_id(frame: &ClientFrame) -> &RequestId {
         | ClientFrame::DirectorModulesInstall { id, .. }
         | ClientFrame::HotkeysSet { id, .. }
         | ClientFrame::PreviewSetScene { id, .. }
-        | ClientFrame::MixerSet { id, .. } => id,
+        | ClientFrame::MixerSet { id, .. }
+        | ClientFrame::ScreenPick { id, .. } => id,
     }
 }
 
@@ -464,6 +465,7 @@ fn command_name(frame: &ClientFrame) -> &'static str {
         ClientFrame::HotkeysSet { .. } => "hotkeys.set",
         ClientFrame::PreviewSetScene { .. } => "preview.setScene",
         ClientFrame::MixerSet { .. } => "mixer.set",
+        ClientFrame::ScreenPick { .. } => "screen.pick",
     }
 }
 

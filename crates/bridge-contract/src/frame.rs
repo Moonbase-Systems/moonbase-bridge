@@ -22,6 +22,7 @@ use crate::hotkeys::{HotkeysSet, HotkeysStatePayload};
 use crate::ids::RequestId;
 use crate::mixer::MixerSet;
 use crate::preview::PreviewSetScene;
+use crate::screen::{ScreenPick, ScreenPickedPayload};
 use crate::state::{
     BenchmarkStatePayload, MediaStatePayload, MonitorStatePayload, RecordingStatePayload, RtmpStatePayload,
     SessionStatePayload,
@@ -66,6 +67,7 @@ pub const CLIENT_COMMANDS: &[&str] = &[
     "hotkeys.set",
     "preview.setScene",
     "mixer.set",
+    "screen.pick",
 ];
 
 /// Payload of a command that takes no parameters.
@@ -181,6 +183,10 @@ pub enum ClientFrame {
     /// Added in 1.21.
     #[serde(rename = "mixer.set")]
     MixerSet { id: RequestId, payload: MixerSet },
+    /// Open the system's dialog that picks a screen or a window. `ack` means the dialog was asked
+    /// for; `screen.picked` carries the answer. Sent with `screen_pick` only. Added in 1.22.
+    #[serde(rename = "screen.pick")]
+    ScreenPick { id: RequestId, payload: ScreenPick },
 }
 
 /// A frame Bridge sends.
@@ -253,6 +259,10 @@ pub enum ServerFrame {
     /// The global hotkeys Bridge holds. Sent with `global_hotkeys` only. Added in 1.19.
     #[serde(rename = "hotkeys.state")]
     HotkeysState { payload: HotkeysStatePayload },
+    /// How a `screen.pick` ended. Sent with `screen_pick` only, not in the snapshot.
+    /// Added in 1.22.
+    #[serde(rename = "screen.picked")]
+    ScreenPicked { payload: ScreenPickedPayload },
 }
 
 /// Failure of [`parse_client_frame`].

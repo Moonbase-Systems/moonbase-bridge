@@ -79,7 +79,7 @@ pub use list::{DeviceBackend, DeviceError, DeviceWatcher, NoDevices, POLL_INTERV
 pub use live::{CapturePath, CpuReason, LiveError, LiveSink, LiveSource, LiveStatus, PathChoice, choose_path};
 pub use loopback_state::LoopbackState;
 pub use manager::{LINGER, RECOVERY_DELAYS, RETRY, Session, SessionFactory, SessionKey, SourceManager, Subscription};
-pub use pick::{CaptureSupport, PORTAL_ID_PREFIX};
+pub use pick::{CaptureSupport, PORTAL_ID_PREFIX, PickError, PickTarget, PickedScreen, ScreenPicker};
 pub use preview::{PreviewDemand, PreviewLease, PreviewPace, PreviewPath, PreviewPicture, preview_size};
 pub use share::{GpuShareSlot, is_device_removed};
 pub use sync_test::{

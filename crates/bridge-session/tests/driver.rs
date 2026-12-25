@@ -9,9 +9,10 @@ use std::time::Duration;
 use bridge_contract::{
     CONTRACT_VERSION, Capabilities, ClientFrame, ClientHello, ClientInfo, DevicePlatform, DevicesList, Empty,
     ErrorCode, MediaAction, MediaControl, MediaFilm, MediaFilmState, OverlayVoiceGain, OverlayVoiceStart,
-    OverlayVoiceStop, ProgramSetScene, ProjectBlob, ProjectUpdate, RecordingState, RtmpState, SceneId, ServerFrame,
-    SessionLoad, SessionState, WindowInfo,
+    OverlayVoiceStop, ProgramSetScene, ProjectBlob, ProjectUpdate, RecordingState, RtmpState, SceneId, ScreenPick,
+    ScreenPickOutcome, ScreenPickTarget, ServerFrame, SessionLoad, SessionState, WindowInfo, source_error_code,
 };
+use bridge_platform::{LiveError, PickError, PickTarget, PickedScreen, ScreenPicker};
 use bridge_server::{Config, Server};
 use bridge_session::{
     Clock, Films, LiveMix, NoOutput, OverlayVoices, ProgramView, RecorderCommand, RecorderEvent, RecorderReporter,
@@ -760,6 +761,105 @@ async fn windows_list_answers_with_what_the_lister_finds() {
         ServerFrame::WindowsListed { payload } => assert_eq!(payload.windows, vec![chrome]),
         other => panic!("expected windows.listed, got {other:?}"),
     }
+}
+
+/// A dialog that answers with what the test queued, in order.
+struct FakePicker(Mutex<Vec<Result<PickedScreen, PickError>>>);
+
+impl ScreenPicker for FakePicker {
+    fn pick(&self, target: PickTarget) -> Result<PickedScreen, PickError> {
+        let answer = self.0.lock().expect("answers").remove(0);
+        if let Ok(picked) = &answer {
+            assert_eq!(picked.target, target);
+        }
+        answer
+    }
+}
+
+#[tokio::test]
+async fn a_screen_pick_is_acked_and_then_answered_with_screen_picked() {
+    let picked = PickedScreen {
+        id: "portal:0123456789abcdef0123456789abcdef".to_owned(),
+        target: PickTarget::Window,
+        width: Some(1280),
+        height: Some(720),
+    };
+    let failed = LiveError {
+        code: source_error_code::UNSUPPORTED,
+        message: "no portal".to_owned(),
+    };
+    let dialog = Arc::new(FakePicker(Mutex::new(vec![
+        Ok(picked.clone()),
+        Err(PickError::Busy),
+        Err(PickError::Cancelled),
+        Err(PickError::Failed(failed)),
+    ])));
+    let (server, _) = Server::bind(config(), move |publisher| {
+        SessionApp::new(publisher, test_clock(), |_| NoOutput).with_screen_picker(dialog)
+    })
+    .await
+    .expect("bind");
+    let addr = server.local_addr();
+    let (stop, stopped) = oneshot::channel();
+    tokio::spawn(async move {
+        let _ = server
+            .serve(async move {
+                let _ = stopped.await;
+            })
+            .await;
+    });
+    let running = Running {
+        addr,
+        stop: Some(stop),
+        program: None,
+        live_mix: None,
+    };
+    // No document is loaded: the command is valid in every state of the session.
+    let (mut studio, _) = Client::open(&running).await;
+    let mut answers = Vec::new();
+    for _ in 0..4 {
+        let id = studio
+            .send(|id| ClientFrame::ScreenPick {
+                id,
+                payload: ScreenPick {
+                    target: ScreenPickTarget::Window,
+                },
+            })
+            .await;
+        studio.expect_ack(&id).await;
+        match studio.frame().await {
+            ServerFrame::ScreenPicked { payload } => {
+                assert_eq!(payload.command_id.as_ref(), id);
+                answers.push(payload);
+            }
+            other => panic!("expected screen.picked, got {other:?}"),
+        }
+    }
+    assert_eq!(answers[0].outcome, ScreenPickOutcome::Picked);
+    assert_eq!(answers[0].display_id.as_deref(), Some(picked.id.as_str()));
+    assert_eq!(answers[0].capture_target, Some(ScreenPickTarget::Window));
+    assert_eq!((answers[0].width, answers[0].height), (Some(1280), Some(720)));
+    assert_eq!(answers[1].outcome, ScreenPickOutcome::Busy);
+    assert_eq!(answers[2].outcome, ScreenPickOutcome::Cancelled);
+    assert_eq!(answers[2].display_id, None);
+    assert_eq!(answers[3].outcome, ScreenPickOutcome::Failed);
+    assert_eq!(answers[3].code.as_deref(), Some(source_error_code::UNSUPPORTED));
+    assert_eq!(answers[3].message.as_deref(), Some("no portal"));
+}
+
+#[tokio::test]
+async fn without_a_picker_screen_pick_is_not_supported() {
+    let running = start(false).await;
+    let (mut studio, _) = Client::open(&running).await;
+    let id = studio
+        .send(|id| ClientFrame::ScreenPick {
+            id,
+            payload: ScreenPick {
+                target: ScreenPickTarget::Display,
+            },
+        })
+        .await;
+    studio.expect_error(&id, ErrorCode::NotSupported).await;
 }
 
 // --- The recorder behind the socket ----------------------------------------------------------
