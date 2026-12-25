@@ -12,6 +12,8 @@ use crate::PickTarget;
 pub(in crate::linux) enum Answer {
     /// A session with a new token.
     Start,
+    /// A session whose portal says that this was picked, whatever was asked for.
+    StartWith(PickTarget),
     /// A session of a portal without tokens.
     StartWithoutToken,
     /// A new token, but no stream.
@@ -117,6 +119,10 @@ impl Portal for FakePortal {
             Ok(PortalStream {
                 node: *lock(&self.0.node),
                 size: Some((1280, 720)),
+                target: match answer {
+                    Answer::StartWith(target) => Some(target),
+                    _ => None,
+                },
                 remote: None,
             })
         };

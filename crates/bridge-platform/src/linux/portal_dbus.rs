@@ -295,12 +295,18 @@ async fn start(bus: Arc<Bus>, request: StartRequest) -> Result<Started, PortalFa
                 .size()
                 .and_then(|(width, height)| Some((u32::try_from(width).ok()?, u32::try_from(height).ok()?)))
                 .filter(|(width, height)| *width > 0 && *height > 0);
+            let target = match stream.source_type() {
+                Some(SourceType::MONITOR) => Some(PickTarget::Display),
+                Some(SourceType::WINDOW) => Some(PickTarget::Window),
+                _ => None,
+            };
             proxy
                 .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
                 .await
                 .map(|remote| PortalStream {
                     node: stream.pipe_wire_node_id(),
                     size,
+                    target,
                     remote: Some(remote),
                 })
                 .map_err(|error| failure(&error))

@@ -51,6 +51,16 @@ fn a_pick_gives_a_portal_id_and_stores_the_token() {
     assert_ne!(again.id, picked.id);
 }
 
+/// The dialog of Hyprland offers screens and windows whatever was asked for.
+#[test]
+fn a_pick_says_what_was_picked_and_not_what_was_asked_for() {
+    let (broker, portal) = broker(PARK);
+    portal.answer(Answer::StartWith(PickTarget::Display));
+    let picked = broker.pick(PickTarget::Window).unwrap();
+    assert_eq!(picked.target, PickTarget::Display);
+    assert_eq!(broker.tokens().get(&picked.id).unwrap().target(), PickTarget::Display);
+}
+
 #[test]
 fn without_a_token_the_portal_is_not_asked() {
     let (broker, portal) = broker(PARK);

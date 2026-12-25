@@ -85,6 +85,9 @@ pub(super) struct StartRequest {
 pub(super) struct PortalStream {
     pub(super) node: u32,
     pub(super) size: Option<(u32, u32)>,
+    /// What the operator picked, when the portal says it. It can differ from what was asked for:
+    /// the dialog of Hyprland offers screens and windows whatever the request says.
+    pub(super) target: Option<PickTarget>,
     /// The connection the portal opened. `None` connects to the daemon of this session, as the
     /// tests do.
     pub(super) remote: Option<OwnedFd>,
@@ -298,9 +301,11 @@ impl Broker {
 
     /// Stores the token of a started session, then looks at its stream.
     fn settle(&self, id: &str, target: PickTarget, started: Started) -> Result<Connection, PortalFailure> {
-        let size = started.stream.as_ref().ok().and_then(|stream| stream.size);
+        let stream = started.stream.as_ref().ok();
+        let size = stream.and_then(|stream| stream.size);
+        let picked = stream.and_then(|stream| stream.target).unwrap_or(target);
         if let Some(token) = started.token {
-            self.tokens.put(id, token, target, size);
+            self.tokens.put(id, token, picked, size);
         }
         // Registered after the token is stored: a share stopped already deletes it at once.
         let tokens = Arc::clone(&self.tokens);
@@ -386,11 +391,12 @@ impl Broker {
             }
         })?;
         let size = connection.stream.size;
+        let picked = connection.stream.target.unwrap_or(target);
         self.park(id.clone(), cursor, connection);
-        tracing::info!(source = %id, ?target, "picked in the system's dialog");
+        tracing::info!(source = %id, asked = ?target, ?picked, "picked in the system's dialog");
         Ok(PickedScreen {
             id,
-            target,
+            target: picked,
             width: size.map(|size| size.0),
             height: size.map(|size| size.1),
         })
