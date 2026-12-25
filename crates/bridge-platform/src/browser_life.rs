@@ -2,8 +2,8 @@
 //! reloads, how long a failed page waits before it opens again, which environment an event
 //! belongs to, and whether a page still answers. The Windows engine acts on what these say.
 #![cfg_attr(
-    not(windows),
-    allow(dead_code, reason = "used by the Windows engine; tested everywhere")
+    not(any(windows, target_os = "linux")),
+    allow(dead_code, reason = "used by the browser engines; tested everywhere")
 )]
 
 use std::collections::HashMap;
@@ -182,12 +182,14 @@ impl<K: Hash + Eq> Waits<K> {
 
 /// Which browser environment an event belongs to. A late event of a lost environment must not drop
 /// the one that was made after it.
+#[cfg_attr(not(windows), allow(dead_code, reason = "the Linux engine numbers its helpers"))]
 #[derive(Debug, Default)]
 pub(crate) struct Epoch {
     current: u64,
     alive: bool,
 }
 
+#[cfg_attr(not(windows), allow(dead_code, reason = "the Linux engine numbers its helpers"))]
 impl Epoch {
     /// A new environment is being made. Its pages carry the number returned.
     pub(crate) fn created(&mut self) -> u64 {

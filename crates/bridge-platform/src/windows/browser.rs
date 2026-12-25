@@ -78,6 +78,7 @@ use windows_numerics::Vector2;
 use super::browser_guard::{self, Rules};
 use super::capture::{FrameGate, Quiescer, Running, failure, start_gated};
 use crate::browser::{BROWSER_CRASHED, BrowserKey, BrowserSettings, PAGE_FAILED, process_failure};
+use crate::browser_data::prepare_data_folder;
 use crate::browser_life::{Epoch, PageLife, Ping, Reload, ScriptPing, Waits};
 use crate::frame::GpuShare;
 use crate::live::{CapturePath, CpuReason, LiveError, LiveSink, LiveStatus};
@@ -779,7 +780,7 @@ fn pump_messages() {
 impl Engine {
     fn new(settings: &BrowserSettings, timing: Timing, shared: Arc<Shared>) -> windows::core::Result<Self> {
         // Before anything of the browser exists: nothing of an earlier run stays.
-        if let Err(error) = browser_guard::prepare_data_folder(&settings.data_folder) {
+        if let Err(error) = prepare_data_folder(&settings.data_folder) {
             tracing::warn!(%error, "the browser data folder was not emptied");
             return Err(windows::core::Error::new(
                 windows::Win32::Foundation::E_ACCESSDENIED,

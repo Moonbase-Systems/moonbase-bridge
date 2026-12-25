@@ -26,12 +26,9 @@
 //! | user data | InPrivate controller, folder emptied at the start of the browser thread |
 //! | crash dumps | `IsCustomCrashReportingEnabled`: kept on this PC |
 
-use std::io::{Error, ErrorKind};
-use std::path::{Component, Path};
 use std::rc::Rc;
 #[cfg(test)]
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use bridge_project::address_origin;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -55,7 +52,9 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::IStream;
 use windows::core::{PWSTR, w};
 
-use crate::browser::{check_address, check_frame_address, points_at_bridge};
+use bridge_pages::points_at_bridge;
+
+use crate::browser::{check_address, check_frame_address};
 
 /// What the rules need to know about the page and about Bridge.
 pub(super) struct Rules {
@@ -92,114 +91,6 @@ pub(super) fn request_controller(
         options.SetIsInPrivateModeEnabled(true)?;
         environment.CreateCoreWebView2CompositionControllerWithOptions(window, &options, handler)
     }
-}
-
-// ------------------------------------------------------------------------------------------------
-// The user data folder.
-
-/// The file that marks a folder as the one this program made for the browser.
-const MARKER: &str = ".moonbase-browser-data";
-
-/// Empties the user data folder before the browser starts, and makes it if it is not there.
-///
-/// Only an own folder is emptied: it holds the marker file, or nothing at all. The path must be
-/// absolute, without `.` or `..`, and not a root; the folder itself may not be a link. Inside, a
-/// link (a junction or a symbolic link) is removed and never followed.
-pub(super) fn prepare_data_folder(folder: &Path) -> std::io::Result<()> {
-    let refuse = |why: &str| Err(Error::new(ErrorKind::InvalidInput, why.to_owned()));
-    if folder.as_os_str().is_empty() {
-        return refuse("the data folder has no path");
-    }
-    if !folder.is_absolute() {
-        return refuse("the data folder path is not absolute");
-    }
-    if folder
-        .components()
-        .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
-    {
-        return refuse("the data folder path holds . or ..");
-    }
-    if folder.parent().is_none() {
-        return refuse("the data folder is a root");
-    }
-    let marker = folder.join(MARKER);
-    match std::fs::symlink_metadata(folder) {
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            std::fs::create_dir_all(folder)?;
-            return std::fs::write(&marker, b"");
-        }
-        Err(error) => return Err(error),
-        Ok(meta) => {
-            if is_link(&meta) || !meta.is_dir() {
-                return refuse("the data folder is a link or not a folder");
-            }
-        }
-    }
-    let own = std::fs::symlink_metadata(&marker).is_ok_and(|meta| meta.is_file() && !is_link(&meta));
-    if !own && std::fs::read_dir(folder)?.next().is_some() {
-        return Err(Error::new(
-            ErrorKind::PermissionDenied,
-            "the data folder is not empty and was not made for the browser",
-        ));
-    }
-    // A leftover browser process may hold a file for a moment.
-    let mut tries = 0;
-    loop {
-        match empty(folder, true) {
-            Ok(()) => break,
-            Err(error) if tries >= 5 => return Err(error),
-            Err(_) => {
-                tries += 1;
-                std::thread::sleep(Duration::from_millis(200));
-            }
-        }
-    }
-    std::fs::write(&marker, b"")
-}
-
-/// A symbolic link, a junction or any other reparse point.
-fn is_link(meta: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
-/// A link that stands for a folder: a junction or a symbolic link to one. It goes with `remove_dir`.
-fn is_directory_link(meta: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-    meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0
-}
-
-/// Removes what is in `folder`, and keeps the marker of the top folder.
-fn empty(folder: &Path, top: bool) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(folder)? {
-        let entry = entry?;
-        if top && entry.file_name() == MARKER {
-            continue;
-        }
-        let path = entry.path();
-        let meta = std::fs::symlink_metadata(&path)?;
-        if is_link(&meta) {
-            // The link itself, never what it points at.
-            if is_directory_link(&meta) {
-                std::fs::remove_dir(&path)?;
-            } else {
-                std::fs::remove_file(&path)?;
-            }
-        } else if meta.is_dir() {
-            empty(&path, false)?;
-            std::fs::remove_dir(&path)?;
-        } else if std::fs::remove_file(&path).is_err() {
-            // A read only file: this module is for Windows, where that is all `set_readonly` does.
-            let mut permissions = meta.permissions();
-            #[allow(clippy::permissions_set_readonly_false, reason = "Windows only")]
-            permissions.set_readonly(false);
-            let _ = std::fs::set_permissions(&path, permissions);
-            std::fs::remove_file(&path)?;
-        }
-    }
-    Ok(())
 }
 
 // ------------------------------------------------------------------------------------------------

@@ -7,16 +7,16 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bridge_contract::source_error_code;
 use pipewire::channel;
 
 use super::pipewire_video::{self, Quit, Source};
 use super::portal::{self, Broker};
+use crate::preview::CpuPreview;
 use crate::{
-    CapturePath, CpuReason, LiveError, LiveSink, LiveStatus, MediaClock, PORTAL_ID_PREFIX, PreviewPace, PreviewPath,
-    PreviewPicture, Session, VideoFrame,
+    CapturePath, CpuReason, LiveError, LiveSink, LiveStatus, MediaClock, PORTAL_ID_PREFIX, Session, VideoFrame,
 };
 
 /// How long a failed stream waits for the portal to say that the share was stopped: the two
@@ -58,11 +58,9 @@ pub(super) struct Output {
 #[derive(Default)]
 struct OutputState {
     stopped: bool,
-    pace: PreviewPace,
     /// The sequence of the newest frame of this session.
     newest: Option<u64>,
-    /// The frame and width of the newest preview picture.
-    previewed: Option<(u64, u32)>,
+    preview: CpuPreview,
 }
 
 impl Output {
@@ -83,7 +81,7 @@ impl Output {
         let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let frame = VideoFrame::bgra(seq, MediaClock::now_ns(), width, height, width as usize * 4, bgra);
         state.newest = Some(seq);
-        self.preview(&mut state, &frame);
+        state.preview.offer(&self.sink, &frame);
         self.sink.publish(frame);
     }
 
@@ -97,32 +95,8 @@ impl Output {
         if let Some(frame) = self.sink.frame()
             && state.newest == Some(frame.seq)
         {
-            self.preview(&mut state, &frame);
+            state.preview.offer(&self.sink, &frame);
         }
-    }
-
-    fn preview(&self, state: &mut OutputState, frame: &VideoFrame) {
-        let Some(demand) = self.sink.preview_demand() else {
-            return;
-        };
-        if state.previewed == Some((frame.seq, demand.width)) || !state.pace.take(Instant::now(), demand.fps) {
-            return;
-        }
-        let Some((width, height, rgba)) = frame.downscaled_rgba(demand.width) else {
-            return;
-        };
-        state.previewed = Some((frame.seq, demand.width));
-        self.sink.publish_preview(PreviewPicture {
-            seq: frame.seq,
-            captured_ns: frame.captured_ns,
-            ready_ns: MediaClock::now_ns(),
-            width,
-            height,
-            rgba,
-            gpu_resize_ns: 0,
-            readback_ns: 0,
-            path: PreviewPath::Cpu,
-        });
     }
 
     fn fail(&self, error: LiveError) {
