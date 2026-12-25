@@ -84,9 +84,22 @@ pub(crate) fn available() -> bool {
 }
 
 /// The portal on the connection of the process.
-async fn connect(bus: &Bus) -> io::Result<GlobalShortcuts> {
+pub(super) async fn connect(bus: &Bus) -> io::Result<GlobalShortcuts> {
     let connect = async {
         let connection = bus.connection().await.map_err(io::Error::other)?;
+        // `ashpd` makes its proxy also where the portal lacks the interface; only an answer of
+        // the interface itself says that it is there.
+        ashpd::zbus::Proxy::new(
+            &connection,
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.GlobalShortcuts",
+        )
+        .await
+        .map_err(io::Error::other)?
+        .get_property::<u32>("version")
+        .await
+        .map_err(io::Error::other)?;
         GlobalShortcuts::with_connection(connection)
             .await
             .map_err(io::Error::other)
