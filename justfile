@@ -57,10 +57,23 @@ run *args:
 hooks:
     prek run --all-files
 
+# --- Linux desktop ------------------------------------------------------------
+# These need a real desktop session with a screen cast portal; WSL has none.
+
 # Linux: open a camera, print its formats and the real frame rate, and save the last frame as camera.png
 [linux]
 camera-linux camera="0" seconds="15" width="1920" height="1080" fps="30":
     cargo run -p bridge-platform --example camera -- {{ camera }} {{ seconds }} {{ width }} {{ height }} {{ fps }}
+
+# Pick a screen or a window in the system's dialog, capture it twice (the second time without a dialog), and save screen.png
+[linux]
+screen-linux target="display" seconds="10":
+    cargo run -p bridge-platform --example pick -- {{ target }} {{ seconds }}
+
+# The PipeWire tests of screen capture. Needs a running PipeWire and WirePlumber, not a portal
+[linux]
+pw-test-screen:
+    BRIDGE_PIPEWIRE_TEST=1 cargo nextest run -p bridge-platform --run-ignored only -E 'test(pipewire_)'
 
 # --- Windows from WSL ---------------------------------------------------------
 # WSL cannot see cameras, screens or WASAPI devices. These recipes cross-compile
