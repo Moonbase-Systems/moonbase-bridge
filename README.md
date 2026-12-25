@@ -13,7 +13,7 @@ Studio works on its own (**Standalone**): edit, undo, and save. With Bridge runn
 
 From stage 11, Bridge also runs the automatic director: it picks one of the scenes the operator marked in Studio, from microphone levels and camera frames. The director does not write the project. Its failure turns automatic switching off and does not stop the program.
 
-> **Status (25 December 2026):** [release 0.3.0](https://github.com/Moonbase-Systems/moonbase-bridge/releases/latest) for Windows x64 is out (contract 1.17). `dev` is at contract 1.21. On Windows Bridge renders and mixes the program, streams, records, plays web pages and runs the director. On Linux it builds and passes its tests, but opens no devices yet. What is left is in [`docs/plan.md`](./docs/plan.md) (Polish). Work is tracked in Linear, project **MoonBase Bridge**.
+> **Status (25 December 2026):** [release 0.3.0](https://github.com/Moonbase-Systems/moonbase-bridge/releases/latest) for Windows x64 is out (contract 1.17). The code is at contract 1.22. On Windows Bridge renders and mixes the program, streams, records, plays web pages and runs the director. On Linux everything but web pages is built and passes automated tests; it has not been tried with real devices and desktops yet. What is left is in [`docs/plan.md`](./docs/plan.md) (Polish). Work is tracked in Linear, project **MoonBase Bridge**.
 >
 > **New to the code?** Start with the map: [`docs/README.md`](./docs/README.md).
 
@@ -24,7 +24,7 @@ From stage 11, Bridge also runs the automatic director: it picks one of the scen
 | Windows 10 / 11 | x64 | Released. `ffmpeg.exe` ships with the package. arm64 is only built by CI on `main` |
 | Linux | x64, arm64 | Package ready, not released yet. glibc 2.39 or newer, PipeWire, Vulkan, `ffmpeg` |
 
-The two systems do **not** have the same features. All device code is for Windows. On Linux Bridge renders and streams what needs no device (shapes, text, images, films, without the program mix), and cameras, screens, windows, web pages, microphones, the headphone monitor, the director, global hotkeys and the tray are missing. The Linux plan is in [`docs/linux-plan.md`](./docs/linux-plan.md). Device ids are platform-specific, so a project moved between Windows and Linux needs its cameras assigned again.
+The two systems do **not** have the same features. Web pages are missing on Linux. Screens and windows are picked in the dialog of the desktop there, not from a list, and updates are installed by hand. The Linux plan is in [`docs/linux-plan.md`](./docs/linux-plan.md), and the trials on a real desktop that are still to be done are in [`docs/linux-trial.md`](./docs/linux-trial.md) (both Polish). Device ids are platform-specific, so a project moved between Windows and Linux needs its cameras assigned again.
 
 ## Install on Linux
 
@@ -69,7 +69,7 @@ It installs into `~/.local` and downloads nothing. Run it again from a newer pac
   sudo apt install libpipewire-0.3-dev libclang-dev pkg-config
   ```
 
-  The Linux program will load `libpipewire-0.3.so.0` at run time once it captures screens or audio; a desktop with PipeWire has it.
+  The Linux program needs `libpipewire-0.3.so.0` to start; a desktop with PipeWire has it.
 - On Linux, to use cameras the user that runs Bridge must be able to open `/dev/video*`, which usually means being in the `video` group: `sudo usermod -aG video "$USER"`, then sign in again. Without access the camera is not listed and the log says why.
 
 ### Running
@@ -285,10 +285,10 @@ The project document format is owned by Studio (`ProjectFile`, Studio writes `fo
 | --- | --- |
 | Async runtime and local transport | Tokio, Axum (HTTP + WebSocket on 127.0.0.1), Serde |
 | Rendering | wgpu (D3D12 on Windows, Vulkan on Linux), glyphon for text |
-| Cameras | Media Foundation (`windows` crate). Linux, planned: V4L2 (`v4l`) |
-| Screen capture | Windows.Graphics.Capture (`windows` crate). Linux, planned: xdg-desktop-portal ScreenCast + PipeWire (`ashpd`, `pipewire`) |
+| Cameras | Media Foundation (`windows` crate). Linux: V4L2 (`v4l`) |
+| Screen capture | Windows.Graphics.Capture (`windows` crate). Linux: xdg-desktop-portal ScreenCast and PipeWire (`ashpd`, `pipewire`) |
 | Web pages | Microsoft Edge WebView2, captured by Windows.Graphics.Capture |
-| Audio | WASAPI (`windows` crate) and an in-house DSP chain (EQ, compressor, limiter, gate) |
+| Audio | WASAPI (`windows` crate), on Linux PipeWire (`pipewire`), and an in-house DSP chain (EQ, compressor, limiter, gate) |
 | Face detection | ONNX Runtime and UltraFace, downloaded only on request |
 | Encoding and RTMP | an `ffmpeg` child process fed with raw frames and PCM |
 

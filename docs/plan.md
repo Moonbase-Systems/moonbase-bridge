@@ -2,7 +2,7 @@
 
 Bridge to proces w Rust bez okna (na Windows z ikoną w zasobniku). Studio edytuje dokument, Bridge go wykonuje: jeden Program Output, miks, RTMP przez FFmpeg. Termin był 18 grudnia 2026. Mapa kodu i dokumentów: [README.md](./README.md). Zadania są w Linearze, projekt **MoonBase Bridge**. Zasady są w [architecture.md](./architecture.md), [decisions.md](./decisions.md) i w ADR-010 w `moonbase-studio-web`.
 
-Stan na 25 grudnia 2026: etapy 1–10 są zamknięte na Windows, a etap 11 (realizator, instalator, zasobnik, skróty globalne, podgląd następnej sceny) jest zrobiony po stronie Bridge. Próby realizatora z ludźmi i kamerami jeszcze nie było. Wydania 0.1.0, 0.1.1, 0.2.0 i 0.3.0 (kontrakt `1.17`) wyszły 21 grudnia. Na `dev` jest kontrakt `1.21`, jeszcze niewydany. Urządzeń na Linuksie nie ma ([linux-plan.md](./linux-plan.md)). Co zostało: rozdział 11.
+Stan na 25 grudnia 2026: etapy 1–10 są zamknięte na Windows, a etap 11 (realizator, instalator, zasobnik, skróty globalne, podgląd następnej sceny) jest zrobiony po stronie Bridge. Próby realizatora z ludźmi i kamerami jeszcze nie było. Wydania 0.1.0, 0.1.1, 0.2.0 i 0.3.0 (kontrakt `1.17`) wyszły 21 grudnia. Kod jest na kontrakcie `1.22`, jeszcze niewydanym. Linux ma kamery, ekran, dźwięk, realizatora, zasobnik, skróty i paczkę ([linux-plan.md](./linux-plan.md)); brakuje stron internetowych i prób na prawdziwym pulpicie ([linux-trial.md](./linux-trial.md)). Co zostało: rozdział 11.
 
 Kolejność idzie dwoma szkieletami „od końca do końca”. Najpierw Studio widzi żywy Bridge. Potem Bridge publikuje planszę testową na RTMP. Render, kamery i miks wchodzą dopiero do działającej rury.
 
@@ -107,7 +107,7 @@ Zamknięty na Windows 14 grudnia 2026: kamień milowy sprawdzony (RX 9070 XT), 2
 - [x] Najpierw Windows: lista kamer z Media Foundation, `deviceId` to symbolic link. Klatki do renderu.
 - [x] Lista wejść i wyjść audio z Windows (`IMMDeviceEnumerator`, `windows/audio.rs`; pierwotnie planowany `cpal` nie jest używany).
 - [x] Ekran: Windows.Graphics.Capture.
-- [ ] Linux: V4L2 (`/dev/v4l/by-id/...`), portal ScreenCast + PipeWire z tokenem przywrócenia.
+- [x] Linux: V4L2 (`/dev/v4l/by-id/...`), portal ScreenCast + PipeWire z tokenem przywrócenia. Bez próby na prawdziwym sprzęcie.
 - [x] Studio: wybór `deviceId` kamery, `displayId`, okna i mikrofonu z listy Bridge.
 - [x] Utrata źródła to błąd źródła. Reszta programu rysuje się dalej.
 
@@ -143,7 +143,7 @@ Kolejność proponowana, do uzgodnienia z właścicielem.
 3b. **Ikona w zasobniku i aktualizacja jednym kliknięciem** ([stage-11-tray.md](./stage-11-tray.md), ADR-017). Zrobione: nowy crate `bridge-tray`, menu po polsku i angielsku z „Zatrzymaj transmisję” i „Zatrzymaj nagrywanie”, sprawdzanie wydań na GitHub co dobę, pobranie z sumą kontrolną i instalator uruchamiany z `/LAUNCH` i `/WAITPID`, opcje `--no-tray` i `--no-update-check`. Testy: `just test` 1388 zaliczonych (12 pominiętych), `smoke-win` 17 z 17, `installer-check-win` w trybie `--failure-path` 143 z 143. Zostaje: oko właściciela na ikonę, menu i dymki, prawdziwa aktualizacja między dwiema opublikowanymi wersjami, podpis aktualizacji.
 4. **Kreator, część C i D.** Wybór karty renderera w czasie pracy z plikiem ustawień Bridge, potem test łącza z Twitchem (zasady ustalone, kodu nie ma: [stage-10-benchmark.md](./stage-10-benchmark.md), „Zaplanowane, niezbudowane”). Na tym komputerze da się sprawdzić tylko przełączenie na kartę programową.
 5. **Dźwięk źródła `browser`.** Dźwięk strony w miksie Program ze sterowaną głośnością (funkcja `browser_audio`). Przed publicznym użyciem decyzja właściciela, czy WebView2 przenieść do osobnego procesu, i czy wyłączyć SmartScreen dla stron. Ręcznie: zablokowany ekran i wygaszony monitor przy stronie na Program.
-6. **Linux** według [linux-plan.md](./linux-plan.md): kamery V4L2, ekran przez portal i PipeWire, dźwięk z etapu 9, paczki `linux-x64` i `linux-arm64`. Paczka `windows-arm64` przy okazji CI.
+6. **Linux** według [linux-plan.md](./linux-plan.md): zostały strony internetowe, próby z [linux-trial.md](./linux-trial.md) i pierwsze wydanie paczek `linux-x64` i `linux-arm64`. Paczka `windows-arm64` przy okazji CI.
 7. **Automatyczny realizator** (etap 11, ADR-016, [stage-11-director.md](./stage-11-director.md)). Zrobione A–J, K6, K8 i K7 (podgląd następnej sceny, kontrakt 1.20; bez pomiaru na Windows): mowa, zasłonięta kamera, pakiet twarzy do pobrania, automat z wyborem operatora i wstrzymaniem (także przyciskiem, `director.pause`), kontrakt 1.15–1.20. W wydaniu 0.2.0 jest część do 1.17. Awaria realizatora nie gasi RTMP. **Zostaje próba** z trzema kamerami i dwiema osobami według [stage-11-director-trial.md](./stage-11-director-trial.md) (progi i czasy to na razie szacunki), pomiar podglądu i ręczne listy K6, K7 i K8b.
 7a. **Suwaki i miniatury na żywo** (STU-91, kontrakt 1.21). Zrobione po stronie Bridge: `mixer.set` zmienia głośność, balans i wyciszenie w około 20 ms bez rewizji dokumentu, a `GET /sources/{id}.jpg` daje jedną klatkę źródła na klawisz pulpitu. Opis: [contract.md](./contract.md).
 8. **Sprzęt, którego tu nie ma.** NVENC i QSV (nagrywanie i transmisja, limit sesji NVENC), opóźnienie słuchawek Bluetooth, laptop z dwiema kartami.

@@ -2,7 +2,7 @@
 
 Cel: Bridge na Linuksie robi to samo co na Windows (ADR-001). Plan obejmuje całość: kamery, ekran i okna, dźwięk, realizatora, zasobnik, skróty, paczkę i strony internetowe.
 
-**Stan na 25 grudnia 2026:** zakres potwierdzony przez właściciela („wszystkie punkty”). Kod powstaje na gałęzi `feature/linux` od `dev` (`6af6e0a`). Na prawdziwym Linuksie sprawdza Mateusz. Lista prób jest na końcu.
+**Stan na 25 grudnia 2026:** zakres potwierdzony przez właściciela („wszystkie punkty”). Części L0–L6 są zrobione i mają testy automatyczne, L7 (strony internetowe) jest w toku. Na prawdziwym Linuksie sprawdza Mateusz według [linux-trial.md](./linux-trial.md).
 
 ## Części i kolejność
 
@@ -29,7 +29,8 @@ Rozdziały od „Zanim zaczniesz” do „Sprawdzenie” opisują L0–L2 (dawne
 
 ### L3: dźwięk
 
-- Jeden wątek `pipewire` z rejestrem dla całego procesu. Urządzenie to `node.name`. Wejścia: `Audio/Source`, wyjścia: `Audio/Sink`, domyślne z metadanych `default`.
+- **Odstępstwo od planu:** każda sesja, wyjście i lista urządzeń ma własne połączenie z PipeWire i własny wątek, zamiast jednego wspólnego. Awaria albo restart demona dotyczy wtedy jednego miejsca. Własne strumienie Bridge rozpoznaje po znaczniku instancji i numerze procesu, nie po połączeniu.
+- Urządzenie to `node.name`. Wejścia: `Audio/Source`, wyjścia: `Audio/Sink`, domyślne z metadanych `default`.
 - Mikrofon: strumień z `target.object`, F32, natywna liczba kanałów, do istniejącego `AudioSink`. Czas pakietu z `pw_stream_get_time_n`, przeliczony na `MediaClock`.
 - Odsłuch: implementacja `AudioOutputFactory`. `OutputFeed::fill` już dziś nie alokuje i nie blokuje, więc może działać w wątku czasu rzeczywistego PipeWire.
 - **Dźwięk systemu bez odsłuchu Bridge:** własny węzeł przechwytywania, do którego Bridge łączy porty każdego strumienia `Stream/Output/Audio` poza strumieniami własnego procesu. Nowe strumienie dochodzą z rejestru. To odpowiednik „process loopback z wykluczeniem” z Windows.
@@ -386,16 +387,6 @@ ffmpeg -re -f lavfi -i testsrc2=size=1280x720:rate=30 -pix_fmt yuyv422 -f v4l2 /
 - DMA-BUF z PipeWire do Vulkana.
 - Test portalu z atrapą D-Bus.
 
-## Próby na prawdziwym Linuksie (Mateusz)
+## Próby na prawdziwym Linuksie
 
-Listę prób ekranu i kamer podaje rozdział „Tylko na Linuksie z pulpitem”. Dochodzą:
-
-- Mikrofon, dźwięk systemu i odsłuch naraz. Odsłuchu nie słychać w programie.
-- Program uruchomiony w trakcie transmisji też słychać w dźwięku systemu.
-- Zmiana domyślnego wyjścia i odłączenie mikrofonu w trakcie.
-- Obraz i dźwięk zgodne w czasie (`--av-sync-test`).
-- Realizator z dwoma mikrofonami i dwiema kamerami.
-- Kodowanie na karcie (`h264_vaapi` albo `h264_nvenc`), także z dwiema kartami.
-- Zasobnik i skróty w KDE i GNOME.
-- Instalacja, autostart i odinstalowanie paczki.
-- Transmisja przez godzinę: `speed` 1,0, stała pamięć, bez spóźnionych klatek (STU-67).
+Pełna lista z miejscem na wyniki: [linux-trial.md](./linux-trial.md).

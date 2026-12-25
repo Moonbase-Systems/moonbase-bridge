@@ -91,7 +91,7 @@ Outside `crates/`:
 
 **Historical records.** They tell how a stage was planned, built and measured. The decisions in them still hold unless a later document says otherwise, but "today" in them means the day they were written: [stage-4-5-project-session.md](./stage-4-5-project-session.md), [stage-6-encoder.md](./stage-6-encoder.md), [stage-7-render.md](./stage-7-render.md), [stage-8-devices.md](./stage-8-devices.md), [stage-9-audio.md](./stage-9-audio.md), [stage-10-transitions.md](./stage-10-transitions.md), [stage-10-recording.md](./stage-10-recording.md), [stage-10-visual-audio.md](./stage-10-visual-audio.md), [stage-10-benchmark.md](./stage-10-benchmark.md), [stage-10-release.md](./stage-10-release.md). All are Polish.
 
-**A plan that is not built:** [linux-plan.md](./linux-plan.md) (Polish). Bridge builds and is tested on Linux, but it has no cameras, screens, audio devices or pages there.
+**Linux:** [linux-plan.md](./linux-plan.md) (Polish) says what was built and why; web pages are the part that is left. [linux-trial.md](./linux-trial.md) (Polish) lists the trials on a real desktop.
 
 [moonbase-bridge.service](./moonbase-bridge.service) is an example systemd unit for Linux.
 
@@ -103,7 +103,7 @@ The [README](../README.md) has the requirements and all recipes. In short:
 
 | Goal | Command |
 | --- | --- |
-| Run on Linux, without devices | `just run` |
+| Run on Linux | `just run` (WSL has no devices, portal or PipeWire) |
 | Run on Windows from WSL | `just run-win`, logs: `just logs-win` |
 | Checks before a push | `just lint`, `just test`, `just deny` |
 | After a change in `bridge-contract` | `just schema`, then regenerate the types in Studio |
