@@ -57,7 +57,8 @@ Z repozytorium: `just camera-linux` zapisuje `camera.png`.
   - Kamera wirtualna: działa, 30 kl./s.
 - [ ] Po odłączeniu Studio mówi, że kamery nie ma. Po podłączeniu obraz wraca sam.
   - Kamera wirtualna: `device_lost`, potem obraz wraca sam.
-- [ ] Kamera zajęta przez inny program daje czytelny komunikat.
+- [x] Kamera zajęta przez inny program daje czytelny komunikat.
+  - `device_busy`, sprawdzone z kamerą wirtualną otwartą przez drugi Bridge.
   - Nie sprawdzone: `v4l2loopback` pozwala czytać kilku programom naraz.
 - [x] Dwie kamery naraz.
   - Dwie wirtualne: działa.
@@ -90,7 +91,9 @@ Z repozytorium: `just screen-linux display` i `just screen-linux window` zapisuj
   - Działa, także z programu uruchomionego później.
 - [x] Odsłuch w słuchawkach działa i **nie** słychać go w nagraniu.
   - Działa, na głośniku Bluetooth.
-- [ ] Zmiana domyślnego wyjścia w trakcie nagrania.
+- [x] Zmiana domyślnego wyjścia w trakcie nagrania.
+  - Ubuntu 26.04 w maszynie wirtualnej, wyjścia wirtualne: nagranie i odsłuch przechodzą na drugie wyjście, także gdy pierwsze znika. Przerwa w dźwięku przy zmianie: 20-43 ms.
+  - Ta próba znalazła przerwy w każdym cyklu, gdy PipeWire pracuje z cyklem 1024 próbek (domyślnie w maszynie wirtualnej). Naprawione: zapas źródła rośnie, gdy braki się powtarzają.
 - [ ] Odłączenie i podłączenie mikrofonu USB w trakcie.
   - Wejście wirtualne usunięte i dodane w trakcie nagrania: dźwięk wraca sam. Mikrofonu USB nie było.
 - [ ] Słuchawki Bluetooth jako mikrofon i odsłuch.
