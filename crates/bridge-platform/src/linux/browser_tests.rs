@@ -50,6 +50,10 @@ const HANGS: &str = r#"<!doctype html><body style="margin:0;background:rgb(0,0,2
 const SLOW: &str = r#"<!doctype html><body style="margin:0;background:rgb(0,0,255)">
 <script>setTimeout(()=>{const t=Date.now();while(Date.now()-t<3000){}},1500)</script></body>"#;
 
+/// Letters of several scripts: the engine has to look for fonts.
+const TEXT: &str = r#"<!doctype html><meta charset=utf-8><body style="margin:0;background:rgb(255,0,0)">
+<p style="margin:50px 0 0">zażółć 中文 日本語 한국어 ไทย</p></body>"#;
+
 const RED: [u8; 4] = [0, 0, 255, 255];
 const GREEN: [u8; 4] = [0, 255, 0, 255];
 const HALF_RED: [u8; 4] = [0, 0, 128, 128];
@@ -66,6 +70,7 @@ fn pages() -> impl Fn(&str, Ports) -> Option<Reply> + Send + Sync + 'static {
             "/changes" => CHANGES_ONCE,
             "/hangs" => HANGS,
             "/slow" => SLOW,
+            "/text" => TEXT,
             "/numbered" | "/cached" => {
                 // The first document is red, every later one green.
                 let first = documents.fetch_add(1, Ordering::SeqCst) == 0;
@@ -556,6 +561,37 @@ fn an_upgrade_while_bridge_runs_does_not_change_the_helper() {
 }
 
 // ---- processes
+
+/// The first start of an engine reads the fonts of the system, which can take many seconds. Bridge does
+/// it before a page asks, and the page gets the helper that is there.
+#[test]
+#[ignore = "needs the browser engine: just test-browser"]
+fn a_new_engine_is_started_before_the_first_page_and_only_once() {
+    let mut rig = rig(Timing::default());
+    let ready = || log().contains("the browser engine is ready");
+    assert!(wait(Duration::from_secs(100), ready), "{}", log());
+    for line in log()
+        .lines()
+        .filter(|line| line.contains("the browser engine is ready"))
+    {
+        println!("MEASURED without a page: {line}");
+    }
+    let helper = rig.host().helper().expect("helper");
+    let opened = Instant::now();
+    let page = rig.open("/text");
+    wait_live(&page);
+    println!("MEASURED the first page was there after {:?}", opened.elapsed());
+    assert_eq!(rig.host().helper(), Some(helper), "the page got another helper");
+    drop(page);
+
+    rig.restart(|_| {});
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        rig.host().helper(),
+        None,
+        "an engine that ran here started without a page"
+    );
+}
 
 #[test]
 #[ignore = "needs the browser engine: just test-browser"]

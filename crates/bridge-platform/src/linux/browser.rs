@@ -26,14 +26,19 @@
 //! starts a new one. A helper whose main thread does not answer for too long is ended. A page whose
 //! script never returns is found by a question that gets no answer.
 //!
+//! **The first start** of an engine can take many seconds, because it reads every font of the system
+//! then. So the thread starts a new engine once before a page asks for it, and the start has a limit of
+//! its own that does not count as the time of a page.
+//!
 //! The address of a page never reaches a log or an error: only scheme and host do.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Program, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
@@ -57,9 +62,13 @@ use crate::preview::CpuPreview;
 /// The library of the engine, in its folder.
 const ENGINE_LIBRARY: &str = "libcef.so";
 
-/// How long a page may take, from its opening until `DOMContentLoaded`, before it fails with
-/// `page_failed`. The start of the helper counts too. A reload has the same time.
+/// How long a page may take until `DOMContentLoaded`, before it fails with `page_failed`. It counts from
+/// its opening, or from the moment the engine is ready when that comes later. A reload has the same time.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long the engine may take to start. It is ready in less than a second, except when the font list
+/// it keeps for itself in `~/.cache/fontconfig` is not there: then it reads every font of the system
+/// first, which took more than 20 s on a computer with many. A helper that ends is noticed at once.
+const START_LIMIT: Duration = Duration::from_secs(90);
 /// How often the thread looks at its pages while some are open, and while none is.
 const TICK: Duration = Duration::from_millis(20);
 const IDLE_TICK: Duration = Duration::from_millis(250);
@@ -93,6 +102,7 @@ static SEQUENCE: AtomicU64 = AtomicU64::new(1);
 /// What a test can change.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Timing {
+    pub(crate) start_limit: Duration,
     pub(crate) load_timeout: Duration,
     pub(crate) ping_every: Duration,
     pub(crate) silence_limit: Duration,
@@ -106,6 +116,7 @@ pub(crate) struct Timing {
 impl Default for Timing {
     fn default() -> Self {
         Self {
+            start_limit: START_LIMIT,
             load_timeout: LOAD_TIMEOUT,
             ping_every: PING_EVERY,
             silence_limit: SILENCE_LIMIT,
@@ -327,7 +338,8 @@ impl std::fmt::Debug for BrowserHost {
 }
 
 impl BrowserHost {
-    /// Starts the thread. The helper starts with the first page.
+    /// Starts the thread. The helper starts with the first page, and once before it when this engine
+    /// never ran here ([`Engine::warm_up`]).
     pub(crate) fn start(settings: BrowserSettings, timing: Timing) -> io::Result<Self> {
         let (commands, receiver) = mpsc::channel();
         let (own_settings, own_commands) = (settings.clone(), commands.clone());
@@ -762,6 +774,8 @@ struct Engine {
     helpers: u64,
     /// Since when the helper has no page.
     idle_since: Option<Instant>,
+    /// Whether [`Engine::warm_up`] had its turn.
+    warmed_up: bool,
     pages: HashMap<PageId, Page>,
     waits: Waits<BrowserKey>,
 }
@@ -774,6 +788,7 @@ fn run(settings: BrowserSettings, timing: Timing, commands: mpsc::Sender<Command
         helper: None,
         helpers: 0,
         idle_since: None,
+        warmed_up: false,
         pages: HashMap::new(),
         waits: Waits::default(),
     };
@@ -879,6 +894,40 @@ impl Engine {
             .ok_or_else(|| failure(PAGE_FAILED, "the browser helper is not there"))
     }
 
+    /// Starts an engine that never ran here before the first page needs it: its first start can take
+    /// many seconds ([`START_LIMIT`]). A page that opens meanwhile gets this helper, and without one it
+    /// ends as after any page. A failure is only logged: the first page tries again and says why.
+    fn warm_up(&mut self) {
+        if self.warmed_up || !self.settings.verdict.is_good() {
+            return;
+        }
+        self.warmed_up = true;
+        if self.helper.is_none() && !self.ran_before() {
+            tracing::info!("the browser engine is new here; it starts once before the first page");
+            // `helper` logs what went wrong.
+            let _ = self.helper();
+        }
+    }
+
+    /// The file that names the engine that last became ready. It stands beside the data folder, which is
+    /// emptied at every start.
+    fn ran_file(&self) -> PathBuf {
+        self.settings.data_folder.with_extension("engine")
+    }
+
+    fn ran_before(&self) -> bool {
+        std::fs::read(self.ran_file()).is_ok_and(|engine| engine == self.settings.engine.as_os_str().as_bytes())
+    }
+
+    /// Writes down that this engine became ready here.
+    fn remember_run(&self) {
+        if !self.ran_before()
+            && let Err(error) = std::fs::write(self.ran_file(), self.settings.engine.as_os_str().as_bytes())
+        {
+            tracing::debug!(%error, "the start of the browser engine was not written down");
+        }
+    }
+
     /// The helper is gone, or must go: every page it had fails, and the next page starts a new one.
     fn helper_lost(&mut self, why: &str) {
         let Some(mut helper) = self.helper.take() else {
@@ -915,7 +964,7 @@ impl Engine {
             return;
         };
         if !helper.ready {
-            if now.duration_since(helper.started) >= self.timing.load_timeout {
+            if now.duration_since(helper.started) >= self.timing.start_limit {
                 self.helper_lost("the browser engine did not start in time");
             }
             return;
@@ -957,6 +1006,14 @@ impl Engine {
                     let took = now.duration_since(helper.started);
                     tracing::info!(?took, "the browser engine is ready");
                 }
+                // The time of the pages that waited for it begins now.
+                let deadline = now + self.timing.load_timeout;
+                for page in self.pages.values_mut() {
+                    if matches!(page.phase, Phase::Loading) {
+                        page.deadline = deadline;
+                    }
+                }
+                self.remember_run();
             }
             Report::StartFailed { why } => {
                 tracing::warn!("the browser engine did not start: {why}");
@@ -1167,8 +1224,13 @@ impl Engine {
             },
             Some(store.as_fd()),
         );
+        // Until the engine is ready its own limit counts, and `Report::Ready` sets the page's.
+        let ready = helper.ready;
         if let Some(page) = self.pages.get_mut(&id) {
             page.helper = number;
+            if !ready {
+                page.deadline = deadline + self.timing.start_limit;
+            }
         }
         sent.map_err(|error| {
             tracing::warn!(%error, "the browser helper did not take a page");
@@ -1211,6 +1273,7 @@ impl Engine {
     // ---- ticks
 
     fn tick(&mut self, now: Instant) {
+        self.warm_up();
         self.tick_helper(now);
         let mut late = Vec::new();
         let mut start = Vec::new();
@@ -1283,6 +1346,8 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+
+    use std::os::unix::fs::PermissionsExt;
 
     use super::super::browser_rig::{collect_log, log, wait};
     use super::*;
@@ -1370,6 +1435,17 @@ mod tests {
         );
     }
 
+    fn any_key() -> BrowserKey {
+        BrowserKey {
+            url: crate::check_address("http://127.0.0.1:2/", 1).unwrap(),
+            width: 4,
+            height: 2,
+            refresh_on_activate: false,
+            interval_ms: None,
+            bypass_cache: false,
+        }
+    }
+
     /// The check of the engine runs beside the start of Bridge.
     #[test]
     fn a_page_waits_for_the_verdict_on_the_engine_and_gives_its_reason() {
@@ -1384,14 +1460,7 @@ mod tests {
             bridge_port: 1,
         };
         let host = BrowserHost::start(settings, Timing::default()).unwrap();
-        let key = BrowserKey {
-            url: crate::check_address("http://127.0.0.1:2/", 1).unwrap(),
-            width: 4,
-            height: 2,
-            refresh_on_activate: false,
-            interval_ms: None,
-            bypass_cache: false,
-        };
+        let key = any_key();
         let (sink, source) = LiveSink::new();
         let _page = host.open(&key, sink).unwrap();
         std::thread::sleep(Duration::from_millis(400));
@@ -1408,6 +1477,105 @@ mod tests {
         // The package was repaired: the next try opens the page.
         verdict.runs();
         assert!(host.open(&key, LiveSink::new().0).is_ok());
+    }
+
+    /// A browser thread whose helper is a script: it runs `script` and then waits. `$READY` there is the
+    /// word that the engine runs.
+    fn scripted(script: &str, timing: Timing) -> (tempfile::TempDir, BrowserHost) {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join(ENGINE_LIBRARY), "").unwrap();
+        let ready = serde_json::to_string(&Report::Ready).unwrap();
+        let helper = folder.path().join("helper");
+        let script = format!("#!/bin/sh\nREADY='{ready}'\n{script}\nexec sleep 60\n");
+        std::fs::write(&helper, script).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let verdict = EngineVerdict::default();
+        verdict.runs();
+        let settings = BrowserSettings {
+            program: crate::HelperProgram::open_script(&helper).unwrap(),
+            engine: folder.path().to_owned(),
+            verdict,
+            data_folder: folder.path().join("data"),
+            bridge_port: 1,
+        };
+        let host = BrowserHost::start(settings, timing).unwrap();
+        (folder, host)
+    }
+
+    /// Opens a page and says after how long it failed, and why.
+    fn time_to_fail(host: &BrowserHost) -> (Duration, LiveError) {
+        let (sink, source) = LiveSink::new();
+        let began = Instant::now();
+        let _page = host.open(&any_key(), sink).unwrap();
+        let failed = || match &*source.status.borrow() {
+            LiveStatus::Failed(error) => Some(error.clone()),
+            _ => None,
+        };
+        assert!(wait(Duration::from_secs(20), || failed().is_some()));
+        (began.elapsed(), failed().unwrap())
+    }
+
+    /// The first start of the engine on a computer with many fonts takes longer than a page may.
+    #[test]
+    fn a_slow_start_of_the_engine_does_not_count_as_the_time_of_a_page() {
+        let timing = Timing {
+            start_limit: Duration::from_secs(15),
+            load_timeout: Duration::from_millis(500),
+            ..Timing::default()
+        };
+        let (_folder, host) = scripted("sleep 2\nprintf %s \"$READY\" >&0", timing);
+        let (after, error) = time_to_fail(&host);
+        assert_eq!(error.message, "the page did not finish loading in time");
+        // The helper may have started a moment before the page.
+        assert!(after >= Duration::from_millis(2300), "{after:?}");
+    }
+
+    #[test]
+    fn an_engine_that_never_starts_is_ended_and_one_that_stops_is_noticed_at_once() {
+        let timing = Timing {
+            start_limit: Duration::from_millis(700),
+            ..Timing::default()
+        };
+        let (_folder, host) = scripted("", timing);
+        let (after, error) = time_to_fail(&host);
+        assert_eq!(error.message, "the browser engine did not start");
+        assert!(after < Duration::from_secs(10), "{after:?}");
+
+        let (_folder, host) = scripted("exit 1", Timing::default());
+        let (after, error) = time_to_fail(&host);
+        assert_eq!(error.message, "the browser engine did not start");
+        assert!(after < Duration::from_secs(10), "{after:?}");
+    }
+
+    /// The first start happens before a page needs it, and once for each engine.
+    #[test]
+    fn a_new_engine_starts_once_before_the_first_page() {
+        let timing = Timing {
+            idle_helper: Duration::from_millis(500),
+            ..Timing::default()
+        };
+        let (folder, host) = scripted("printf %s \"$READY\" >&0", timing);
+        let (settings, ran) = (host.settings.clone(), folder.path().join("data.engine"));
+        assert!(wait(Duration::from_secs(10), || ran.exists()), "it did not start");
+        assert!(
+            wait(Duration::from_secs(10), || host.helper().is_none()),
+            "no page needs it"
+        );
+        drop(host);
+
+        let data = settings.data_folder.clone();
+        std::fs::remove_dir_all(&data).unwrap();
+        let host = BrowserHost::start(settings.clone(), timing).unwrap();
+        std::thread::sleep(Duration::from_millis(1000));
+        assert!(!data.exists(), "an engine that ran here started again without a page");
+        drop(host);
+
+        std::fs::write(&ran, "another version").unwrap();
+        let _host = BrowserHost::start(settings, timing).unwrap();
+        assert!(
+            wait(Duration::from_secs(10), || data.exists()),
+            "a new version did not start"
+        );
     }
 
     #[test]
