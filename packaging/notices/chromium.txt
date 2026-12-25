@@ -7,3 +7,9 @@ copyright notice and license follow, as they stand in the source file.
 
 The filter formulas in biquad.rs follow biquad.cc of Chromium, Copyright (C) 2010 Google Inc.,
 under the same terms.
+
+On Linux Bridge can show web pages with the Chromium Embedded Framework, Copyright (c) 2008-2020
+Marshall A. Greenblatt, Portions Copyright (c) 2006-2009 Google Inc. (BSD license), and with
+Chromium. Neither is in this package. Bridge downloads them from https://cef-builds.spotifycdn.com
+when the user asks for web pages, and keeps their notices beside them: cef-LICENSE.txt and
+chromium-CREDITS.html in the folder modules/browser of Bridge's data.
