@@ -75,7 +75,8 @@ pub use frame::{
     SlotGuard, VideoFrame, xrgb_to_bgra,
 };
 pub use hotkeys::{
-    Chord, Hotkey, Hotkeys, OnChange, OnPress, Registration, can_register_hotkeys, is_bare_function_key, virtual_key,
+    Chord, Hotkey, Hotkeys, OnChange, OnPress, Registration, begin_hotkeys_probe, can_register_hotkeys,
+    is_bare_function_key, virtual_key,
 };
 pub use list::{DeviceBackend, DeviceError, DeviceWatcher, NoDevices, POLL_INTERVAL, order};
 pub use live::{CapturePath, CpuReason, LiveError, LiveSink, LiveSource, LiveStatus, PathChoice, choose_path};

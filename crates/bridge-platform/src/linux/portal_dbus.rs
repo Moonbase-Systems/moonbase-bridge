@@ -1,10 +1,12 @@
 //! The real screen cast portal, over the session D-Bus with `ashpd`.
 //!
-//! One thread named `portal` runs a small runtime with one bus connection. The callers block on
-//! a channel, so they may be any thread, also one inside another runtime.
+//! One thread named `portal` runs a small runtime with one bus connection, for the screen cast
+//! and for the global shortcuts ([`session`]). The callers block on a channel, so they may be any
+//! thread, also one inside another runtime.
 
 use std::future::Future;
 use std::io;
+use std::str::FromStr as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, OnceLock};
@@ -15,7 +17,7 @@ use ashpd::desktop::screencast::{
     CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType, StartCastOptions,
 };
 use ashpd::desktop::{CreateSessionOptions, PersistMode, ResponseError, Session};
-use ashpd::{Error, PortalError, zbus};
+use ashpd::{AppID, Error, PortalError, zbus};
 use futures_util::StreamExt as _;
 use tokio::runtime::Handle;
 use tokio::sync::{OnceCell, oneshot};
@@ -30,6 +32,9 @@ use crate::PickTarget;
 /// service answers with an error at once.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// App id Bridge registers with the portal; the menu entry of the package has the same name.
+const APP_ID: &str = "pl.moonbasestudio.Bridge";
+
 /// Whether the missing cursor was logged.
 static CURSOR_SAID: AtomicBool = AtomicBool::new(false);
 
@@ -43,25 +48,72 @@ pub(super) struct DbusPortal {
 
 impl Default for DbusPortal {
     fn default() -> Self {
-        Self::new(None, PROBE_TIMEOUT)
+        Self {
+            runtime: OnceLock::new(),
+            bus: session_bus(),
+            probe_timeout: PROBE_TIMEOUT,
+        }
     }
 }
 
 /// The one connection to the bus.
 #[derive(Debug)]
-struct Bus {
+pub(super) struct Bus {
     /// `None` is the session bus of the user.
     address: Option<String>,
     connection: OnceCell<zbus::Connection>,
 }
 
 impl Bus {
-    async fn connect(&self) -> Result<zbus::Connection, zbus::Error> {
-        match &self.address {
-            Some(address) => zbus::connection::Builder::address(address.as_str()).build().await,
-            None => zbus::Connection::session().await,
-        }
+    fn new(address: Option<String>) -> Arc<Self> {
+        Arc::new(Self {
+            address,
+            connection: OnceCell::new(),
+        })
     }
+
+    /// The connection, made on the first call.
+    pub(super) async fn connection(&self) -> Result<zbus::Connection, zbus::Error> {
+        self.connection.get_or_try_init(|| self.connect()).await.cloned()
+    }
+
+    async fn connect(&self) -> Result<zbus::Connection, zbus::Error> {
+        let connection = match &self.address {
+            Some(address) => zbus::connection::Builder::address(address.as_str()).build().await?,
+            None => zbus::Connection::session().await?,
+        };
+        // Newer portals want to know the app, before anything else is asked of them; older ones
+        // do not have the call.
+        if let Ok(app) = AppID::from_str(APP_ID)
+            && let Err(error) = ashpd::register_host_app_with_connection(connection.clone(), app).await
+        {
+            tracing::debug!(%error, "the portal did not take the app id");
+        }
+        Ok(connection)
+    }
+}
+
+/// The connection of the process to the session bus of the user.
+fn session_bus() -> Arc<Bus> {
+    static BUS: OnceLock<Arc<Bus>> = OnceLock::new();
+    Arc::clone(BUS.get_or_init(|| Bus::new(None)))
+}
+
+/// The runtime of the portal thread of the process, started on the first call.
+fn shared_runtime() -> Option<Handle> {
+    static RUNTIME: OnceLock<Option<Handle>> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            start_runtime()
+                .inspect_err(|error| tracing::error!(%error, "cannot start the portal thread"))
+                .ok()
+        })
+        .clone()
+}
+
+/// The portal runtime and the session bus connection, for every user of a portal.
+pub(super) fn session() -> Option<(Handle, Arc<Bus>)> {
+    shared_runtime().map(|runtime| (runtime, session_bus()))
 }
 
 /// Runs a runtime on a thread of its own for the life of the process.
@@ -75,24 +127,19 @@ fn start_runtime() -> io::Result<Handle> {
 }
 
 impl DbusPortal {
+    /// A portal on another bus, for the tests.
+    #[cfg(test)]
     fn new(address: Option<String>, probe_timeout: Duration) -> Self {
         Self {
             runtime: OnceLock::new(),
-            bus: Arc::new(Bus {
-                address,
-                connection: OnceCell::new(),
-            }),
+            bus: Bus::new(address),
             probe_timeout,
         }
     }
 
     fn handle(&self) -> Result<Handle, PortalFailure> {
         self.runtime
-            .get_or_init(|| {
-                start_runtime()
-                    .inspect_err(|error| tracing::error!(%error, "cannot start the portal thread"))
-                    .ok()
-            })
+            .get_or_init(shared_runtime)
             .clone()
             .ok_or(PortalFailure::Failed)
     }
@@ -111,15 +158,11 @@ impl DbusPortal {
 }
 
 async fn screencast(bus: &Bus) -> Result<Screencast, PortalFailure> {
-    let connection = bus
-        .connection
-        .get_or_try_init(|| bus.connect())
-        .await
-        .map_err(|error| {
-            tracing::debug!(%error, "no session bus");
-            PortalFailure::Unsupported
-        })?;
-    Screencast::with_connection(connection.clone())
+    let connection = bus.connection().await.map_err(|error| {
+        tracing::debug!(%error, "no session bus");
+        PortalFailure::Unsupported
+    })?;
+    Screencast::with_connection(connection)
         .await
         .map_err(|error| failure(&error))
 }
