@@ -1,6 +1,6 @@
 # Etap 11: instalator Windows
 
-Plan: `plans-stage10/installer-plan.md` (poza repozytorium). Decyzja techniczna: ADR-015 w [decisions.md](./decisions.md).
+Decyzja techniczna: ADR-015 w [decisions.md](./decisions.md).
 
 ## Decyzje
 
@@ -12,7 +12,7 @@ Plan: `plans-stage10/installer-plan.md` (poza repozytorium). Decyzja techniczna:
   - po instalacji: uruchom Bridge i otwórz Studio (włączone),
   - bez strony z licencją,
   - zip zostaje obok instalatora,
-  - domyślne ikony NSIS,
+  - domyślne ikony NSIS (od 0.3.0 ikona Bridge),
   - pierwsza wersja z instalatorem: 0.1.1,
   - wydawca: Moonbase Systems.
 
@@ -23,6 +23,18 @@ Plan: `plans-stage10/installer-plan.md` (poza repozytorium). Decyzja techniczna:
 - Przy aktualizacji zamyka Bridge z tego samego folderu. Strumień się przerywa, dane zostają.
 - Odinstalowanie usuwa program. Dane (logi, zasoby) zostają, chyba że wybierzesz ich usunięcie lub podasz `/PURGE`. Nagrania zostają zawsze.
 - Teksty po polsku lub angielsku, zależnie od języka Windows.
+
+## Przełączniki i kody wyjścia
+
+| Przełącznik | Działanie |
+| --- | --- |
+| `/S` | Cicha instalacja |
+| `/DESKTOP=0` lub `1`, `/AUTOSTART=0` lub `1` | Skrót na pulpicie, uruchamianie z Windows |
+| `/LAUNCH=1`, `/WAITPID=<pid>` | Dla aktualizacji z zasobnika ([stage-11-tray.md](./stage-11-tray.md)) |
+| `/D=<folder>` | Folder; musi być ostatni i bez cudzysłowu |
+| `/PURGE` (odinstalowanie) | Usuwa też dane |
+
+Kody wyjścia: 3 – działający Bridge nie dał się zamknąć, 4 – Windows starszy niż 10 albo nie x64, 5 – zły folder przy cichej instalacji. Drugi instalator uruchomiony w tym samym czasie sam się kończy. Źródło: `packaging/windows/installer/installer.nsi`.
 
 ## Jak jest budowany i sprawdzany
 
@@ -46,12 +58,12 @@ Plan: `plans-stage10/installer-plan.md` (poza repozytorium). Decyzja techniczna:
 - SmartScreen na pobranym pliku.
 - Kody wyjścia 3, 4 i 5.
 - Windows 10 i ARM64.
-- Tożsamość wydania (tylko w CI, przy pierwszym tagu).
+- Tożsamość wydania w automacie: zadanie `smoke` w `release.yaml` jeszcze nie ruszyło, bo workflow pada wcześniej.
 - Czy zgoda na kamerę pyta ponownie dla nowej ścieżki.
 
 ## Decyzje właściciela, które zostały
 
-- Ikona.
+- Ostateczna ikona (obecna jest zastępcza, kształty z favicony Studio).
 - Wysłanie pliku do VirusTotal.
 - Podpis kodu.
 

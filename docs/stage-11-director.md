@@ -1,6 +1,6 @@
 # Etap 11: automatyczny realizator
 
-Plan całości: `plans-stage11/plan-stage11-fable.md` (poza repozytorium). Decyzja: [ADR-016](./decisions.md).
+Decyzja: [ADR-016](./decisions.md). Stan na 25 grudnia 2026: części A–J, K6, K7 i K8b są w kodzie na `dev`, a wydanie 0.3.0 ma je do kontraktu 1.17 (część J). **Próby z ludźmi, kamerami i mikrofonami nie było.** Progi i czasy w tym dokumencie to punkt startu, nie wynik pomiaru. Jak ją zrobić: [stage-11-director-trial.md](./stage-11-director-trial.md).
 
 ## Dokument (format 5)
 Bridge czyta `project.studio`, `scene.settings.director.enabled` i `project.settings.director`. Szczegóły pól: `crates/bridge-project/src/studio.rs`. Brak pól to dokument bez studia: realizator nie ma czego wybierać.
@@ -144,7 +144,15 @@ Przepływ: `director-frames` (2 na sekundę na kamerę, RGBA 320 px) -> `directo
 - Sprawdzone w WSL: prawdziwy model z pobranego pakietu Linux na zdjęciu z domeny publicznej (Wikimedia Commons, `File:Neil_Armstrong_pose.jpg`, NASA): `cargo nextest run -p bridge-faces --run-ignored only` z `MOONBASE_FACE_DIR` i `MOONBASE_FACE_IMAGE`. Nie sprawdzone: nic na Windows, nic z prawdziwą kamerą.
 
 ## Reguły i progi
-Wartości liczbowe (sekcja „Realizator na dźwięku”) to punkt startu; strojenie w części I.
+Wartości liczbowe (sekcja „Realizator na dźwięku”) to punkt startu; strojenie opisuje [stage-11-director-trial.md](./stage-11-director-trial.md).
+
+## Dlaczego tak, co odrzucono
+- **Kara mnoży ocenę, nie wchodzi do średniej.** Zasłonięcie liczone jak zwykła reguła z wagą nie wystarczało: w scenie testowej przy najwyższej wadze 5 przewaga ujęcia ogólnego wynosiła 0,125, poniżej progu 0,15. Twarde wykluczenie sceny też odpadło.
+- **Bez modelu mowy (VAD).** Mowa to poziom ponad progiem, więc kaszel, stuk i hałas też się liczą. Pomaga bramka szumów w kanale.
+- **Bez najdłuższego czasu ujęcia.** Przy długiej wypowiedzi automat zostaje na jednym ujęciu. Nie analizuje też wzroku, gestów ani jakości obrazu.
+- **UltraFace zamiast YuNet.** Plik YuNet leży w Git LFS, a model ma 12 wyjść do rozkodowania. UltraFace ma dwa i stały adres pod commitem.
+- **ONNX Runtime działa w procesie Bridge.** Gdyby biblioteka kończyła cały program (tego `catch_unwind` nie złapie), następny krok to osobny proces.
+- **Licznik „Do zmiany” w Studio** może się rozjechać z Bridge po wznowieniu ze sceny spoza realizatora, bo Bridge ocenia wtedy od razu. Naprawa wymagałaby pola z czasem następnej zmiany w `director.state`. Nie ma go.
 
 ## Próba ręczna (Windows)
 Nie wykonana przy pisaniu części E. Bridge kompiluje się na Windows (`just build-win`), ale nie był tam uruchomiony. W logu: `the director switches Program` przy przełączeniu automatu, a przy kliku operatora sam wpis `program scene`. Do liczenia przełączeń według powodu służy linia `the director decided` (pola `scene`, `reason`, `person`, `camera`), zapisywana po każdym udanym przełączeniu automatu; zmianę trybu zapisuje linia `director mode` (pole `mode`), a odmowę sesji `the director could not switch Program`. Do zrobienia: `just run-win`, dokument v5 z dwiema scenami kamer i dwoma mikrofonami, `director.setMode {auto}`, mówienie do jednego mikrofonu (Program na zbliżenie, `director.state` około 5 razy na sekundę), kliknięcie sceny w Studiu (tryb `manual`).
@@ -156,7 +164,7 @@ Próba H (Windows, kamery USB, tryb Automat, pakiet pobrany): w Opcjach › Real
 Próba J (Windows, tryb Automat, Anna mówi, Program na zbliżeniu Anny): (1) scena Marka na Program: Program idzie na Marka, plakietka dalej „Automat”, po `minShotMs` automat wraca na Annę. (2) Scena spoza realizatora (tablica): „Automat wstrzymany”, „Wróć do automatu”, oceny się zmieniają, Program stoi przez 30 s mówienia. (3) „Wróć do automatu”: Program od razu na najlepszą scenę. (4) Wstrzymanie, potem „Ręczne przejęcie”, potem „Automat”. (5) Wstrzymanie, potem inny projekt: wstrzymanie znika; edycja tego samego: zostaje. (6) Studio 1.17 z Bridge 1.16: wybór sceny przełącza na ręczne, jak dotąd. W logu: `the operator picked a scene in auto`, `the director resumes`, `the director decided`.
 
 ## Pomiary
-(część G: obciążenie przy trzech kamerach) do uzupełnienia po próbie właściciela.
+Do uzupełnienia po próbie. Scenariusze i tabele: [stage-11-director-trial.md](./stage-11-director-trial.md) (obciążenie przy trzech kamerach: S11).
 
 ## Próba K6 (Windows)
 Nie wykonana. Bridge z gałęzi `feature/stage11-k6` i Studio z tej samej gałęzi, dwa mikrofony, tryb Automat:
@@ -219,3 +227,18 @@ Nie wykonany. Każdy przebieg 5 minut, Program 1080p60, trzy kamery, transmisja 
 | Następna: scena z filmem 1080p | | | | | |
 | Następna: scena ze stroną | | | | | |
 | Następna: kamera, `fade` co ok. 20 s | | | | | |
+
+### Próba K7 (Windows)
+Nie wykonana. Projekt: realizator z trzema kamerami, scena z filmem 1080p, którego źródło jest na kanale miksera, scena ze stroną i scena z ekranem.
+
+1. Automat: „Następna” pokazuje scenę, którą pulpit podaje jako następną, z nakładkami i układem.
+2. Mówi ktoś inny, następna scena się zmienia: obraz w „Następnej” zmienia się w ciągu około 1,5 s.
+3. Ręczne wejście na scenę z kamerą, która była w „Następnej”: obraz od razu, bez czarnej klatki.
+4. Scena z filmem jako następna: film gra w „Następnej”, a nie słychać go w odsłuchu, na miernikach ani w nagraniu.
+5. Wejście tej sceny na Program: film zaczyna tam, gdzie zacząłby bez podglądu.
+6. Scena ze stroną: strona nie ładuje się od nowa przy wejściu na Program. Z „odśwież przy aktywacji” przeładowuje się wtedy, gdy staje się następną. Zanotować, czy to przeszkadza.
+7. Scena z ekranem: 2 minuty bez migania i bez czarnych lub zielonych klatek na Programie.
+8. Wstrzymanie i wznowienie automatu: „Następna” zgadza się z pulpitem.
+9. Inna karta przeglądarki na 30 s: `frames` w linii `scene preview` przestaje rosnąć, a po powrocie obraz wraca w około 1 s.
+10. Tryb ręczny: dioda kamery z następnej sceny się świeci. To zamierzone.
+11. Bridge 0.3.0 z nowym Studiem: „Następna” pokazuje nazwę sceny i informację o nowszym Bridge.

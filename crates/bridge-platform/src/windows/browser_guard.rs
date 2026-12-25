@@ -1,4 +1,4 @@
-//! The rules of section 2 of the browser plan: what a page may do and may not do.
+//! The rules for a page (docs/stage-10-browser.md): what a page may do and may not do.
 //!
 //! [`protect`] is called once for every page, before it navigates, on the browser thread. A rule
 //! that cannot be set fails it, and a page that fails here does not open: popups, downloads,

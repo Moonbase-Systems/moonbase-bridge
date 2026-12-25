@@ -1,4 +1,4 @@
-//! Tests of the page rules (section 2 of the browser plan) against pages that this test serves from
+//! Tests of the page rules (docs/stage-10-browser.md) against pages that this test serves from
 //! 127.0.0.1. A second server on another port plays Bridge: it counts every connection it gets.
 //!
 //! Every page sends a beacon before and after an attempt, so a page that never ran cannot pass. The

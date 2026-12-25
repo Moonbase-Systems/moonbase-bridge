@@ -2,7 +2,7 @@
 
 ## Local execution engine for MoonBase Studio
 
-MoonBase Bridge is a separate process that the operator downloads and runs next to [MoonBase Studio](https://github.com/Moonbase-Systems/moonbase-studio-web). It has no operator window. Studio edits the project document. Bridge executes it.
+MoonBase Bridge is a separate process that the operator downloads and runs next to [MoonBase Studio](https://github.com/Moonbase-Systems/moonbase-studio-web). It has no operator window; on Windows it shows an icon in the tray. Studio edits the project document. Bridge executes it.
 
 - It opens cameras, microphones, screens, and media files.
 - It renders **one Program Output** in `scene.elements` order.
@@ -13,16 +13,18 @@ Studio works on its own (**Standalone**): edit, undo, and save. With Bridge runn
 
 From stage 11, Bridge also runs the automatic director: it picks one of the scenes the operator marked in Studio, from microphone levels and camera frames. The director does not write the project. Its failure turns automatic switching off and does not stop the program.
 
-> **Status:** contract 1.0 and the local transport are in. Bridge listens on `127.0.0.1:9473`. The project model comes next. Work is tracked in Linear, project **MoonBase Bridge** (target: 18 December 2026).
+> **Status (25 December 2026):** [release 0.3.0](https://github.com/Moonbase-Systems/moonbase-bridge/releases/latest) for Windows x64 is out (contract 1.17). `dev` is at contract 1.21. On Windows Bridge renders and mixes the program, streams, records, plays web pages and runs the director. On Linux it builds and passes its tests, but opens no devices yet. What is left is in [`docs/plan.md`](./docs/plan.md) (Polish). Work is tracked in Linear, project **MoonBase Bridge**.
+>
+> **New to the code?** Start with the map: [`docs/README.md`](./docs/README.md).
 
 ## Supported platforms
 
 | OS | Architectures | Notes |
 | --- | --- | --- |
-| Windows 10 / 11 | x64, arm64 | `ffmpeg.exe` ships with the package |
-| Linux (Wayland or X11) | x64, arm64 | needs `ffmpeg`, PipeWire, and `xdg-desktop-portal` with a backend for your compositor |
+| Windows 10 / 11 | x64 | Released. `ffmpeg.exe` ships with the package. arm64 is only built by CI on `main` |
+| Linux | x64, arm64 | Only built by CI on `main`, not released. Needs `ffmpeg` |
 
-Both systems have the same feature set. Device ids are platform-specific, so a project moved between Windows and Linux needs its cameras assigned again.
+The two systems do **not** have the same features. All device code is for Windows. On Linux Bridge renders and streams what needs no device (shapes, text, images, films, without the program mix), and cameras, screens, windows, web pages, microphones, the headphone monitor, the director, global hotkeys and the tray are missing. The Linux plan is in [`docs/linux-plan.md`](./docs/linux-plan.md). Device ids are platform-specific, so a project moved between Windows and Linux needs its cameras assigned again.
 
 ## Development
 
@@ -62,10 +64,14 @@ Bridge listens on `127.0.0.1:9473`. Use that address, not `localhost`: `localhos
 
 - `GET http://127.0.0.1:9473/health` returns the contract version and the package version. It does not open a session.
 - `GET ws://127.0.0.1:9473/ws` is the WebSocket for commands and events.
+- `GET /program.mjpeg`, `/preview.mjpeg` and `/sources/{sourceId}.mjpeg`, `.rgba` or `.jpg` are pictures of Program, of the next scene and of one source.
+- `POST /assets/missing` and `PUT /assets/{sha256}` bring the project's files to Bridge.
+
+The details are in [`docs/contract.md`](./docs/contract.md).
 
 ### Streaming
 
-Bridge publishes with `ffmpeg` (ADR-003). It looks for `--ffmpeg` / `MOONBASE_BRIDGE_FFMPEG`, then `ffmpeg` next to its own executable, then `PATH`. At start it test-encodes with each H.264 encoder the system may have (NVENC, QSV, AMF on Windows; NVENC, VA-API on Linux; `libx264` everywhere) and reports the ones that work in `capabilities.encoders`. Without a working `ffmpeg`, `stream.start` answers `not_supported`. In this stage the picture is a test pattern with a 1 kHz tone.
+Bridge publishes with `ffmpeg` (ADR-003). It looks for `--ffmpeg` / `MOONBASE_BRIDGE_FFMPEG`, then `ffmpeg` next to its own executable, then `PATH`. At start it test-encodes with each H.264 encoder the system may have (NVENC, QSV, AMF on Windows; NVENC, VA-API on Linux; `libx264` everywhere) and reports the ones that work in `capabilities.encoders`. Without a working `ffmpeg`, `stream.start` answers `not_supported`. The stream carries Program Output and the program mix. `--test-pattern` sends a test pattern instead.
 
 - Linux: `sudo apt install ffmpeg` (6.0 or newer).
 - Windows from WSL: `just fetch-ffmpeg-win` downloads a pinned build; `just run-win` copies it next to the `.exe`.
@@ -74,7 +80,7 @@ The RTMP address, key, bitrate, and encoder come from the project (`settings.out
 
 `--simulate-output` (`MOONBASE_BRIDGE_SIMULATE_OUTPUT`) pretends to publish without `ffmpeg`: `stream.start` goes live after half a second and nothing leaves the machine.
 
-`--port` or `MOONBASE_BRIDGE_PORT` changes the port. A browser may open the socket only when its `Origin` is allowed. The default list is `http://localhost:3000` and `http://127.0.0.1:3000`. An explicit `--origin` (repeat the flag) or a comma-separated `MOONBASE_BRIDGE_ORIGIN` replaces the defaults. Clients that omit `Origin`, such as curl, are accepted. A page in the browser cannot omit it. There is no token: the socket is loopback-only, and the check stops another website, not another process on the machine.
+`--port` or `MOONBASE_BRIDGE_PORT` changes the port. A browser may open the socket only when its `Origin` is allowed. The default list is `http://localhost:3000` and `http://127.0.0.1:3000`; released packages are built with `https://app.moonbasestudio.pl` instead. An explicit `--origin` (repeat the flag) or a comma-separated `MOONBASE_BRIDGE_ORIGIN` replaces the defaults. Clients that omit `Origin`, such as curl, are accepted. A page in the browser cannot omit it. There is no token: the socket is loopback-only, and the check stops another website, not another process on the machine.
 
 ```bash
 curl -s http://127.0.0.1:9473/health
@@ -98,7 +104,7 @@ MediaMTX in Docker receives what Bridge (or FFmpeg) publishes. Full steps in [`d
 
 ```bash
 just rtmp-up            # start ingest on 127.0.0.1:1935
-just rtmp-publish-test  # test pattern until Bridge can push
+just rtmp-publish-test  # test pattern from FFmpeg, without Bridge
 just rtmp-play          # watch in ffplay
 just rtmp-down          # stop the server
 ```
@@ -125,7 +131,7 @@ cargo install --locked cargo-xwin watchexec-cli
 | --- | --- |
 | `just watch-win` | rebuilds and restarts Bridge on Windows on every change in `crates/` |
 | `just run-win` | builds and starts Bridge on Windows once, with debug logs |
-| `just stop-win` | kills a Bridge left running on Windows (`taskkill`) |
+| `just stop-win` | kills **every** `moonbase-bridge.exe` on Windows (`taskkill`), also an installed one. `run-win` and `watch-win` do it first |
 | `just test-win` | runs the tests as Windows binaries |
 | `just logs-win` | follows the newest log file in `%LOCALAPPDATA%\MoonBase\Bridge\logs` |
 | `just build-win-release` | Windows release binary |
@@ -140,7 +146,7 @@ For a native debugger (breakpoints in Media Foundation code), clone the reposito
 
 ### Release package
 
-The Windows x64 package (exe, `ffmpeg.exe`, notices, README) is built from WSL. The plan and the open decisions are in [`docs/stage-10-release.md`](./docs/stage-10-release.md). Nothing is published by these recipes.
+The Windows x64 package (exe, `ffmpeg.exe`, notices, README) is built from WSL. How to make and publish a release is in [`docs/releasing.md`](./docs/releasing.md), and the reasons behind the package in [`docs/stage-10-release.md`](./docs/stage-10-release.md). Nothing is published by these recipes.
 
 ```bash
 just package-win https://studio.example  # real package: Studio's origin is compiled in
@@ -161,7 +167,7 @@ The whole local flow, with the production origin:
 just package-win https://app.moonbasestudio.pl && just installer-win https://app.moonbasestudio.pl && just smoke-win https://app.moonbasestudio.pl && just installer-check-win https://app.moonbasestudio.pl
 ```
 
-`MOONBASE_BRIDGE_DEFAULT_ORIGINS` is the build-time variable the recipe sets. It replaces the dev origins inside the exe. `--origin` and `MOONBASE_BRIDGE_ORIGIN` still win at run time. Each origin must be exactly what a browser sends: no trailing slash, no path. The output is in `target/package/`, and `tools/check-package.mjs` checks it. A version tag (`v*`) starts [`release.yaml`](./.github/workflows/release.yaml), which makes a draft release from the repository variable `STUDIO_ORIGIN`.
+`MOONBASE_BRIDGE_DEFAULT_ORIGINS` is the build-time variable the recipe sets. It replaces the dev origins inside the exe. `--origin` and `MOONBASE_BRIDGE_ORIGIN` still win at run time. Each origin must be exactly what a browser sends: no trailing slash, no path. The output is in `target/package/`, and `tools/check-package.mjs` checks it. A version tag (`v*`) starts [`release.yaml`](./.github/workflows/release.yaml), which should make a draft release from the repository variable `STUDIO_ORIGIN`. The variable is not set, so the workflow stops in Preflight and releases are built locally.
 
 ### Checks
 
@@ -208,14 +214,28 @@ On `main` it also builds release packages on native runners for `linux-x64`, `li
 crates
 ├── bridge-contract  # Studio ↔ Bridge contract, platform-neutral
 ├── bridge-project   # read-only ProjectFile model, fixtures from Studio
-├── bridge-session   # session and RTMP state machines, no I/O
+├── bridge-session   # session, RTMP and recording state machines
 ├── bridge-server    # HTTP and WebSocket on 127.0.0.1
-└── moonbase-bridge  # the executable: CLI, logging, process lifecycle
+├── bridge-platform  # cameras, screens, windows, web pages, audio devices, hotkeys
+├── bridge-render    # wgpu compositor, Program Output, previews
+├── bridge-audio     # program mix, effects, meters, headphone monitor
+├── bridge-encoder   # ffmpeg child processes: stream, recording, decoding
+├── bridge-director  # automatic director
+├── bridge-modules   # download of the optional face package
+├── bridge-faces     # face detection (ONNX Runtime)
+├── bridge-tray      # tray icon and updates (Windows)
+└── moonbase-bridge  # the executable: CLI, logging, wiring
 schema               # JSON Schema generated from bridge-contract (`just schema`)
+tools                # Node scripts: checks on Windows, packages, installer, notices
+packaging            # icons, installer script, package files, release notes template
 docs
+├── README.md        # map of the project: start here
 ├── architecture.md  # crates, platform boundaries, data flow
 ├── contract.md      # handshake, commands, events, states
-└── decisions.md     # architecture decision records
+├── decisions.md     # architecture decision records
+├── releasing.md     # how to make a release
+├── plan.md          # progress and what is left (Polish)
+└── stage-*.md       # how each stage was built and measured (mostly Polish)
 ```
 
 The project document format is owned by Studio (`ProjectFile`, Studio writes `formatVersion` 5, in `moonbase-studio-web`). Bridge reads formats 4 and 5 (`SUPPORTED_FORMAT_VERSIONS` in `bridge-project`) and never writes it.
@@ -226,9 +246,11 @@ The project document format is owned by Studio (`ProjectFile`, Studio writes `fo
 | --- | --- |
 | Async runtime and local transport | Tokio, Axum (HTTP + WebSocket on 127.0.0.1), Serde |
 | Rendering | wgpu (D3D12 on Windows, Vulkan on Linux), glyphon for text |
-| Cameras | Media Foundation (`windows` crate) / V4L2 (`v4l`) |
-| Screen capture | Windows.Graphics.Capture (`windows-capture`) / xdg-desktop-portal ScreenCast + PipeWire (`ashpd`, `pipewire`) |
-| Audio | cpal and an in-house DSP chain (EQ, compressor, limiter, gate) |
+| Cameras | Media Foundation (`windows` crate). Linux, planned: V4L2 (`v4l`) |
+| Screen capture | Windows.Graphics.Capture (`windows` crate). Linux, planned: xdg-desktop-portal ScreenCast + PipeWire (`ashpd`, `pipewire`) |
+| Web pages | Microsoft Edge WebView2, captured by Windows.Graphics.Capture |
+| Audio | WASAPI (`windows` crate) and an in-house DSP chain (EQ, compressor, limiter, gate) |
+| Face detection | ONNX Runtime and UltraFace, downloaded only on request |
 | Encoding and RTMP | an `ffmpeg` child process fed with raw frames and PCM |
 
 The reasons are in [`docs/decisions.md`](./docs/decisions.md).

@@ -1,6 +1,6 @@
 # Etap 11: ikona w zasobniku i aktualizacja
 
-Plan: `plans-stage10/tray-plan.md` (poza repozytorium). Decyzja techniczna: ADR-017 w [decisions.md](./decisions.md). ADR-001 dalej obowiązuje: Bridge nie ma okna operatora, a ikona w zasobniku to ikona powiadomień z menu, nie okno.
+Decyzja techniczna: ADR-017 w [decisions.md](./decisions.md). ADR-001 dalej obowiązuje: Bridge nie ma okna operatora, a ikona w zasobniku to ikona powiadomień z menu, nie okno.
 
 ## Cel
 
@@ -13,6 +13,7 @@ Plan: `plans-stage10/tray-plan.md` (poza repozytorium). Decyzja techniczna: ADR-
 - Crate `crates/bridge-tray`: część niezależna od systemu (menu, teksty, wersje, model wydania, sumy kontrolne, lista dozwolonych adresów, pobieranie, harmonogram, argumenty instalatora, rozpoznanie kopii, `Controller`) i część Windows w `win/` (wątek ikony na `Shell_NotifyIconW`, menu, klient HTTP na WinRT `HttpClient`, rejestr, start instalatora). Bez nowych crate'ów zewnętrznych.
 - `crates/moonbase-bridge/src/desktop.rs` łączy to z Bridge: co jest na żywo (reguła `benchmark::busy`), ile połączeń ze Studio (co sekundę), zatrzymanie transmisji i nagrania tą samą drogą co Studio (`stream.stop`, `recording.stop`), wyjście kontrolera (zakończ, uruchom ponownie, aktualizuj) jako zamknięcie serwera. Na Linuksie nic się nie uruchamia.
 - Ikony: `tools/icon-win.mjs` rysuje je w kilku rozmiarach (normalna, aktualizacja z pomarańczową kropką, na żywo z czerwoną, błąd w szarości). `build.rs` wkłada ikonę i dane wersji (`VERSIONINFO`) do `moonbase-bridge.exe`. `setup.exe` i `uninstall.exe` mają tę samą ikonę.
+- Dwa wybory w `win/tray.rs`: ikona nie ma stałego GUID, bo Windows wiąże go ze ścieżką programu, a zip i instalacja mogą być na jednym komputerze. Ukryte okno jest zwykłym oknem najwyższego poziomu, nie `HWND_MESSAGE`, bo inaczej nie dostałoby `TaskbarCreated` po restarcie Eksploratora i ikona by nie wróciła.
 - Drugi start na tym samym porcie znajduje działający Bridge po ukrytym oknie, pokazuje tam dymek „MoonBase Bridge już działa” i kończy się z kodem 0. Gdy start się nie uda (na przykład port zajęty), zostaje ikona błędu z „Uruchom ponownie” i „Zakończ” zamiast cichego zniknięcia.
 - Awaria w oknie ikony (panika) kończy tylko wątek ikony. Bridge dalej służy transmisji.
 
