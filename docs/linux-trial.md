@@ -15,14 +15,17 @@ Zapisz: dystrybucję i wersję, pulpit (GNOME albo KDE, wersja), Wayland czy X11
 
 **25 grudnia 2026, Arch Linux (Omarchy), Hyprland 0.57.2, Wayland.** Jądro 7.3.6, glibc 2.44, PipeWire 1.6.12, xdg-desktop-portal-hyprland 1.5.0, NVIDIA GTX 1660 Ti ze sterownikiem 620.85.02, ffmpeg 9.1. Bez kamery i mikrofonu USB: kamery to `v4l2loopback`, mikrofony to wirtualne wejścia PipeWire. Zaznaczone punkty dotyczą tego komputera. **GNOME i KDE czekają na próbę.**
 
-Błędy znalezione i naprawione w tej próbie: ffmpeg 9.1 nie startował, barwy kamery bez podanej macierzy, `screen.picked` mówił o tym, o co pytano, a nie o tym, co wybrano, obraz okna stawał po zmianie rozmiaru, a wybór ekranu czekał bez końca na zawieszony portal.
+Błędy znalezione i naprawione w tej próbie: ffmpeg 9.1 nie startował, barwy kamery bez podanej macierzy, `screen.picked` mówił o tym, o co pytano, a nie o tym, co wybrano, obraz okna stawał po zmianie rozmiaru, skróty nie wracały, gdy przy starcie Bridge otwarte było okno wyboru ekranu, a pamięć rosła z każdym ponownym otwarciem kamery.
 
 Ograniczenia Hyprlanda, na które Bridge nie ma wpływu:
 
 - Okno wyboru pokazuje ekrany i okna niezależnie od tego, o co prosi Studio.
 - Po zamknięciu przechwytywanego okna portal nic nie mówi: zostaje ostatni obraz, a Studio nie dostaje błędu. Gdy przy starcie okna już nie ma, portal sam pokazuje swoje okno wyboru.
 - Hyprland nie ma przycisku „Zatrzymaj udostępnianie”.
-- Portal potrafi się zawiesić. Zdarzyło się to raz, po około 90 przechwyceniach okna z ciągłą zmianą rozmiaru. Pomaga `systemctl --user restart xdg-desktop-portal-hyprland`.
+- O zapamiętaniu wyboru decyduje okno wyboru. W Omarchy (`allow_token_by_default = true`) wybór jest zapamiętywany zawsze i nie ma o tym ani słowa. Zwykłe okno Hyprlanda ma pole wyboru. Bez zgody Bridge po ponownym otwarciu źródła prosi w Studio o nowy wybór.
+- Dopóki okno wyboru jest otwarte, portal nie odpowiada żadnemu programowi. Bridge czeka, bo nie da się tego odróżnić od zawieszenia.
+- Portal potrafi się też naprawdę zawiesić: ekranu nie da się wtedy wybrać, a okno wyboru się nie pojawia. Zdarzyło się to raz, po około 90 przechwyceniach okna z ciągłą zmianą rozmiaru. Pomaga `systemctl --user restart xdg-desktop-portal-hyprland`.
+- Hyprland nie przydziela klawiszy skrótom, więc Studio pokazuje je jako nieprzydzielone. Trzeba je dopisać w konfiguracji Hyprlanda. Nazwy podaje `hyprctl globalshortcuts`, a cel to na przykład `hl.dsp.global("pl.moonbasestudio.Bridge:scene.1")`.
 
 ## 1. Instalacja
 
@@ -61,7 +64,8 @@ Z repozytorium: `just screen-linux display` i `just screen-linux window` zapisuj
   - Hyprland nie ma takiego przycisku.
 - [ ] Zamknięte okno i odłączony monitor: Studio podaje przyczynę. Zapisz, czy trzeba było wybrać ponownie.
   - Zamknięte okno: Hyprland tego nie zgłasza (patrz wyżej). Monitora nie odłączano.
-- [ ] Kursor włączony i wyłączony.
+- [x] Kursor włączony i wyłączony.
+  - Hyprland: portal 1.5.0 przy zapamiętanym wyborze przywraca ustawienie kursora z chwili wyboru, a to z żądania pomija. Bridge trzyma więc osobny wybór dla obrazu bez kursora: przy pierwszym wyłączeniu kursora system pyta o ekran jeszcze raz, potem już nie.
 - [ ] Monitor 4K albo skalowanie ekranu inne niż 100%.
 
 ## 4. Dźwięk
@@ -86,6 +90,7 @@ Z repozytorium: `just screen-linux display` i `just screen-linux window` zapisuj
   - Przesunięcie dźwięku poniżej 1 ms (`av offset` w logu). `just av-check-linux`: 537 z 538 punktów. Jedyny niezaliczony, `open-folder`, umie czytać tylko Eksplorator Windows.
 - [x] „Otwórz folder nagrań” otwiera menedżer plików.
 - [ ] Transmisja przez godzinę: prędkość 1,0, brak spóźnionych klatek, pamięć nie rośnie.
+  - Prędkość 1,0, zero zgubionych klatek, jedna spóźniona, 10 pominiętych przez koder. Pamięć rosła, z 369 do około 620 MB, bo alokator glibc zostawiał klatki po każdym ponownym otwarciu kamery. Naprawione. Krótka próba z 28 otwarciami: około 440 MB i bez wzrostu, a wcześniej 654 MB. Godzinna próba po poprawce czeka.
 
 ## 6. Realizator
 
@@ -101,12 +106,13 @@ Z repozytorium: `just screen-linux display` i `just screen-linux window` zapisuj
 - [x] Podczas nagrania zamknięcie z menu wymaga drugiego kliknięcia.
   - „Zakończ” otwiera podmenu z potwierdzeniem. Plik jest cały.
 - [ ] Skróty globalne (KDE, GNOME od 48): system pyta o klawisze, a Studio pokazuje te, które przydzielił. Skrót działa przy zamkniętym Studio.
-- [ ] Skróty działają po restarcie Bridge bez kolejnego pytania.
+  - Hyprland: skróty są zgłoszone, a wywołane przez `hyprctl` zmieniają scenę realizatora. Klawisze trzeba dopisać samemu (patrz wyżej). KDE i GNOME nie sprawdzone.
+- [x] Skróty działają po restarcie Bridge bez kolejnego pytania.
 - [ ] Start przy logowaniu włączony w menu działa po ponownym zalogowaniu, a ekran nadal da się przechwycić.
   - Wpis powstaje i systemd go widzi. Ponownego logowania nie było.
 
 ## 8. Usługa, aktualizacja i usunięcie
 
-- [ ] `./install.sh --service` uruchamia usługę. Zasobnik, ekran i dźwięk działają także wtedy.
+- [x] `./install.sh --service` uruchamia usługę. Zasobnik, ekran i dźwięk działają także wtedy.
 - [x] Ponowne `./install.sh` przy działającym Bridge nie przerywa nagrania.
 - [ ] `--uninstall` usuwa program z menu. Nagrania i dane zostają.
