@@ -1,0 +1,254 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use zbus::message::Header;
+use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
+
+use super::*;
+use crate::virtual_key;
+
+fn hotkey(id: &str, code: &str) -> Hotkey {
+    Hotkey {
+        chord: Chord {
+            ctrl: true,
+            alt: true,
+            shift: false,
+            win: false,
+            vk: virtual_key(code).expect("key"),
+        },
+        id: id.to_owned(),
+        description: id.to_owned(),
+    }
+}
+
+#[test]
+fn chords_are_written_as_the_specification_says() {
+    let with = |code| trigger(hotkey("a", code).chord);
+    for (code, text) in [
+        ("Digit1", "CTRL+ALT+1"),
+        ("KeyQ", "CTRL+ALT+q"),
+        ("Numpad0", "CTRL+ALT+KP_0"),
+        ("F1", "CTRL+ALT+F1"),
+        ("F24", "CTRL+ALT+F24"),
+    ] {
+        assert_eq!(with(code).as_deref(), Some(text));
+    }
+    let chord = Chord {
+        ctrl: false,
+        alt: false,
+        shift: true,
+        win: true,
+        vk: 0x41,
+    };
+    assert_eq!(trigger(chord).as_deref(), Some("SHIFT+LOGO+a"));
+    assert_eq!(trigger(Chord { vk: 0x0D, ..chord }), None);
+}
+
+#[test]
+fn an_action_is_registered_when_the_system_names_keys_for_it() {
+    let shared = Shared {
+        wanted: vec![hotkey("a", "Digit1"), hotkey("b", "Digit2"), hotkey("c", "Digit3")],
+        assigned: HashMap::from([
+            ("a".to_owned(), "  Ctrl+\u{7}Alt+9\n".to_owned()),
+            ("b".to_owned(), "\n".to_owned()),
+        ]),
+        on_change: None,
+    };
+    let all = shared.registrations();
+    assert_eq!(all[0].system_keys.as_deref(), Some("Ctrl+Alt+9"));
+    assert!(all[0].registered);
+    assert!(!all[1].registered && all[1].system_keys.is_none());
+    assert!(!all[2].registered);
+    assert_eq!(clean(&"x".repeat(500)).len(), MAX_KEYS_TEXT);
+}
+
+/// A portal that binds every shortcut to the same keys, or refuses.
+#[derive(Clone, Default)]
+struct Portal {
+    refuse: bool,
+    binds: Arc<AtomicUsize>,
+    owner: Arc<Mutex<Option<String>>>,
+}
+
+type Options = HashMap<String, OwnedVariant>;
+
+fn text(options: &Options, key: &str) -> String {
+    let value = options.get(key).expect("the option");
+    String::try_from(value.try_clone().expect("clone")).expect("a string")
+}
+
+async fn respond(
+    connection: &zbus::Connection,
+    sender: &str,
+    options: &Options,
+    code: u32,
+    results: HashMap<&str, Variant<'_>>,
+) -> OwnedObjectPath {
+    let caller = sender.trim_start_matches(':').replace('.', "_");
+    let path = format!(
+        "/org/freedesktop/portal/desktop/request/{caller}/{}",
+        text(options, "handle_token")
+    );
+    connection
+        .emit_signal(
+            Some(sender),
+            path.as_str(),
+            "org.freedesktop.portal.Request",
+            "Response",
+            &(code, results),
+        )
+        .await
+        .expect("a response");
+    ObjectPath::try_from(path).expect("a path").into()
+}
+
+#[zbus::interface(name = "org.freedesktop.portal.GlobalShortcuts")]
+impl Portal {
+    #[zbus(property, name = "version")]
+    #[expect(clippy::unused_self, reason = "a D-Bus property is a method")]
+    fn version(&self) -> u32 {
+        1
+    }
+
+    async fn create_session(
+        &self,
+        options: Options,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> OwnedObjectPath {
+        let sender = header.sender().expect("a sender").to_string();
+        *self.owner.lock().expect("lock") = Some(sender.clone());
+        let caller = sender.trim_start_matches(':').replace('.', "_");
+        let session = format!(
+            "/org/freedesktop/portal/desktop/session/{caller}/{}",
+            text(&options, "session_handle_token")
+        );
+        let results = HashMap::from([("session_handle", Variant::from(session))]);
+        respond(connection, &sender, &options, 0, results).await
+    }
+
+    async fn bind_shortcuts(
+        &self,
+        session: ObjectPath<'_>,
+        shortcuts: Vec<(String, Options)>,
+        parent: String,
+        options: Options,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> OwnedObjectPath {
+        self.binds.fetch_add(1, Ordering::SeqCst);
+        let sender = header.sender().expect("a sender").to_string();
+        let bound: Vec<(String, HashMap<&str, Variant<'_>>)> = shortcuts
+            .into_iter()
+            .map(|(id, _)| {
+                let info = HashMap::from([
+                    ("description", Variant::from("x")),
+                    ("trigger_description", Variant::from(format!("Super+{id}"))),
+                ]);
+                (id, info)
+            })
+            .collect();
+        let results = HashMap::from([("shortcuts", Variant::from(bound))]);
+        respond(connection, &sender, &options, u32::from(self.refuse), results).await
+    }
+}
+
+async fn serve(portal: Portal) -> zbus::Connection {
+    zbus::connection::Builder::session()
+        .serve_at("/org/freedesktop/portal/desktop", portal)
+        .name("org.freedesktop.portal.Desktop")
+        .build()
+        .await
+        .expect("connected")
+}
+
+async fn until(what: &str, mut check: impl FnMut() -> bool) {
+    for _ in 0..300 {
+        if check() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("never: {what}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a session bus without a portal: dbus-run-session"]
+async fn the_portal_is_asked_once_per_new_action_and_presses_arrive() {
+    let portal = Portal::default();
+    let server = serve(portal.clone()).await;
+    let (press, presses) = std_mpsc::channel();
+    let thread = tokio::task::spawn_blocking(move || {
+        PortalThread::start(Box::new(move |index| {
+            let _ = press.send(index);
+        }))
+    })
+    .await
+    .expect("joined")
+    .expect("a portal");
+
+    let list = [hotkey("scene.1", "Digit1"), hotkey("scene.2", "Digit2")];
+    let at_once = thread.set(&list);
+    assert!(at_once.iter().all(|one| !one.registered), "the answer does not wait");
+    until("bound", || thread.current().iter().all(|one| one.registered)).await;
+    assert_eq!(thread.current()[1].system_keys.as_deref(), Some("Super+scene.2"));
+
+    // Other keys, another order and fewer actions: no new dialog.
+    thread.set(&[hotkey("scene.2", "Digit5")]);
+    thread.set(&[hotkey("scene.2", "Digit5"), hotkey("scene.1", "Digit6")]);
+    tokio::time::sleep(SETTLE * 2).await;
+    assert_eq!(portal.binds.load(Ordering::SeqCst), 1);
+
+    let owner = portal.owner.lock().expect("lock").clone().expect("an owner");
+    server
+        .emit_signal(
+            Some(owner.as_str()),
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.GlobalShortcuts",
+            "Activated",
+            &(
+                ObjectPath::try_from("/a").expect("path"),
+                "scene.1",
+                1_u64,
+                Options::new(),
+            ),
+        )
+        .await
+        .expect("pressed");
+    let index = tokio::task::spawn_blocking(move || presses.recv_timeout(Duration::from_secs(5)))
+        .await
+        .expect("joined");
+    assert_eq!(index, Ok(1), "the place in the newest list");
+
+    thread.set(&[hotkey("scene.1", "Digit1"), hotkey("orbit.1", "Digit3")]);
+    until("asked again", || portal.binds.load(Ordering::SeqCst) == 2).await;
+    thread.set(&[]);
+    tokio::task::spawn_blocking(move || drop(thread)).await.expect("ended");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a session bus without a portal: dbus-run-session"]
+async fn a_refusal_is_not_asked_about_again_until_switched_off_and_on() {
+    let portal = Portal {
+        refuse: true,
+        ..Portal::default()
+    };
+    let _server = serve(portal.clone()).await;
+    let thread = tokio::task::spawn_blocking(|| PortalThread::start(Box::new(|_| {})))
+        .await
+        .expect("joined")
+        .expect("a portal");
+    let list = [hotkey("scene.1", "Digit1")];
+    thread.set(&list);
+    until("asked", || portal.binds.load(Ordering::SeqCst) == 1).await;
+    for _ in 0..3 {
+        thread.set(&list);
+    }
+    tokio::time::sleep(SETTLE * 2).await;
+    assert_eq!(portal.binds.load(Ordering::SeqCst), 1);
+    assert!(!thread.current()[0].registered);
+    thread.set(&[]);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    thread.set(&list);
+    until("asked anew", || portal.binds.load(Ordering::SeqCst) == 2).await;
+    tokio::task::spawn_blocking(move || drop(thread)).await.expect("ended");
+}
