@@ -19,9 +19,11 @@ Paths are relative to `crates/`. Dependencies go one way: `bridge-contract` depe
 | `bridge-audio` | Program mix, effects, meters, headphone monitor, overlay sounds | `src/plan.rs`, `graph.rs`, `engine.rs`, `mixer.rs`, `drift.rs`, `pcm.rs`, `monitor.rs`, `overlay.rs`, `effects/` |
 | `bridge-encoder` | `ffmpeg` as a child process: stream, recording, encoder probe, and decoding of films and audio files | `src/output.rs`, `process.rs` (frame writer), `args.rs`, `avsync.rs`, `recorder.rs`, `target.rs` (hides the key), `decode/` |
 | `bridge-director` | The automatic director: signals, rules, decision | `src/core.rs`, `runner.rs` (thread), `rules.rs`, `decide.rs`, `speaker.rs`, `occlusion.rs`, `face.rs`, `stage.rs` |
-| `bridge-modules` | Download, check and install of the optional face package | `src/catalog.rs` (addresses and hashes), `fetch.rs`, `install.rs`, `service.rs` |
+| `bridge-modules` | Download, check and install of the optional packages: the face model, and the browser engine of Linux | `src/catalog.rs` (addresses and hashes), `fetch.rs`, `install.rs`, `service.rs` |
 | `bridge-faces` | Face detection with ONNX Runtime and UltraFace | `src/lib.rs`, `detector.rs` |
 | `bridge-tray` | Tray icon, its menu and one-click updates (Windows) | `src/controller.rs`, `menu.rs`, `update.rs`, `install.rs`, `win/` |
+| `bridge-pages` | What Bridge and the browser helper of Linux share: rules for addresses, messages, frames | `src/address.rs`, `wire.rs`, `frames.rs` |
+| `moonbase-bridge-browser` | The helper that shows web pages on Linux (CEF) | `src/engine.rs`, `page.rs`, `rules.rs`, `check.rs`, `build.rs` (stub of the engine) |
 | `moonbase-bridge` | The program: options, logs, start, wiring | `src/main.rs`, `cli.rs`, `previews.rs`, `levels.rs`, `stats.rs`, `benchmark.rs`, `desktop.rs` (tray), `director_frames.rs`, `director_faces.rs`, `hotkeys.rs` |
 
 Outside `crates/`:
@@ -44,7 +46,7 @@ Outside `crates/`:
 6. **Previews:** `/program.mjpeg`, `/preview.mjpeg`, `/sources/{id}.mjpeg`, `.rgba` and `.jpg` → `bridge-server/src/preview.rs` → `moonbase-bridge/src/previews.rs`.
 7. **Films and images:** Studio sends bytes with `PUT /assets/{sha256}` → `bridge-server/src/assets.rs` → decoder (`bridge-encoder/src/decode/`) or texture (`bridge-render/src/textures.rs`).
 8. **Director:** levels (`moonbase-bridge/src/levels.rs`) and small camera frames (`director_frames.rs`, `director_faces.rs`) → `bridge-director/src/runner.rs` → `SessionApp::set_program_scene`, the same path as `program.setScene`.
-9. **Web page:** `bridge-platform/src/windows/browser.rs` (WebView2 on its own thread) → Windows graphics capture → `LiveSource`. Rules for the page: `browser_guard.rs`.
+9. **Web page:** `bridge-platform/src/windows/browser.rs` (WebView2 on its own thread) → Windows graphics capture → `LiveSource`. Rules for the page: `browser_guard.rs`. On Linux: `bridge-platform/src/linux/browser.rs` → helper `moonbase-bridge-browser` (CEF) → shared memory → `LiveSource`, rules in `moonbase-bridge-browser/src/rules.rs`.
 10. **Update:** `bridge-tray/src/controller.rs` → `releases/latest` on GitHub → download with SHA-256 → `setup.exe /S /LAUNCH=1 /WAITPID=…`.
 
 ## Where to look
@@ -60,7 +62,7 @@ Outside `crates/`:
 | Layout must match the editor | `bridge-render/src/{layout,geometry,order}.rs` | [stage-7-render.md](./stage-7-render.md), ADR-011 |
 | Sound and picture apart | `bridge-encoder/src/avsync.rs`, `bridge-audio/src/pcm.rs` | [stage-9-audio.md](./stage-9-audio.md), step K |
 | Sound of a film, pause, restart | `bridge-platform/src/{film,video_sound,video_key}.rs` | [stage-10-visual-audio.md](./stage-10-visual-audio.md) |
-| A page on Program | `bridge-platform/src/windows/browser*.rs` | [stage-10-browser.md](./stage-10-browser.md), ADR-014 |
+| A page on Program | `bridge-platform/src/windows/browser*.rs`, on Linux `src/linux/browser.rs` and `moonbase-bridge-browser/` | [stage-10-browser.md](./stage-10-browser.md), ADR-014, ADR-022 |
 | Stream address, key, failure reasons | `bridge-encoder/src/{target,classify,output}.rs` | [stage-6-encoder.md](./stage-6-encoder.md) |
 | Recording folder, disk space | `bridge-encoder/src/{recorder,recording_file,disk}.rs` | [stage-10-recording.md](./stage-10-recording.md), ADR-013 |
 | Setup wizard measurement | `moonbase-bridge/src/benchmark.rs` | [stage-10-benchmark.md](./stage-10-benchmark.md) |
@@ -79,7 +81,7 @@ Outside `crates/`:
 | --- | --- | --- |
 | [architecture.md](./architecture.md) | English | Crates, threads, data flow, what survives which failure |
 | [contract.md](./contract.md) | English | The whole conversation with Studio |
-| [decisions.md](./decisions.md) | English | ADR-001 to ADR-021 |
+| [decisions.md](./decisions.md) | English | ADR-001 to ADR-022 |
 | [releasing.md](./releasing.md) | English | How to make a release |
 | [plan.md](./plan.md) | Polish | What is done and what is left |
 | [rtmp-dev.md](./rtmp-dev.md) | Polish | Local RTMP server for tests |
@@ -91,7 +93,7 @@ Outside `crates/`:
 
 **Historical records.** They tell how a stage was planned, built and measured. The decisions in them still hold unless a later document says otherwise, but "today" in them means the day they were written: [stage-4-5-project-session.md](./stage-4-5-project-session.md), [stage-6-encoder.md](./stage-6-encoder.md), [stage-7-render.md](./stage-7-render.md), [stage-8-devices.md](./stage-8-devices.md), [stage-9-audio.md](./stage-9-audio.md), [stage-10-transitions.md](./stage-10-transitions.md), [stage-10-recording.md](./stage-10-recording.md), [stage-10-visual-audio.md](./stage-10-visual-audio.md), [stage-10-benchmark.md](./stage-10-benchmark.md), [stage-10-release.md](./stage-10-release.md). All are Polish.
 
-**Linux:** [linux-plan.md](./linux-plan.md) (Polish) says what was built and why; web pages are the part that is left. [linux-trial.md](./linux-trial.md) (Polish) lists the trials on a real desktop.
+**Linux:** [linux-plan.md](./linux-plan.md) (Polish) says what was built and why. [linux-trial.md](./linux-trial.md) (Polish) lists the trials on a real desktop.
 
 [moonbase-bridge.service](./moonbase-bridge.service) is an example systemd unit for Linux.
 
@@ -109,6 +111,7 @@ The [README](../README.md) has the requirements and all recipes. In short:
 | After a change in `bridge-contract` | `just schema`, then regenerate the types in Studio |
 | Tests as Windows programs | `just test-win`, `just lint-win` |
 | Test a real Bridge on Windows | `just rtmp-up`, then `just av-check-win` or one case: `just av-check-win browser` |
+| Web pages on Linux, with the real engine | `just test-browser` (every rule), `just check-browser-linux` (a real Bridge) |
 | Two-hour runs | `just av-check-win record-long --minutes 120 --fps 30 --size 1920x1080` (also `video-sound-long`, `sync-long`; they run only by name) |
 | Release | [releasing.md](./releasing.md) |
 

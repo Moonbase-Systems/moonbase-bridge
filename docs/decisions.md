@@ -255,7 +255,7 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 
 - A helper process costs a second program to ship and sign. The channel makes the later move cheap, and the risk is named instead of hidden.
 - The runtime updates itself, so Bridge does not ship a browser.
-- **CEF rejected for now.** It needs a clang and ninja toolchain, adds about 175 MB to the package, has no H.264 and AAC in its stock builds, and somebody would have to follow Chromium about every two weeks. It stays the alternative when page sound or Linux need it: CEF hands over PCM, WebView2 has no such interface.
+- **CEF rejected for now** (Linux uses it since ADR-022, in a helper process). It needs a clang and ninja toolchain, adds about 175 MB to the package, has no H.264 and AAC in its stock builds, and somebody would have to follow Chromium about every two weeks. It stays the alternative when page sound or Linux need it: CEF hands over PCM, WebView2 has no such interface.
 
 ## ADR-015: The Windows installer is NSIS, built on Linux, per user, without administrator rights
 
@@ -361,3 +361,36 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 **Alternatives rejected:** `.deb` and `.rpm` with an AUR recipe (three formats and repositories to keep, and installing needs root); AppImage (no menu entry or unit by itself, and FUSE is not everywhere); Flatpak (the sandbox against a system `ffmpeg`, devices and a systemd unit).
 
 **Consequences:** no updates through the system's package manager; the tray only opens the release page. The files are not signed, and the `.sha256` file shows damage only. Not tried yet on Fedora, Arch, Debian, arm64 or a real desktop.
+
+## ADR-022: On Linux web pages run in the Chromium Embedded Framework, in a process of its own, downloaded on demand
+
+**Decision:** On Linux a `browser` source shows its page with the Chromium Embedded Framework (CEF), through the crate `cef`. The engine runs in the program `moonbase-bridge-browser`, which Bridge starts with the first page and ends when no page is left. The same program is the one of the engine's own processes. Pages are drawn off screen by the CPU. The frames come over through shared memory (`memfd`), commands and events through a Unix socket, and in Bridge a page is an ordinary session with frames in memory. This replaces "CEF rejected for now" of ADR-014 for Linux. Windows keeps WebView2 inside Bridge.
+
+**The engine is not in the package.** It is the package `browser` of `bridge-modules` (contract 1.23), installed by the command that also installs the face model: one address of CEF's own server, with its size and SHA-256 fixed in the source. 340 MB are downloaded. The library in the archive is 1.5 GB, nearly all of it names for a debugger, so Bridge keeps only the part that a program loads (285 MB, itself with a fixed SHA-256). The whole package takes 330 MB on disk. The build links against an empty `libcef.so` with the same names, so neither a build nor the CI downloads anything.
+
+**Why:**
+
+- **A process of its own.** CEF needs a separate program for its processes anyway, and so a fault in the engine ends pages and not the stream, which is the open risk of ADR-014 on Windows.
+- **CEF and not WebKitGTK.** WebKitGTK is tied to GTK widgets, and no supported way to a picture off screen was found.
+- **On demand.** Most productions have no web page, and the package of Bridge would grow by more than ten times.
+
+**Rules:**
+
+- **The sandbox stays on.** It is built from user namespaces. Where the system does not allow them (Ubuntu since 23.10, through AppArmor), pages are `unsupported` and the log says so. README.txt of the package shows the permission for this one program. Bridge has no option that turns the sandbox off.
+- **The rules for a page** are those of Windows, set by the helper and tested one by one with the real engine ([stage-10-browser.md](./stage-10-browser.md#on-linux)). Both known gaps of ADR-014 are closed here: the engine cannot connect to Bridge's port at all, which also stops a WebSocket and a request from a worker, and a redirect of the main page is refused before it is sent.
+- **Nothing is kept.** Pages share one private profile in memory. With the default profile the engine wrote the addresses of pages, tokens included, into files of the data folder, even without a cache folder. The helper gets a short list of environment variables, no address of a session bus and no display, writes no core dump and sends no reports.
+- **The version of `cef` and the pinned engine change together,** and `just test-browser` runs before such a change is merged.
+
+**Alternatives rejected:**
+
+- **The engine in the package of Bridge or of the distribution:** 330 MB for everyone, or a version that somebody else picks. The interface of CEF changes with every version of Chromium.
+- **Linking against the engine in the build:** every build and every CI run would need the 340 MB.
+- **Frames on the graphics card (DMA-BUF):** the CPU path gives 60 frames a second at 1920x1080, and the card stays with the renderer.
+
+**Consequences:**
+
+- **Somebody has to follow Chromium.** A new version comes about every four weeks, with security fixes in between. Bridge does not update the engine by itself: a new engine comes with a new version of Bridge. Until then pages run in an old browser. The sandbox, the private profile and the rules limit what a bad page can do, but only known overlays should be sources.
+- **x86-64 only.** CEF has builds for arm64, but they are not tried, so on arm64 pages stay `unsupported` and its package has no helper.
+- **No H.264, no AAC and no WebGL.** The stock builds of CEF have no such codecs. A page with WebGL needs the graphics card, or a software renderer that is not installed.
+- **No sound yet,** as on Windows. CEF can hand the sound of a page over, which keeps `browser_audio` possible.
+- **`browser_source` may come late.** A Bridge that installs the engine while it runs shows pages at once and announces the feature to later connections.

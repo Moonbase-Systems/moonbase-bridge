@@ -13,7 +13,7 @@ Studio works on its own (**Standalone**): edit, undo, and save. With Bridge runn
 
 From stage 11, Bridge also runs the automatic director: it picks one of the scenes the operator marked in Studio, from microphone levels and camera frames. The director does not write the project. Its failure turns automatic switching off and does not stop the program.
 
-> **Status (25 December 2026):** [release 0.3.0](https://github.com/Moonbase-Systems/moonbase-bridge/releases/latest) for Windows x64 is out (contract 1.17). The code is at contract 1.23. On Windows Bridge renders and mixes the program, streams, records, plays web pages and runs the director. On Linux everything but web pages is built and passes automated tests; it has not been tried with real devices and desktops yet. What is left is in [`docs/plan.md`](./docs/plan.md) (Polish). Work is tracked in Linear, project **Moonbase Bridge**.
+> **Status (25 December 2026):** [release 0.3.0](https://github.com/Moonbase-Systems/moonbase-bridge/releases/latest) for Windows x64 is out (contract 1.17). The code is at contract 1.23. On Windows Bridge renders and mixes the program, streams, records, plays web pages and runs the director. On Linux everything is built and passes automated tests; it has not been tried with real devices and desktops yet. What is left is in [`docs/plan.md`](./docs/plan.md) (Polish). Work is tracked in Linear, project **Moonbase Bridge**.
 >
 > **New to the code?** Start with the map: [`docs/README.md`](./docs/README.md).
 
@@ -24,7 +24,7 @@ From stage 11, Bridge also runs the automatic director: it picks one of the scen
 | Windows 10 / 11 | x64 | Released. `ffmpeg.exe` ships with the package. arm64 is only built by CI on `main` |
 | Linux | x64, arm64 | Package ready, not released yet. glibc 2.39 or newer, PipeWire, Vulkan, `ffmpeg` |
 
-The two systems do **not** have the same features. Web pages are missing on Linux. Screens and windows are picked in the dialog of the desktop there, not from a list, and updates are installed by hand. The Linux plan is in [`docs/linux-plan.md`](./docs/linux-plan.md), and the trials on a real desktop that are still to be done are in [`docs/linux-trial.md`](./docs/linux-trial.md) (both Polish). Device ids are platform-specific, so a project moved between Windows and Linux needs its cameras assigned again.
+The two systems do **not** have the same features. On Linux web pages need an engine that Bridge downloads when Studio asks for it (340 MB, x64 only). Screens and windows are picked in the dialog of the desktop there, not from a list, and updates are installed by hand. The Linux plan is in [`docs/linux-plan.md`](./docs/linux-plan.md), and the trials on a real desktop that are still to be done are in [`docs/linux-trial.md`](./docs/linux-trial.md) (both Polish). Device ids are platform-specific, so a project moved between Windows and Linux needs its cameras assigned again.
 
 ## Install on Linux
 
@@ -36,7 +36,7 @@ cd moonbase-bridge-<version>-linux-x64
 ./install.sh             # no sudo; --service runs it as a systemd user service
 ```
 
-It installs into `~/.local` and downloads nothing. Run it again from a newer package to upgrade. `~/.local/share/moonbase-bridge/install.sh --uninstall` removes it; data and recordings stay, and `--purge` removes the data too, never recordings.
+It installs into `~/.local`, downloads nothing and says what the system lacks. Web pages need one more download, from Studio, and on Ubuntu a permission (see `README.txt` in the package). Run it again from a newer package to upgrade. `~/.local/share/moonbase-bridge/install.sh --uninstall` removes it; data and recordings stay, and `--purge` removes the data too, never recordings.
 
 ## Development
 
@@ -241,6 +241,7 @@ prek install
 - Conventional Commits check on pull request commits
 - `cargo deny`
 - tests on Linux and Windows
+- the rules for web pages on Linux with the real engine, kept in the cache
 - third-party notices regenerated with cargo-about and compared
 
 On `main` it also builds release packages on native runners for `linux-x64`, `linux-arm64`, `windows-x64`, and `windows-arm64`, and uploads them as workflow artifacts.
@@ -260,9 +261,11 @@ crates
 ├── bridge-audio     # program mix, effects, meters, headphone monitor
 ├── bridge-encoder   # ffmpeg child processes: stream, recording, decoding
 ├── bridge-director  # automatic director
-├── bridge-modules   # download of the optional face package
+├── bridge-modules   # download of the optional packages: face model, browser engine of Linux
 ├── bridge-faces     # face detection (ONNX Runtime)
 ├── bridge-tray      # tray icon and updates (Windows, Linux)
+├── bridge-pages     # rules for web pages, messages and frames of the Linux browser helper
+├── moonbase-bridge-browser  # the browser helper of Linux (CEF)
 └── moonbase-bridge  # the executable: CLI, logging, wiring
 schema               # JSON Schema generated from bridge-contract (`just schema`)
 tools                # Node scripts: checks on Windows, packages, installer, notices
@@ -287,7 +290,7 @@ The project document format is owned by Studio (`ProjectFile`, Studio writes `fo
 | Rendering | wgpu (D3D12 on Windows, Vulkan on Linux), glyphon for text |
 | Cameras | Media Foundation (`windows` crate). Linux: V4L2 (`v4l`) |
 | Screen capture | Windows.Graphics.Capture (`windows` crate). Linux: xdg-desktop-portal ScreenCast and PipeWire (`ashpd`, `pipewire`) |
-| Web pages | Microsoft Edge WebView2, captured by Windows.Graphics.Capture |
+| Web pages | Microsoft Edge WebView2, captured by Windows.Graphics.Capture. Linux: Chromium Embedded Framework (`cef`) in a process of its own, downloaded only on request |
 | Audio | WASAPI (`windows` crate), on Linux PipeWire (`pipewire`), and an in-house DSP chain (EQ, compressor, limiter, gate) |
 | Face detection | ONNX Runtime and UltraFace, downloaded only on request |
 | Encoding and RTMP | an `ffmpeg` child process fed with raw frames and PCM |

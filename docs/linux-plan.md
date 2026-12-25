@@ -2,7 +2,7 @@
 
 Cel: Bridge na Linuksie robi to samo co na Windows (ADR-001). Plan obejmuje całość: kamery, ekran i okna, dźwięk, realizatora, zasobnik, skróty, paczkę i strony internetowe.
 
-**Stan na 25 grudnia 2026:** zakres potwierdzony przez właściciela („wszystkie punkty”). Części L0–L6 są zrobione i mają testy automatyczne, L7 (strony internetowe) jest w toku. Na prawdziwym Linuksie sprawdza Mateusz według [linux-trial.md](./linux-trial.md).
+**Stan na 25 grudnia 2026:** zakres potwierdzony przez właściciela („wszystkie punkty”). Części L0–L7 są zrobione i mają testy automatyczne. Na prawdziwym Linuksie sprawdza Mateusz według [linux-trial.md](./linux-trial.md).
 
 ## Części i kolejność
 
@@ -62,10 +62,12 @@ Bez nowego kodu realizatora. Warunek `cfg!(windows)` w `AudioSetup::new` (`main.
 - **CEF**, crate `cef` (Apache-2.0 albo MIT). Ma obraz poza ekranem i dźwięk strony. WebKitGTK jest związany z widżetami GTK, a drogi do obrazu poza ekranem nie potwierdzono.
 - **Osobny proces** `moonbase-bridge-browser`. Awaria silnika nie kończy transmisji (ryzyko opisane w ADR-014), a CEF i tak potrzebuje własnego programu dla procesów potomnych.
 - Klatki idą przez pamięć współdzieloną (`memfd`), polecenia i zdarzenia przez gniazdo Unix. Po stronie Bridge to zwykła sesja `Cpu(DeviceMemory)`.
-- **Silnik pobiera się na żądanie** przez `bridge-modules`, jak pakiet twarzy: przypięty adres, rozmiar i SHA-256. Paczka Bridge nie rośnie o 175 MB.
+- **Silnik pobiera się na żądanie** przez `bridge-modules`, jak pakiet twarzy: przypięty adres, rozmiar i SHA-256. Paczka Bridge nie rośnie o silnik.
 - Zasady dla stron z `stage-10-browser.md` obowiązują w całości i są testowane pojedynczo. Limity stron i pikseli są już wspólne (`browser.rs`).
 - Ograniczenia: standardowe buildy CEF nie odtwarzają H.264 ani AAC. Ktoś musi śledzić wydania Chromium i podnosić przypiętą wersję.
 - Wymaga nowego ADR, bo ADR-014 na razie odrzuca CEF.
+
+**Zrobione 25 grudnia 2026** ([ADR-022](./decisions.md), [stage-10-browser.md](./stage-10-browser.md#on-linux)). Pakiet `browser` to 340 MB do pobrania i 330 MB na dysku, tylko x64. Strona nie ma dźwięku ani WebGL. Zostaje: przycisk w Studio, który pobiera pakiet `browser`, i próba na Ubuntu, które domyślnie nie pozwala na piaskownicę silnika.
 
 ## Zanim zaczniesz
 

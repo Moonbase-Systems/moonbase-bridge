@@ -1,4 +1,6 @@
-# Stage 10: a web page on Program (`browser`), checked on Windows
+# Stage 10: a web page on Program (`browser`)
+
+Most of this document is about Windows. Linux has another engine and the same rules: [On Linux](#on-linux).
 
 The decision is [ADR-014](./decisions.md). The code: `crates/bridge-platform/src/browser.rs` (keys, addresses,
 limits), `browser_life.rs` (waits after a failure), `browser_runtime.rs`, and on Windows `windows/browser.rs`
@@ -82,12 +84,64 @@ just av-check-win browser --mutation opaque-page  # mutation: white page backgro
   returns (no process fails) is found by a script that gets no answer for 10 s while the page has consumers;
   only that page fails. A page that is only slow, and one that nobody shows, is left alone.
 
+## On Linux
+
+The decision is [ADR-022](./decisions.md). The engine is the Chromium Embedded Framework, x86-64 only, and it is not in the package: Studio installs it as the package `browser` ([contract.md](./contract.md), `director.modules.install`).
+
+```
+Bridge                                         moonbase-bridge-browser (the helper)
+  linux/browser.rs, thread `browser`             engine.rs   starts CEF, one private profile
+    ├── Unix socket: open, close, reload, ping ─► page.rs     one page each, drawn off screen
+    │◄── frame, loaded, failed, gone, pong, log   rules.rs    what a page may do
+    └── memfd for each page ◄──────────────────── the frames, BGRA with premultiplied alpha
+```
+
+- `crates/bridge-pages` holds what both sides share: the rules for addresses, the messages (`wire.rs`) and the ring of frames (`frames.rs`).
+- `crates/moonbase-bridge-browser` is the helper and the program of CEF's processes (`--type=renderer`, `gpu-process`, `utility`, `zygote`, `broker`). `--check` says whether the engine can run here.
+- `crates/bridge-platform/src/linux/browser.rs` starts the helper with the first page, watches it, and ends it 30 s after the last page is gone. When Bridge ends, also when it is killed, the socket closes and the helper goes with it.
+- Limits, waits after a failure, reloads, `refreshOnActivate`, `intervalMs` and idle pages are those of "Life cycle and failures", by the same shared code. Instead of a browser process that is lost, it is the helper; a killed page process fails its page alone.
+
+### The rules and their tests
+
+Tests in `linux/browser_rules_tests.rs`, all with the real engine and small sites on `127.0.0.1`: `just test-browser`. "Two layers" means that the engine itself, or another rule, still refuses when Bridge's handler is taken out, so the test shows the result and not that one handler.
+
+| Rule | Test |
+| --- | --- |
+| Main address, also after a redirect | `a_page_cannot_send_itself_to_other_kinds_of_address`, `a_page_cannot_send_itself_to_bridges_port`, `a_main_page_redirected_to_bridges_port_is_refused_before_it_connects` |
+| Frames in the page | `a_frame_may_only_go_to_web_and_inline_addresses` |
+| New windows | `a_popup_opens_no_window` |
+| Downloads (two layers) | `a_download_is_cancelled`, `an_address_that_is_a_download_fails` |
+| Permissions | `permissions_are_denied`, `autoplay_is_allowed_and_silent` |
+| Screen capture (two layers), other programs | `screen_capture_is_cancelled`, `other_programs_are_not_started` |
+| `alert`, `confirm`, `prompt` (two layers) | `script_dialogs_return_at_once` |
+| Login, wrong certificate | `a_login_request_is_cancelled`, `a_wrong_certificate_is_refused` |
+| Bridge's port: requests, WebSocket, worker, redirect (two layers) | `bridges_port_cannot_be_reached_by_a_page`, `a_websocket_cannot_reach_bridges_port`, `a_worker_cannot_reach_bridges_port`, `a_redirect_to_bridges_port_is_not_followed` |
+| Developer tools, the desktop | `the_engine_opens_no_port_and_knows_no_desktop` |
+| Sandbox | `the_engine_runs_in_its_sandbox` |
+| User data | `nothing_is_kept_between_runs`, `a_foreign_data_folder_is_refused` |
+| Crash dumps | `a_crash_writes_and_sends_no_report` |
+| Logs | `the_log_holds_no_address` |
+
+Pictures, reloads, failures and the watchdog: `linux/browser_tests.rs`. A real Bridge from the outside: `just check-browser-linux` (with `--install` it downloads the engine into the running Bridge), and `av-check browser`.
+
+### Changing the engine
+
+1. `cef` in `crates/moonbase-bridge-browser/Cargo.toml` and the pins in `bridge-modules/src/catalog.rs` (address, sizes, SHA-256 of the archive and of each file) go to the same version.
+2. `cef-symbols.txt` lists the functions of the library that the crate names. When the link fails, add the missing ones.
+3. The libraries that the new `libcef.so` needs (`readelf -d`) go into `ENGINE_LIBS` of `packaging/linux/install.sh`.
+4. `just test-browser` and `just check-browser-linux --install`.
+
+### Measured on Linux
+
+@@MEASURED@@
+
 ## Not checked
 
 - Page sound. There is none, and building it is not approved. Feature name reserved in the plans: `browser_audio`.
 - Two graphics cards, and Windows on arm64.
 - A locked computer and a display that is off.
 - Any outside address.
+- Linux: Ubuntu with its restriction of user namespaces and the permission for it, and client certificates that the user installed.
 
 ## Wyniki na Windows (21 grudnia 2026)
 
