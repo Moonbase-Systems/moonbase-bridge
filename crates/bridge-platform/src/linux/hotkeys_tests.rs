@@ -87,6 +87,21 @@ struct Portal {
     wait: Duration,
     binds: Arc<AtomicUsize>,
     owner: Arc<Mutex<Option<String>>>,
+    /// The connection whose app the portal knows.
+    known: Arc<Mutex<Option<String>>>,
+}
+
+/// The part of the portal that is told the app of a connection.
+struct Registry(Arc<Mutex<Option<String>>>);
+
+#[zbus::interface(name = "org.freedesktop.host.portal.Registry")]
+impl Registry {
+    #[allow(unused_variables, reason = "the portal takes options")]
+    #[expect(clippy::needless_pass_by_value, reason = "a D-Bus method owns its arguments")]
+    fn register(&self, app: &str, options: Options, #[zbus(header)] header: Header<'_>) {
+        assert_eq!(app, "pl.moonbasestudio.Bridge");
+        *self.0.lock().expect("lock") = header.sender().map(ToString::to_string);
+    }
 }
 
 type Options = HashMap<String, OwnedVariant>;
@@ -134,9 +149,12 @@ impl Portal {
         options: Options,
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
-    ) -> OwnedObjectPath {
+    ) -> zbus::fdo::Result<OwnedObjectPath> {
         tokio::time::sleep(self.wait).await;
         let sender = header.sender().expect("a sender").to_string();
+        if self.known.lock().expect("lock").as_ref() != Some(&sender) {
+            return Err(zbus::fdo::Error::AccessDenied("An app id is required".to_owned()));
+        }
         *self.owner.lock().expect("lock") = Some(sender.clone());
         let caller = sender.trim_start_matches(':').replace('.', "_");
         let session = format!(
@@ -144,7 +162,7 @@ impl Portal {
             text(&options, "session_handle_token")
         );
         let results = HashMap::from([("session_handle", Variant::from(session))]);
-        respond(connection, &sender, &options, 0, results).await
+        Ok(respond(connection, &sender, &options, 0, results).await)
     }
 
     #[allow(unused_variables, reason = "the portal takes a session and a parent window")]
@@ -175,7 +193,9 @@ impl Portal {
 }
 
 async fn serve(portal: Portal) -> zbus::Connection {
+    let registry = Registry(Arc::clone(&portal.known));
     zbus::connection::Builder::session()
+        .serve_at("/org/freedesktop/portal/desktop", registry)
         .serve_at("/org/freedesktop/portal/desktop", portal)
         .name("org.freedesktop.portal.Desktop")
         .build()
@@ -298,5 +318,36 @@ async fn a_portal_that_is_busy_with_a_dialog_binds_the_shortcuts_later() {
     thread.set(&[]);
     tokio::time::sleep(portal.wait).await;
     assert_eq!(portal.binds.load(Ordering::SeqCst), 1);
+    tokio::task::spawn_blocking(move || drop(thread)).await.expect("ended");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a session bus without a portal: just dbus-test"]
+async fn a_portal_that_starts_again_gets_the_shortcuts_again_but_not_refused_ones() {
+    let first = Portal::default();
+    let server = serve(first.clone()).await;
+    let thread = tokio::task::spawn_blocking(|| PortalThread::start(Box::new(|_| {})))
+        .await
+        .expect("joined")
+        .expect("a portal");
+    thread.set(&[hotkey("scene.1", "Digit1")]);
+    until("bound", || thread.current()[0].registered).await;
+    server.close().await.expect("the portal ends");
+
+    // The new portal knows no connection, and the user says no this time.
+    let second = Portal {
+        refuse: true,
+        ..Portal::default()
+    };
+    let server = serve(second.clone()).await;
+    until("bound anew", || second.binds.load(Ordering::SeqCst) == 1).await;
+    until("refused", || !thread.current()[0].registered).await;
+    server.close().await.expect("the portal ends");
+
+    let third = Portal::default();
+    let _server = serve(third.clone()).await;
+    tokio::time::sleep(SETTLE * 2).await;
+    assert_eq!(third.binds.load(Ordering::SeqCst), 0, "a no stays a no");
+    assert_eq!(first.binds.load(Ordering::SeqCst), 1);
     tokio::task::spawn_blocking(move || drop(thread)).await.expect("ended");
 }

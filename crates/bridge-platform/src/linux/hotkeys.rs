@@ -10,6 +10,9 @@
 //! action the current one was not asked for. Keys changed in Studio therefore do not reach a
 //! shortcut the system already knows: the user changes those in the system settings, and Studio
 //! shows the keys the system assigned.
+//!
+//! A portal that starts again knows nothing of the shortcuts, so they are bound anew, unless the
+//! user said no to them.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -173,7 +176,7 @@ impl PortalThread {
         runtime.spawn(async move {
             // The sender drops when the task ends, which is the "done" signal.
             let _done = done_sender;
-            match Worker::new(&bus, worker_shared, wakes, on_press).await {
+            match Worker::new(bus, worker_shared, wakes, on_press).await {
                 Ok(worker) => {
                     let _ = ready.send(Ok(()));
                     worker.run().await;
@@ -229,17 +232,43 @@ struct Open {
     closed: Events<()>,
 }
 
-struct Worker {
+/// The portal and what it reports. The portal sends it to the owner of the session only.
+struct Link {
     portal: GlobalShortcuts,
+    /// Ids pressed.
+    pressed: Events<String>,
+    /// New assignments.
+    reassigned: Events<HashMap<String, String>>,
+}
+
+impl Link {
+    async fn new(bus: &Bus) -> io::Result<Self> {
+        let portal = connect(bus).await?;
+        let pressed = portal.receive_activated().await.map_err(io::Error::other)?;
+        let reassigned = portal.receive_shortcuts_changed().await.map_err(io::Error::other)?;
+        Ok(Self {
+            pressed: Box::pin(pressed.map(|event| event.shortcut_id().to_owned())),
+            reassigned: Box::pin(reassigned.map(|event| assignments(event.shortcuts()))),
+            portal,
+        })
+    }
+}
+
+struct Worker {
+    bus: Arc<Bus>,
+    link: Link,
+    /// One item whenever a portal starts.
+    starts: Events<()>,
+    /// The portal started again and `link` is still the one to the old portal.
+    stale: bool,
     shared: Arc<Mutex<Shared>>,
     wakes: mpsc::UnboundedReceiver<Wake>,
     on_press: OnPress,
-    /// Ids pressed, and new assignments. The portal sends them to the owner of the session only.
-    pressed: Events<String>,
-    reassigned: Events<HashMap<String, String>>,
     open: Option<Open>,
     /// The ids the system was asked for since the hotkeys were last switched off.
     asked: HashSet<String>,
+    /// The user answered the last question with no.
+    denied: bool,
 }
 
 fn assignments(shortcuts: &[Shortcut]) -> HashMap<String, String> {
@@ -275,24 +304,48 @@ fn readable(description: &str) -> String {
 
 impl Worker {
     async fn new(
-        bus: &Bus,
+        bus: Arc<Bus>,
         shared: Arc<Mutex<Shared>>,
         wakes: mpsc::UnboundedReceiver<Wake>,
         on_press: OnPress,
     ) -> io::Result<Self> {
-        let portal = connect(bus).await?;
-        let pressed = portal.receive_activated().await.map_err(io::Error::other)?;
-        let reassigned = portal.receive_shortcuts_changed().await.map_err(io::Error::other)?;
+        // Before the link, so that no start after it is missed.
+        let starts = async {
+            let connection = bus.connection().await?;
+            portal_dbus::portal_starts(&connection).await
+        };
+        let starts = tokio::time::timeout(ANSWER_TIMEOUT, starts)
+            .await
+            .map_err(|_| io::Error::other("the bus did not answer in time"))?
+            .map_err(io::Error::other)?;
         Ok(Self {
-            pressed: Box::pin(pressed.map(|event| event.shortcut_id().to_owned())),
-            reassigned: Box::pin(reassigned.map(|event| assignments(event.shortcuts()))),
-            portal,
+            link: Link::new(&bus).await?,
+            bus,
+            starts: Box::pin(starts),
+            stale: false,
             shared,
             wakes,
             on_press,
             open: None,
             asked: HashSet::new(),
+            denied: false,
         })
+    }
+
+    /// Goes on with the portal that started again.
+    async fn follow(&mut self) {
+        self.stale = false;
+        self.open = None;
+        self.assign(HashMap::new());
+        match Link::new(&self.bus).await {
+            Ok(link) => {
+                self.link = link;
+                if !self.denied {
+                    self.asked.clear();
+                }
+            }
+            Err(error) => tracing::warn!(%error, "no global shortcuts after a new start of the portal"),
+        }
     }
 
     fn wanted(&self) -> Vec<Hotkey> {
@@ -325,10 +378,14 @@ impl Worker {
 
     async fn run(mut self) {
         loop {
+            if self.stale {
+                self.follow().await;
+            }
             if self.wanted().is_empty() {
                 if self.open.is_some() || !self.asked.is_empty() {
                     self.close().await;
                     self.asked.clear();
+                    self.denied = false;
                     self.assign(HashMap::new());
                 }
             } else if self.needs_binding() {
@@ -347,8 +404,9 @@ impl Worker {
                 wake = self.wakes.recv() => if !matches!(wake, Some(Wake::Changed)) {
                     break;
                 },
-                Some(id) = self.pressed.next() => self.press(&id),
-                Some(assigned) = self.reassigned.next() => self.assign(assigned),
+                Some(()) = self.starts.next() => self.stale = true,
+                Some(id) = self.link.pressed.next() => self.press(&id),
+                Some(assigned) = self.link.reassigned.next() => self.assign(assigned),
                 () = closed => {
                     tracing::info!("the system closed the shortcuts");
                     self.open = None;
@@ -380,8 +438,8 @@ impl Worker {
         }
         self.close().await;
         // No limit here either: the portal of Hyprland answers nobody while its screen dialog is open.
-        let work = self.portal.create_session(CreateSessionOptions::default());
-        let session = match unless_off(&mut self.wakes, &self.shared, work).await {
+        let work = self.link.portal.create_session(CreateSessionOptions::default());
+        let session = match unless_off(&mut self.wakes, &mut self.starts, &self.shared, work).await {
             Waited::Done(Ok(session)) => session,
             Waited::Done(Err(error)) => {
                 tracing::warn!(%error, "cannot make a shortcut session");
@@ -389,6 +447,10 @@ impl Worker {
                 return true;
             }
             Waited::Off => return true,
+            Waited::Restarted => {
+                self.stale = true;
+                return true;
+            }
             Waited::Quit => return false,
         };
         let session = Arc::new(session);
@@ -401,13 +463,19 @@ impl Worker {
             })
             .collect();
         let work = async {
-            self.portal
+            self.link
+                .portal
                 .bind_shortcuts(&session, &shortcuts, None, BindShortcutsOptions::default())
                 .await?
                 .response()
         };
-        let answer = match unless_off(&mut self.wakes, &self.shared, work).await {
+        let answer = match unless_off(&mut self.wakes, &mut self.starts, &self.shared, work).await {
             Waited::Done(answer) => Some(answer),
+            // The session went with the old portal.
+            Waited::Restarted => {
+                self.stale = true;
+                return true;
+            }
             Waited::Off => Some(Err(ashpd::Error::NoResponse)),
             Waited::Quit => None,
         };
@@ -423,12 +491,14 @@ impl Worker {
                 }
                 tracing::info!(asked = wanted.len(), bound = assigned.len(), "global shortcuts bound");
                 self.asked = wanted.iter().map(|hotkey| hotkey.id.clone()).collect();
+                self.denied = false;
                 self.open = Some(Open { session, closed });
                 self.assign(assigned);
             }
             Some(Err(error)) => {
                 tracing::info!(%error, "the system did not bind the shortcuts");
                 close(&session).await;
+                self.denied = matches!(error, ashpd::Error::Response(_));
                 self.refused(&wanted);
             }
         }
@@ -459,12 +529,16 @@ enum Waited<T> {
     Done(T),
     /// The hotkeys were switched off.
     Off,
+    /// The portal started again, so the old one will not answer.
+    Restarted,
     Quit,
 }
 
-/// Waits for `work` as long as it takes, unless the hotkeys are switched off or Bridge quits.
+/// Waits for `work` as long as it takes, unless the hotkeys are switched off, the portal
+/// starts again or Bridge quits.
 async fn unless_off<T>(
     wakes: &mut mpsc::UnboundedReceiver<Wake>,
+    starts: &mut Events<()>,
     shared: &Mutex<Shared>,
     work: impl Future<Output = T>,
 ) -> Waited<T> {
@@ -472,6 +546,7 @@ async fn unless_off<T>(
     loop {
         tokio::select! {
             done = &mut work => return Waited::Done(done),
+            Some(()) = starts.next() => return Waited::Restarted,
             wake = wakes.recv() => {
                 if !matches!(wake, Some(Wake::Changed)) {
                     return Waited::Quit;

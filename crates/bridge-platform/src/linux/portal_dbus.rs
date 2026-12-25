@@ -1,6 +1,6 @@
 //! The real screen cast portal, over the session D-Bus with `ashpd`.
 //!
-//! One thread named `portal` runs a small runtime with one bus connection, for the screen cast
+//! One thread named `portal` runs a small runtime with one bus connection at a time, for the screen cast
 //! and for the global shortcuts ([`session`]). The callers block on a channel, so they may be any
 //! thread, also one inside another runtime.
 
@@ -17,10 +17,11 @@ use ashpd::desktop::screencast::{
     CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType, StartCastOptions,
 };
 use ashpd::desktop::{CreateSessionOptions, PersistMode, ResponseError, Session};
+use ashpd::zbus::names::{BusName, OwnedUniqueName};
 use ashpd::{AppID, Error, PortalError, zbus};
-use futures_util::StreamExt as _;
+use futures_util::{Stream, StreamExt as _};
 use tokio::runtime::Handle;
-use tokio::sync::{OnceCell, oneshot};
+use tokio::sync::{Mutex, oneshot};
 use tokio::task::AbortHandle;
 
 use super::portal::{Closed, Portal, PortalFailure, PortalInfo, PortalStream, StartRequest, Started};
@@ -34,6 +35,9 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// App id Bridge registers with the portal; the menu entry of the package has the same name.
 const APP_ID: &str = "pl.moonbasestudio.Bridge";
+
+/// The bus name of the portal service.
+const PORTAL: &str = "org.freedesktop.portal.Desktop";
 
 /// The bus name of the portal that restores a session with the cursor setting of its pick.
 const HYPRLAND_PORTAL: &str = "org.freedesktop.impl.portal.desktop.hyprland";
@@ -59,32 +63,72 @@ impl Default for DbusPortal {
     }
 }
 
-/// The one connection to the bus.
+/// The connection to the bus.
+///
+/// The portal knows the app of a connection only as long as the portal runs. One that started again
+/// takes the old connection for a nameless program: KDE then refuses the shortcuts and asks again
+/// for a screen it remembers. So a portal that started again gets a new connection.
 #[derive(Debug)]
 pub(super) struct Bus {
     /// `None` is the session bus of the user.
     address: Option<String>,
-    connection: OnceCell<zbus::Connection>,
+    link: Mutex<Option<Link>>,
+}
+
+#[derive(Debug)]
+struct Link {
+    connection: zbus::Connection,
+    /// The portal that was told the app id.
+    portal: Option<OwnedUniqueName>,
+}
+
+/// The running portal service.
+async fn portal_owner(connection: &zbus::Connection) -> Option<OwnedUniqueName> {
+    let proxy = zbus::fdo::DBusProxy::new(connection).await.ok()?;
+    proxy.get_name_owner(BusName::try_from(PORTAL).ok()?).await.ok()
+}
+
+/// One item whenever a portal service starts.
+pub(super) async fn portal_starts(
+    connection: &zbus::Connection,
+) -> Result<impl Stream<Item = ()> + Send + use<>, zbus::Error> {
+    let proxy = zbus::fdo::DBusProxy::new(connection).await?;
+    let changes = proxy.receive_name_owner_changed_with_args(&[(0, PORTAL)]).await?;
+    Ok(changes.filter_map(|change| {
+        let started = change.args().is_ok_and(|args| args.new_owner().is_some());
+        std::future::ready(started.then_some(()))
+    }))
 }
 
 impl Bus {
     pub(super) fn new(address: Option<String>) -> Arc<Self> {
         Arc::new(Self {
             address,
-            connection: OnceCell::new(),
+            link: Mutex::new(None),
         })
     }
 
-    /// The connection, made on the first call.
+    /// The connection, made on the first call and after a new start of the portal.
     pub(super) async fn connection(&self) -> Result<zbus::Connection, zbus::Error> {
-        self.connection.get_or_try_init(|| self.connect()).await.cloned()
+        let mut link = self.link.lock().await;
+        if let Some(held) = &*link {
+            if held.portal == portal_owner(&held.connection).await {
+                return Ok(held.connection.clone());
+            }
+            tracing::info!("the portal started again; Bridge introduces itself anew");
+        }
+        let made = self.connect().await?;
+        let connection = made.connection.clone();
+        *link = Some(made);
+        Ok(connection)
     }
 
-    async fn connect(&self) -> Result<zbus::Connection, zbus::Error> {
+    async fn connect(&self) -> Result<Link, zbus::Error> {
         let connection = match &self.address {
             Some(address) => zbus::connection::Builder::address(address.as_str()).build().await?,
             None => zbus::Connection::session().await?,
         };
+        let before = portal_owner(&connection).await;
         // Newer portals want to know the app, before anything else is asked of them; older ones
         // do not have the call.
         if let Ok(app) = AppID::from_str(APP_ID)
@@ -92,7 +136,12 @@ impl Bus {
         {
             tracing::debug!(%error, "the portal did not take the app id");
         }
-        Ok(connection)
+        // The call may have started the portal.
+        let portal = match before {
+            Some(portal) => Some(portal),
+            None => portal_owner(&connection).await,
+        };
+        Ok(Link { connection, portal })
     }
 }
 
@@ -205,7 +254,7 @@ async fn is_hyprland(bus: &Bus) -> bool {
     let Ok(proxy) = zbus::fdo::DBusProxy::new(&connection).await else {
         return false;
     };
-    let Ok(name) = zbus::names::BusName::try_from(HYPRLAND_PORTAL) else {
+    let Ok(name) = BusName::try_from(HYPRLAND_PORTAL) else {
         return false;
     };
     proxy.name_has_owner(name).await.unwrap_or(false)
