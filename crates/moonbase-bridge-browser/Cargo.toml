@@ -1,0 +1,32 @@
+[package]
+name = "moonbase-bridge-browser"
+description = "Web pages of Moonbase Bridge on Linux: the program that runs the Chromium Embedded Framework, apart from Bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[lints]
+workspace = true
+
+# The program needs `libcef.so`, which is not part of the repository, to start at all. What can be
+# tested without it lives in `bridge-pages`; the rest is tested with the engine from
+# `bridge-platform`.
+[[bin]]
+name = "moonbase-bridge-browser"
+path = "src/main.rs"
+test = false
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+bridge-pages.workspace = true
+bridge-project.workspace = true
+# `dox` leaves out the build script of `cef-dll-sys`, which would download the engine and link
+# against it. `build.rs` links against a stub instead, and Bridge fetches the engine on demand.
+# The version is one with the engine pinned in `bridge-modules`: change both together.
+cef = { version = "=158.1.1", default-features = false, features = ["dox"] }
+rustix = { version = "1.1", features = ["fs", "process", "stdio", "thread"] }
+serde_json.workspace = true
