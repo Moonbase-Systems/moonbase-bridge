@@ -15,6 +15,10 @@ private = { ignore = true }
 [ksni]
 accepted = ["Unlicense"]
 
+# Unpacks the browser engine of Linux. Only for this crate (see the exception in deny.toml).
+[libbz2-rs-sys]
+accepted = ["bzip2-1.0.6"]
+
 [windows.clarify]
 license = "MIT"
 [[windows.clarify.files]]
