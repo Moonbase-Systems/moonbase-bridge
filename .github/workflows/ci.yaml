@@ -216,6 +216,13 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev libclang-dev pkg-config
       - name: Build
         run: cargo build --release --locked -p moonbase-bridge --target ${{ matrix.target }}
+      # Shows web pages. The engine it runs is for x64 only and not part of the build.
+      - name: Build the helper for web pages (Linux x64)
+        if: matrix.os == 'linux' && matrix.arch == 'x64'
+        run: |
+          cargo build --release --locked -p moonbase-bridge-browser --target ${{ matrix.target }}
+          mkdir -p "dist/$PACKAGE"
+          cp "target/${{ matrix.target }}/release/moonbase-bridge-browser" "dist/$PACKAGE/"
       - name: Package (Linux)
         if: matrix.os == 'linux'
         run: |

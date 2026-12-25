@@ -5,11 +5,15 @@ import { deflateSync, gunzipSync, gzipSync } from 'node:zlib';
 export const APP_ID = 'pl.moonbasestudio.Bridge';
 export const ICON_SIZES = [16, 32, 48, 64, 256];
 export const BINARY = 'moonbase-bridge';
+// Shows web pages in a process of its own. The engine it runs is for x64 only, so the arm64 package has none.
+export const HELPER = 'moonbase-bridge-browser';
+export const HELPER_ARCH = 'x64';
 export const UNIT = 'moonbase-bridge.service';
 
 // Every file of a package, relative to its folder. SHA256SUMS lists all but itself.
-export const LINUX_FILES = [
+export const linuxFiles = (arch) => [
   BINARY,
+  ...(arch === HELPER_ARCH ? [HELPER] : []),
   'install.sh',
   `${APP_ID}.desktop`,
   UNIT,
@@ -21,7 +25,7 @@ export const LINUX_FILES = [
   'licenses/Rust-COPYRIGHT-library.html',
   'SHA256SUMS',
 ];
-export const EXECUTABLES = new Set([BINARY, 'install.sh']);
+export const EXECUTABLES = new Set([BINARY, HELPER, 'install.sh']);
 
 export const ARCHES = {
   x64: { machine: 62, interpreter: '/lib64/ld-linux-x86-64.so.2', target: 'x86_64-unknown-linux-gnu' },
@@ -41,6 +45,10 @@ export const ALLOWED_LIBS = new Set([
   'ld-linux-x86-64.so.2',
   'ld-linux-aarch64.so.1',
 ]);
+
+// The helper needs the engine, which Bridge downloads, and a few of the above. The engine must be asked
+// for first: it replaces functions of the C library and ends the program when that one comes before it.
+export const ENGINE_LIB = 'libcef.so';
 
 export const compareVersions = (a, b) => {
   const x = a.split('.').map(Number);

@@ -18,7 +18,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { DEV_ORIGINS } from './package-common.mjs';
-import { APP_ID, ICON_SIZES } from './package-linux-common.mjs';
+import { APP_ID, HELPER, HELPER_ARCH, ICON_SIZES } from './package-linux-common.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -105,10 +105,11 @@ async function main(tar, origins) {
     check(run(path.join(folder, 'install.sh')).status === 0, 'install.sh installs');
     const installed = [
       '.local/bin/moonbase-bridge',
+      ...(tar.includes(`-linux-${HELPER_ARCH}`) ? [`.local/bin/${HELPER}`] : []),
       `.local/share/applications/${APP_ID}.desktop`,
       ...ICON_SIZES.map((n) => `.local/share/icons/hicolor/${n}x${n}/apps/${APP_ID}.png`),
     ];
-    check(installed.every((f) => fs.existsSync(path.join(home, f))), 'binary, menu entry and icons are there');
+    check(installed.every((f) => fs.existsSync(path.join(home, f))), 'programs, menu entry and icons are there');
     const desktop = fs.readFileSync(path.join(share, 'applications', `${APP_ID}.desktop`), 'utf8');
     check(desktop.includes(`\nExec="${bin}"\n`), 'the menu entry runs the installed binary by its full path');
 

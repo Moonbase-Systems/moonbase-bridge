@@ -9,7 +9,7 @@ import path from 'node:path';
 import test, { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { APP_ID, ICON_SIZES, UNIT } from './package-linux-common.mjs';
+import { APP_ID, HELPER, ICON_SIZES, UNIT } from './package-linux-common.mjs';
 import { fillScript } from './package-linux.mjs';
 import { filesUnder } from './smoke-linux.mjs';
 
@@ -21,10 +21,13 @@ const skip = process.platform !== 'linux';
 const which = (tool) => spawnSync('sh', ['-c', `command -v ${tool}`], { encoding: 'utf8' }).stdout.trim();
 const TOOLS = ['sh', 'sed', 'awk', 'cp', 'mv', 'rm', 'mkdir', 'rmdir', 'chmod', 'cat', 'find', 'grep', 'readlink', 'tail', 'dirname'];
 const ENCODERS = ' V....D libx264              libx264 H.264\n A....D aac                  AAC\n';
+// The libraries that the script looks for, and `ldconfig -p` that knows Vulkan and `libs`.
+const ENGINE_LIBS = readFileSync(path.join(root, 'packaging/linux/install.sh'), 'utf8').match(/^ENGINE_LIBS='([^']+)'$/m)[1].split(/\s+/);
+const ldconfig = (libs) => ['libvulkan.so.1', ...libs].map((lib) => `echo "  ${lib} (libc6,x86-64) => /lib/${lib}"`).join('\n');
 let counter = 0;
 
 // A package folder, a HOME with a space, and fake system programs.
-function setup({ version = '0.1.0', homeName = 'my home', fakes = {} } = {}) {
+function setup({ version = '0.1.0', homeName = 'my home', helper = true, fakes = {} } = {}) {
   const dir = path.join(tmp, String(counter++));
   const pkg = path.join(dir, 'the package');
   const home = path.join(dir, homeName);
@@ -37,6 +40,7 @@ function setup({ version = '0.1.0', homeName = 'my home', fakes = {} } = {}) {
   // A real program that runs for a while when asked to, so that "Bridge runs" can be tried.
   // The shell, not `sleep`: where the coreutils are one program, a copy with another name ends at once.
   copyFileSync(realpathSync(which('sh')), path.join(pkg, 'moonbase-bridge'));
+  if (helper) copyFileSync(realpathSync(which('sh')), path.join(pkg, HELPER));
   copyFileSync(path.join(root, 'packaging/linux', `${APP_ID}.desktop`), path.join(pkg, `${APP_ID}.desktop`));
   copyFileSync(path.join(root, 'docs', UNIT), path.join(pkg, UNIT));
   for (const n of ICON_SIZES) writeFileSync(path.join(pkg, `icons/${n}x${n}/${APP_ID}.png`), 'png');
@@ -50,7 +54,9 @@ function setup({ version = '0.1.0', homeName = 'my home', fakes = {} } = {}) {
     uname: 'echo x86_64',
     getconf: 'echo "glibc 2.39"',
     ldd: 'echo "  libc.so.6 => /lib/libc.so.6"',
-    ldconfig: 'echo "  libvulkan.so.1 (libc6) => /lib/libvulkan.so.1"',
+    ldconfig: ldconfig(ENGINE_LIBS),
+    // The answer of this computer about user namespaces must not decide.
+    cat: `case "$1" in /proc/*) echo 0 ;; *) exec '${which('cat')}' "$@" ;; esac`,
     ffmpeg: `case "$1" in -version) echo "ffmpeg version 6.1.1-3 Copyright" ;; *) printf '%s' '${ENCODERS}' ;; esac`,
     // Nothing is active or enabled unless a test says so.
     systemctl: `echo "$*" >>'${calls}'\ncase "$2" in is-active | is-enabled) exit 1 ;; esac`,
@@ -89,7 +95,8 @@ const INSTALLED = (data) => [
 test('installs for one user: binary, menu entry and icons, and no service', { skip }, () => {
   const t = setup();
   t.ok();
-  for (const f of ['.local/bin/moonbase-bridge', ...INSTALLED('.local/share')]) assert.ok(existsSync(t.at(f)), f);
+  for (const f of ['.local/bin/moonbase-bridge', `.local/bin/${HELPER}`, ...INSTALLED('.local/share')]) assert.ok(existsSync(t.at(f)), f);
+  assert.equal(statSync(t.at('.local/bin', HELPER)).mode & 0o777, 0o755);
   assert.equal(statSync(t.at('.local/bin/moonbase-bridge')).mode & 0o777, 0o755);
   const desktop = readFileSync(t.at('.local/share/applications', `${APP_ID}.desktop`), 'utf8');
   assert.ok(desktop.includes(`\nExec="${t.at('.local/bin/moonbase-bridge')}"\n`), desktop);
@@ -168,6 +175,18 @@ test('warns about ffmpeg and Vulkan and installs anyway', { skip }, () => {
     assert.ok(existsSync(t.at('.local/bin/moonbase-bridge')));
   }
   assert.equal(setup({ fakes: without(ENCODERS, 'n7.1.1') }).ok().err, '');
+});
+
+test('says what the engine of web pages lacks, and installs anyway', { skip }, () => {
+  const some = ENGINE_LIBS.filter((lib) => !['libnss3.so', 'libasound.so.2'].includes(lib));
+  const lacking = setup({ fakes: { ldconfig: ldconfig(some) } }).ok().err;
+  assert.match(lacking, /libraries for web pages are missing: libasound\.so\.2 libnss3\.so\n[\s\S]*apt install libnss3[\s\S]*dnf install nss[\s\S]*pacman -S nss/);
+  const restricted = { cat: `case "$1" in /proc/*) echo 1 ;; *) exec '${which('cat')}' "$@" ;; esac` };
+  assert.match(setup({ fakes: restricted }).ok().err, /does not allow the engine of web pages its sandbox[\s\S]*README\.txt/);
+  // The package for arm64 has no helper, so there is nothing to say and nothing to install.
+  const t = setup({ helper: false, fakes: { ...restricted, ldconfig: ldconfig([]) } });
+  assert.equal(t.ok().err, '');
+  assert.ok(!existsSync(t.at('.local/bin', HELPER)));
 });
 
 test('--service installs and starts the unit, without an autostart entry', { skip }, () => {

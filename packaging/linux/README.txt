@@ -27,6 +27,24 @@ Instalacja
 3. Otwórz Studio pod adresem {{ORIGINS}}. Jeśli przeglądarka zapyta o dostęp do sieci lokalnej,
    zezwól. Możesz też otworzyć http://127.0.0.1:9473/health.
 
+Strony internetowe (źródło „Przeglądarka”, tylko procesory x64)
+
+Silnika stron nie ma w paczce. Bridge pobiera go, gdy poprosisz o to w Studio: 340 MB do pobrania,
+330 MB na dysku (~/.local/share/moonbase/bridge/modules). Strona nie ma dźwięku i nie odtwarza H.264
+ani AAC. install.sh mówi, których bibliotek systemu brakuje silnikowi.
+
+Ubuntu 23.10 i nowsze nie pozwala programom na piaskownicę, a silnik bez niej nie działa. Zgoda dla
+tego jednego programu (raz, przez administratora), potem uruchom Bridge ponownie:
+
+     sudo tee /etc/apparmor.d/moonbase-bridge-browser >/dev/null <<'END'
+     abi <abi/4.0>,
+     include <tunables/global>
+     profile moonbase-bridge-browser @{HOME}/.local/bin/moonbase-bridge-browser flags=(unconfined) {
+       userns,
+     }
+     END
+     sudo apparmor_parser -r /etc/apparmor.d/moonbase-bridge-browser
+
 Start przy logowaniu: przełącznik w menu ikony. Bez zasobnika: ./install.sh --service
 (usługa systemd użytkownika; wtedy przełącznika nie ma).
 
@@ -64,6 +82,24 @@ Install
    (GNOME shows it only with the AppIndicator extension).
 3. Open Studio at {{ORIGINS}}. If the browser asks for access to the local network, allow it.
    You can also open http://127.0.0.1:9473/health.
+
+Web pages (the "Browser" source, x64 processors only)
+
+The engine of web pages is not in the package. Bridge downloads it when you ask for it in Studio:
+340 MB to download, 330 MB on disk (~/.local/share/moonbase/bridge/modules). A page has no sound and
+plays no H.264 or AAC. install.sh says which system libraries the engine lacks.
+
+Ubuntu 23.10 and newer does not let programs make a sandbox, and the engine does not run without
+one. A permission for this one program (once, as the administrator), then restart Bridge:
+
+     sudo tee /etc/apparmor.d/moonbase-bridge-browser >/dev/null <<'END'
+     abi <abi/4.0>,
+     include <tunables/global>
+     profile moonbase-bridge-browser @{HOME}/.local/bin/moonbase-bridge-browser flags=(unconfined) {
+       userns,
+     }
+     END
+     sudo apparmor_parser -r /etc/apparmor.d/moonbase-bridge-browser
 
 Start at login: the switch in the menu of the icon. Without a tray: ./install.sh --service
 (a systemd user service; it has no switch).
