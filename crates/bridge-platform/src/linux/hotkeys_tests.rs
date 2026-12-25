@@ -126,6 +126,7 @@ impl Portal {
         respond(connection, &sender, &options, 0, results).await
     }
 
+    #[allow(unused_variables, reason = "the portal takes a session and a parent window")]
     async fn bind_shortcuts(
         &self,
         session: ObjectPath<'_>,

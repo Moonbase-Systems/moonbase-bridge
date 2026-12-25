@@ -1417,6 +1417,10 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
     }
     let (render, renderer_info) = open_renderer(&cli, asset_dir_for_render, decoder, &audio_files.sounds).unzip();
 
+    if !cli.no_hotkeys {
+        // Beside the portal questions below, not after them.
+        bridge_platform::begin_hotkeys_probe();
+    }
     let (mut features, preview) = preview_and_features(render.as_ref(), assets.is_some());
     let scene_preview = scene_preview_source(render.as_ref(), &mut features);
     let meter = Arc::default();

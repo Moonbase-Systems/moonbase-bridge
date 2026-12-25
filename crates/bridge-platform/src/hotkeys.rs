@@ -20,6 +20,13 @@ pub fn can_register_hotkeys() -> bool {
     }
 }
 
+/// Starts the question of [`can_register_hotkeys`] without waiting for the answer. A start that
+/// also waits for other portals calls it first, so the waits run side by side.
+pub fn begin_hotkeys_probe() {
+    #[cfg(target_os = "linux")]
+    crate::linux::hotkeys::begin_probe();
+}
+
 /// One key with its modifiers, as the system registers it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[expect(clippy::struct_excessive_bools, reason = "one flag per modifier key")]

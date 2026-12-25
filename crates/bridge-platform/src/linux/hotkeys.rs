@@ -1,8 +1,8 @@
 //! Global hotkeys through the `GlobalShortcuts` portal.
 //!
 //! The system decides: it may ask the user, assign other keys than the ones Bridge prefers, or
-//! refuse. Every call can wait for the user, so a thread of its own makes them and nothing else
-//! blocks on it. [`PortalThread::set`] answers with what is known and [`OnChange`] runs when the
+//! refuse. Every call can wait for the user, so a task on the portal thread makes them and nothing
+//! else blocks on it. [`PortalThread::set`] answers with what is known and [`OnChange`] runs when the
 //! portal has said more.
 //!
 //! The id of a shortcut is the name of its action, not its keys, so the system recognises it
@@ -15,21 +15,18 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
-use std::str::FromStr as _;
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use ashpd::AppID;
 use ashpd::desktop::global_shortcuts::{BindShortcutsOptions, GlobalShortcuts, NewShortcut, Shortcut};
 use ashpd::desktop::{CreateSessionOptions, Session};
 use futures_util::{Stream, StreamExt as _};
 use tokio::sync::mpsc;
 
+use super::portal_dbus::{self, Bus};
 use crate::hotkeys::{Chord, Hotkey, OnChange, OnPress, Registration};
 
-/// App id Bridge registers with the portal; the menu entry of the package has the same name.
-const APP_ID: &str = "pl.moonbasestudio.Bridge";
 /// Quiet time before a new list is bound, so that a list edited key by key asks once.
 const SETTLE: Duration = Duration::from_secs(1);
 /// Longest wait for the portal to answer what needs no user.
@@ -39,38 +36,57 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 /// Longest text of assigned keys that is passed on, in characters.
 const MAX_KEYS_TEXT: usize = 80;
 
-/// Whether the session bus has the portal. Asked once.
-pub(crate) fn available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        let asked = std::thread::Builder::new()
-            .name("hotkeys-probe".to_owned())
-            .spawn(|| runtime()?.block_on(connect()).map(drop));
-        match asked.map(std::thread::JoinHandle::join) {
-            Ok(Ok(Ok(()))) => true,
-            Ok(Ok(Err(error))) => {
-                tracing::info!(%error, "no global shortcuts portal; there are no global hotkeys");
-                false
-            }
-            _ => false,
+/// The question whether there is a portal, on its way or answered.
+struct Probe {
+    started: Instant,
+    answer: Mutex<std_mpsc::Receiver<bool>>,
+    available: OnceLock<bool>,
+}
+
+fn probe() -> &'static Probe {
+    static PROBE: OnceLock<Probe> = OnceLock::new();
+    PROBE.get_or_init(|| {
+        let (sender, answer) = std_mpsc::channel();
+        if let Some((runtime, bus)) = portal_dbus::session() {
+            runtime.spawn(async move {
+                let found = connect(&bus)
+                    .await
+                    .inspect_err(
+                        |error| tracing::info!(%error, "no global shortcuts portal; there are no global hotkeys"),
+                    )
+                    .is_ok();
+                let _ = sender.send(found);
+            });
+        }
+        Probe {
+            started: Instant::now(),
+            answer: Mutex::new(answer),
+            available: OnceLock::new(),
         }
     })
 }
 
-fn runtime() -> io::Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_current_thread().enable_all().build()
+/// Asks in the background, so that the start waits for this portal and for the others at the same
+/// time and not one after another.
+pub(crate) fn begin_probe() {
+    let _ = probe();
 }
 
-/// The portal on a connection of its own, registered under [`APP_ID`].
-async fn connect() -> io::Result<GlobalShortcuts> {
+/// Whether the session bus has the portal. Asked once.
+pub(crate) fn available() -> bool {
+    let probe = probe();
+    *probe.available.get_or_init(|| {
+        let answer = probe.answer.lock().unwrap_or_else(PoisonError::into_inner);
+        answer
+            .recv_timeout(ANSWER_TIMEOUT.saturating_sub(probe.started.elapsed()))
+            .unwrap_or(false)
+    })
+}
+
+/// The portal on the connection of the process.
+async fn connect(bus: &Bus) -> io::Result<GlobalShortcuts> {
     let connect = async {
-        let connection = ashpd::zbus::Connection::session().await.map_err(io::Error::other)?;
-        // Newer portals want to know the app; older ones do not have the call.
-        if let Ok(app) = AppID::from_str(APP_ID)
-            && let Err(error) = ashpd::register_host_app_with_connection(connection.clone(), app).await
-        {
-            tracing::debug!(%error, "the portal did not take the app id");
-        }
+        let connection = bus.connection().await.map_err(io::Error::other)?;
         GlobalShortcuts::with_connection(connection)
             .await
             .map_err(io::Error::other)
@@ -120,12 +136,11 @@ enum Wake {
     Quit,
 }
 
-/// The running thread.
+/// The running task.
 pub(crate) struct PortalThread {
     shared: Arc<Mutex<Shared>>,
     wake: mpsc::UnboundedSender<Wake>,
     done: Mutex<std_mpsc::Receiver<()>>,
-    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for PortalThread {
@@ -141,29 +156,20 @@ impl PortalThread {
         let (ready, started) = std_mpsc::channel::<io::Result<()>>();
         let (done_sender, done) = std_mpsc::channel::<()>();
         let worker_shared = Arc::clone(&shared);
-        let thread = std::thread::Builder::new().name("hotkeys".to_owned()).spawn(move || {
-            // The sender drops when the thread ends, which is the "done" signal.
+        let (runtime, bus) = portal_dbus::session().ok_or_else(|| io::Error::other("no portal thread"))?;
+        runtime.spawn(async move {
+            // The sender drops when the task ends, which is the "done" signal.
             let _done = done_sender;
-            let runtime = match runtime() {
-                Ok(runtime) => runtime,
+            match Worker::new(&bus, worker_shared, wakes, on_press).await {
+                Ok(worker) => {
+                    let _ = ready.send(Ok(()));
+                    worker.run().await;
+                }
                 Err(error) => {
                     let _ = ready.send(Err(error));
-                    return;
                 }
-            };
-            runtime.block_on(async {
-                let worker = Worker::new(worker_shared, wakes, on_press).await;
-                match worker {
-                    Ok(worker) => {
-                        let _ = ready.send(Ok(()));
-                        worker.run().await;
-                    }
-                    Err(error) => {
-                        let _ = ready.send(Err(error));
-                    }
-                }
-            });
-        })?;
+            }
+        });
         started
             .recv_timeout(ANSWER_TIMEOUT * 2)
             .map_err(|_| io::Error::other("the hotkey thread did not report in time"))??;
@@ -171,7 +177,6 @@ impl PortalThread {
             shared,
             wake,
             done: Mutex::new(done),
-            thread: Some(thread),
         })
     }
 
@@ -197,18 +202,13 @@ impl PortalThread {
 impl Drop for PortalThread {
     fn drop(&mut self) {
         let _ = self.wake.send(Wake::Quit);
+        // Until the session is closed, or the wait is given up.
         let done = self.done.get_mut().unwrap_or_else(PoisonError::into_inner);
-        if matches!(
-            done.recv_timeout(STOP_TIMEOUT),
-            Err(std_mpsc::RecvTimeoutError::Disconnected)
-        ) && let Some(thread) = self.thread.take()
-        {
-            let _ = thread.join();
-        }
+        let _ = done.recv_timeout(STOP_TIMEOUT);
     }
 }
 
-type Events<T> = Pin<Box<dyn Stream<Item = T>>>;
+type Events<T> = Pin<Box<dyn Stream<Item = T> + Send>>;
 
 /// The bound session and the signal that it was closed from outside.
 struct Open {
@@ -238,11 +238,12 @@ fn assignments(shortcuts: &[Shortcut]) -> HashMap<String, String> {
 
 impl Worker {
     async fn new(
+        bus: &Bus,
         shared: Arc<Mutex<Shared>>,
         wakes: mpsc::UnboundedReceiver<Wake>,
         on_press: OnPress,
     ) -> io::Result<Self> {
-        let portal = connect().await?;
+        let portal = connect(bus).await?;
         let pressed = portal.receive_activated().await.map_err(io::Error::other)?;
         let reassigned = portal.receive_shortcuts_changed().await.map_err(io::Error::other)?;
         Ok(Self {
