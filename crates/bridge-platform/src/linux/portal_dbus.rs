@@ -35,6 +35,9 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// App id Bridge registers with the portal; the menu entry of the package has the same name.
 const APP_ID: &str = "pl.moonbasestudio.Bridge";
 
+/// The bus name of the portal that restores a session with the cursor setting of its pick.
+const HYPRLAND_PORTAL: &str = "org.freedesktop.impl.portal.desktop.hyprland";
+
 /// Whether the missing cursor was logged.
 static CURSOR_SAID: AtomicBool = AtomicBool::new(false);
 
@@ -190,7 +193,22 @@ async fn probe(bus: Arc<Bus>) -> Result<PortalInfo, PortalFailure> {
     Ok(PortalInfo {
         screen: types.contains(SourceType::MONITOR),
         window: types.contains(SourceType::WINDOW),
+        keeps_cursor: is_hyprland(&bus).await,
     })
+}
+
+/// Whether the portal of Hyprland runs. The portal service starts it before it answers.
+async fn is_hyprland(bus: &Bus) -> bool {
+    let Ok(connection) = bus.connection().await else {
+        return false;
+    };
+    let Ok(proxy) = zbus::fdo::DBusProxy::new(&connection).await else {
+        return false;
+    };
+    let Ok(name) = zbus::names::BusName::try_from(HYPRLAND_PORTAL) else {
+        return false;
+    };
+    proxy.name_has_owner(name).await.unwrap_or(false)
 }
 
 /// An open portal session and the task that waits for the system to close it.

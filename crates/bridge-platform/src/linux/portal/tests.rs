@@ -221,6 +221,80 @@ fn another_cursor_setting_leaves_the_picked_session_waiting() {
     assert_eq!(portal.asked().len(), 2);
 }
 
+/// A broker with a screen picked before, on a portal that ignores the cursor setting of a restore.
+fn keeping_cursor() -> (Arc<Broker>, FakePortal) {
+    let (broker, portal) = broker(PARK);
+    portal.keep_cursor();
+    broker
+        .tokens
+        .put("portal:a", Token::new("shown"), PickTarget::Display, None);
+    (broker, portal)
+}
+
+fn asked(cursor: bool, token: Option<&str>) -> (PickTarget, bool, Option<String>) {
+    (PickTarget::Display, cursor, token.map(str::to_owned))
+}
+
+#[test]
+fn a_portal_that_keeps_the_cursor_has_a_token_for_each_setting() {
+    let (broker, portal) = keeping_cursor();
+    for cursor in [false, false, true, false] {
+        drop(connect(&broker, "portal:a", cursor).unwrap());
+    }
+    assert_eq!(
+        portal.asked(),
+        [
+            asked(false, None),
+            asked(false, Some("token-1")),
+            asked(true, Some("shown")),
+            asked(false, Some("token-2")),
+        ],
+        "one dialog, then each setting restores its own"
+    );
+}
+
+#[test]
+fn without_the_picture_without_a_cursor_the_one_with_it_is_used_and_nobody_is_asked_again() {
+    for answer in [
+        Answer::Fail(PortalFailure::Cancelled),
+        Answer::Fail(PortalFailure::Failed),
+        Answer::NoStream,
+    ] {
+        let (broker, portal) = keeping_cursor();
+        let no_stream = matches!(answer, Answer::NoStream);
+        portal.answer(answer);
+        drop(connect(&broker, "portal:a", false).unwrap());
+        assert_eq!(portal.asked()[..2], [asked(false, None), asked(false, Some("shown"))]);
+        drop(connect(&broker, "portal:a", false).unwrap());
+        let dialogs = portal.asked().iter().filter(|asked| asked.2.is_none()).count();
+        assert_eq!(dialogs, 1);
+        assert_eq!(broker.tokens.get(&hidden_key("portal:a")).is_some(), no_stream);
+    }
+}
+
+#[test]
+fn a_dialog_without_a_token_is_not_shown_at_every_start() {
+    let (broker, portal) = keeping_cursor();
+    portal.answer(Answer::StartWithoutToken);
+    for _ in 0..3 {
+        drop(connect(&broker, "portal:a", false).unwrap());
+    }
+    let dialogs = portal.asked().iter().filter(|asked| asked.2.is_none()).count();
+    assert_eq!((dialogs, portal.asked().len()), (1, 3));
+}
+
+#[test]
+fn a_stopped_share_without_the_cursor_deletes_both_tokens() {
+    let (broker, portal) = keeping_cursor();
+    let connection = connect(&broker, "portal:a", false).unwrap();
+    portal.stop_sharing(0);
+    drop(connection);
+    assert_eq!(token(&broker, "portal:a"), None);
+    assert_eq!(token(&broker, &hidden_key("portal:a")), None);
+    assert!(connect(&broker, "portal:a", false).is_err());
+    assert_eq!(portal.asked().len(), 1);
+}
+
 #[test]
 fn a_portal_without_tokens_still_serves_the_pick() {
     let (broker, portal) = broker(PARK);
