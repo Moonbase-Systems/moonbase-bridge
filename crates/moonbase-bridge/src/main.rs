@@ -33,11 +33,11 @@ use bridge_audio::{
 use bridge_contract::{
     CONTRACT_VERSION, Capabilities, Device, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_AUDIO_MIX,
     FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_BROWSER_SOURCE, FEATURE_CAMERA_CAPTURE, FEATURE_DIRECTOR,
-    FEATURE_DIRECTOR_MODULES, FEATURE_GLOBAL_HOTKEYS, FEATURE_MEDIA_CONTROL, FEATURE_OVERLAY_SOUNDS,
-    FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING, FEATURE_RECORDING_OPEN_FOLDER, FEATURE_SCENE_PREVIEW,
-    FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO,
-    FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE, MonitorStatePayload, OverlayVoiceEnded, RecordingState, RendererInfo,
-    SceneId, ServerFrame, SessionState, SourceId,
+    FEATURE_DIRECTOR_MODULES, FEATURE_GLOBAL_HOTKEYS, FEATURE_MEDIA_CONTROL, FEATURE_MIXER_CONTROL,
+    FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING, FEATURE_RECORDING_OPEN_FOLDER,
+    FEATURE_SCENE_PREVIEW, FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW,
+    FEATURE_SOURCE_STILL, FEATURE_SYSTEM_AUDIO, FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE, MonitorStatePayload,
+    OverlayVoiceEnded, RecordingState, RendererInfo, SceneId, ServerFrame, SessionState, SourceId,
 };
 use bridge_encoder::{
     AudioClips, AudioFileSessions, FfmpegConfig, FfmpegOutput, FfmpegRecorder, Input, RecorderConfig, ShutdownTrigger,
@@ -55,7 +55,7 @@ use bridge_server::{
     Application as _, AssetStore, Config, ConnectionId, PreviewMeter, PreviewPixels, PreviewSource, PreviewWatch,
     ProgramPreview, Publisher, SceneChoice, Server,
 };
-use bridge_session::{Clock, Output, ProgramView, SessionApp, SimulatedOutput};
+use bridge_session::{Clock, LiveMix, Output, ProgramView, SessionApp, SimulatedOutput};
 use bridge_tray::api::Exit;
 use clap::Parser;
 use time::OffsetDateTime;
@@ -493,6 +493,7 @@ impl AudioSetup {
         let monitor = announce && !cli.no_monitor;
         if announce {
             features.push(FEATURE_AUDIO_MIX.to_owned());
+            features.push(FEATURE_MIXER_CONTROL.to_owned());
         }
         if monitor {
             features.push(FEATURE_AUDIO_MONITOR.to_owned());
@@ -649,6 +650,13 @@ impl Session {
         }
     }
 
+    fn live_mix(&self) -> watch::Receiver<LiveMix> {
+        match self {
+            Self::Simulated(app) => app.live_mix(),
+            Self::Ffmpeg(app) => app.live_mix(),
+        }
+    }
+
     #[cfg_attr(not(windows), allow(dead_code, reason = "only the Windows tray reads it"))]
     fn recording(&self) -> watch::Receiver<RecordingState> {
         match self {
@@ -748,7 +756,14 @@ impl App {
             .clone()
             .and_then(|clips| spawn_overlay(&publisher, program.clone(), clips))
             .unzip();
-        let mixer = start_mixer(program.clone(), audio, audio_events, monitor, voices);
+        let mixer = start_mixer(
+            program.clone(),
+            session.live_mix(),
+            audio,
+            audio_events,
+            monitor,
+            voices,
+        );
         let director = start_levels(announce, director_on, mixer.as_ref(), &session, &program, &publisher);
         // Without cameras there are no pictures, so the model would only load for nothing.
         let sources = render.as_ref().and_then(|r| r.sources.clone());
@@ -970,6 +985,7 @@ fn start_director(
 /// session, whatever the document says.
 fn start_mixer(
     view: watch::Receiver<ProgramView>,
+    live: watch::Receiver<LiveMix>,
     audio: AudioSetup,
     events: mpsc::UnboundedSender<AudioSourceEvent>,
     monitor: Option<MonitorConfig>,
@@ -977,6 +993,7 @@ fn start_mixer(
 ) -> Option<Mixer> {
     Mixer::spawn(MixerConfig {
         view,
+        live,
         sessions: audio.sessions?,
         pcm: audio.pcm,
         record: Some(audio.record),
@@ -1554,6 +1571,7 @@ fn source_preview_hub(render: Option<&Render>, max: usize, features: &mut Vec<St
     let manager = render?.sources.clone()?;
     let hub = cfg!(windows).then(|| Arc::new(Hub::new(manager, max)))?;
     features.push(FEATURE_SOURCE_PREVIEW.to_owned());
+    features.push(FEATURE_SOURCE_STILL.to_owned());
     Some(hub)
 }
 

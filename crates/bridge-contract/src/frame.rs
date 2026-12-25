@@ -20,6 +20,7 @@ use crate::event::{
 use crate::hello::{BridgeHello, ClientHello};
 use crate::hotkeys::{HotkeysSet, HotkeysStatePayload};
 use crate::ids::RequestId;
+use crate::mixer::MixerSet;
 use crate::preview::PreviewSetScene;
 use crate::state::{
     BenchmarkStatePayload, MediaStatePayload, MonitorStatePayload, RecordingStatePayload, RtmpStatePayload,
@@ -64,6 +65,7 @@ pub const CLIENT_COMMANDS: &[&str] = &[
     "director.modules.install",
     "hotkeys.set",
     "preview.setScene",
+    "mixer.set",
 ];
 
 /// Payload of a command that takes no parameters.
@@ -175,6 +177,10 @@ pub enum ClientFrame {
     /// Choose the scene `GET /preview.mjpeg` shows. Sent with `scene_preview` only. Added in 1.20.
     #[serde(rename = "preview.setScene")]
     PreviewSetScene { id: RequestId, payload: PreviewSetScene },
+    /// Change a strip of the mix without a document revision. Sent with `mixer_control` only.
+    /// Added in 1.21.
+    #[serde(rename = "mixer.set")]
+    MixerSet { id: RequestId, payload: MixerSet },
 }
 
 /// A frame Bridge sends.

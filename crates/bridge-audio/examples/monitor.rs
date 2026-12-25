@@ -285,6 +285,7 @@ fn check_monitor(seconds: u64) -> Result<Outcome, String> {
     let (events_tx, mut events) = mpsc::unbounded_channel::<MonitorStatePayload>();
     let mixer = Mixer::spawn(MixerConfig {
         view: view_rx,
+        live: watch::channel(bridge_session::LiveMix::default()).1,
         sessions,
         pcm: bus.clone(),
         record: None,

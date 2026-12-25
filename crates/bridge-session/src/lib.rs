@@ -9,6 +9,7 @@
 
 mod driver;
 mod films;
+mod live_mix;
 mod overlay;
 mod recording;
 mod session;
@@ -18,6 +19,7 @@ pub use driver::{
 };
 
 pub use films::Films;
+pub use live_mix::{LiveMix, LiveStrip};
 pub use overlay::{OverlayVoices, VoiceRequest};
 pub use recording::{Recorder, RecorderCommand, RecorderEvent, RecordingSettings};
 pub use session::{Command, Effect, LoadedProject, OutputCommand, OutputEvent, ProgramChange, Session, StreamSettings};

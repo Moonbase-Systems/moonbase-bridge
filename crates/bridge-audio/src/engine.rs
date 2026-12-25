@@ -12,7 +12,7 @@ use bridge_platform::AudioWriter;
 
 use crate::block::{BLOCK_FRAMES, BLOCK_NS, CHANNELS, InputBlock, MAX_CATCH_UP, MAX_INPUTS};
 use crate::drift::DriftCompensator;
-use crate::graph::MixGraph;
+use crate::graph::{Levels, MixGraph, Strip};
 use crate::pcm::{BASE_LATENCY_FRAMES, PcmProducer};
 use crate::voices::VoiceBank;
 
@@ -29,6 +29,8 @@ pub(crate) enum Command {
         slot: usize,
         input: Option<Box<DriftCompensator>>,
     },
+    /// New gains of one strip of the graph queued last. Nothing is built and nothing is freed.
+    Levels { strip: Strip, levels: Levels },
 }
 
 /// From the mixer back to the control thread, to be freed there.
@@ -319,6 +321,11 @@ impl MixerCore {
                     self.voice_wait = BASE_LATENCY_FRAMES;
                     if let Some(old) = self.graph.take() {
                         let _ = self.garbage.push(Garbage::Graph(old));
+                    }
+                }
+                Command::Levels { strip, levels } => {
+                    if let Some(graph) = self.graph.as_mut() {
+                        graph.set_levels(strip, levels);
                     }
                 }
                 Command::Input { slot, input } => {

@@ -41,7 +41,7 @@ pub enum Command {
 }
 
 impl Command {
-    /// The session command inside a frame. `None` for `hello`, `devices.list`, `windows.list`, `recording.openFolder`, `overlay.voice.*`, `benchmark.*`, `media.control`, `director.setMode`, `director.pause`, `director.modules.install`, `hotkeys.set` and `preview.setScene`.
+    /// The session command inside a frame. `None` for `hello`, `devices.list`, `windows.list`, `recording.openFolder`, `overlay.voice.*`, `benchmark.*`, `media.control`, `director.setMode`, `director.pause`, `director.modules.install`, `hotkeys.set`, `preview.setScene` and `mixer.set`.
     pub fn from_frame(frame: ClientFrame) -> Option<Self> {
         Some(match frame {
             ClientFrame::SessionLoad { payload, .. } => Self::Load(payload),
@@ -67,7 +67,8 @@ impl Command {
             | ClientFrame::DirectorPause { .. }
             | ClientFrame::DirectorModulesInstall { .. }
             | ClientFrame::HotkeysSet { .. }
-            | ClientFrame::PreviewSetScene { .. } => {
+            | ClientFrame::PreviewSetScene { .. }
+            | ClientFrame::MixerSet { .. } => {
                 return None;
             }
         })

@@ -9,14 +9,16 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use bridge_contract::{
-    ClientFrame, Device, DevicesChanged, ErrorCode, ErrorPayload, MediaFilm, MediaStatePayload, ProgramSetScene,
-    RecordingState, RequestId, SceneId, ServerFrame, SessionState, SourceId, WindowInfo, WindowsListed,
+    ClientFrame, Device, DevicesChanged, ErrorCode, ErrorPayload, MediaFilm, MediaStatePayload, MixerSet,
+    ProgramSetScene, RecordingState, RequestId, SceneId, ServerFrame, SessionState, SourceId, WindowInfo,
+    WindowsListed,
 };
 use bridge_project::{AssetId, AssetKind, AssetLocation, MediaKind, Project, Scene, SourceKind};
 use bridge_server::{Application, Publisher, Snapshot};
 use tokio::sync::{mpsc, watch};
 
 use crate::films::Films;
+use crate::live_mix::LiveMix;
 use crate::overlay::{OverlayVoices, VoiceRequest};
 use crate::recording::{Recorder, RecorderEvent};
 use crate::session::{Command, Effect, LoadedProject, OutputCommand, OutputEvent, ProgramChange, Session};
@@ -181,6 +183,8 @@ struct Shared<O> {
     publisher: Publisher,
     project: watch::Sender<Option<Arc<LoadedProject>>>,
     program: watch::Sender<ProgramView>,
+    /// What `mixer.set` changed over the document. Always sent after `program`.
+    live_mix: watch::Sender<LiveMix>,
     state: watch::Sender<SessionState>,
     recording: watch::Sender<RecordingState>,
     clock: Clock,
@@ -234,6 +238,7 @@ impl<O: Output> SessionApp<O> {
         }
         let (project, _) = watch::channel(None);
         let (program, _) = watch::channel(ProgramView::default());
+        let (live_mix, _) = watch::channel(LiveMix::default());
         let (state, _) = watch::channel(session.state());
         let (recording, _) = watch::channel(session.recording_state());
         let shared = Arc::new(Shared {
@@ -241,6 +246,7 @@ impl<O: Output> SessionApp<O> {
             publisher,
             project,
             program,
+            live_mix,
             state,
             recording,
             clock,
@@ -374,6 +380,15 @@ impl<O: Output> SessionApp<O> {
         self.shared.program.subscribe()
     }
 
+    /// The mixer values `mixer.set` changed. The mixer reads this. Without a reader Bridge answers
+    /// `mixer.set` with `not_supported`.
+    ///
+    /// A reader of both takes this one first and [`Self::program`] second: a document is sent
+    /// before the live values it replaces go.
+    pub fn live_mix(&self) -> watch::Receiver<LiveMix> {
+        self.shared.live_mix.subscribe()
+    }
+
     /// Recording state as it changes.
     pub fn recording_state(&self) -> watch::Receiver<RecordingState> {
         self.shared.recording.subscribe()
@@ -429,56 +444,18 @@ impl<O: Output> Shared<O> {
         {
             return self.overlay_voice(frame);
         }
-        if let ClientFrame::BenchmarkStart { .. } | ClientFrame::BenchmarkCancel { .. } = frame {
-            // The benchmark belongs to Bridge's executable, which answers these before they get here.
+        if let Some(message) = belongs_to_the_executable(&frame) {
             return Err(ErrorPayload {
                 code: ErrorCode::NotSupported,
-                message: "this Bridge has no benchmark".to_owned(),
-                details: None,
-            });
-        }
-        if let ClientFrame::DirectorSetMode { .. } | ClientFrame::DirectorPause { .. } = frame {
-            // The director belongs to Bridge's executable, which answers this before it gets here.
-            return Err(ErrorPayload {
-                code: ErrorCode::NotSupported,
-                message: "this Bridge has no director".to_owned(),
-                details: None,
-            });
-        }
-        if let ClientFrame::DirectorModulesInstall { .. } = frame {
-            // Bridge's executable answers this when it has packages; without them it lands here.
-            return Err(ErrorPayload {
-                code: ErrorCode::NotSupported,
-                message: "this Bridge does not download packages".to_owned(),
-                details: None,
-            });
-        }
-        if let ClientFrame::HotkeysSet { .. } = frame {
-            // Bridge's executable answers this when it has global hotkeys; without them it lands here.
-            return Err(ErrorPayload {
-                code: ErrorCode::NotSupported,
-                message: "this Bridge has no global hotkeys".to_owned(),
-                details: None,
-            });
-        }
-        if let ClientFrame::PreviewSetScene { .. } = frame {
-            // Bridge's executable answers this when it has a scene preview; without it it lands here.
-            return Err(ErrorPayload {
-                code: ErrorCode::NotSupported,
-                message: "this Bridge has no scene preview".to_owned(),
-                details: None,
-            });
-        }
-        if let ClientFrame::RecordingOpenFolder { .. } = frame {
-            // Bridge's executable answers this before it gets here: it owns the folder.
-            return Err(ErrorPayload {
-                code: ErrorCode::NotSupported,
-                message: "this Bridge cannot open the recording folder".to_owned(),
+                message: message.to_owned(),
                 details: None,
             });
         }
         if let ClientFrame::MediaControl { payload, .. } = frame {
             return self.media_control(&payload.source_id, payload.action);
+        }
+        if let ClientFrame::MixerSet { payload, .. } = frame {
+            return self.mixer_set(&payload);
         }
         let Some(command) = Command::from_frame(frame) else {
             return Err(ErrorPayload {
@@ -488,11 +465,18 @@ impl<O: Output> Shared<O> {
             });
         };
         let name = command.name();
+        let load = matches!(command, Command::Load(_));
         let mut core = lock(&self.core);
         let now = (self.clock)();
         match core.session.handle(command, &now) {
             Ok(effects) => {
                 self.apply(&mut core, effects);
+                if load {
+                    // The document of a load is the whole truth: a move that was cut short by a
+                    // lost connection does not stay in the mix.
+                    self.live_mix
+                        .send_if_modified(|live| std::mem::take(live) != LiveMix::default());
+                }
                 Ok(())
             }
             Err(error) => {
@@ -561,6 +545,37 @@ impl<O: Output> Shared<O> {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    /// `mixer.set`. The values go to the mixer beside the document, which does not change.
+    fn mixer_set(&self, set: &MixerSet) -> Result<(), ErrorPayload> {
+        let fail = |code, message: &str| {
+            Err(ErrorPayload {
+                code,
+                message: message.to_owned(),
+                details: None,
+            })
+        };
+        if self.live_mix.receiver_count() == 0 {
+            return fail(ErrorCode::NotSupported, "this Bridge does not mix the program");
+        }
+        // Under the core lock, so the document cannot change between the check and the send.
+        let _core = lock(&self.core);
+        if !matches!(
+            *self.state.borrow(),
+            SessionState::Ready | SessionState::Running | SessionState::Stopping
+        ) {
+            return fail(ErrorCode::InvalidState, "no document is loaded");
+        }
+        let Some(loaded) = self.project.borrow().clone() else {
+            return fail(ErrorCode::InvalidState, "no document is loaded");
+        };
+        let mut live = self.live_mix.borrow().clone();
+        if let Err(message) = live.set(&loaded.project.audio_mixer, set) {
+            return fail(ErrorCode::InvalidPayload, message);
+        }
+        self.live_mix.send_replace(live);
         Ok(())
     }
 
@@ -694,12 +709,34 @@ impl<O: Output> Shared<O> {
             }
         }
         if let Some(program) = program {
+            let loaded = program.project.clone();
             self.program.send_replace(program);
+            if let Some(loaded) = loaded {
+                self.live_mix.send_if_modified(|live| {
+                    let before = live.clone();
+                    live.follow(&loaded.project.audio_mixer);
+                    *live != before
+                });
+            }
         }
         if films_loaded {
             self.publish_films(true);
         }
     }
+}
+
+/// Why the session cannot answer a command Bridge's executable answers before it gets here: this
+/// Bridge runs without the part the command is for.
+const fn belongs_to_the_executable(frame: &ClientFrame) -> Option<&'static str> {
+    Some(match frame {
+        ClientFrame::BenchmarkStart { .. } | ClientFrame::BenchmarkCancel { .. } => "this Bridge has no benchmark",
+        ClientFrame::DirectorSetMode { .. } | ClientFrame::DirectorPause { .. } => "this Bridge has no director",
+        ClientFrame::DirectorModulesInstall { .. } => "this Bridge does not download packages",
+        ClientFrame::HotkeysSet { .. } => "this Bridge has no global hotkeys",
+        ClientFrame::PreviewSetScene { .. } => "this Bridge has no scene preview",
+        ClientFrame::RecordingOpenFolder { .. } => "this Bridge cannot open the recording folder",
+        _ => return None,
+    })
 }
 
 /// Whether `source_id` is an animation that is a video file with a stored file: what a film is.

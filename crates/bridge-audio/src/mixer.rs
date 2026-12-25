@@ -8,12 +8,12 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bridge_contract::{AudioLevels, EffectReduction, SourceError, SourceId, SourceRecovered};
 use bridge_platform::{AudioKey, AudioManager, LoopbackState, MediaClock, pro_audio_thread};
 use bridge_project::EffectId;
-use bridge_session::ProgramView;
+use bridge_session::{LiveMix, ProgramView};
 use tokio::sync::{mpsc, watch};
 
 use crate::block::MAX_INPUTS;
@@ -29,6 +29,8 @@ use crate::voices::VoiceBank;
 
 /// How often the control thread looks at the view and the sessions.
 const CONTROL_INTERVAL: Duration = Duration::from_millis(50);
+/// How often the control thread looks for live values between two passes: one block.
+const LIVE_INTERVAL: Duration = Duration::from_millis(10);
 /// How often the monitor thread looks at the view, the clients and its output.
 const MONITOR_INTERVAL: Duration = Duration::from_millis(50);
 /// The shortest nap of the mixer thread.
@@ -48,6 +50,8 @@ pub enum AudioSourceEvent {
 pub struct MixerConfig {
     /// What Program shows.
     pub view: watch::Receiver<ProgramView>,
+    /// What `mixer.set` changed over the document.
+    pub live: watch::Receiver<LiveMix>,
     /// Audio capture sessions.
     pub sessions: Arc<AudioManager>,
     /// Where the program mix goes.
@@ -233,6 +237,7 @@ impl Mixer {
     pub fn spawn(config: MixerConfig) -> std::io::Result<Self> {
         let MixerConfig {
             mut view,
+            mut live,
             sessions,
             pcm,
             record,
@@ -297,14 +302,7 @@ impl Mixer {
         let control = {
             let stop = Arc::clone(&stop);
             thread::Builder::new().name("audio-control".to_owned()).spawn(move || {
-                let mut first = true;
-                while !stop.load(Ordering::Relaxed) {
-                    let changed = view.has_changed().unwrap_or(false);
-                    let current = view.borrow_and_update().clone();
-                    control.tick(&current, changed || first);
-                    first = false;
-                    thread::sleep(CONTROL_INTERVAL);
-                }
+                run_control(&mut control, &mut view, &mut live, &stop);
             })?
         };
         let monitor = monitor
@@ -332,6 +330,39 @@ impl Mixer {
     /// The counters of this mixer.
     pub fn stats(&self) -> &MixStats {
         &self.stats
+    }
+}
+
+/// The loop of the control thread: a pass every [`CONTROL_INTERVAL`], and the live values between
+/// two passes.
+fn run_control(
+    control: &mut Control,
+    view: &mut watch::Receiver<ProgramView>,
+    live: &mut watch::Receiver<LiveMix>,
+    stop: &AtomicBool,
+) {
+    let mut first = true;
+    while !stop.load(Ordering::Relaxed) {
+        // The live values before the view: a document is sent before the live values it
+        // replaces go, so the old document is never played without them.
+        control.take_live(live.borrow_and_update().clone());
+        let changed = view.has_changed().unwrap_or(false);
+        let current = view.borrow_and_update().clone();
+        control.tick(&current, changed || first);
+        control.send_levels(&current);
+        first = false;
+        let next = Instant::now() + CONTROL_INTERVAL;
+        while !stop.load(Ordering::Relaxed) {
+            let left = next.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            thread::sleep(left.min(LIVE_INTERVAL));
+            if live.has_changed().unwrap_or(false) && !view.has_changed().unwrap_or(false) {
+                control.take_live(live.borrow_and_update().clone());
+                control.send_levels(&current);
+            }
+        }
     }
 }
 
