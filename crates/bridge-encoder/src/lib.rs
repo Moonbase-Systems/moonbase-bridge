@@ -19,6 +19,7 @@ mod classify;
 mod decode;
 mod disk;
 mod encoders;
+mod input_queue;
 mod locate;
 mod output;
 mod probe;

@@ -8,10 +8,12 @@ use bridge_contract::EncoderInfo;
 use tokio::task::JoinSet;
 
 use crate::encoders::{global_args_on, info, spec, upload_filter, video_args};
+use crate::input_queue;
 use crate::process::ffmpeg_command;
 use crate::vaapi;
 
-/// The first line of `ffmpeg -version`, for example `ffmpeg version 7.1 ...`.
+/// The first line of `ffmpeg -version`, for example `ffmpeg version 7.1 ...`. Ask before the first
+/// job: the arguments depend on it.
 pub async fn version(ffmpeg: &Path, timeout: Duration) -> Option<String> {
     let mut command = ffmpeg_command(ffmpeg);
     command.arg("-version").stdout(Stdio::piped());
@@ -19,10 +21,12 @@ pub async fn version(ffmpeg: &Path, timeout: Duration) -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    String::from_utf8_lossy(&output.stdout)
+    let line = String::from_utf8_lossy(&output.stdout)
         .lines()
         .next()
-        .map(str::to_owned)
+        .map(str::to_owned)?;
+    input_queue::keep(&line);
+    Some(line)
 }
 
 /// The encoders from `candidates` that encode a few frames on this machine, in candidate order.
