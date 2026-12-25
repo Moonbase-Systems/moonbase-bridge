@@ -9,6 +9,11 @@
 //! The headphone monitor uses the same compensator the other way round: the mixer writes 48 kHz
 //! blocks on the media clock, and the output device, with its own clock, asks for audio at its
 //! rate. [`CompensatorSpec::monitor`] sets the reserve and the output rate for that.
+//!
+//! A sound server can deliver in longer pieces than the reserve covers: PipeWire in cycles of
+//! 1024 or 2048 frames, whatever Bridge asks for. It also takes the monitor's sound in such
+//! pieces. The ring then runs empty in every cycle, so a compensator whose underruns repeat gets a
+//! larger reserve, up to [`MAX_RESERVE_MS`]. Its sound is later by what was added.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,8 +34,10 @@ pub(crate) struct CompensatorSpec {
     pub(crate) out_rate: u32,
     /// The reserve the ring aims for.
     pub(crate) target_ms: f64,
-    /// Above this level the compensator skips down to the target and counts it.
+    /// This much above the target the compensator skips down to it and counts it.
     pub(crate) overflow_ms: f64,
+    /// The largest reserve it may grow to when underruns repeat.
+    pub(crate) max_target_ms: f64,
 }
 
 impl CompensatorSpec {
@@ -38,7 +45,8 @@ impl CompensatorSpec {
     pub(crate) const INPUT: Self = Self {
         out_rate: SAMPLE_RATE,
         target_ms: 30.0,
-        overflow_ms: 130.0,
+        overflow_ms: 100.0,
+        max_target_ms: MAX_RESERVE_MS,
     };
 
     /// The monitor: blocks at the device rate, a reserve of 20 ms.
@@ -46,7 +54,8 @@ impl CompensatorSpec {
         Self {
             out_rate,
             target_ms: 20.0,
-            overflow_ms: 60.0,
+            overflow_ms: 40.0,
+            max_target_ms: MAX_RESERVE_MS,
         }
     }
 
@@ -71,6 +80,15 @@ const LEVEL_TAU_S: f64 = 1.0;
 const BLOCK_S: f64 = 0.01;
 /// How far ahead of the last delivered packet the device may have captured, in nanoseconds.
 const UNDELIVERED_MAX_NS: u64 = 20_000_000;
+/// The largest reserve: two cycles of 2048 frames at 48 kHz and [`RESERVE_MARGIN_MS`].
+const MAX_RESERVE_MS: f64 = 100.0;
+/// What a grown reserve keeps above the oldest the newest packet gets. The fixed 30 ms leave as
+/// much above packets of 10 ms, which get 20 ms old.
+const RESERVE_MARGIN_MS: f64 = 10.0;
+/// What a reserve grows by at least.
+const RESERVE_STEP_MS: f64 = 10.0;
+/// Underruns closer together than this many blocks (1 s) repeat: the source is not late once.
+const REPEAT_BLOCKS: u64 = 100;
 /// An input is live when it delivered packets within this long: 200 ms.
 pub(crate) const LIVE_WINDOW_NS: u64 = 200_000_000;
 /// The resampler may move the ratio this far from the nominal one in either direction.
@@ -81,6 +99,8 @@ const MAX_RELATIVE_RATIO: f64 = 1.01;
 pub(crate) struct InputStats {
     drift_ppm: AtomicU64,
     buffer_ms: AtomicU64,
+    /// The reserve the ring aims for.
+    reserve_ms: AtomicU64,
     underruns: AtomicU64,
     overflows: AtomicU64,
     silent_blocks: AtomicU64,
@@ -97,6 +117,11 @@ impl InputStats {
     /// Smoothed level of the ring in milliseconds.
     pub(crate) fn buffer_ms(&self) -> f64 {
         f64::from_bits(self.buffer_ms.load(Ordering::Relaxed))
+    }
+
+    /// The reserve the ring aims for, in milliseconds. 0 before the first compensator.
+    pub(crate) fn reserve_ms(&self) -> f64 {
+        f64::from_bits(self.reserve_ms.load(Ordering::Relaxed))
     }
 
     /// Blocks that found the ring empty.
@@ -173,6 +198,14 @@ pub(crate) struct DriftCompensator {
     level_ms: f64,
     raw_ms: f64,
     level_alpha: f64,
+    /// The reserve now: the one of `spec`, or more after repeated underruns.
+    target_ms: f64,
+    /// Blocks rendered so far.
+    blocks: u64,
+    /// The block of the last underrun.
+    last_underrun: Option<u64>,
+    /// The oldest the newest packet was in the current second and in the one before.
+    oldest_ms: [f64; 2],
     primed: bool,
     /// The next block fades in: a source that starts (or starts again) must not click.
     fade_in: bool,
@@ -222,6 +255,7 @@ impl DriftCompensator {
         )?;
         let scratch = vec![0.0; resampler.input_frames_max() * channels];
         let seen_discontinuities = reader.discontinuities();
+        stats.reserve_ms.store(spec.target_ms.to_bits(), Ordering::Relaxed);
         Ok(Self {
             reader,
             channels,
@@ -232,6 +266,10 @@ impl DriftCompensator {
             level_ms: spec.target_ms,
             raw_ms: spec.target_ms,
             level_alpha: 1.0 - (-BLOCK_S / LEVEL_TAU_S).exp(),
+            target_ms: spec.target_ms,
+            blocks: 0,
+            last_underrun: None,
+            oldest_ms: [0.0; 2],
             primed: false,
             fade_in: false,
             seen_discontinuities,
@@ -280,7 +318,8 @@ impl DriftCompensator {
             self.seen_discontinuities = discontinuities;
             self.primed = false;
         }
-        let target = self.frames_for_ms(self.spec.target_ms);
+        self.watch_age(block_end_ns);
+        let target = self.frames_for_ms(self.target_ms);
         let mut avail = self.reader.available_frames();
         let mut need = self.resampler.input_frames_next();
         if !self.primed {
@@ -294,12 +333,12 @@ impl DriftCompensator {
             self.reader.skip((level - target - need).min(avail));
             self.resampler.reset();
             self.pi.reset();
-            self.level_ms = self.spec.target_ms;
+            self.level_ms = self.target_ms;
             self.primed = true;
             self.fade_in = true;
             avail = self.reader.available_frames();
             need = self.resampler.input_frames_next();
-        } else if avail > self.frames_for_ms(self.spec.overflow_ms) {
+        } else if avail > self.frames_for_ms(self.target_ms + self.spec.overflow_ms) {
             self.reader.skip(avail.saturating_sub(target + need));
             self.stats.overflows.fetch_add(1, Ordering::Relaxed);
             self.pi.reset();
@@ -307,6 +346,7 @@ impl DriftCompensator {
         }
         if avail < need {
             self.stats.underruns.fetch_add(1, Ordering::Relaxed);
+            self.grow_reserve();
             self.primed = false;
             self.silent(out);
             return;
@@ -339,12 +379,58 @@ impl DriftCompensator {
         self.steer(block_end_ns);
     }
 
+    /// Notes how old the newest packet is. A source that stopped is not one with long packets.
+    fn watch_age(&mut self, block_end_ns: u64) {
+        self.blocks += 1;
+        if self.blocks.is_multiple_of(REPEAT_BLOCKS) {
+            self.oldest_ms = [0.0, self.oldest_ms[0]];
+        }
+        #[expect(clippy::cast_precision_loss, reason = "nanoseconds stay far below 2^52")]
+        let age_ms = self
+            .reader
+            .last_packet_end_ns()
+            .map_or(0.0, |end| block_end_ns.saturating_sub(end) as f64 / 1e6);
+        if age_ms + RESERVE_MARGIN_MS <= self.spec.max_target_ms {
+            self.oldest_ms[0] = self.oldest_ms[0].max(age_ms);
+        }
+    }
+
+    /// After an underrun: when it is the second within a second, the reserve grows to what the
+    /// packets of this source need, and by [`RESERVE_STEP_MS`] at least: an output that takes much
+    /// at once needs more than the age of a packet tells. It does not shrink again; a source that
+    /// opens again starts from the usual reserve.
+    fn grow_reserve(&mut self) {
+        let repeats = self
+            .last_underrun
+            .is_some_and(|block| self.blocks - block <= REPEAT_BLOCKS);
+        self.last_underrun = Some(self.blocks);
+        if repeats {
+            let needed = self.oldest_ms[0].max(self.oldest_ms[1]) + RESERVE_MARGIN_MS;
+            self.target_ms = needed
+                .max(self.target_ms + RESERVE_STEP_MS)
+                .min(self.spec.max_target_ms);
+            self.stats.reserve_ms.store(self.target_ms.to_bits(), Ordering::Relaxed);
+        }
+    }
+
     /// Nanoseconds the device has captured beyond the end of its newest packet: the time from
-    /// that packet's end to the block's end, up to 20 ms. These frames are in flight, not lost.
+    /// that packet's end to the block's end, up to 20 ms, or up to a grown reserve. These frames
+    /// are in flight, not lost.
     fn undelivered_ns(&self, block_end_ns: u64) -> u64 {
+        let most = if self.target_ms > self.spec.target_ms {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "at most MAX_RESERVE_MS"
+            )]
+            let reserve = (self.target_ms * 1e6) as u64;
+            reserve
+        } else {
+            UNDELIVERED_MAX_NS
+        };
         self.reader
             .last_packet_end_ns()
-            .map_or(0, |end| block_end_ns.saturating_sub(end).min(UNDELIVERED_MAX_NS))
+            .map_or(0, |end| block_end_ns.saturating_sub(end).min(most))
     }
 
     fn undelivered_frames(&self, block_end_ns: u64) -> usize {
@@ -363,7 +449,7 @@ impl DriftCompensator {
             + self.undelivered_ns(block_end_ns) as f64 / 1e6;
         self.raw_ms = raw_ms;
         self.level_ms += self.level_alpha * (raw_ms - self.level_ms);
-        let correction = self.pi.update((self.level_ms - self.spec.target_ms) / 1000.0);
+        let correction = self.pi.update((self.level_ms - self.target_ms) / 1000.0);
         // Out of bounds cannot happen: the correction is clamped well inside the allowed range.
         let _ = self.resampler.set_resample_ratio_relative(1.0 - correction, true);
         self.stats
@@ -675,6 +761,95 @@ mod tests {
         );
         // The resampler alone: half its taps, which the bus counts in its path delay.
         assert_eq!(comp.resampler.output_delay(), RESAMPLER_DELAY_FRAMES);
+    }
+
+    /// A source as PipeWire runs it: one packet of `cycle` frames each cycle, which ends one cycle
+    /// before it arrives. Returns the underruns of the first two seconds, those of the ten seconds
+    /// after them, and the reserve at the end.
+    fn in_cycles(cycle: u64, late: Option<(u64, u64)>) -> (u64, u64, f64) {
+        let format = AudioFormat::new(48_000, 1).expect("format");
+        let (sink, live) = AudioSink::new();
+        let mut writer = sink.start(format);
+        let reader = live.take_reader().expect("reader");
+        let stats = Arc::new(InputStats::default());
+        let mut comp = DriftCompensator::new(reader, Arc::clone(&stats)).expect("compensator");
+        let ns = |frames: u64| T0 + frames * 1_000_000 / 48;
+        let packet = vec![0.25; usize::try_from(cycle).expect("small")];
+        let mut out = vec![0.0; BLOCK_FRAMES];
+        let (mut packets, mut early) = (0, 0);
+        for block in 0..1200_u64 {
+            let now = T0 + (block + 1) * STEP_NS;
+            // From one block to another nothing arrives; then all of it does.
+            let held = late.is_some_and(|(from, to)| (from..to).contains(&block));
+            while !held && ns((packets + 2) * cycle) <= now {
+                writer.write(&packet, Some(ns(packets * cycle)));
+                packets += 1;
+            }
+            comp.render(now, &mut out);
+            if block == 200 {
+                early = stats.underruns();
+            }
+        }
+        (early, stats.underruns() - early, comp.target_ms)
+    }
+
+    #[test]
+    fn a_source_in_long_cycles_gets_a_reserve_that_covers_them() {
+        for (cycle, needed) in [(1024, 42.6), (2048, 85.3)] {
+            let (early, later, reserve) = in_cycles(cycle, None);
+            assert!(
+                early <= 4,
+                "{early} underruns before the reserve fits cycles of {cycle}"
+            );
+            assert_eq!(later, 0, "underruns in cycles of {cycle}");
+            assert!(
+                reserve >= needed && reserve <= MAX_RESERVE_MS,
+                "a reserve of {reserve} ms in cycles of {cycle}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_monitor_whose_output_takes_long_cycles_gets_a_reserve_that_covers_them() {
+        for cycle in [1024_u64, 2048] {
+            let (sink, live) = AudioSink::new();
+            let mut writer = sink.start(AudioFormat::new(48_000, 1).expect("format"));
+            let reader = live.take_reader().expect("reader");
+            let stats = Arc::new(InputStats::default());
+            let spec = CompensatorSpec::monitor(SAMPLE_RATE);
+            let mut comp = DriftCompensator::with_spec(reader, Arc::clone(&stats), spec).expect("compensator");
+            let block = vec![0.25; BLOCK_FRAMES];
+            let mut out = vec![0.0; BLOCK_FRAMES];
+            let (mut taken, mut rendered, mut early) = (0, 0, 0);
+            for step in 1..=1200_u64 {
+                let now = T0 + step * STEP_NS;
+                writer.write(&block, Some(now - STEP_NS));
+                while taken + cycle <= step * BLOCK_FRAMES as u64 {
+                    taken += cycle;
+                    while rendered < taken {
+                        comp.render(now, &mut out);
+                        rendered += BLOCK_FRAMES as u64;
+                    }
+                }
+                if step == 200 {
+                    early = stats.underruns();
+                }
+            }
+            assert!(
+                early <= 10,
+                "{early} underruns before the reserve fits cycles of {cycle}"
+            );
+            assert_eq!(stats.underruns(), early, "underruns in cycles of {cycle}");
+            assert!(stats.reserve_ms() <= 60.0, "a reserve of {} ms", stats.reserve_ms());
+        }
+    }
+
+    #[test]
+    fn the_reserve_stays_when_the_packets_are_short_or_late_only_once() {
+        assert_eq!(in_cycles(480, None), (0, 0, 30.0));
+        let (early, later, reserve) = in_cycles(480, Some((500, 506)));
+        assert_eq!((early, later), (0, 1));
+        assert!((reserve - 30.0).abs() < f64::EPSILON, "{reserve} ms");
     }
 
     #[test]

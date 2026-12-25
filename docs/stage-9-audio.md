@@ -160,7 +160,7 @@ Pierścień jest SPSC, a każde otwarcie sesji tworzy nowy, być może w innym f
 - **Mikser liczy, ile bloków należy się do teraz.** Wątek budzi się co około 10 ms. Robi tyle bloków, ile wynika z `(now − start)·48000/480`. Spóźnione wybudzenie nie zmienia liczby próbek, tylko chwilę ich powstania. Wątek ma priorytet MMCSS „Pro Audio” (`AvSetMmThreadCharacteristicsW`).
 - **Dryf urządzeń.**
   - Zegar karty dźwiękowej różni się od QPC o ±50–200 ppm. Przy 100 ppm to 360 ms na godzinę.
-  - Każde źródło ma pierścień z docelowym zapasem 30 ms.
+  - Każde źródło ma pierścień z docelowym zapasem 30 ms. Gdy braki się powtarzają (PipeWire z cyklem 1024 lub 2048 próbek), zapas tego źródła rośnie, najwyżej do 100 ms, i jego dźwięk jest o tyle późniejszy. Tak samo odsłuch.
   - Mikser czyta z niego przez resampler asynchroniczny `rubato` 5.1: `Async::<f32>::new_sinc(…, FixedAsync::Output)` z sinc o długości 64 i interpolacją liniową. Bufory to adaptery `audioadapter` (`InterleavedSlice`). Stosunek to stosunek formatów razy korekta z regulatora PI na poziomie zapasu, ograniczona do ±1000 ppm i zmieniana płynnie (`Adjustable::set_resample_ratio_relative(…, true)`).
   - Ten sam resampler zamienia 44,1 kHz urządzenia na 48 kHz. Nie używamy `AUTOCONVERTPCM` WASAPI: jedna ścieżka konwersji, ta sama później na Linuksie.
 - **Odsłuch** ma ten sam kompensator, odwrotnie: mikser pisze w tempie QPC, a urządzenie czyta w swoim.
