@@ -2055,7 +2055,7 @@ mod tests {
         assert!(open_modules_with(&file, Arc::new(NoFetch)).is_none());
     }
 
-    /// On Windows this starts the hotkey thread and registers nothing.
+    /// Where keys can be registered this starts the hotkey thread; it registers nothing.
     #[test]
     fn global_hotkeys_is_announced_where_keys_can_be_registered_and_not_with_no_hotkeys() {
         let dir = tempfile::tempdir().unwrap();
@@ -2068,11 +2068,10 @@ mod tests {
             (setup.is_some(), features)
         };
         let (started, features) = open(&[]);
-        assert_eq!(started, cfg!(windows));
-        assert_eq!(
-            features.iter().any(|f| f == FEATURE_GLOBAL_HOTKEYS),
-            bridge_platform::can_register_hotkeys()
-        );
+        // Linux can where the desktop has the portal: not in CI, but on a developer's computer.
+        let can = bridge_platform::can_register_hotkeys();
+        assert_eq!(started, can);
+        assert_eq!(features.iter().any(|f| f == FEATURE_GLOBAL_HOTKEYS), can);
         assert_eq!(open(&["--no-hotkeys"]), (false, Vec::new()));
     }
 
