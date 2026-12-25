@@ -1,4 +1,4 @@
-//! HTTP and WebSocket transport for MoonBase Bridge.
+//! HTTP and WebSocket transport for Moonbase Bridge.
 //!
 //! The process listens on `127.0.0.1`. `GET /health` identifies it. `GET /ws` carries
 //! [`bridge_contract`] frames. This crate checks the browser `Origin`, the frame size, and the

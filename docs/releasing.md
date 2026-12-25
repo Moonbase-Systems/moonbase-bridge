@@ -82,7 +82,7 @@ The recipe deletes only its own download after it unpacks. Keep the archived cop
 5. **Draft and publish.** Write the notes from [`packaging/release-notes.md`](../packaging/release-notes.md): what is new, the files, how to check the hash, the FFmpeg section with the two source commits, the licence. The template's section about the next version must be rewritten for each release.
 
    ```bash
-   gh release create vX.Y.Z --draft --target <main sha> --title "MoonBase Bridge X.Y.Z" --notes-file notes.md \
+   gh release create vX.Y.Z --draft --target <main sha> --title "Moonbase Bridge X.Y.Z" --notes-file notes.md \
      target/package/moonbase-bridge-X.Y.Z-windows-x64-setup.exe{,.sha256} \
      target/package/moonbase-bridge-X.Y.Z-windows-x64.zip{,.sha256} \
      target/package/moonbase-bridge-X.Y.Z-linux-{x64,arm64}.tar.gz{,.sha256}

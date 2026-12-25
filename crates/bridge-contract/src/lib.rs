@@ -1,4 +1,4 @@
-//! Contract between MoonBase Studio and MoonBase Bridge.
+//! Contract between Moonbase Studio and Moonbase Bridge.
 //!
 //! Frames on the wire are JSON objects `{ "type", "id"?, "payload" }`. Studio sends
 //! [`ClientFrame`]. Bridge sends [`ServerFrame`]. A command carries a [`RequestId`] and is

@@ -1,9 +1,9 @@
-Packages of MoonBase Bridge for Windows x64 and for Linux x64 and arm64.
+Packages of Moonbase Bridge for Windows x64 and for Linux x64 and arm64.
 
 Windows:
 
 - `moonbase-bridge-<version>-windows-x64-setup.exe`: the installer, recommended. It installs for
-  the current user in `%LOCALAPPDATA%\Programs\MoonBase Bridge`, needs no administrator rights,
+  the current user in `%LOCALAPPDATA%\Programs\Moonbase Bridge`, needs no administrator rights,
   and adds Start menu shortcuts (optionally a desktop shortcut and starting with Windows).
 - `moonbase-bridge-<version>-windows-x64.zip`: the portable option. Extract the whole zip to a
   permanent folder, then read `README.txt` in it.

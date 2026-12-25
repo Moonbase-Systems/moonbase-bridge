@@ -2,7 +2,7 @@
 //
 // It runs on the Windows PC with the Windows Node (22 or later: it has a global `WebSocket`),
 // because WSL cannot reach the Windows loopback. `just av-check-win` builds Bridge, copies
-// everything into %LOCALAPPDATA%/MoonBase/Bridge/av-check and starts this file there.
+// everything into %LOCALAPPDATA%/Moonbase/Bridge/av-check and starts this file there.
 //
 //   node av-check.mjs --rtmp rtmp://HOST:1935/live [--minutes N] [--fps N] [--size WxH] [case ...]
 //

@@ -1,6 +1,6 @@
 [package]
 name = "moonbase-bridge"
-description = "Local execution engine for MoonBase Studio"
+description = "Local execution engine for Moonbase Studio"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

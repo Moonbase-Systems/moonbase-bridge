@@ -76,7 +76,7 @@ pub(crate) struct Cli {
     #[arg(long, env = "MOONBASE_BRIDGE_NO_SCENE_PREVIEW", value_parser = BoolishValueParser::new())]
     pub(crate) no_scene_preview: bool,
 
-    /// Where recordings go. Defaults to `MoonBase` in the user's Videos folder, or in the home
+    /// Where recordings go. Defaults to `Moonbase` in the user's Videos folder, or in the home
     /// folder when there is none.
     ///
     /// Only Bridge picks this folder: no command from Studio carries a path. It is made when a

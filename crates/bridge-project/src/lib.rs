@@ -1,4 +1,4 @@
-//! Read-only model of the MoonBase Studio project file (`ProjectFile`).
+//! Read-only model of the Moonbase Studio project file (`ProjectFile`).
 //!
 //! Studio owns the document (ADR-004). Bridge receives it in `session.load` and
 //! `project.update` and reads it with [`parse`]. Nothing here writes it back.

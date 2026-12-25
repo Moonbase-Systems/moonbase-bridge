@@ -116,7 +116,7 @@ The [README](../README.md) has the requirements and all recipes. In short:
 
 - **`run-win`, `watch-win` and `stop-win` kill every `moonbase-bridge.exe`**, also the installed one that may be streaming.
 - **A second Bridge needs its own port** and should not take the operator's things: `--port N --no-monitor --no-tray --no-hotkeys`. Used ports: 9473 the operator's Bridge, 9573 `av-check`, 9673 `smoke-win`, 9773 and 9873 `installer-check-win`.
-- **Start the `.exe` from the Windows drive.** Windows keeps camera consent per program path and refuses cameras to a program started from `\\wsl.localhost`. `run-win` copies it to `%LOCALAPPDATA%\MoonBase\Bridge\dev`.
+- **Start the `.exe` from the Windows drive.** Windows keeps camera consent per program path and refuses cameras to a program started from `\\wsl.localhost`. `run-win` copies it to `%LOCALAPPDATA%\Moonbase\Bridge\dev`.
 - **From Windows, MediaMTX in WSL is `rtmp://<WSL_IP>:1935/live`**, not `127.0.0.1`. `just rtmp-up` recreates the container and cuts the streams that go to it.
 - **`just fetch-ffmpeg-win` fails in a fresh checkout**: the pinned FFmpeg build is gone from its server. Set `FFMPEG_WIN_URL` to an archived copy ([releasing.md](./releasing.md)).
 - **FFmpeg differs**: 8.1.4 on Windows, often 6.1 in WSL. Some tests skip on the older one.

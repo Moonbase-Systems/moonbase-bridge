@@ -46,7 +46,7 @@ pub fn check(fetch: &dyn Fetch, allow: &AllowList, current: &str, arch: &str) ->
     let running = version::parse(current, false)
         .ok_or_else(|| UpdateError::BadResponse(format!("running version {current:?} is not valid")))?;
     let headers = [
-        ("User-Agent", format!("MoonBase-Bridge/{current}")),
+        ("User-Agent", format!("Moonbase-Bridge/{current}")),
         ("Accept", "application/vnd.github+json".to_owned()),
         ("X-GitHub-Api-Version", "2022-11-28".to_owned()),
     ];
@@ -311,7 +311,7 @@ mod tests {
         assert_eq!(
             log[0].1,
             [
-                ("User-Agent".to_owned(), "MoonBase-Bridge/0.1.0".to_owned()),
+                ("User-Agent".to_owned(), "Moonbase-Bridge/0.1.0".to_owned()),
                 ("Accept".to_owned(), "application/vnd.github+json".to_owned()),
                 ("X-GitHub-Api-Version".to_owned(), "2022-11-28".to_owned()),
             ]

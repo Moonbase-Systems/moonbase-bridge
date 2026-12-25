@@ -24,25 +24,27 @@ export const LEGACY_FILES = [];
 // Values for the -D options of makensis. $LOCALAPPDATA is expanded by NSIS on the user's PC.
 export const IDENTITIES = {
   release: {
+    // Keeps the old letter case: released versions compare the uninstall key exactly, and the
+    // setup's mutex, named after it, is case-sensitive.
     APP_ID: 'MoonBaseBridge',
-    APP_NAME: 'MoonBase Bridge',
-    INSTALL_DIR: '$LOCALAPPDATA\\Programs\\MoonBase Bridge',
+    APP_NAME: 'Moonbase Bridge',
+    INSTALL_DIR: '$LOCALAPPDATA\\Programs\\Moonbase Bridge',
     EXTRA_ARGS: '',
-    DATA_DIR: '$LOCALAPPDATA\\MoonBase\\Bridge',
+    DATA_DIR: '$LOCALAPPDATA\\Moonbase\\Bridge',
   },
   dev: {
-    APP_ID: 'MoonBaseBridgeDev',
-    APP_NAME: 'MoonBase Bridge (dev)',
-    INSTALL_DIR: '$LOCALAPPDATA\\Programs\\MoonBase Bridge (dev)',
+    APP_ID: 'MoonbaseBridgeDev',
+    APP_NAME: 'Moonbase Bridge (dev)',
+    INSTALL_DIR: '$LOCALAPPDATA\\Programs\\Moonbase Bridge (dev)',
     EXTRA_ARGS: '',
-    DATA_DIR: '$LOCALAPPDATA\\MoonBase\\Bridge',
+    DATA_DIR: '$LOCALAPPDATA\\Moonbase\\Bridge',
   },
   check: {
-    APP_ID: 'MoonBaseBridgeInstallerCheck',
-    APP_NAME: 'MoonBase Bridge installer check',
-    INSTALL_DIR: '$LOCALAPPDATA\\MoonBase\\Bridge\\installer-check\\app',
+    APP_ID: 'MoonbaseBridgeInstallerCheck',
+    APP_NAME: 'Moonbase Bridge installer check',
+    INSTALL_DIR: '$LOCALAPPDATA\\Moonbase\\Bridge\\installer-check\\app',
     EXTRA_ARGS: ' --port 9773 --no-monitor',
-    DATA_DIR: '$LOCALAPPDATA\\MoonBase\\Bridge\\installer-check\\data',
+    DATA_DIR: '$LOCALAPPDATA\\Moonbase\\Bridge\\installer-check\\data',
   },
 };
 
@@ -89,7 +91,7 @@ export function filesNsh(packageFiles, legacyFiles = []) {
 // The -D options for makensis (one string each, for execFileSync without a shell).
 export function makensisDefines({ version, dev = false, check = false, origins, packageDir, outFile, filesNshPath, compressor }) {
   const id = identity({ dev, check });
-  if (!id.DATA_DIR.startsWith('$LOCALAPPDATA\\MoonBase\\Bridge')) throw new Error('DATA_DIR is outside the MoonBase data folder');
+  if (!id.DATA_DIR.startsWith('$LOCALAPPDATA\\Moonbase\\Bridge')) throw new Error('DATA_DIR is outside the Moonbase data folder');
   const values = {
     ...id,
     VERSION: version,

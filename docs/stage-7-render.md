@@ -345,7 +345,7 @@ Zmiany względem planu:
 Zmiany względem planu (część Bridge):
 
 - `AssetStore` leży w `bridge-server`. Renderer dostaje tylko katalog i licznik przybyć (`AssetDir`), więc `bridge-render` nie zależy od serwera.
-- Katalog: `%LOCALAPPDATA%\\MoonBase\\Bridge\\assets` na Windows, `~/.local/share/moonbase/bridge/assets` na Linuksie, flaga `--asset-dir` / `MOONBASE_BRIDGE_ASSET_DIR`. Bez katalogu nie ma cechy `asset_upload`.
+- Katalog: `%LOCALAPPDATA%\\Moonbase\\Bridge\\assets` na Windows, `~/.local/share/moonbase/bridge/assets` na Linuksie, flaga `--asset-dir` / `MOONBASE_BRIDGE_ASSET_DIR`. Bez katalogu nie ma cechy `asset_upload`.
 - Wysyłka idzie do `tmp/` i dopiero po zgodnym skrócie jest przenoszona na miejsce, więc renderer nie zobaczy połowy pliku. Sprzątanie przy starcie usuwa też porzucone wysyłki.
 - Formaty: PNG, JPEG, WebP, GIF (pierwsza klatka), BMP. SVG i AVIF to `decode_failed`. Obraz większy niż limit GPU jest zmniejszany przy dekodowaniu.
 - Tło obrazkowe nie ma `sourceId`, więc jego brak tylko trafia do logu. Studio i tak wysyła wszystkie skróty z dokumentu.

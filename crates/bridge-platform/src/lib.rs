@@ -1,4 +1,4 @@
-//! Devices of MoonBase Bridge, per operating system.
+//! Devices of Moonbase Bridge, per operating system.
 //!
 //! Everything except device access is platform-neutral. [`order`] and [`DeviceWatcher`] are plain
 //! code with tests on every system. The operating system sits behind [`DeviceBackend`]:

@@ -1,6 +1,6 @@
 [package]
 name = "bridge-contract"
-description = "Platform-neutral contract between MoonBase Studio and MoonBase Bridge"
+description = "Platform-neutral contract between Moonbase Studio and Moonbase Bridge"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -99,8 +99,8 @@ pub fn cut_utf16(text: &str, max: usize) -> String {
 /// English text for `key`.
 pub fn english(key: &str) -> Option<&'static str> {
     Some(match key {
-        "header" => "MoonBase Bridge {version}",
-        "header.zip" => "MoonBase Bridge {version} (zip version)",
+        "header" => "Moonbase Bridge {version}",
+        "header.zip" => "Moonbase Bridge {version} (zip version)",
         "status.starting" => "Starting…",
         "status.running.connected" => "Running on port {port} · Studio connected",
         "status.running.disconnected" => "Running on port {port} · Studio not connected",
@@ -112,7 +112,7 @@ pub fn english(key: &str) -> Option<&'static str> {
         "status.failed.other" => "Not running: start failed",
         "stop_stream" => "Stop stream",
         "stop_recording" => "Stop recording",
-        "open_studio" => "Open MoonBase Studio",
+        "open_studio" => "Open Moonbase Studio",
         "check" => "Check for updates",
         "checking" => "Checking for updates…",
         "up_to_date" => "You have the latest version",
@@ -129,13 +129,13 @@ pub fn english(key: &str) -> Option<&'static str> {
         "quit" => "Quit",
         "confirm.live" => "A stream or recording is in progress. Quitting Bridge cuts it off at once.\n\nQuit anyway?",
         "refuse.install" => {
-            "A stream or recording is in progress. Stop it in MoonBase Studio, then install the update."
+            "A stream or recording is in progress. Stop it in Moonbase Studio, then install the update."
         }
         "notice.update_found.title" => "Bridge update available",
         "notice.update_found.text" => {
-            "Version {version} is ready. Click the MoonBase Bridge icon in the tray to download it."
+            "Version {version} is ready. Click the Moonbase Bridge icon in the tray to download it."
         }
-        "notice.up_to_date.text" => "MoonBase Bridge {version} is up to date.",
+        "notice.up_to_date.text" => "Moonbase Bridge {version} is up to date.",
         "notice.check_failed.text" => "Check your internet connection and try again in a moment.",
         "notice.download_failed.title" => "Could not download the update",
         "notice.download_failed.text" => "Downloading version {version} failed. Try again in a moment.",
@@ -151,18 +151,18 @@ pub fn english(key: &str) -> Option<&'static str> {
         "notice.install_failed.text" => {
             "The installer did not start. Bridge is still running. Try again or get the version from the website."
         }
-        "notice.already_running.title" => "MoonBase Bridge is already running",
-        "notice.already_running.text" => "MoonBase Bridge is already running — its icon is here, in the tray.",
-        "notice.start_failed.title" => "MoonBase Bridge did not start",
+        "notice.already_running.title" => "Moonbase Bridge is already running",
+        "notice.already_running.text" => "Moonbase Bridge is already running — its icon is here, in the tray.",
+        "notice.start_failed.title" => "Moonbase Bridge did not start",
         "notice.start_failed.port" => {
             "Port {port} is in use by another program. Close it or start Bridge on another port."
         }
         "notice.start_failed.other" => "An error occurred while starting. Details are in the logs folder.",
         "autostart.linux" => "Start at login",
         "notice.update_found.linux" => {
-            "Version {version} is out. Open the menu of the MoonBase Bridge icon to get it from the website."
+            "Version {version} is out. Open the menu of the Moonbase Bridge icon to get it from the website."
         }
-        "notice.already_running.linux" => "MoonBase Bridge is already running.",
+        "notice.already_running.linux" => "Moonbase Bridge is already running.",
         "confirm.menu.info" => "A stream or recording is in progress",
         "confirm.menu.quit" => "Cut it off and quit",
         "confirm.menu.restart" => "Cut it off and restart",

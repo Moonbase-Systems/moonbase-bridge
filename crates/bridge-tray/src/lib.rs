@@ -1,4 +1,4 @@
-//! Tray icon, menu and one-click update of MoonBase Bridge.
+//! Tray icon, menu and one-click update of Moonbase Bridge.
 //!
 //! Everything except [`win`] is platform-neutral and tested on every system: the shared types
 //! ([`api`]), the update core ([`version`], [`release`], [`fetch`], [`update`], [`schedule`],

@@ -234,7 +234,7 @@ pub(crate) fn document(width: u32, height: u32) -> ProjectBlob {
         [w * 0.04, h * 0.78, w * 0.92, h * 0.16],
         &json!([]),
         &json!({
-            "text": "MoonBase benchmark 0123456789", "fontFamily": "Roboto", "fontSize": h / 12.0,
+            "text": "Moonbase benchmark 0123456789", "fontFamily": "Roboto", "fontSize": h / 12.0,
             "fontWeight": 700, "fontStyle": "normal", "color": "#ffffff", "textAlign": "center",
             "verticalAlign": "middle", "lineHeight": 1.2, "letterSpacing": 0, "wrap": true,
             "overflow": "clip", "maxLines": null, "backgroundColor": "#1e293b", "backgroundOpacity": 1,
@@ -261,7 +261,7 @@ pub(crate) fn document(width: u32, height: u32) -> ProjectBlob {
         "scenes": [scene],
         "sources": [
             { "id": id(SHAPE_SOURCE), "name": "Shape", "type": "shape", "shapeKind": "rect" },
-            { "id": id(TEXT_SOURCE), "name": "Text", "type": "text", "content": "MoonBase" }
+            { "id": id(TEXT_SOURCE), "name": "Text", "type": "text", "content": "Moonbase" }
         ],
         "assets": [],
         "audioMixer": {

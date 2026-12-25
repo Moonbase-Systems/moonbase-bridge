@@ -1,6 +1,6 @@
 # Plan prac
 
-Bridge to proces w Rust bez okna (na Windows z ikoną w zasobniku). Studio edytuje dokument, Bridge go wykonuje: jeden Program Output, miks, RTMP przez FFmpeg. Termin był 18 grudnia 2026. Mapa kodu i dokumentów: [README.md](./README.md). Zadania są w Linearze, projekt **MoonBase Bridge**. Zasady są w [architecture.md](./architecture.md), [decisions.md](./decisions.md) i w ADR-010 w `moonbase-studio-web`.
+Bridge to proces w Rust bez okna (na Windows z ikoną w zasobniku). Studio edytuje dokument, Bridge go wykonuje: jeden Program Output, miks, RTMP przez FFmpeg. Termin był 18 grudnia 2026. Mapa kodu i dokumentów: [README.md](./README.md). Zadania są w Linearze, projekt **Moonbase Bridge**. Zasady są w [architecture.md](./architecture.md), [decisions.md](./decisions.md) i w ADR-010 w `moonbase-studio-web`.
 
 Stan na 25 grudnia 2026: etapy 1–10 są zamknięte na Windows, a etap 11 (realizator, instalator, zasobnik, skróty globalne, podgląd następnej sceny) jest zrobiony po stronie Bridge. Próby realizatora z ludźmi i kamerami jeszcze nie było. Wydania 0.1.0, 0.1.1, 0.2.0 i 0.3.0 (kontrakt `1.17`) wyszły 21 grudnia. Kod jest na kontrakcie `1.22`, jeszcze niewydanym. Linux ma kamery, ekran, dźwięk, realizatora, zasobnik, skróty i paczkę ([linux-plan.md](./linux-plan.md)); brakuje stron internetowych i prób na prawdziwym pulpicie ([linux-trial.md](./linux-trial.md)). Co zostało: rozdział 11.
 
@@ -130,7 +130,7 @@ Zamknięty 20 grudnia 2026, po terminie 18 grudnia, przez przebiegi dwugodzinne.
 - [x] Przycisk „Pobierz Bridge” w Studio (czyta najnowsze wydanie z GitHuba).
 - [ ] Paczki `windows-arm64`, `linux-x64`, `linux-arm64`: rozdział 11.
 - [x] Źródło `browser` (nakładki StreamElements i Streamlabs), sam obraz: WebView2 w procesie Bridge (ADR-014), kontrakt 1.14, odświeżanie przy powrocie i co `intervalMs`, limity stron, powrót po awarii ([stage-10-browser.md](./stage-10-browser.md)). Dźwięk strony: rozdział 11.
-- [x] Automatyczny realizator w Bridge zamiast osobnego MoonBase AI: rozdział 11, punkt 7.
+- [x] Automatyczny realizator w Bridge zamiast osobnego Moonbase AI: rozdział 11, punkt 7.
 
 ## 11. Po etapie 10
 

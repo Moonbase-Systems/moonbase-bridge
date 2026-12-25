@@ -1,4 +1,4 @@
-//! Program Output of MoonBase Bridge (ADR-011).
+//! Program Output of Moonbase Bridge (ADR-011).
 //!
 //! The pure part turns the Program scene into a [`DrawList`]: drawing order, placement, crop,
 //! fit, opacity, and blend mode, as the Studio preview computes them. It has no GPU and is

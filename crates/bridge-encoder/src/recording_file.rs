@@ -7,7 +7,7 @@ const MAX_NAME_CHARS: usize = 80;
 /// the stamp and the extension.
 const MAX_NAME_BYTES: usize = 150;
 /// What an empty name becomes.
-const FALLBACK: &str = "MoonBase";
+const FALLBACK: &str = "Moonbase";
 /// Collisions tried before the last candidate is given back. `-n` in the `ffmpeg` arguments is
 /// the guard that really prevents an overwrite.
 const MAX_COPIES: u32 = 9_999;
@@ -133,13 +133,13 @@ mod tests {
     #[test]
     fn dots_and_spaces_are_trimmed_at_both_ends() {
         assert_eq!(free(" . Wywiad. . "), "Wywiad-20261216-143012.mkv");
-        assert_eq!(free("..."), "MoonBase-20261216-143012.mkv");
+        assert_eq!(free("..."), "Moonbase-20261216-143012.mkv");
     }
 
     #[test]
     fn empty_names_become_moonbase() {
-        assert_eq!(free(""), "MoonBase-20261216-143012.mkv");
-        assert_eq!(free("   "), "MoonBase-20261216-143012.mkv");
+        assert_eq!(free(""), "Moonbase-20261216-143012.mkv");
+        assert_eq!(free("   "), "Moonbase-20261216-143012.mkv");
     }
 
     #[test]

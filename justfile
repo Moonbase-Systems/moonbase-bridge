@@ -145,14 +145,14 @@ assemble-win exe origins="":
 installer-win origins="":
     node tools/installer-win.mjs --origins "{{ origins }}" --out target/package
 
-# Build the check variant of the installer, install it on Windows into a test folder and check it (files, shortcuts, upgrade, uninstall). Needs the zip from package-win and nsis and 7zip as for installer-win. Uses ports 9773 and 9873 and touches only %LOCALAPPDATA%/MoonBase/Bridge/installer-check
+# Build the check variant of the installer, install it on Windows into a test folder and check it (files, shortcuts, upgrade, uninstall). Needs the zip from package-win and nsis and 7zip as for installer-win. Uses ports 9773 and 9873 and touches only %LOCALAPPDATA%/Moonbase/Bridge/installer-check
 [linux]
 installer-check-win origins="":
     #!/usr/bin/env bash
     set -euo pipefail
     node tools/installer-win.mjs --origins "{{ origins }}" --out target/package --check-identity
     local_app_data="$(cd /mnt/c && cmd.exe /c 'echo %LOCALAPPDATA%' | tr -d '\r')"
-    dir="$(wslpath "${local_app_data}")/MoonBase/Bridge/installer-check/run"
+    dir="$(wslpath "${local_app_data}")/Moonbase/Bridge/installer-check/run"
     rm -rf "${dir}"
     mkdir -p "${dir}"
     setup="$(ls -t target/package/installer-check/*-setup.exe | head -1)"
@@ -166,7 +166,7 @@ smoke-win origins="":
     set -euo pipefail
     zip="$(ls -t target/package/*.zip | head -1)"
     local_app_data="$(cd /mnt/c && cmd.exe /c 'echo %LOCALAPPDATA%' | tr -d '\r')"
-    dir="$(wslpath "${local_app_data}")/MoonBase/Bridge/package-check"
+    dir="$(wslpath "${local_app_data}")/Moonbase/Bridge/package-check"
     rm -rf "${dir}"
     mkdir -p "${dir}"
     unzip -q "${zip}" -d "${dir}"
@@ -190,7 +190,7 @@ _win-dir:
     #!/usr/bin/env bash
     set -euo pipefail
     local_app_data="$(cd /mnt/c && cmd.exe /c 'echo %LOCALAPPDATA%' | tr -d '\r')"
-    dir="$(wslpath "$local_app_data")/MoonBase/Bridge/dev"
+    dir="$(wslpath "$local_app_data")/Moonbase/Bridge/dev"
     mkdir -p "$dir"
     echo "$dir"
 
@@ -358,7 +358,7 @@ win-ffmpeg-beside: fetch-ffmpeg-win
     cp -u {{ ffmpeg_win_dir }}/ffmpeg.exe target/{{ win_target }}/debug/
 
 # Check audio files, overlay sounds, and picture against sound on a live stream (J, K). Starts its own Bridge on port 9573 in
-# %LOCALAPPDATA%/MoonBase/Bridge/av-check and stops only that one. Needs MediaMTX (`just rtmp-up`)
+# %LOCALAPPDATA%/Moonbase/Bridge/av-check and stops only that one. Needs MediaMTX (`just rtmp-up`)
 # and the Windows Node. The RTMP address is the WSL one; pass `--rtmp rtmp://host:1935/live` to change it.
 # Arguments: case names (file, file-missing, overlay, overlay-policy, routing, ffmpeg-killed, sync,
 # sync-effects, sync-offset, fade run without names, in about 11 minutes; sync-long only by name; the
@@ -388,7 +388,7 @@ av-check-win *args: build-win win-ffmpeg-beside
     #!/usr/bin/env bash
     set -euo pipefail
     local_app_data="$(cd /mnt/c && cmd.exe /c 'echo %LOCALAPPDATA%' | tr -d '\r')"
-    dir="$(wslpath "$local_app_data")/MoonBase/Bridge/av-check"
+    dir="$(wslpath "$local_app_data")/Moonbase/Bridge/av-check"
     mkdir -p "$dir"
     cp {{ win_exe }} target/{{ win_target }}/debug/ffmpeg.exe tools/av-check.mjs tools/video-sound.mjs tools/recording-checks.mjs tools/browser-check.mjs \
         crates/bridge-project/tests/fixtures/studio/elements-all.json "$dir/"
@@ -403,7 +403,7 @@ stop-win:
 # Follow today's Windows log file
 [linux]
 logs-win:
-    powershell.exe -NoProfile -Command '$f = Get-ChildItem "$env:LOCALAPPDATA\MoonBase\Bridge\logs" | Sort-Object LastWriteTime | Select-Object -Last 1; Get-Content -Wait -Tail 50 $f.FullName'
+    powershell.exe -NoProfile -Command '$f = Get-ChildItem "$env:LOCALAPPDATA\Moonbase\Bridge\logs" | Sort-Object LastWriteTime | Select-Object -Last 1; Get-Content -Wait -Tail 50 $f.FullName'
 
 # --- Local RTMP (MediaMTX) ----------------------------------------------------
 # Ingest for Bridge / FFmpeg tests. See docs/rtmp-dev.md.

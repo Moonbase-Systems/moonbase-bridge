@@ -79,7 +79,7 @@ Do porównań przed strojeniem i po nim służy zawsze ten sam pięciominutowy s
 **Przełączenia na minutę** z logu, tylko z czasu w Automacie. Czas w logu jest prawdopodobnie w UTC; sprawdzić to na pierwszej linii.
 
 ```bash
-LOG=$(ls -t /mnt/c/Users/<nazwa>/AppData/Local/MoonBase/Bridge/logs/bridge.* | head -1)
+LOG=$(ls -t /mnt/c/Users/<nazwa>/AppData/Local/Moonbase/Bridge/logs/bridge.* | head -1)
 OD="2026-12-28T10:00:00"; DO="2026-12-28T10:10:00"
 okno() { awk -v a="$OD" -v b="$DO" '$1>=a && $1<b'; }
 grep "the director decided" "$LOG" | okno | wc -l     # przełączenia automatu

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs, upgrades and removes MoonBase Bridge for the current user. No root, no downloads.
+# Installs, upgrades and removes Moonbase Bridge for the current user. No root, no downloads.
 # See README.txt beside this file. The values below are filled in when the package is built.
 # The Polish quotation marks inside the texts are meant.
 # shellcheck disable=SC1111
@@ -13,7 +13,7 @@ APP=pl.moonbasestudio.Bridge
 NAME=moonbase-bridge
 UNIT_NAME=moonbase-bridge.service
 ICON_SIZES='16 32 48 64 256'
-MARKER='# Installed by install.sh of MoonBase Bridge.'
+MARKER='# Installed by install.sh of Moonbase Bridge.'
 
 case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in
     pl | pl_* | pl.* | pl@*) PL=1 ;;
@@ -107,7 +107,7 @@ AUTOSTART="$CONFIG/autostart/$NAME.desktop"
 APP_DATA="$DATA/moonbase/bridge"
 APP_STATE="$STATE/moonbase/bridge"
 
-# Where Bridge records by default: MoonBase in the Videos folder, else in the home folder.
+# Where Bridge records by default: Moonbase in the Videos folder, else in the home folder.
 recordings_dir() {
     videos=
     if [ -f "$CONFIG/user-dirs.dirs" ]; then
@@ -118,7 +118,7 @@ recordings_dir() {
         /?*) ;;
         *) videos="$HOME_DIR" ;;
     esac
-    printf '%s' "${videos%/}/MoonBase"
+    printf '%s' "${videos%/}/Moonbase"
 }
 
 has() {
@@ -192,7 +192,7 @@ uninstall() {
     if [ "$had_unit" = 1 ] && has systemctl; then
         user_systemctl daemon-reload || true
     fi
-    say "Usunięto MoonBase Bridge." "MoonBase Bridge is removed."
+    say "Usunięto Moonbase Bridge." "Moonbase Bridge is removed."
     if bridge_running; then
         warn "Bridge nadal działa. Zakończ go z menu ikony w zasobniku" \
             "Bridge is still running. Quit it from the menu of the tray icon"
@@ -452,10 +452,10 @@ elif [ -f "$UNIT" ] && has systemctl && user_systemctl is-enabled --quiet "$UNIT
 fi
 
 if [ -n "$old" ]; then
-    say "Zaktualizowano MoonBase Bridge $old do $VERSION. Dane i ustawienia zostały." \
-        "MoonBase Bridge $old is upgraded to $VERSION. Data and settings are kept."
+    say "Zaktualizowano Moonbase Bridge $old do $VERSION. Dane i ustawienia zostały." \
+        "Moonbase Bridge $old is upgraded to $VERSION. Data and settings are kept."
 else
-    say "Zainstalowano MoonBase Bridge $VERSION." "MoonBase Bridge $VERSION is installed."
+    say "Zainstalowano Moonbase Bridge $VERSION." "Moonbase Bridge $VERSION is installed."
 fi
 if [ "$active" = 1 ]; then
     say "Działa jeszcze stara wersja. Uruchom ponownie (przerwie transmisję): systemctl --user restart $UNIT_NAME" \
@@ -464,9 +464,9 @@ elif [ "$running" = 1 ]; then
     say "Działa jeszcze stara wersja. Wybierz „Uruchom ponownie” w menu ikony albo zakończ Bridge i uruchom go z menu." \
         "The old version still runs. Choose Restart in the menu of the tray icon, or quit Bridge and start it from the menu."
 elif [ "$SERVICE" = 0 ] && [ ! -f "$UNIT" ]; then
-    say "Uruchom „MoonBase Bridge” z menu programów. Start przy logowaniu włącza przełącznik w menu ikony
+    say "Uruchom „Moonbase Bridge” z menu programów. Start przy logowaniu włącza przełącznik w menu ikony
 (bez ikony w zasobniku: ./install.sh --service)." \
-        "Start MoonBase Bridge from the application menu. The menu of the tray icon can start it at login
+        "Start Moonbase Bridge from the application menu. The menu of the tray icon can start it at login
 (without a tray icon: ./install.sh --service)."
 fi
 say "Usunięcie: \"$SHARE/install.sh\" --uninstall" "To remove: \"$SHARE/install.sh\" --uninstall"

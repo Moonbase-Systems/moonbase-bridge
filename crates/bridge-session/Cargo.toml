@@ -1,6 +1,6 @@
 [package]
 name = "bridge-session"
-description = "Session and RTMP state machines of MoonBase Bridge"
+description = "Session and RTMP state machines of Moonbase Bridge"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

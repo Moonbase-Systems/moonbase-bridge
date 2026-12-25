@@ -68,9 +68,9 @@ const RETRY_FOR: Duration = Duration::from_secs(60);
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 /// Window class name.
-const CLASS_NAME: PCWSTR = w!("MoonBaseBridgeTray");
+const CLASS_NAME: PCWSTR = w!("MoonbaseBridgeTray");
 /// Title of message boxes.
-const BOX_TITLE: PCWSTR = w!("MoonBase Bridge");
+const BOX_TITLE: PCWSTR = w!("Moonbase Bridge");
 /// Fallback icon size when the DPI cannot be read.
 const DEFAULT_ICON_SIZE: u32 = 16;
 
@@ -112,7 +112,7 @@ pub struct Tray {
 
 /// Title of the window of the Bridge on `port`.
 pub(crate) fn window_title(port: u16) -> Vec<u16> {
-    format!("MoonBase Bridge tray {port}")
+    format!("Moonbase Bridge tray {port}")
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect()
