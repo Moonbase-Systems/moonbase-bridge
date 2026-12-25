@@ -22,9 +22,21 @@ From stage 11, Bridge also runs the automatic director: it picks one of the scen
 | OS | Architectures | Notes |
 | --- | --- | --- |
 | Windows 10 / 11 | x64 | Released. `ffmpeg.exe` ships with the package. arm64 is only built by CI on `main` |
-| Linux | x64, arm64 | Only built by CI on `main`, not released. Needs `ffmpeg` |
+| Linux | x64, arm64 | Package ready, not released yet. glibc 2.39 or newer, PipeWire, Vulkan, `ffmpeg` |
 
 The two systems do **not** have the same features. All device code is for Windows. On Linux Bridge renders and streams what needs no device (shapes, text, images, films, without the program mix), and cameras, screens, windows, web pages, microphones, the headphone monitor, the director, global hotkeys and the tray are missing. The Linux plan is in [`docs/linux-plan.md`](./docs/linux-plan.md). Device ids are platform-specific, so a project moved between Windows and Linux needs its cameras assigned again.
+
+## Install on Linux
+
+Needs glibc 2.39 or newer (Ubuntu 24.04, Fedora 40, Debian 13, current Arch), PipeWire, a Vulkan driver and `ffmpeg` 6.0 or newer with `libx264` and `aac`. On Fedora take `ffmpeg` from [RPM Fusion](https://rpmfusion.org/Configuration): `ffmpeg-free` cannot encode with libx264.
+
+```bash
+tar -xzf moonbase-bridge-<version>-linux-x64.tar.gz
+cd moonbase-bridge-<version>-linux-x64
+./install.sh             # no sudo; --service runs it as a systemd user service
+```
+
+It installs into `~/.local` and downloads nothing. Run it again from a newer package to upgrade. `~/.local/share/moonbase-bridge/install.sh --uninstall` removes it; data and recordings stay, and `--purge` removes the data too, never recordings.
 
 ## Development
 
@@ -188,6 +200,13 @@ just package-win https://app.moonbasestudio.pl && just installer-win https://app
 ```
 
 `MOONBASE_BRIDGE_DEFAULT_ORIGINS` is the build-time variable the recipe sets. It replaces the dev origins inside the exe. `--origin` and `MOONBASE_BRIDGE_ORIGIN` still win at run time. Each origin must be exactly what a browser sends: no trailing slash, no path. The output is in `target/package/`, and `tools/check-package.mjs` checks it. A version tag (`v*`) starts [`release.yaml`](./.github/workflows/release.yaml), which should make a draft release from the repository variable `STUDIO_ORIGIN`. The variable is not set, so the workflow stops in Preflight and releases are built locally.
+
+The Linux package is built on Linux, for the architecture of the computer:
+
+```bash
+just package-linux https://studio.example  # without an origin: a -dev package
+just smoke-linux https://studio.example    # install, start, upgrade and remove in a temporary HOME
+```
 
 ### Checks
 

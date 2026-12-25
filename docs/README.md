@@ -29,8 +29,8 @@ Outside `crates/`:
 | Place | What is there |
 | --- | --- |
 | `schema/` | JSON Schema for Studio, written by `just schema`. Never edit it by hand |
-| `tools/` | Node scripts without npm packages. `av-check.mjs` tests a real Bridge on Windows (picture, sound, recording, pages); `package-win`, `installer-win`, `smoke-win`, `installer-check-win` make and check a release; `notices.mjs` writes the licence notices; `pins.mjs` holds pinned versions |
-| `packaging/` | Icons, installer script (`windows/installer/installer.nsi`), files for the package, notices, release notes template |
+| `tools/` | Node scripts without npm packages. `av-check.mjs` tests a real Bridge on Windows (picture, sound, recording, pages); `package-win`, `installer-win`, `smoke-win`, `installer-check-win` make and check a Windows release, `package-linux`, `check-package-linux`, `smoke-linux` a Linux one; `notices.mjs` writes the licence notices; `pins.mjs` holds pinned versions |
+| `packaging/` | Icons, installer script (`windows/installer/installer.nsi`), Linux install script (`linux/install.sh`), files for the packages, notices, release notes template |
 | `.github/workflows/` | `ci.yaml` (pull requests to `main` and `main`), `release.yaml` (tags `v*`, see [releasing.md](./releasing.md)) |
 | `justfile` | Every command. `just` lists them |
 
@@ -68,6 +68,7 @@ Outside `crates/`:
 | Global hotkeys | `bridge-platform/src/windows/hotkeys.rs`, `moonbase-bridge/src/hotkeys.rs` | [stage-11-director.md](./stage-11-director.md), ADR-018 |
 | Tray and updates | `bridge-tray/`, `moonbase-bridge/src/desktop.rs` | [stage-11-tray.md](./stage-11-tray.md), ADR-017 |
 | Installer | `packaging/windows/installer/`, `tools/installer-*.mjs` | [stage-11-installer.md](./stage-11-installer.md), ADR-015 |
+| Linux package | `packaging/linux/`, `tools/*-linux*.mjs` | [releasing.md](./releasing.md), ADR-021 |
 | What is left to do | | [plan.md](./plan.md), section 11 |
 
 ## Documents
@@ -78,7 +79,7 @@ Outside `crates/`:
 | --- | --- | --- |
 | [architecture.md](./architecture.md) | English | Crates, threads, data flow, what survives which failure |
 | [contract.md](./contract.md) | English | The whole conversation with Studio |
-| [decisions.md](./decisions.md) | English | ADR-001 to ADR-018 |
+| [decisions.md](./decisions.md) | English | ADR-001 to ADR-021 |
 | [releasing.md](./releasing.md) | English | How to make a release |
 | [plan.md](./plan.md) | Polish | What is done and what is left |
 | [rtmp-dev.md](./rtmp-dev.md) | Polish | Local RTMP server for tests |
