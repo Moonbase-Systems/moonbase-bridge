@@ -1305,6 +1305,9 @@ async fn choose_output(
             benchmark: None,
         };
     }
+    if let Some(node) = &cli.vaapi_device {
+        bridge_encoder::force_vaapi_device(node.clone());
+    }
     let (ffmpeg, working) = discover_ffmpeg(cli.ffmpeg.as_ref()).await;
     let (stream_trigger, shutdown) = shutdown_pair();
     let (telemetry, _) = watch::channel(Telemetry::default());

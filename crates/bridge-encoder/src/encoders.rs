@@ -2,6 +2,8 @@
 
 use bridge_contract::EncoderInfo;
 
+use crate::vaapi;
+
 /// The software encoder every `ffmpeg` build with x264 has. The fallback.
 pub const LIBX264: &str = "libx264";
 
@@ -111,7 +113,15 @@ pub fn pick(requested: &str, available: &[EncoderInfo]) -> Option<Pick> {
 /// Options that go before the inputs, for encoders that need a device.
 pub(crate) fn global_args(id: &str) -> Vec<String> {
     match id {
-        "h264_vaapi" => strings(&["-vaapi_device", "/dev/dri/renderD128"]),
+        "h264_vaapi" => global_args_on(id, &vaapi::node()),
+        _ => Vec::new(),
+    }
+}
+
+/// [`global_args`] with a given render node, for the probe.
+pub(crate) fn global_args_on(id: &str, node: &str) -> Vec<String> {
+    match id {
+        "h264_vaapi" => strings(&["-vaapi_device", node]),
         _ => Vec::new(),
     }
 }
