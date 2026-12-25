@@ -450,6 +450,44 @@ async fn program_audio_at_29_97_follows_the_frame_count() {
     audio_keeps_in_step(29.97, Rate { num: 30_000, den: 1001 }).await;
 }
 
+/// `ffmpeg` 8 and 9 take no second picture before the first packet of sound, which is longer than a
+/// tick. Bridge writes the sound of a tick only after the picture before it, so without sound ahead
+/// each waits for the other.
+#[tokio::test]
+async fn a_stream_starts_when_ffmpeg_wants_a_packet_of_sound_first() {
+    for (fps, rate) in [
+        (24.0, Rate { num: 24, den: 1 }),
+        (29.97, Rate { num: 30_000, den: 1001 }),
+        (60.0, Rate { num: 60, den: 1 }),
+    ] {
+        let (_mixer, pcm) = mixer_with_tone().await;
+        let mut stream = Reported::start("packets", fps, audio_config(&pcm));
+        assert_eq!(stream.h.report().await, OutputEvent::Live, "{fps} fps");
+        let moves = |t: &Telemetry| {
+            t.progress
+                .as_ref()
+                .and_then(|p| p.frame)
+                .is_some_and(|frame| frame > 10)
+        };
+        timeout(Duration::from_secs(5), stream.h.telemetry.wait_for(moves))
+            .await
+            .unwrap_or_else(|_| panic!("the pictures stand still at {fps} fps"))
+            .expect("telemetry");
+        let seen = stream.stop().await;
+        // The sound ahead is paid back: from then on every picture has exactly its own sound.
+        let (video, audio_frames) = (count(&seen, "frames"), count(&seen, "audio_frames"));
+        assert!(
+            [s(rate, video), s(rate, video + 1)].contains(&audio_frames),
+            "{audio_frames} audio frames for {video} video frames at {fps} fps"
+        );
+        assert!(
+            seen["audio_peak"] > 0.24,
+            "the mix follows, peak {}",
+            seen["audio_peak"]
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_stopped_mixer_fills_silence_and_the_stream_goes_on() {
     let pcm = PcmBus::new();
