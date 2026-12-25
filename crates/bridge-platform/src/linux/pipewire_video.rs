@@ -12,7 +12,7 @@ use std::io::Cursor;
 use std::os::fd::OwnedFd;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pipewire as pw;
 use pw::spa::buffer::meta::MetaVideoCrop;
@@ -31,6 +31,9 @@ use crate::frame::xrgb_to_bgra;
 
 /// How often a preview a still screen owes is looked for.
 const PREVIEW_FLUSH: Duration = Duration::from_millis(100);
+
+/// How long a picture may take after the source changed its size. Then the stream is woken.
+const RESIZE_QUIET: Duration = Duration::from_secs(1);
 
 /// The largest side that is offered.
 const MAX_SIDE: u32 = 8192;
@@ -54,6 +57,43 @@ struct Format {
     height: u32,
     /// `RGBx` or `RGBA`.
     swap_rb: bool,
+}
+
+/// Whether the source went quiet after it changed its size.
+///
+/// The portal of Hyprland (seen in 1.5.0) stops for good when a window changes its size while a
+/// frame of it is copied. A stream that is paused and started again makes it go on. A still window
+/// sends nothing either, so this is done once after a change of size and never without one.
+#[derive(Debug, Default)]
+struct ResizeWatch {
+    size: Option<(u32, u32)>,
+    /// The change or the newest picture after it.
+    since: Option<Instant>,
+}
+
+impl ResizeWatch {
+    fn format(&mut self, size: (u32, u32), now: Instant) {
+        if self.size.replace(size).is_some_and(|old| old != size) {
+            self.since = Some(now);
+        }
+    }
+
+    fn picture(&mut self, now: Instant) {
+        if self.since.is_some() {
+            self.since = Some(now);
+        }
+    }
+
+    /// Whether to wake the stream now.
+    fn quiet(&mut self, now: Instant) -> bool {
+        let quiet = self
+            .since
+            .is_some_and(|since| now.duration_since(since) >= RESIZE_QUIET);
+        if quiet {
+            self.since = None;
+        }
+        quiet
+    }
 }
 
 /// Why the loop ended on its own.
@@ -153,8 +193,8 @@ pub(super) fn run(source: Source, quit: pw::channel::Receiver<Quit>, output: &Ar
             }
         })
         .register();
-    let stream = pw::stream::StreamBox::new(
-        &core,
+    let stream = pw::stream::StreamRc::new(
+        core.clone(),
         "moonbase-screen",
         pw::properties::properties! {
             *pw::keys::MEDIA_TYPE => "Video",
@@ -163,7 +203,8 @@ pub(super) fn run(source: Source, quit: pw::channel::Receiver<Quit>, output: &Ar
         },
     )
     .map_err(text)?;
-    let _listener = listen(&stream, &failure, output).map_err(text)?;
+    let resize = Rc::new(RefCell::new(ResizeWatch::default()));
+    let _listener = listen(&stream, &failure, &resize, output).map_err(text)?;
     let offer = serialize(&format_param(source.size));
     let mut offer = [Pod::from_bytes(&offer).ok_or("cannot describe the formats")?];
     // No `RT_PROCESS`: the copy does not run on the real time thread. `DONT_RECONNECT`: a source
@@ -178,7 +219,15 @@ pub(super) fn run(source: Source, quit: pw::channel::Receiver<Quit>, output: &Ar
         .map_err(text)?;
     let flush = main_loop.loop_().add_timer({
         let output = Arc::clone(output);
-        move |_| output.flush_preview()
+        let stream = stream.clone();
+        move |_| {
+            output.flush_preview();
+            if resize.borrow_mut().quiet(Instant::now()) {
+                tracing::debug!("no picture after a change of size; the stream is woken");
+                // An error arrives as the state of the stream as well.
+                let _ = stream.set_active(false).and_then(|()| stream.set_active(true));
+            }
+        }
     });
     flush
         .update_timer(Some(PREVIEW_FLUSH), Some(PREVIEW_FLUSH))
@@ -193,6 +242,7 @@ pub(super) fn run(source: Source, quit: pw::channel::Receiver<Quit>, output: &Ar
 fn listen(
     stream: &pw::stream::Stream,
     failure: &Failure,
+    resize: &Rc<RefCell<ResizeWatch>>,
     output: &Arc<Output>,
 ) -> Result<pw::stream::StreamListener<()>, pw::Error> {
     let format = Rc::new(Cell::new(None::<Format>));
@@ -214,14 +264,16 @@ fn listen(
         .param_changed({
             let format = Rc::clone(&format);
             let failure = failure.clone();
+            let resize = Rc::clone(resize);
             move |stream, (), id, param| {
                 if id != ParamType::Format.as_raw() {
                     return;
                 }
                 format.set(param.and_then(parse_format));
-                if format.get().is_none() {
+                let Some(Format { width, height, .. }) = format.get() else {
                     return;
-                }
+                };
+                resize.borrow_mut().format((width, height), Instant::now());
                 let (buffers, crop) = (serialize(&buffers_param()), serialize(&crop_param()));
                 let (Some(buffers), Some(crop)) = (Pod::from_bytes(&buffers), Pod::from_bytes(&crop)) else {
                     return;
@@ -234,8 +286,10 @@ fn listen(
         .process({
             let format = Rc::clone(&format);
             let output = Arc::clone(output);
+            let resize = Rc::clone(resize);
             move |stream, ()| {
                 if let Some(format) = format.get() {
+                    resize.borrow_mut().picture(Instant::now());
                     process(stream, format, &output);
                 }
             }
@@ -457,6 +511,23 @@ fn serialize(object: &Object) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stream_is_woken_once_when_no_picture_follows_a_new_size() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut watch = ResizeWatch::default();
+        watch.format((800, 600), at(0));
+        assert!(!watch.quiet(at(5000)), "the first size is no change");
+        watch.format((800, 600), at(5000));
+        assert!(!watch.quiet(at(9000)), "the same size is no change");
+        watch.format((640, 480), at(9000));
+        assert!(!watch.quiet(at(9900)));
+        watch.picture(at(9900));
+        assert!(!watch.quiet(at(10_800)), "a picture starts the wait again");
+        assert!(watch.quiet(at(10_900)));
+        assert!(!watch.quiet(at(20_000)), "a still source is woken only once");
+    }
 
     /// 6 by 4 pixels with rows of 32 bytes; blue is the column, green the row.
     fn buffer() -> (Format, Vec<u8>) {
