@@ -35,6 +35,15 @@ impl HelperProgram {
         })
     }
 
+    /// A script in the place of the program. Its interpreter opens the path after the start, so this
+    /// descriptor stays open there.
+    #[cfg(test)]
+    pub(crate) fn open_script(path: impl Into<PathBuf>) -> io::Result<Self> {
+        let program = Self::open(path)?;
+        rustix::io::fcntl_setfd(&program.file, rustix::io::FdFlags::empty())?;
+        Ok(program)
+    }
+
     /// Where it was.
     pub fn path(&self) -> &Path {
         &self.path
