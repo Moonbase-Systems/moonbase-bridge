@@ -133,6 +133,8 @@ struct Entry {
     restart_now: bool,
     /// When the limits of shown pages refused this page. It does not count against them.
     refused_at: Option<Instant>,
+    /// The failure the log has already. The same one again, at every retry, is only for debugging.
+    logged: Option<LiveError>,
 }
 
 impl Entry {
@@ -140,6 +142,21 @@ impl Entry {
     fn consumers_changed(&self) {
         if let Some(session) = &self.session {
             session.consumers_changed(self.refs);
+        }
+    }
+
+    /// Whether the log does not have this failure yet since the source last worked.
+    fn is_news(&mut self, error: &LiveError) -> bool {
+        self.logged.replace(error.clone()).as_ref() != Some(error)
+    }
+
+    /// The source gives a picture: the next failure is news again.
+    fn works(&mut self) {
+        self.logged = None;
+        if self.recovering {
+            // Back after a lost device: later failures wait the plain retry again.
+            self.recovering = false;
+            self.failures = 0;
         }
     }
 
@@ -394,6 +411,7 @@ impl SourceManager {
                     generation: 0,
                     restart_now: false,
                     refused_at: None,
+                    logged: None,
                 }
             });
             entry.refs += 1;
@@ -803,10 +821,8 @@ fn sweep(inner: &Inner, now: Instant) {
                 continue;
             }
             let status = entry.sink.status();
-            if entry.recovering && entry.session.is_some() && status == LiveStatus::Live {
-                // Back after a lost device: later failures wait the plain retry again.
-                entry.recovering = false;
-                entry.failures = 0;
+            if entry.session.is_some() && status == LiveStatus::Live {
+                entry.works();
             }
             // A session that reported a failure is closed and opened again after the delay.
             if entry.session.is_some() && matches!(status, LiveStatus::Failed(_)) {
@@ -877,7 +893,11 @@ fn sweep(inner: &Inner, now: Instant) {
                         entry.consumers_changed();
                     }
                     Err(error) => {
-                        tracing::warn!(?key, code = error.code, "{}", error.message);
+                        if entry.is_news(&error) {
+                            tracing::warn!(?key, code = error.code, "{}", error.message);
+                        } else {
+                            tracing::debug!(?key, code = error.code, "{}", error.message);
+                        }
                         sink.clear_frame();
                         sink.set_status(LiveStatus::Failed(error));
                         if sink.take_device_reset() {
@@ -1228,6 +1248,29 @@ mod tests {
         assert_eq!(opened(&counts), 0, "the retry delay has not passed");
         manager.sweep(Instant::now() + Duration::from_secs(3));
         assert_eq!(opened(&counts), 1);
+    }
+
+    #[test]
+    fn the_same_failure_is_news_once_until_the_source_works_again() {
+        let (manager, counts) = manager();
+        let is_news = |message: &str| {
+            let error = LiveError {
+                code: "device_lost",
+                message: message.to_owned(),
+            };
+            manager.inner.lock().get_mut(&display()).expect("entry").is_news(&error)
+        };
+        let _subscription = manager.acquire(display());
+        let start = Instant::now();
+        manager.sweep(start);
+        assert!(is_news("unplugged"));
+        assert!(!is_news("unplugged"));
+        manager.sweep(start + Duration::from_secs(1));
+        assert!(!is_news("unplugged"), "open, but no picture yet");
+        assert!(is_news("busy"), "another reason");
+        counts.sinks.lock().expect("sinks")[0].publish(VideoFrame::bgra(1, 0, 1, 1, 4, vec![0; 4]));
+        manager.sweep(start + Duration::from_secs(2));
+        assert!(is_news("busy"), "it worked in between");
     }
 
     #[test]
