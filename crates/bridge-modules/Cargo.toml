@@ -1,6 +1,6 @@
 [package]
 name = "bridge-modules"
-description = "Downloadable analysis packages of the Moonbase Bridge director: pinned download, check and install"
+description = "Downloadable packages of Moonbase Bridge: pinned download, check and install"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,6 +14,7 @@ workspace = true
 
 [dependencies]
 bridge-contract.workspace = true
+bzip2.workspace = true
 flate2.workspace = true
 serde.workspace = true
 serde_json.workspace = true

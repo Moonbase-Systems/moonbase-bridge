@@ -85,7 +85,8 @@ mod https {
                 .tls_config(tls)
                 .timeout_connect(Some(Duration::from_secs(15)))
                 .timeout_recv_response(Some(Duration::from_secs(30)))
-                .timeout_global(Some(Duration::from_mins(20)))
+                // The browser engine is 340 MB: 760 kbit/s are enough.
+                .timeout_global(Some(Duration::from_hours(1)))
                 .user_agent(format!("moonbase-bridge/{bridge_version}"))
                 .build();
             Self {
@@ -132,7 +133,7 @@ mod https {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::{Platform, face_package};
+    use crate::catalog::{Platform, packages};
 
     #[test]
     fn only_https_on_the_listed_hosts_is_allowed() {
@@ -149,9 +150,11 @@ mod tests {
     #[test]
     fn every_address_of_the_catalog_is_allowed() {
         for platform in [Platform::WindowsX64, Platform::LinuxX64] {
-            let package = face_package(platform);
-            for url in [package.archive.url, package.model.url, package.model_license.url] {
-                assert!(allowed(url), "{url}");
+            for package in packages(platform) {
+                let plain = package.plain.iter().map(|(_, pinned)| pinned.url);
+                for url in plain.chain([package.archive.url]) {
+                    assert!(allowed(url), "{url}");
+                }
             }
         }
     }

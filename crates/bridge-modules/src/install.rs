@@ -18,8 +18,8 @@ use tracing::{error, warn};
 
 use bridge_contract::module_error;
 
-use crate::archive::{self, ArchiveError};
-use crate::catalog::{MODEL_FILE, MODEL_LICENSE_FILE, Package, Pinned};
+use crate::archive::{self, ArchiveError, Take};
+use crate::catalog::{Package, Pinned};
 use crate::fetch::{FetchError, Fetcher};
 
 /// File name of the manifest inside an installed package.
@@ -30,10 +30,21 @@ pub const MANIFEST_FILE: &str = "manifest.json";
 pub struct Installed {
     /// `<root>/<id>/<version>`.
     pub dir: PathBuf,
-    /// The ONNX Runtime library.
-    pub runtime: PathBuf,
-    /// The model.
-    pub model: PathBuf,
+    /// The first file of [`Package::extracted`].
+    pub library: PathBuf,
+}
+
+impl Installed {
+    /// A file of the package.
+    pub fn file(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+}
+
+/// Where a package is or will be: `<root>/<id>/<version>`. The folder is there only when the package
+/// is whole.
+pub fn target(root: &Path, package: &Package) -> PathBuf {
+    root.join(package.id).join(package.version)
 }
 
 /// Why an install failed.
@@ -134,6 +145,27 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
+/// The paths of everything in `dir` that is no folder, with `/`. `false` when it cannot be read.
+fn collect(dir: &Path, prefix: &str, names: &mut BTreeSet<String>) -> bool {
+    let Ok(read) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in read {
+        let Ok((entry, kind)) = entry.and_then(|entry| entry.file_type().map(|kind| (entry, kind))) else {
+            return false;
+        };
+        let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+        if kind.is_dir() {
+            if !collect(&entry.path(), &format!("{name}/"), names) {
+                return false;
+            }
+        } else {
+            names.insert(name);
+        }
+    }
+    true
+}
+
 /// Size and SHA-256 of a file.
 fn measure(path: &Path) -> io::Result<(u64, String)> {
     let mut file = File::open(path)?;
@@ -185,26 +217,24 @@ impl Installer {
 
     /// `root/<id>/<version>`.
     pub fn target(&self) -> PathBuf {
-        self.root.join(self.package.id).join(self.package.version)
+        target(&self.root, &self.package)
     }
 
     /// Every file a package holds, with the pinned size and SHA-256 (the manifest has none).
     fn expected(&self) -> Vec<(&'static str, u64, &'static str)> {
-        let p = &self.package;
-        vec![
-            (p.runtime.name, p.runtime.size, p.runtime.sha256),
-            (p.notices[0].name, p.notices[0].size, p.notices[0].sha256),
-            (p.notices[1].name, p.notices[1].size, p.notices[1].sha256),
-            (MODEL_FILE, p.model.size, p.model.sha256),
-            (MODEL_LICENSE_FILE, p.model_license.size, p.model_license.sha256),
-        ]
+        let extracted = self.package.extracted.iter().map(|e| (e.name, e.size, e.sha256));
+        let plain = self.package.plain.iter().map(|(name, p)| (*name, p.size, p.sha256));
+        extracted.chain(plain).collect()
     }
 
     fn installed(&self) -> Installed {
         let dir = self.target();
         Installed {
-            runtime: dir.join(self.package.runtime.name),
-            model: dir.join(MODEL_FILE),
+            library: self
+                .package
+                .extracted
+                .first()
+                .map_or_else(|| dir.clone(), |e| dir.join(e.name)),
             dir,
         }
     }
@@ -214,15 +244,9 @@ impl Installer {
         if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
             return false;
         }
-        let Ok(read) = fs::read_dir(&dir) else {
-            return false;
-        };
         let mut names: BTreeSet<String> = BTreeSet::new();
-        for entry in read {
-            let Ok(entry) = entry else {
-                return false;
-            };
-            names.insert(entry.file_name().to_string_lossy().into_owned());
+        if !collect(&dir, "", &mut names) {
+            return false;
         }
         let mut wanted: BTreeSet<String> = self.expected().iter().map(|(n, ..)| (*n).to_owned()).collect();
         wanted.insert(MANIFEST_FILE.to_owned());
@@ -317,19 +341,25 @@ impl Installer {
 
         let archive_path = work.path.join("archive.part");
         self.download(&p.archive, &archive_path, &mut done, total, progress)?;
-        self.download(&p.model, &work.path.join(MODEL_FILE), &mut done, total, progress)?;
-        self.download(
-            &p.model_license,
-            &work.path.join(MODEL_LICENSE_FILE),
-            &mut done,
-            total,
-            progress,
-        )?;
+        for (name, pinned) in &p.plain {
+            self.download(pinned, &work.path.join(name), &mut done, total, progress)?;
+        }
 
-        for extracted in std::iter::once(&p.runtime).chain(p.notices.iter()) {
+        let mut takes = Vec::new();
+        for extracted in &p.extracted {
             let out = work.path.join(extracted.name);
-            archive::extract(p.archive_kind, &archive_path, extracted.entry, &out)?;
-            let (size, sha) = measure(&out)?;
+            if let Some(folder) = out.parent() {
+                fs::create_dir_all(folder)?;
+            }
+            takes.push(Take {
+                entry: extracted.entry,
+                out,
+                keep: extracted.keep,
+            });
+        }
+        archive::extract(p.archive_kind, &archive_path, &takes)?;
+        for (extracted, take) in p.extracted.iter().zip(&takes) {
+            let (size, sha) = measure(&take.out)?;
             if size != extracted.size {
                 return Err(InstallError::Checksum {
                     name: extracted.name.to_owned(),
@@ -387,7 +417,10 @@ pub(crate) mod testing {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::catalog::{ArchiveKind, Extracted, Platform, RUNTIME_LICENSE_FILE, RUNTIME_NOTICES_FILE};
+    use crate::catalog::{
+        ArchiveKind, Extracted, Keep, MODEL_FILE, MODEL_LICENSE_FILE, Platform, RUNTIME_LICENSE_FILE,
+        RUNTIME_NOTICES_FILE,
+    };
 
     pub(crate) fn leak(s: String) -> &'static str {
         Box::leak(s.into_boxed_str())
@@ -479,6 +512,7 @@ pub(crate) mod testing {
             name,
             sha256: leak(sha(data)),
             size: data.len() as u64,
+            keep: Keep::Whole,
         };
         let pinned = |url: &str, data: &[u8]| Pinned {
             url: leak(url.to_owned()),
@@ -492,20 +526,28 @@ pub(crate) mod testing {
             platform: Platform::LinuxX64,
             archive: pinned("https://github.com/test/ort.tgz", &archive),
             archive_kind: ArchiveKind::TarGz,
-            runtime: extracted("top/lib/lib.so.1", "lib.so.1", &runtime),
-            notices: [
+            extracted: vec![
+                extracted("top/lib/lib.so.1", "lib.so.1", &runtime),
                 extracted("top/LICENSE", RUNTIME_LICENSE_FILE, &license),
                 extracted("top/Notices.txt", RUNTIME_NOTICES_FILE, &notices),
             ],
-            model: pinned("https://raw.githubusercontent.com/test/model.onnx", &model),
-            model_license: pinned("https://raw.githubusercontent.com/test/LICENSE", &model_license),
+            plain: vec![
+                (
+                    MODEL_FILE,
+                    pinned("https://raw.githubusercontent.com/test/model.onnx", &model),
+                ),
+                (
+                    MODEL_LICENSE_FILE,
+                    pinned("https://raw.githubusercontent.com/test/LICENSE", &model_license),
+                ),
+            ],
         };
         let fetcher = Arc::new(FakeFetcher::default());
         {
             let mut bodies = fetcher.bodies.lock().expect("lock");
             bodies.insert(package.archive.url.to_owned(), Some(archive));
-            bodies.insert(package.model.url.to_owned(), Some(model.clone()));
-            bodies.insert(package.model_license.url.to_owned(), Some(model_license));
+            bodies.insert(package.plain[0].1.url.to_owned(), Some(model.clone()));
+            bodies.insert(package.plain[1].1.url.to_owned(), Some(model_license));
         }
         Fixture {
             package,
@@ -523,6 +565,7 @@ mod tests {
 
     use super::testing::{fixture, sha};
     use super::*;
+    use crate::catalog::MODEL_FILE;
 
     fn names(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)
@@ -558,7 +601,7 @@ mod tests {
                 "version-RFB-320.onnx".to_owned(),
             ]
         );
-        assert_eq!(fs::read(&ready.model).expect("read"), fx.model);
+        assert_eq!(fs::read(ready.file(MODEL_FILE)).expect("read"), fx.model);
         assert!(names(&dir.path().join("tmp")).is_empty());
     }
 
@@ -566,7 +609,7 @@ mod tests {
     fn a_wrong_checksum_leaves_nothing() {
         let fx = fixture();
         let dir = tempfile::tempdir().expect("dir");
-        let url = fx.package.model.url;
+        let url = fx.package.plain[0].1.url;
         {
             let mut bodies = fx.fetcher.bodies.lock().expect("lock");
             let body = bodies.get_mut(url).expect("model").as_mut().expect("body");
@@ -584,7 +627,7 @@ mod tests {
     fn a_longer_body_is_refused_early() {
         let fx = fixture();
         let dir = tempfile::tempdir().expect("dir");
-        let url = fx.package.model.url;
+        let url = fx.package.plain[0].1.url;
         fx.fetcher
             .bodies
             .lock()
@@ -619,7 +662,7 @@ mod tests {
     #[test]
     fn a_missing_archive_entry_is_an_archive_error() {
         let mut fx = fixture();
-        fx.package.runtime.entry = "top/lib/not-there.so";
+        fx.package.extracted[0].entry = "top/lib/not-there.so";
         let dir = tempfile::tempdir().expect("dir");
         let installer = open(&fx, dir.path());
         let error = installer.install(&mut |_, _| {}).expect_err("missing");
@@ -644,9 +687,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let installer = open(&fx, dir.path());
         let ready = installer.install(&mut |_, _| {}).expect("install");
-        let mut bytes = fs::read(&ready.model).expect("read");
+        let mut bytes = fs::read(ready.file(MODEL_FILE)).expect("read");
         bytes[0] ^= 1;
-        fs::write(&ready.model, &bytes).expect("write");
+        fs::write(ready.file(MODEL_FILE), &bytes).expect("write");
         assert_eq!(installer.check(), None);
         assert!(!installer.target().exists());
     }
@@ -664,6 +707,21 @@ mod tests {
         let ready = installer.install(&mut |_, _| {}).expect("install again");
         fs::remove_file(ready.dir.join("manifest.json")).expect("remove");
         assert_eq!(installer.check(), None);
+    }
+
+    /// The browser engine keeps a file in a folder of its own.
+    #[test]
+    fn a_file_in_a_folder_belongs_to_the_package() {
+        let mut fx = fixture();
+        fx.package.extracted[1].name = "locales/one.pak";
+        let dir = tempfile::tempdir().expect("dir");
+        let installer = open(&fx, dir.path());
+        let ready = installer.install(&mut |_, _| {}).expect("install");
+        assert!(ready.file("locales/one.pak").is_file());
+        assert_eq!(ready.library, ready.dir.join("lib.so.1"));
+        assert!(installer.check().is_some());
+        fs::write(ready.dir.join("locales").join("two.pak"), b"x").expect("write");
+        assert_eq!(installer.check(), None, "a file more than the package has");
     }
 
     #[test]
