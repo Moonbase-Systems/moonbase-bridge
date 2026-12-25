@@ -35,9 +35,9 @@ use bridge_contract::{
     FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_BROWSER_SOURCE, FEATURE_CAMERA_CAPTURE, FEATURE_DIRECTOR,
     FEATURE_DIRECTOR_MODULES, FEATURE_GLOBAL_HOTKEYS, FEATURE_MEDIA_CONTROL, FEATURE_MIXER_CONTROL,
     FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING, FEATURE_RECORDING_OPEN_FOLDER,
-    FEATURE_SCENE_PREVIEW, FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE, FEATURE_SOURCE_PREVIEW,
-    FEATURE_SOURCE_STILL, FEATURE_SYSTEM_AUDIO, FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE, MonitorStatePayload,
-    OverlayVoiceEnded, RecordingState, RendererInfo, SceneId, ServerFrame, SessionState, SourceId,
+    FEATURE_SCENE_PREVIEW, FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE, FEATURE_SCREEN_PICK,
+    FEATURE_SOURCE_PREVIEW, FEATURE_SOURCE_STILL, FEATURE_SYSTEM_AUDIO, FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE,
+    MonitorStatePayload, OverlayVoiceEnded, RecordingState, RendererInfo, SceneId, ServerFrame, SessionState, SourceId,
 };
 use bridge_encoder::{
     AudioClips, AudioFileSessions, FfmpegConfig, FfmpegOutput, FfmpegRecorder, Input, RecorderConfig, ShutdownTrigger,
@@ -1407,6 +1407,11 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
     // Video files need it even when nothing is streamed. `discover_ffmpeg` says when it is missing.
     let decoder = bridge_encoder::locate(cli.ffmpeg.as_deref());
     let audio_files = AudioFiles::new(decoder.clone(), assets.as_deref());
+    // Before the renderer and the features: both ask capture what this system can do.
+    match logging::default_state_dir() {
+        Ok(dir) => bridge_platform::configure_state_dir(dir),
+        Err(error) => tracing::warn!(%error, "picked screens are not kept after a restart"),
+    }
     let (render, renderer_info) = open_renderer(&cli, asset_dir_for_render, decoder, &audio_files.sounds).unzip();
 
     let (mut features, preview) = preview_and_features(render.as_ref(), assets.is_some());
@@ -1554,16 +1559,21 @@ async fn wind_down(
     );
 }
 
-/// Serves the platform's devices and, where windows are captured, its window list to Studio.
+/// Serves the platform's devices, where windows are captured its window list, and where the system
+/// has its own dialog the picker to Studio.
 fn wire<O: Output>(app: SessionApp<O>, devices: Option<watch::Receiver<Vec<Device>>>) -> SessionApp<O> {
     let app = match devices {
         Some(list) => app.with_devices(list),
         None => app,
     };
-    if capture_support().window {
+    let app = if capture_support().window {
         app.with_windows(Arc::new(bridge_platform::list_windows))
     } else {
         app
+    };
+    match bridge_platform::screen_picker() {
+        Some(picker) => app.with_screen_picker(picker),
+        None => app,
     }
 }
 
@@ -1611,6 +1621,7 @@ fn capture_features(support: CaptureSupport, features: &mut Vec<String>) {
     let kinds = [
         (support.screen, FEATURE_SCREEN_CAPTURE),
         (support.window, FEATURE_WINDOW_CAPTURE),
+        (support.pick, FEATURE_SCREEN_PICK),
         (support.camera, FEATURE_CAMERA_CAPTURE),
     ];
     features.extend(
@@ -1895,6 +1906,9 @@ mod tests {
             assert_eq!(advertised(support), [name]);
             assert!(previews_supported(support), "{name}");
         }
+        // The dialog is not a source: without a screen or a window there is nothing to show.
+        let pick = CaptureSupport { pick: true, ..none };
+        assert_eq!(advertised(pick), [FEATURE_SCREEN_PICK]);
     }
 
     #[test]

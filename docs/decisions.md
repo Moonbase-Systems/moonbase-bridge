@@ -324,3 +324,20 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 - **The tray thread:** `--no-tray` turns it off, a panic in its window procedure ends it, and `bridge-tray` depends on `bridge-platform`, not the other way.
 - **A low-level keyboard hook:** it sees every key the user types, and security software treats it as a keylogger. `RegisterHotKey` receives only the registered chords and says when another program holds one.
 - **Switching on the message thread:** it would wait for the locks of the session and the director.
+
+## ADR-019: On Linux the portal picks the screen, and Bridge keeps its restore token
+
+**Decision:** On Linux Studio does not list screens or windows. It sends `screen.pick` (contract 1.22), Bridge shows the dialog of the screen cast portal and answers with a stable id `portal:<32 hex digits>`, which the document stores in `screen.displayId`. Bridge maps the id to the restore token of the portal in `portal-tokens.json` (mode 0600) in its own folder. Frames come from a PipeWire stream through shared memory, without DMA-BUF.
+
+**Why the token is not in the document:** a token works once, and every `Start` returns the next one. A token in the document would be stale after each time Bridge opens the source, also with no Studio connected; two sessions of one screen (with and without the cursor) would fight over it; and only Studio changes the document.
+
+**Rules:**
+
+- Without a token the source fails with `permission_denied` and the portal is not asked, so a retry cannot show a dialog again and again. A cancelled dialog or a stopped share deletes the token.
+- Sources open on one thread, so opening never waits for the portal: each session asks on a thread of its own.
+- One pick at a time. The session of a pick waits 30 s for the source that uses it, so the first open needs no second `Start`.
+- Screen features are advertised only when the portal answered, within 1 s, asked once.
+
+**Alternatives rejected:** DMA-BUF into Vulkan (much more code, and the copy through memory costs a few milliseconds at most); an X11 capture path (a second backend, and it does not work on Wayland).
+
+**Consequences:** a document with a portal screen moved to another computer has to pick the screen again. A Bridge that starts before the portal does (autostart) offers no screens until it is restarted. Not checked on a real desktop yet: the dialog itself, restoring without a dialog on GNOME and KDE, and the pictures their compositors send.
