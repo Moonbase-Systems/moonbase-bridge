@@ -8,6 +8,7 @@
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod arenas;
 mod benchmark;
+mod browser_engine;
 mod cli;
 mod desktop;
 mod director_faces;
@@ -50,12 +51,12 @@ use bridge_platform::{
     TestToneSessions, TickHint, VideoSoundSessions, VideoSounds, capture_support, test_tone_key,
 };
 use bridge_render::{
-    AssetDir, Compositor, FrameBus, PreviewSubscription, ProgramHooks, ProgramRenderer, RendererSetup, Size,
-    SoftwareAdapter, SourceEvent,
+    AssetDir, BrowserEngineSlot, Compositor, FrameBus, PreviewSubscription, ProgramHooks, ProgramRenderer,
+    RendererSetup, Size, SoftwareAdapter, SourceEvent,
 };
 use bridge_server::{
-    Application as _, AssetStore, Config, ConnectionId, PreviewMeter, PreviewPixels, PreviewSource, PreviewWatch,
-    ProgramPreview, Publisher, SceneChoice, Server,
+    Application as _, AssetStore, Config, ConnectionId, LateFeatures, PreviewMeter, PreviewPixels, PreviewSource,
+    PreviewWatch, ProgramPreview, Publisher, SceneChoice, Server,
 };
 use bridge_session::{Clock, LiveMix, Output, ProgramView, SessionApp, SimulatedOutput};
 use bridge_tray::api::Exit;
@@ -688,7 +689,7 @@ impl App {
     #[expect(clippy::too_many_arguments, reason = "the parts `run` made, handed over once")]
     fn new(
         publisher: Publisher,
-        modules: Option<Installer>,
+        modules: ModulesSetup,
         choice: OutputChoice,
         render: Option<Render>,
         devices: Option<DeviceWatcher>,
@@ -698,7 +699,7 @@ impl App {
         hotkeys: Option<HotkeysSetup>,
     ) -> Self {
         let clock: Clock = Arc::new(rfc3339_now);
-        let modules = modules.and_then(|installer| start_modules(installer, &publisher));
+        let modules = start_modules(modules, &publisher);
         let device_list = devices.as_ref().map(DeviceWatcher::devices);
         let monitor_devices = device_list.clone();
         let (session, program, telemetry, benchmark, encoder_use, recorder_feed, folder) = match choice {
@@ -1088,13 +1089,13 @@ fn open_renderer(
     assets: Option<AssetDir>,
     ffmpeg: Option<PathBuf>,
     sounds: &VideoSounds,
+    browser: Option<(&bridge_platform::BrowserSettings, &BrowserEngineSlot)>,
 ) -> Option<(Render, RendererInfo)> {
     let (assets_open, decoder_found) = (assets.is_some(), ffmpeg.is_some());
     let slot = GpuShareSlot::resetting();
     let tick_hint = Arc::new(TickHint::new());
-    let browser = browser_settings(cli);
-    let mut sessions = match &browser {
-        Some(settings) => bridge_platform::system_sessions_with_browser(slot.clone(), settings.clone()),
+    let mut sessions = match browser {
+        Some((settings, _)) => bridge_platform::system_sessions_with_browser(slot.clone(), settings.clone()),
         None => bridge_platform::system_sessions_with(slot.clone()),
     };
     if cli.av_sync_test {
@@ -1124,9 +1125,9 @@ fn open_renderer(
     setup.sources.clone_from(&sources);
     setup.share = Some(slot);
     setup.tick_hint = Some(tick_hint);
-    setup.browser_engine = browser.map(|settings| bridge_render::BrowserEngine {
-        bridge_port: settings.bridge_port,
-    });
+    if let Some((_, engine)) = browser {
+        setup.browser_engine = Arc::clone(engine);
+    }
     // The loop resizes to the loaded profile; this is only the first target.
     match setup.open(Size::new(1920.0, 1080.0), SoftwareAdapter::Allow) {
         Ok(compositor) => {
@@ -1148,22 +1149,6 @@ fn open_renderer(
             None
         }
     }
-}
-
-/// The browser engine's settings, or `None` when the `WebView2` runtime is not installed (or no data
-/// folder can be found). Without them a browser source is reported once as `unsupported`.
-fn browser_settings(cli: &Cli) -> Option<bridge_platform::BrowserSettings> {
-    if !bridge_platform::browser_runtime_installed() {
-        tracing::info!("no WebView2 runtime; browser sources are unsupported");
-        return None;
-    }
-    let data_folder = logging::browser_data_dir(cli.port)
-        .inspect_err(|error| tracing::warn!(%error, "no folder for the browser; browser sources are unsupported"))
-        .ok()?;
-    Some(bridge_platform::BrowserSettings {
-        data_folder,
-        bridge_port: cli.port,
-    })
 }
 
 /// The asset directory as the renderer reads it.
@@ -1216,41 +1201,71 @@ fn open_folders(cli: &Cli) -> Result<(PathBuf, PathBuf, Option<Arc<AssetStore>>)
     Ok((asset_dir, recording_dir, assets))
 }
 
-/// The installer of the downloadable packages, when this platform has one and the folder opens.
+/// The installers of the downloadable packages, when this platform has any and the folder opens.
 /// The check of the files on disk and the thread are started later, in [`App::new`], where the
 /// publisher exists.
-fn open_modules(dir: &Path) -> Option<Installer> {
+fn open_modules(dir: &Path) -> Vec<Installer> {
     #[cfg(target_arch = "x86_64")]
     {
-        let fetcher = Arc::new(bridge_modules::HttpsFetcher::new(env!("CARGO_PKG_VERSION")));
-        open_modules_with(dir, fetcher)
+        let fetcher: Arc<dyn bridge_modules::Fetcher> =
+            Arc::new(bridge_modules::HttpsFetcher::new(env!("CARGO_PKG_VERSION")));
+        open_modules_with(dir, &fetcher)
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = dir;
-        None
+        Vec::new()
     }
 }
 
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-fn open_modules_with(dir: &Path, fetcher: Arc<dyn bridge_modules::Fetcher>) -> Option<Installer> {
-    let platform = bridge_modules::Platform::current()?;
-    Installer::open(dir.to_path_buf(), bridge_modules::face_package(platform), fetcher)
+fn open_modules_with(dir: &Path, fetcher: &Arc<dyn bridge_modules::Fetcher>) -> Vec<Installer> {
+    let Some(platform) = bridge_modules::Platform::current() else {
+        return Vec::new();
+    };
+    bridge_modules::packages(platform)
+        .into_iter()
+        .map(|package| Installer::open(dir.to_path_buf(), package, Arc::clone(fetcher)))
+        .collect::<Result<Vec<_>, _>>()
         .inspect_err(|error| {
             tracing::error!(%error, dir = %dir.display(), "cannot open the modules folder; packages are off");
         })
-        .ok()
+        .unwrap_or_default()
 }
 
-/// The installer of the packages and the folder it uses. Adds `director_modules` to the features
-/// when the packages work. Independent of the director: it also runs without the mixer.
-fn announce_modules(cli: &Cli, features: &mut Vec<String>) -> Result<(Option<Installer>, PathBuf)> {
+/// The downloadable packages before the server runs.
+struct ModulesSetup {
+    dir: PathBuf,
+    /// Empty when there are none.
+    installers: Vec<Installer>,
+    /// The browser engine, where it is one of them and there is a renderer to draw pages.
+    browser: Option<browser_engine::Waiting>,
+}
+
+/// The installers of the packages and the folder they use.
+fn modules_setup(cli: &Cli) -> Result<ModulesSetup> {
     let dir = cli.modules_dir.clone().map_or_else(logging::default_modules_dir, Ok)?;
-    let installer = open_modules(&dir);
-    if installer.is_some() {
-        features.push(FEATURE_DIRECTOR_MODULES.to_owned());
+    let installers = open_modules(&dir);
+    let browser = browser_engine::settings(cli, &dir).map(|settings| browser_engine::Waiting {
+        slot: browser_engine::slot(&settings, &installers),
+        settings,
+        late: LateFeatures::default(),
+    });
+    Ok(ModulesSetup {
+        dir,
+        installers,
+        browser,
+    })
+}
+
+impl ModulesSetup {
+    /// Adds `director_modules` when there are packages. Independent of the director: it is also there
+    /// without the mixer.
+    fn announce(&self, features: &mut Vec<String>) {
+        if !self.installers.is_empty() {
+            features.push(FEATURE_DIRECTOR_MODULES.to_owned());
+        }
     }
-    Ok((installer, dir))
 }
 
 /// The face model thread, when Bridge has the director and the packages.
@@ -1267,16 +1282,23 @@ fn director_faces(
 /// Starts the modules thread. A failure turns the packages off: the command then lands in the
 /// session, which answers `not_supported`. The feature was announced by then (a thread that cannot
 /// start is rare, and it is logged).
-fn start_modules(installer: Installer, publisher: &Publisher) -> Option<bridge_modules::ModulesHandle> {
+fn start_modules(setup: ModulesSetup, publisher: &Publisher) -> Option<bridge_modules::ModulesHandle> {
+    if setup.installers.is_empty() {
+        return None;
+    }
     let publisher = publisher.clone();
     let publish: bridge_modules::PublishModules = Arc::new(move |payload| {
         publisher.publish(&bridge_contract::ServerFrame::DirectorModulesState {
             payload: payload.clone(),
         });
     });
-    bridge_modules::spawn(installer, publish)
+    let modules = bridge_modules::spawn(setup.installers, publish)
         .inspect_err(|error| tracing::error!(%error, "cannot start the modules thread; packages are off"))
-        .ok()
+        .ok()?;
+    if let Some(browser) = setup.browser {
+        browser_engine::follow(browser, modules.clone());
+    }
+    Some(modules)
 }
 
 /// The output Bridge runs, the encoders that work with it, and what finishes their files at exit.
@@ -1424,7 +1446,17 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
         Ok(dir) => bridge_platform::configure_state_dir(dir),
         Err(error) => tracing::warn!(%error, "picked screens are not kept after a restart"),
     }
-    let (render, renderer_info) = open_renderer(&cli, asset_dir_for_render, decoder, &audio_files.sounds).unzip();
+    let mut modules = modules_setup(&cli)?;
+    let browser = modules
+        .browser
+        .as_ref()
+        .map(|browser| (&browser.settings, &browser.slot));
+    let (render, renderer_info) =
+        open_renderer(&cli, asset_dir_for_render, decoder, &audio_files.sounds, browser).unzip();
+    if render.is_none() {
+        // Nothing to draw a page on, so an engine that comes later turns nothing on.
+        modules.browser = None;
+    }
 
     if !cli.no_hotkeys {
         // Beside the portal questions below, not after them.
@@ -1444,7 +1476,12 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
         benchmark,
     } = choose_output(&cli, render.as_ref(), &audio, &recording_dir, &mut features).await;
 
-    let (modules, modules_dir) = announce_modules(&cli, &mut features)?;
+    modules.announce(&mut features);
+    let modules_dir = modules.dir.clone();
+    let late_features = modules
+        .browser
+        .as_ref()
+        .map_or_else(LateFeatures::default, |browser| browser.late.clone());
     let hotkeys = open_hotkeys(&cli, &mut features)?;
     let hotkeys_slot = hotkeys.as_ref().map(|setup| Arc::clone(&setup.slot));
 
@@ -1469,6 +1506,7 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
                 project_format_versions: bridge_project::SUPPORTED_FORMAT_VERSIONS.to_vec(),
                 renderer: renderer_info.clone(),
             },
+            late_features,
         },
         move |publisher| {
             let app = App::new(
@@ -1626,7 +1664,7 @@ fn preview_and_features(render: Option<&Render>, assets: bool) -> (Vec<String>, 
     if render.is_some() {
         capture_features(capture_support(), &mut features);
     }
-    if render.is_some_and(|render| render.setup.browser_engine.is_some()) {
+    if render.is_some_and(|render| render.setup.browser_engine.get().is_some()) {
         features.push(FEATURE_BROWSER_SOURCE.to_owned());
     }
     (features, preview)
@@ -1871,14 +1909,14 @@ mod tests {
     }
 
     #[test]
-    fn browser_source_needs_a_renderer_and_the_runtime() {
+    fn browser_source_needs_a_renderer_and_the_engine() {
         let has = |features: &[String]| features.iter().any(|name| name == FEATURE_BROWSER_SOURCE);
         // No renderer: nothing to draw a page on.
         assert!(!has(&preview_and_features(None, true).0));
         let Ok(gpu) = bridge_render::Gpu::new() else {
             return;
         };
-        let mut render = Render {
+        let render = Render {
             compositor: Compositor::new(gpu, bridge_render::Size::new(200.0, 100.0)),
             bus: FrameBus::new(),
             sources: None,
@@ -1886,9 +1924,13 @@ mod tests {
             films: false,
             scene_preview: None,
         };
-        // A renderer, but no engine (no WebView2 runtime): the feature stays off.
+        // A renderer, but no engine (no WebView2 runtime, or its package is not there): off.
         assert!(!has(&preview_and_features(Some(&render), true).0));
-        render.setup.browser_engine = Some(bridge_render::BrowserEngine { bridge_port: 9473 });
+        render
+            .setup
+            .browser_engine
+            .set(bridge_render::BrowserEngine { bridge_port: 9473 })
+            .unwrap();
         assert!(has(&preview_and_features(Some(&render), true).0));
     }
 
@@ -2055,13 +2097,14 @@ mod tests {
     #[test]
     fn director_modules_is_announced_only_on_supported_platforms() {
         let dir = tempfile::tempdir().unwrap();
-        let installer = open_modules_with(&dir.path().join("modules"), Arc::new(NoFetch));
-        assert_eq!(installer.is_some(), bridge_modules::Platform::current().is_some());
+        let no_fetch: Arc<dyn bridge_modules::Fetcher> = Arc::new(NoFetch);
+        let installers = open_modules_with(&dir.path().join("modules"), &no_fetch);
+        assert_eq!(!installers.is_empty(), bridge_modules::Platform::current().is_some());
 
         // A file where the folder should be: the packages are off.
         let file = dir.path().join("not-a-folder");
         std::fs::write(&file, b"x").unwrap();
-        assert!(open_modules_with(&file, Arc::new(NoFetch)).is_none());
+        assert_eq!(open_modules_with(&file, &no_fetch).len(), 0);
     }
 
     /// Where keys can be registered this starts the hotkey thread; it registers nothing.
@@ -2090,10 +2133,11 @@ mod tests {
         let modules = dir.path().join("modules");
         let cli = Cli::try_parse_from(["moonbase-bridge", "--modules-dir", modules.to_str().unwrap()]).unwrap();
         let mut features = Vec::new();
-        let (installer, used) = announce_modules(&cli, &mut features).unwrap();
-        assert_eq!(used, modules);
+        let setup = modules_setup(&cli).unwrap();
+        setup.announce(&mut features);
+        assert_eq!(setup.dir, modules);
         let announced = features.iter().any(|f| f == FEATURE_DIRECTOR_MODULES);
-        assert_eq!(announced, installer.is_some());
+        assert_eq!(announced, !setup.installers.is_empty());
         assert_eq!(announced, bridge_modules::Platform::current().is_some());
     }
 }

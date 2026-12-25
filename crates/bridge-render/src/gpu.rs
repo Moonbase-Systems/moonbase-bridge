@@ -19,7 +19,7 @@ use crate::color::{self, Rgba};
 use crate::effects::{self, BlurKernel, CompositeUniform, EffectLayers, IRect};
 use crate::geometry::{Affine, Rect, Size};
 use crate::layout::{Background, DrawItem, DrawList, MediaSizes, MetadataSizes, element_asset, shows_live};
-use crate::live::{self, BrowserEngine, LiveReport, LiveTextures};
+use crate::live::{self, BrowserEngineSlot, LiveReport, LiveTextures};
 use crate::text::{Placement, TextLayer};
 use crate::textures::{AssetDir, TextureLayout, TextureStatus, Textures};
 use crate::transition::{FadeLayer, Mix};
@@ -669,7 +669,7 @@ pub struct Compositor {
     /// Where the video decoders read the time of the newest tick.
     tick_hint: Option<Arc<TickHint>>,
     /// Whether browser sources can open pages. Off until a browser engine is wired in.
-    browser_engine: Option<BrowserEngine>,
+    browser_engine: BrowserEngineSlot,
     /// When the tick being drawn was due, and the time between ticks: what the hint gets.
     tick_plan: Option<(u64, u64)>,
     /// Media clock time of the last `update_live`, which the next `submit` stamps on its frame.
@@ -747,7 +747,7 @@ impl Compositor {
             textures,
             live: Box::default(),
             tick_hint: None,
-            browser_engine: None,
+            browser_engine: BrowserEngineSlot::default(),
             tick_plan: None,
             drawn_ns: 0,
             text,
@@ -921,10 +921,10 @@ impl Compositor {
         self.live.enable_gpu(&self.gpu.device, &self.gpu.queue)
     }
 
-    /// Tells the renderer whether a browser engine exists. Without one, browser sources are
-    /// reported as unsupported and never open a session. A renderer rebuilt after a GPU loss must
+    /// Tells the renderer where to read whether a browser engine exists. Until there is one, browser
+    /// sources are reported as unsupported and open no session. A renderer rebuilt after a GPU loss must
     /// be told again.
-    pub fn set_browser_engine(&mut self, engine: Option<BrowserEngine>) {
+    pub fn set_browser_engine(&mut self, engine: BrowserEngineSlot) {
         self.browser_engine = engine;
     }
 
@@ -949,7 +949,8 @@ impl Compositor {
         preview: Option<&Scene>,
         upload_preview: bool,
     ) {
-        let (wanted, preview_only) = live::wanted_with_preview(project, scene, preview, self.browser_engine);
+        let (wanted, preview_only) =
+            live::wanted_with_preview(project, scene, preview, self.browser_engine.get().copied());
         self.live.update(
             &self.gpu.device,
             &self.gpu.queue,
@@ -980,7 +981,7 @@ impl Compositor {
         scene: Option<&Scene>,
         preview: Option<&Scene>,
     ) {
-        let (wanted, _) = live::wanted_with_preview(project, scene, preview, self.browser_engine);
+        let (wanted, _) = live::wanted_with_preview(project, scene, preview, self.browser_engine.get().copied());
         self.live.retain_wanted(&wanted);
     }
 

@@ -29,13 +29,17 @@ pub(crate) enum Wanted {
     Unavailable(LiveError),
 }
 
-/// A browser engine this Bridge can open pages with. A Bridge without one, which is every build
-/// until the engine is wired in, reports a browser source as unsupported once and opens nothing.
+/// A browser engine this Bridge can open pages with. A Bridge without one reports a browser source as
+/// unsupported once and opens nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BrowserEngine {
     /// The port Bridge itself listens on. A page may not point at it.
     pub bridge_port: u16,
 }
+
+/// Where the renderer reads whether there is an engine. It may arrive while Bridge runs (Linux
+/// downloads it), and is never taken away.
+pub type BrowserEngineSlot = std::sync::Arc<std::sync::OnceLock<BrowserEngine>>;
 
 /// The size and rate a camera source asks for: its own settings, else the output size and the
 /// capture rate of the project (D7).
@@ -207,10 +211,10 @@ pub(crate) fn wanted_with_preview(
 fn browser_wanted(project: &Project, browser: &BrowserSource, engine: Option<BrowserEngine>) -> Option<Wanted> {
     let unavailable = |code, message: String| Some(Wanted::Unavailable(LiveError { code, message }));
     let Some(engine) = engine else {
-        // No engine in this build: one report, no session, nothing to retry.
+        // No engine: one report, no session, nothing to retry.
         return unavailable(
             source_error_code::UNSUPPORTED,
-            "this Bridge cannot draw browser sources yet".to_owned(),
+            "there is no browser engine, so Bridge cannot show web pages".to_owned(),
         );
     };
     let output = (

@@ -14,10 +14,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync
 use std::thread;
 use std::time::{Duration, Instant};
 
-use bridge_contract::module_error;
+use bridge_contract::{director_module, module_error};
 use bridge_director::FaceReading;
 use bridge_faces::{Detector, FaceBox, FaceError, FacePicture};
-use bridge_modules::{Installed, ModulesHandle, Runtime};
+use bridge_modules::{Installed, MODEL_FILE, ModulesHandle, Runtime};
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
@@ -271,20 +271,25 @@ pub(crate) fn spawn(modules: ModulesHandle, director: bridge_director::Handle) -
         .name("director-faces".to_owned())
         .spawn(move || {
             let ports = Ports {
-                load: &|package: &Installed| Detector::load(&package.runtime, &package.model),
+                load: &|package: &Installed| Detector::load(&package.library, &package.file(MODEL_FILE)),
                 publish: &|reading| director.push_faces(reading),
-                report: &|runtime| modules.set_runtime(runtime),
+                report: &|runtime| modules.set_runtime(director_module::FACE, runtime),
                 wanted: &flag,
                 poll: POLL,
             };
-            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| run(modules.installed(), &rx, &ports))) {
+            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
+                run(modules.installed(director_module::FACE), &rx, &ports);
+            })) {
                 let message = format!("panic: {}; restart Bridge", panic_text(&*panic));
                 error!(%message, "the face thread failed; the face analysis is off, the program goes on");
                 flag.store(false, Ordering::SeqCst);
-                modules.set_runtime(Runtime::Failed {
-                    code: module_error::MODEL_FAILED,
-                    message,
-                });
+                modules.set_runtime(
+                    director_module::FACE,
+                    Runtime::Failed {
+                        code: module_error::MODEL_FAILED,
+                        message,
+                    },
+                );
             }
         })?;
     Ok(Faces { tx, wanted })
@@ -323,8 +328,7 @@ mod tests {
     fn package(name: &str) -> Installed {
         Installed {
             dir: PathBuf::from(name),
-            runtime: PathBuf::from(name).join("runtime"),
-            model: PathBuf::from(name).join("model"),
+            library: PathBuf::from(name).join("library"),
         }
     }
 
