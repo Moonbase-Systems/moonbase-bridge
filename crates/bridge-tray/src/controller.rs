@@ -106,10 +106,15 @@ impl Controller {
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
         let kind = system.install_kind();
         let autostart = match &kind {
-            InstallKind::Installed { run, .. } => Some(system.autostart(run).unwrap_or_else(|error| {
-                tracing::warn!(%error, "could not read the autostart setting");
-                false
-            })),
+            InstallKind::Installed { run, .. } => match system.autostart(run) {
+                Ok(on) => Some(on),
+                // Something else starts this copy, or it cannot be started at login.
+                Err(error) if error.kind() == std::io::ErrorKind::Unsupported => None,
+                Err(error) => {
+                    tracing::warn!(%error, "could not read the autostart setting");
+                    Some(false)
+                }
+            },
             InstallKind::Portable { .. } => None,
         };
         let core = Core {

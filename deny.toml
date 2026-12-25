@@ -13,7 +13,15 @@ confidence-threshold = 0.8
 allow = ["Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "MIT", "MPL-2.0", "Unicode-3.0", "Zlib"]
 # Build-only, so it is not in the notices: the build script of `pipewire` reads target triples
 # with it (through `system-deps`). The LLVM exception only adds permissions to Apache-2.0.
-exceptions = [{ crate = "target-lexicon", allow = ["Apache-2.0 WITH LLVM-exception"] }]
+# `ksni` (the tray on Linux) is dedicated to the public domain.
+exceptions = [
+  { crate = "target-lexicon", allow = [
+    "Apache-2.0 WITH LLVM-exception",
+  ] },
+  { crate = "ksni", allow = [
+    "Unlicense",
+  ] },
+]
 
 [licenses.private]
 ignore = true

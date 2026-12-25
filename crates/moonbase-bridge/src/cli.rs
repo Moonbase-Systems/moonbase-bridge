@@ -116,6 +116,11 @@ pub(crate) struct Cli {
     #[arg(long, env = "MOONBASE_BRIDGE_NO_UPDATE_CHECK", value_parser = BoolishValueParser::new())]
     pub(crate) no_update_check: bool,
 
+    /// Set by the autostart entry on Linux: when Bridge runs already, this start leaves without
+    /// telling it.
+    #[arg(long, hide = true)]
+    pub(crate) autostarted: bool,
+
     /// The tray icon is added hidden and shows no balloons (smoke tests). Accepted and ignored
     /// where there is no tray.
     #[arg(long, hide = true, env = "MOONBASE_BRIDGE_TRAY_HIDDEN", value_parser = BoolishValueParser::new())]

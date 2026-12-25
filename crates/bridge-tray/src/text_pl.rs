@@ -64,6 +64,17 @@ pub fn polish(key: &str) -> Option<&'static str> {
             "Port {port} jest zajęty przez inny program. Zamknij go albo uruchom Bridge na innym porcie."
         }
         "notice.start_failed.other" => "Wystąpił błąd podczas uruchamiania. Szczegóły są w folderze z logami.",
+        "autostart.linux" => "Uruchamiaj po zalogowaniu",
+        "notice.update_found.linux" => {
+            "Wyszła wersja {version}. Otwórz menu ikony MoonBase Bridge, aby pobrać ją ze strony."
+        }
+        "notice.already_running.linux" => "MoonBase Bridge już działa.",
+        "confirm.menu.info" => "Trwa transmisja lub nagrywanie",
+        "confirm.menu.quit" => "Przerwij i zakończ",
+        "confirm.menu.restart" => "Przerwij i uruchom ponownie",
+        "confirm.menu.notice" => {
+            "Trwa transmisja lub nagrywanie. Aby je przerwać, otwórz menu ponownie i potwierdź tam."
+        }
         _ => return None,
     })
 }

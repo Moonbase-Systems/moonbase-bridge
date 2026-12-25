@@ -11,6 +11,10 @@ private = { ignore = true }
 # These crates keep their license in a lower-case file the generator does not look for, or one with
 # several licenses in it. The checksum makes a changed file fail the build, so it is read again.
 
+# The tray on Linux. Public domain, only for this crate (see the exception in deny.toml).
+[ksni]
+accepted = ["Unlicense"]
+
 [windows.clarify]
 license = "MIT"
 [[windows.clarify.files]]

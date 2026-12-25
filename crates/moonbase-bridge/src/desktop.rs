@@ -1,8 +1,8 @@
-//! The tray icon, the update flow and the way they reach Bridge (Windows).
+//! The tray icon, the update flow and the way they reach Bridge (Windows and Linux).
 //!
 //! `Desktop` owns the tray, the controller and the two watches the controller reads (what is live,
-//! and the server's status). Everything Windows-only is behind `cfg(windows)`; elsewhere `start`
-//! finds nothing to start and Bridge behaves as without a tray.
+//! and the server's status). What differs between the two systems is in the `os` module; elsewhere
+//! `start` finds nothing to start and Bridge behaves as without a tray.
 
 use std::future::pending;
 
@@ -16,17 +16,20 @@ use crate::benchmark;
 pub(crate) enum Started {
     /// Another Bridge on this port has a tray; it was told, and this process should exit.
     #[cfg_attr(
-        not(windows),
-        allow(dead_code, reason = "only the Windows tray finds a running Bridge")
+        not(any(windows, target_os = "linux")),
+        allow(dead_code, reason = "only a tray finds a running Bridge")
     )]
     AlreadyRunning,
-    /// The tray, or `None` when there is none (no tray wanted, not Windows, or it did not start).
+    /// The tray, or `None` when there is none (no tray wanted, none on this system, or it did not start).
     Desktop(Option<Desktop>),
 }
 
 /// What is live: the rule of `benchmark::busy`. A session that is running or stopping is a stream;
 /// a recording that is starting, running or stopping is a recording.
-#[cfg_attr(not(windows), allow(dead_code, reason = "only the Windows tray reads it"))]
+#[cfg_attr(
+    not(any(windows, target_os = "linux")),
+    allow(dead_code, reason = "only a tray reads it")
+)]
 pub(crate) const fn live_of(session: SessionState, recording: RecordingState) -> Live {
     Live {
         streaming: benchmark::busy(session, RecordingState::Idle).is_some(),
@@ -75,12 +78,12 @@ async fn next_exit(exit: &mut watch::Receiver<Option<Exit>>) -> Option<Exit> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) use imp::Desktop;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) use stub::Desktop;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 mod stub {
     use bridge_server::Connections;
     use bridge_tray::api::{Exit, FailReason};
@@ -125,7 +128,91 @@ mod stub {
     }
 }
 
+/// The Windows tray, HTTP client and system access, and how a running Bridge is found.
 #[cfg(windows)]
+mod os {
+    use bridge_tray::api::{Command, TrayView};
+    pub(super) use bridge_tray::win::http::WinFetch as HttpFetch;
+    pub(super) use bridge_tray::win::system::WinSystem as OsSystem;
+    pub(super) use bridge_tray::win::tray::Tray;
+    use bridge_tray::win::tray::{TrayConfig, poke_running};
+    use tokio::sync::mpsc::UnboundedSender;
+
+    use super::imp::Settings;
+    use crate::cli::Cli;
+
+    /// Nothing to hold: the tray window is the claim.
+    pub(super) type Claim = ();
+
+    /// `None` when another Bridge on the port has a tray; it was told.
+    pub(super) fn claim(cli: &Cli) -> Option<Claim> {
+        (!poke_running(cli.port)).then_some(())
+    }
+
+    pub(super) fn tray(
+        settings: &Settings,
+        initial: TrayView,
+        commands: UnboundedSender<Command>,
+    ) -> std::io::Result<Tray> {
+        let config = TrayConfig {
+            port: settings.port,
+            hidden: settings.hidden,
+            language: settings.language,
+        };
+        Tray::start(config, initial, commands)
+    }
+}
+
+/// The Linux tray, HTTP client and system access, and how a running Bridge is found.
+#[cfg(target_os = "linux")]
+mod os {
+    use bridge_tray::api::{Command, TrayView};
+    use bridge_tray::linux::autostart;
+    pub(super) use bridge_tray::linux::http::LinuxFetch as HttpFetch;
+    use bridge_tray::linux::instance::{self, Instance};
+    pub(super) use bridge_tray::linux::system::LinuxSystem as OsSystem;
+    pub(super) use bridge_tray::linux::tray::Tray;
+    use bridge_tray::linux::tray::TrayConfig;
+    use tokio::sync::mpsc::UnboundedSender;
+
+    use super::imp::Settings;
+    use crate::cli::Cli;
+
+    /// The held name of the port; `None` when it cannot be held.
+    pub(super) type Claim = Option<Instance>;
+
+    /// `None` when another Bridge on the port has a tray. It is told, unless this start is the
+    /// automatic one of a login or of systemd, which leaves quietly.
+    pub(super) fn claim(cli: &Cli) -> Option<Claim> {
+        // Port 0 is any free port: there is nothing to share.
+        if cli.port == 0 {
+            return Some(None);
+        }
+        match instance::claim(cli.port, !cli.autostarted && !autostart::runs_as_service()) {
+            Ok(instance::Claim::First(instance)) => Some(Some(instance)),
+            Ok(instance::Claim::Running) => None,
+            Err(error) => {
+                tracing::warn!(%error, "cannot tell whether Bridge runs already");
+                Some(None)
+            }
+        }
+    }
+
+    #[expect(clippy::unnecessary_wraps, reason = "the Windows tray can fail to start")]
+    pub(super) fn tray(
+        settings: &Settings,
+        initial: TrayView,
+        commands: UnboundedSender<Command>,
+    ) -> std::io::Result<Tray> {
+        let config = TrayConfig {
+            hidden: settings.hidden,
+            language: settings.language,
+        };
+        Ok(Tray::start(config, initial, commands))
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
 mod imp {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex, PoisonError};
@@ -136,12 +223,10 @@ mod imp {
     use bridge_tray::api::{Control, Exit, FailReason, Language, Live, Notice, Status, System, TrayView, Ui};
     use bridge_tray::controller::{Controller, ControllerConfig, ControllerHandle};
     use bridge_tray::release::AllowList;
-    use bridge_tray::win::http::WinFetch;
-    use bridge_tray::win::system::WinSystem;
-    use bridge_tray::win::tray::{Tray, TrayConfig, poke_running};
     use tokio::sync::{mpsc, watch};
     use tokio::task::JoinHandle;
 
+    use super::os::{self, HttpFetch, OsSystem, Tray};
     use super::{Started, live_of, next_exit};
     use crate::cli::Cli;
     use crate::{Session, SessionSlot, logging};
@@ -241,14 +326,15 @@ mod imp {
     /// The tray, the controller and what feeds them.
     pub(crate) struct Desktop {
         tray: Arc<SharedTray>,
-        system: Arc<WinSystem>,
+        system: Arc<OsSystem>,
         handle: ControllerHandle,
         status: Arc<watch::Sender<Status>>,
         live: Arc<watch::Sender<Live>>,
-        #[cfg(test)]
+        #[cfg(all(windows, test))]
         commands: mpsc::UnboundedSender<bridge_tray::api::Command>,
         port: u16,
         poller: Mutex<Option<JoinHandle<()>>>,
+        claim: Mutex<Option<os::Claim>>,
     }
 
     impl std::fmt::Debug for Desktop {
@@ -267,11 +353,14 @@ mod imp {
             if cli.no_tray {
                 return Started::Desktop(None);
             }
-            if poke_running(cli.port) {
+            let Some(claim) = os::claim(cli) else {
                 return Started::AlreadyRunning;
-            }
+            };
             match Self::create(Settings::from_cli(cli, log_dir), slot) {
-                Ok(desktop) => Started::Desktop(Some(desktop)),
+                Ok(desktop) => {
+                    desktop.hold(claim);
+                    Started::Desktop(Some(desktop))
+                }
                 Err(error) => {
                     tracing::warn!(%error, "the tray did not start; Bridge runs without it");
                     Started::Desktop(None)
@@ -280,7 +369,7 @@ mod imp {
         }
 
         pub(super) fn create(settings: Settings, slot: &SessionSlot) -> std::io::Result<Self> {
-            let system = Arc::new(WinSystem::new());
+            let system = Arc::new(OsSystem::new());
             let version = env!("CARGO_PKG_VERSION").to_owned();
             let portable = matches!(system.install_kind(), bridge_tray::api::InstallKind::Portable { .. });
             let (live_tx, live_rx) = watch::channel(Live::default());
@@ -294,15 +383,7 @@ mod imp {
                 update: bridge_tray::api::UpdateView::Idle,
                 autostart: None,
             };
-            let tray = Tray::start(
-                TrayConfig {
-                    port: settings.port,
-                    hidden: settings.hidden,
-                    language: settings.language,
-                },
-                initial,
-                command_tx.clone(),
-            )?;
+            let tray = os::tray(&settings, initial, command_tx.clone())?;
             let shared = Arc::new(SharedTray(Mutex::new(Some(tray))));
             let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
             let config = ControllerConfig {
@@ -324,7 +405,7 @@ mod imp {
                 config,
                 shared.clone(),
                 system.clone(),
-                Arc::new(WinFetch::new()),
+                Arc::new(HttpFetch::new()),
                 control,
                 command_rx,
                 live_rx,
@@ -336,11 +417,30 @@ mod imp {
                 handle,
                 status: Arc::new(status_tx),
                 live: Arc::new(live_tx),
-                #[cfg(test)]
+                #[cfg(all(windows, test))]
                 commands: command_tx,
                 port: settings.port,
                 poller: Mutex::new(None),
+                claim: Mutex::new(None),
             })
+        }
+
+        /// Keeps the claim until the end; on Linux, second starts are answered from now on.
+        #[cfg_attr(windows, allow(clippy::unused_self, reason = "Linux keeps it"))]
+        fn hold(&self, claim: os::Claim) {
+            #[cfg(target_os = "linux")]
+            {
+                let mut claim = claim;
+                if let Some(instance) = claim.as_mut() {
+                    let tray = Arc::clone(&self.tray);
+                    if let Err(error) = instance.watch(move || tray.notify(Notice::AlreadyRunning)) {
+                        tracing::warn!(%error, "a second start will not be answered");
+                    }
+                }
+                *self.claim.lock().unwrap_or_else(PoisonError::into_inner) = Some(claim);
+            }
+            #[cfg(windows)]
+            let () = claim;
         }
 
         /// The server listens: the status becomes `Running`, and from now on what is live and
@@ -406,6 +506,7 @@ mod imp {
         pub(crate) fn finish(self, exit: Exit) {
             let tray = self.tray.0.lock().unwrap_or_else(PoisonError::into_inner).take();
             drop(tray);
+            drop(self.claim.lock().unwrap_or_else(PoisonError::into_inner).take());
             if exit == Exit::Restart
                 && let Err(error) = self.system.relaunch()
             {
@@ -414,17 +515,17 @@ mod imp {
         }
 
         /// A menu click, as the tray thread sends it.
-        #[cfg(test)]
+        #[cfg(all(windows, test))]
         pub(super) fn command(&self, command: bridge_tray::api::Command) {
             let _ = self.commands.send(command);
         }
 
-        #[cfg(test)]
+        #[cfg(all(windows, test))]
         pub(super) fn live(&self) -> watch::Receiver<Live> {
             self.live.subscribe()
         }
 
-        #[cfg(test)]
+        #[cfg(all(windows, test))]
         pub(super) fn status(&self) -> watch::Receiver<Status> {
             self.status.subscribe()
         }
