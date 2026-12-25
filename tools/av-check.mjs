@@ -1,6 +1,7 @@
 // Automated check of audio files and overlay sounds on a live stream (stage 9, steps J and K).
 //
-// It runs on the Windows PC with the Windows Node (22 or later: it has a global `WebSocket`),
+// On Linux `just av-check-linux` puts Bridge and the scripts into target/av-check and starts this file there.
+// It also runs on the Windows PC with the Windows Node (22 or later: it has a global `WebSocket`),
 // because WSL cannot reach the Windows loopback. `just av-check-win` builds Bridge, copies
 // everything into %LOCALAPPDATA%/Moonbase/Bridge/av-check and starts this file there.
 //
@@ -164,6 +165,7 @@ import {
   parseProcessLines,
   readFrame,
 } from './browser-check.mjs';
+import { childLines, processLines, running, suspend, usageLines } from './linux-processes.mjs';
 import {
   judgeOpened,
   judgeQuietAfter,
@@ -191,7 +193,8 @@ const WORK_DIR = path.join(DIR, 'work');
 // `--monitor`: Bridge starts without `--no-monitor` and plays the monitor on the default output, so
 // the film of `video-sound-idle` can be heard. Never by default: it sounds on the speakers.
 let ALLOW_MONITOR = false;
-const EXE = process.platform === 'win32' ? '.exe' : '';
+const WINDOWS = process.platform === 'win32';
+const EXE = WINDOWS ? '.exe' : '';
 const BRIDGE_EXE = path.join(DIR, `moonbase-bridge${EXE}`);
 const FFMPEG_EXE = path.join(DIR, `ffmpeg${EXE}`);
 const STREAM_KEY = `av-check-${process.pid}`;
@@ -338,7 +341,7 @@ function track(child, label) {
 // (Bridge's own ffmpeg) and nothing else.
 function killOwned() {
   for (const pid of [...owned.keys()]) {
-    if (process.platform === 'win32') {
+    if (WINDOWS) {
       spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' });
     } else {
       try {
@@ -359,6 +362,18 @@ const endedOnPurpose = new Set();
 function killOne(pid) {
   endedOnPurpose.add(pid);
   process.kill(pid, 'SIGKILL');
+}
+// Ends one PID that may be gone already.
+function endProcess(pid) {
+  if (WINDOWS) {
+    spawnSync('taskkill', ['/PID', String(pid), '/F'], { stdio: 'ignore' });
+    return;
+  }
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch {
+    // gone already
+  }
 }
 process.on('exit', killOwned);
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) {
@@ -420,7 +435,8 @@ function pidsWithOutput(lines, output) {
 }
 
 // The `PID command line` lines of the children of OUR Bridge, whatever they run.
-function bridgeChildLines(env) {
+async function bridgeChildLines(env) {
+  if (!WINDOWS) return childLines(env.bridgePid);
   return powershell(
     `Get-CimInstance Win32_Process -Filter 'ParentProcessId=${env.bridgePid}' | ` +
       `ForEach-Object { [Console]::Out.WriteLine('{0} {1}', $_.ProcessId, $_.CommandLine) }`,
@@ -438,7 +454,7 @@ async function findEncoder(env) {
 // A path as one comparable string: Windows ignores case and writes the long form `\\?\` for some.
 const samePathKey = (p) => {
   const plain = path.resolve(p.replace(/^\\\\\?\\/, ''));
-  return process.platform === 'win32' ? plain.toLowerCase() : plain;
+  return WINDOWS ? plain.toLowerCase() : plain;
 };
 
 // The PIDs whose command line ends with `file:` and `file`, as that of a recorder does.
@@ -467,6 +483,7 @@ async function findRecorder(env, file) {
 // The PIDs among `pids` that still run. The command prints a last line of its own, so that an
 // empty answer is an answer and not a failure of PowerShell.
 async function stillRunning(pids) {
+  if (!WINDOWS) return running(pids);
   const lines = await powershell(
     `Get-Process -Id ${pids.join(',')} -ErrorAction SilentlyContinue | ForEach-Object { [Console]::Out.WriteLine($_.Id) }; ` +
       `[Console]::Out.WriteLine('end')`,
@@ -486,6 +503,7 @@ function parseProcesses(lines) {
 }
 
 async function readProcesses(pids) {
+  if (!WINDOWS) return parseProcesses(usageLines(pids));
   return parseProcesses(
     await powershell(
       `Get-Process -Id ${pids.join(',')} -ErrorAction SilentlyContinue | ForEach-Object { ` +
@@ -949,7 +967,8 @@ async function startRecorder(env, name, seconds) {
           }
           const code = await Promise.race([exited, sleep(10000).then(() => 'timeout')]);
           if (code === 'timeout') {
-            spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+            if (WINDOWS) spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+            else child.kill('SIGKILL');
             await exited;
           }
         },
@@ -2242,6 +2261,10 @@ async function caseRecordRtmpKilled(env) {
 // `write_failed` (15 s without growth, then the stop with its 15 s grace), the stream does not notice,
 // the process is gone, and a new recording works. A suspended process is not a hung disk: this checks
 // the watchdog, not the drive.
+async function suspendProcess(pid, resume = false) {
+  return WINDOWS ? suspendWorked(await powershell(suspendCommand(pid, resume))) : suspend(pid, resume);
+}
+
 async function caseRecordStalled(env) {
   if (!needRecording(env)) return;
   const doc = recordingDocument(env);
@@ -2254,8 +2277,8 @@ async function caseRecordStalled(env) {
     const suspendedAt = now();
     let suspended = false;
     try {
-      suspended = suspendWorked(await powershell(suspendCommand(pid)));
-      check('the recorder is suspended', `PID ${pid}`, 'NtSuspendProcess answered 0', suspended);
+      suspended = await suspendProcess(pid);
+      check('the recorder is suspended', `PID ${pid}`, 'suspended', suspended);
       if (!suspended) return;
       info('suspended', `ffmpeg PID ${pid} of the recording, child of Bridge ${env.bridgePid}`);
       const failed = await client.waitFor(isRecordingState('error'), 45000, 'recording.state error', marked).catch(() => null);
@@ -2265,7 +2288,7 @@ async function caseRecordStalled(env) {
       check('the suspended recorder is gone', left.length ? 'still running' : 'gone', 'gone', left.length === 0);
     } finally {
       // Never leave it suspended: a Bridge that failed to end it would hold the file.
-      if (suspended && (await stillRunning([pid]).catch(() => [pid])).length) await powershell(suspendCommand(pid, true)).catch(() => {});
+      if (suspended && (await stillRunning([pid]).catch(() => [pid])).length) await suspendProcess(pid, true).catch(() => {});
     }
     checkGrowth('stream while the recorder was stalled', from, counters(client));
     const again = await startRecording(client);
@@ -2298,6 +2321,7 @@ function closeExplorerWindows(hwnds) {
 // that does not exist: the command is refused, nothing is made and nothing opens.
 async function caseOpenFolder(env) {
   if (!needRecording(env)) return;
+  if (!check('open-folder runs on', process.platform, 'win32 (it reads the windows of Explorer)', WINDOWS)) return;
   const advertised = env.features.includes('recording_open_folder');
   if (!check('feature recording_open_folder', advertised ? 'advertised' : 'missing', 'advertised on Windows', advertised)) return;
   // The folder must exist: a short recording makes it.
@@ -2449,14 +2473,10 @@ function needBenchmark(env) {
 
 // The `PID command line` lines of the children of OUR Bridge. None is an answer, not a failure.
 async function bridgeChildren(env) {
-  if (process.platform === 'win32') {
-    return bridgeChildLines(env).catch((error) => {
-      if (/wrote nothing/.test(error.message)) return [];
-      throw error;
-    });
-  }
-  const { stdout } = spawnSync('ps', ['-o', 'pid=,args=', '--ppid', String(env.bridgePid)], { encoding: 'utf8' });
-  return stdout.split('\n').map((line) => line.trim()).filter(Boolean);
+  return bridgeChildLines(env).catch((error) => {
+    if (/wrote nothing/.test(error.message)) return [];
+    throw error;
+  });
 }
 
 // The children of OUR Bridge that measure: an ffmpeg that throws its output away (`-f null`).
@@ -3477,6 +3497,7 @@ async function saveStill(file, name, seconds) {
 }
 
 async function processRows() {
+  if (!WINDOWS) return parseProcessLines(processLines());
   return parseProcessLines(
     await powershell(`Get-CimInstance Win32_Process | ForEach-Object { [Console]::Out.WriteLine('{0} {1} {2} {3}', $_.ProcessId, $_.ParentProcessId, $_.Name, $_.CommandLine) }`),
   );
@@ -3591,7 +3612,7 @@ async function caseBrowser(env) {
         let killedAt = null;
         const killing = sleep(3000).then(() => {
           killedAt = now();
-          for (const row of pages) spawnSync('taskkill', ['/PID', String(row.pid), '/F'], { stdio: 'ignore' });
+          for (const row of pages) endProcess(row.pid);
         });
         const watched = await readMjpeg(16);
         await killing;
@@ -3619,7 +3640,7 @@ async function caseBrowser(env) {
         left = await stillRunning(alive);
       }
       report(judgeLeft('Bridge killed', alive, left));
-      for (const pid of left) spawnSync('taskkill', ['/PID', String(pid), '/F'], { stdio: 'ignore' }); // ours: it was below our Bridge
+      for (const pid of left) endProcess(pid); // ours: it was below our Bridge
       await restartBridge(env);
     });
   } finally {
@@ -3716,7 +3737,7 @@ function portFree(port) {
 
 // Programs that the operator may be using. A run next to them could disturb a stream.
 function runningOperatorPrograms() {
-  if (process.platform !== 'win32') return [];
+  if (!WINDOWS) return [];
   const listing = spawnSync('tasklist', ['/NH'], { encoding: 'utf8' }).stdout ?? '';
   const names = new Set(listing.split('\n').map((line) => line.split(/\s+/)[0].toLowerCase()));
   return ['moonbase-bridge.exe', 'obs64.exe', 'ffmpeg.exe'].filter((name) => names.has(name));

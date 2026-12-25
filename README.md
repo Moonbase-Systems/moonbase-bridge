@@ -70,7 +70,7 @@ It installs into `~/.local` and downloads nothing. Run it again from a newer pac
   ```
 
   The Linux program needs `libpipewire-0.3.so.0` to start; a desktop with PipeWire has it.
-- On Linux, to use cameras the user that runs Bridge must be able to open `/dev/video*`, which usually means being in the `video` group: `sudo usermod -aG video "$USER"`, then sign in again. Without access the camera is not listed and the log says why.
+- On Linux, to use cameras the user that runs Bridge must be able to open `/dev/video*`. A desktop with systemd gives this to whoever is signed in at the computer. Elsewhere join the `video` group: `sudo usermod -aG video "$USER"`, then sign in again. Without access the camera is not listed and the log says why.
 
 ### Running
 

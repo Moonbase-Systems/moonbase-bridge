@@ -390,10 +390,23 @@ av-check-win *args: build-win win-ffmpeg-beside
     local_app_data="$(cd /mnt/c && cmd.exe /c 'echo %LOCALAPPDATA%' | tr -d '\r')"
     dir="$(wslpath "$local_app_data")/Moonbase/Bridge/av-check"
     mkdir -p "$dir"
-    cp {{ win_exe }} target/{{ win_target }}/debug/ffmpeg.exe tools/av-check.mjs tools/video-sound.mjs tools/recording-checks.mjs tools/browser-check.mjs \
+    cp {{ win_exe }} target/{{ win_target }}/debug/ffmpeg.exe tools/av-check.mjs tools/linux-processes.mjs tools/video-sound.mjs tools/recording-checks.mjs tools/browser-check.mjs \
         crates/bridge-project/tests/fixtures/studio/elements-all.json "$dir/"
     wsl_ip="$(ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1)"
     cd "$dir" && node.exe av-check.mjs --rtmp "rtmp://${wsl_ip}:1935/live" {{ args }}
+
+# The same check on this Linux computer, with the ffmpeg of the system: `just av-check-linux record sync`. It needs an RTMP server (`just rtmp-up`) and a quiet computer, and it uses port 9573
+[linux]
+av-check-linux *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --release --locked -p moonbase-bridge
+    dir=target/av-check
+    mkdir -p "$dir"
+    cp target/release/moonbase-bridge tools/av-check.mjs tools/linux-processes.mjs tools/video-sound.mjs tools/recording-checks.mjs tools/browser-check.mjs \
+        crates/bridge-project/tests/fixtures/studio/elements-all.json "$dir/"
+    ln -sf "$(command -v ffmpeg)" "$dir/ffmpeg"
+    cd "$dir" && node av-check.mjs --rtmp "${MOONBASE_BRIDGE_CHECK_RTMP:-rtmp://127.0.0.1:1935/live}" {{ args }}
 
 # Kill a Bridge process left running on Windows
 [linux]
@@ -599,3 +612,8 @@ rtmp-play-hls path=rtmp_path:
 [linux]
 pw-test:
     tools/pw-test-env.sh cargo nextest run -p bridge-platform --locked --run-ignored ignored-only --test-threads 1 -E 'test(/::(pipewire|pw)_[a-z0-9_]*$/)'
+
+# The tests that bring their own portal or tray host, on a bus without the ones of this desktop
+[linux]
+dbus-test:
+    dbus-run-session --config-file=tools/test-bus.conf -- cargo nextest run -p bridge-platform -p bridge-tray --locked --run-ignored ignored-only --test-threads 1 -E 'test(/linux::hotkeys::tests/) | test(/linux::tray::tests/)'

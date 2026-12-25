@@ -67,6 +67,8 @@ async function main(tar, origins) {
     LANG: 'C.UTF-8',
     XDG_RUNTIME_DIR: runtime,
     XDG_CACHE_HOME: path.join(tmp, 'cache'),
+    // NVENC makes ~/.nv for the cache of CUDA, whatever XDG_CACHE_HOME says.
+    CUDA_CACHE_PATH: path.join(tmp, 'cache', 'nv'),
     DBUS_SESSION_BUS_ADDRESS: `unix:path=${runtime}/no-bus`,
   };
 
