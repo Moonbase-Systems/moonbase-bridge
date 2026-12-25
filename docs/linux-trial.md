@@ -11,67 +11,102 @@ Testy automatyczne sprawdzają kod na atrapach i na prywatnym PipeWire. Tej list
 
 Zapisz: dystrybucję i wersję, pulpit (GNOME albo KDE, wersja), Wayland czy X11, kartę graficzną, `ffmpeg -version`.
 
+## Wyniki
+
+**25 grudnia 2026, Arch Linux (Omarchy), Hyprland 0.57.2, Wayland.** Jądro 7.3.6, glibc 2.44, PipeWire 1.6.12, xdg-desktop-portal-hyprland 1.5.0, NVIDIA GTX 1660 Ti ze sterownikiem 620.85.02, ffmpeg 9.1. Bez kamery i mikrofonu USB: kamery to `v4l2loopback`, mikrofony to wirtualne wejścia PipeWire. Zaznaczone punkty dotyczą tego komputera. **GNOME i KDE czekają na próbę.**
+
+Błędy znalezione i naprawione w tej próbie: ffmpeg 9.1 nie startował, barwy kamery bez podanej macierzy, `screen.picked` mówił o tym, o co pytano, a nie o tym, co wybrano, obraz okna stawał po zmianie rozmiaru, a wybór ekranu czekał bez końca na zawieszony portal.
+
+Ograniczenia Hyprlanda, na które Bridge nie ma wpływu:
+
+- Okno wyboru pokazuje ekrany i okna niezależnie od tego, o co prosi Studio.
+- Po zamknięciu przechwytywanego okna portal nic nie mówi: zostaje ostatni obraz, a Studio nie dostaje błędu. Gdy przy starcie okna już nie ma, portal sam pokazuje swoje okno wyboru.
+- Hyprland nie ma przycisku „Zatrzymaj udostępnianie”.
+- Portal potrafi się zawiesić. Zdarzyło się to raz, po około 90 przechwyceniach okna z ciągłą zmianą rozmiaru. Pomaga `systemctl --user restart xdg-desktop-portal-hyprland`.
+
 ## 1. Instalacja
 
-- [ ] `./install.sh` bez sudo kończy się komunikatem o instalacji i mówi, czego brakuje w systemie.
-- [ ] Bridge jest w menu programów z ikoną i uruchamia się.
-- [ ] `http://127.0.0.1:9473/health` odpowiada, a Studio pokazuje połączenie z Bridge.
+- [x] `./install.sh` bez sudo kończy się komunikatem o instalacji i mówi, czego brakuje w systemie.
+  - Paczka zbudowana na Ubuntu 24.04.
+- [x] Bridge jest w menu programów z ikoną i uruchamia się.
+- [x] `http://127.0.0.1:9473/health` odpowiada, a Studio pokazuje połączenie z Bridge.
+  - Studio łączy się samo, także po ponownym uruchomieniu Bridge.
 
 ## 2. Kamery
 
 Z repozytorium: `just camera-linux` zapisuje `camera.png`.
 
 - [ ] Kamera USB jest na liście Studio i daje obraz z dobrymi kolorami.
+  - Kamera wirtualna: działa, w Studio i w nagraniu. Kamery USB nie było.
 - [ ] Rozdzielczości i liczba klatek zgadzają się z kamerą.
+  - Kamera wirtualna: działa, 30 kl./s.
 - [ ] Po odłączeniu Studio mówi, że kamery nie ma. Po podłączeniu obraz wraca sam.
+  - Kamera wirtualna: `device_lost`, potem obraz wraca sam.
 - [ ] Kamera zajęta przez inny program daje czytelny komunikat.
-- [ ] Dwie kamery naraz.
+  - Nie sprawdzone: `v4l2loopback` pozwala czytać kilku programom naraz.
+- [x] Dwie kamery naraz.
+  - Dwie wirtualne: działa.
 
 ## 3. Ekran i okna
 
 Z repozytorium: `just screen-linux display` i `just screen-linux window` zapisują `screen.png`.
 
-- [ ] „Wybierz w systemie” otwiera okno wyboru. Ekran i okno dają obraz z dobrymi kolorami.
+- [x] „Wybierz w systemie” otwiera okno wyboru. Ekran i okno dają obraz z dobrymi kolorami.
 - [ ] **Okno w GNOME** ma tylko swoją treść, bez pustego miejsca dookoła, także po zmianie rozmiaru.
-- [ ] Restart Bridge otwiera to samo źródło **bez** kolejnego pytania.
-- [ ] Anulowanie wyboru nic nie zmienia i nie wywołuje kolejnych okien.
+- [x] Restart Bridge otwiera to samo źródło **bez** kolejnego pytania.
+  - Działa, dla ekranu i dla okna, które nadal istnieje.
+- [x] Anulowanie wyboru nic nie zmienia i nie wywołuje kolejnych okien.
+  - Studio dostaje `cancelled`.
 - [ ] „Zatrzymaj udostępnianie” w systemie: Studio prosi o ponowny wybór.
+  - Hyprland nie ma takiego przycisku.
 - [ ] Zamknięte okno i odłączony monitor: Studio podaje przyczynę. Zapisz, czy trzeba było wybrać ponownie.
+  - Zamknięte okno: Hyprland tego nie zgłasza (patrz wyżej). Monitora nie odłączano.
 - [ ] Kursor włączony i wyłączony.
 - [ ] Monitor 4K albo skalowanie ekranu inne niż 100%.
 
 ## 4. Dźwięk
 
-- [ ] Mikrofon jest na liście i słychać go w nagraniu bez trzasków.
-- [ ] Dźwięk systemu słychać w nagraniu. Program uruchomiony później też słychać.
-- [ ] Odsłuch w słuchawkach działa i **nie** słychać go w nagraniu.
+- [x] Mikrofon jest na liście i słychać go w nagraniu bez trzasków.
+  - Wirtualny: działa, bez trzasków i bez przerw.
+- [x] Dźwięk systemu słychać w nagraniu. Program uruchomiony później też słychać.
+  - Działa, także z programu uruchomionego później.
+- [x] Odsłuch w słuchawkach działa i **nie** słychać go w nagraniu.
+  - Działa, na głośniku Bluetooth.
 - [ ] Zmiana domyślnego wyjścia w trakcie nagrania.
 - [ ] Odłączenie i podłączenie mikrofonu USB w trakcie.
+  - Wejście wirtualne usunięte i dodane w trakcie nagrania: dźwięk wraca sam. Mikrofonu USB nie było.
 - [ ] Słuchawki Bluetooth jako mikrofon i odsłuch.
 - [ ] Jeśli pojawi się „PipeWire does not answer”, dołącz log. Raz wystąpiło to w testach i nie znamy przyczyny.
 
 ## 5. Program, nagranie i transmisja
 
-- [ ] W logu startu jest karta, na której Bridge koduje (`h264_vaapi` albo `h264_nvenc`). Przy dwóch kartach zapisz, którą wybrał.
-- [ ] Nagranie z kamerą, ekranem i dźwiękiem odtwarza się, a dźwięk zgadza się z obrazem.
-- [ ] „Otwórz folder nagrań” otwiera menedżer plików.
+- [x] W logu startu jest karta, na której Bridge koduje (`h264_vaapi` albo `h264_nvenc`). Przy dwóch kartach zapisz, którą wybrał.
+  - `h264_nvenc`, jedna karta.
+- [x] Nagranie z kamerą, ekranem i dźwiękiem odtwarza się, a dźwięk zgadza się z obrazem.
+  - Przesunięcie dźwięku poniżej 1 ms (`av offset` w logu). `just av-check-linux`: 537 z 538 punktów. Jedyny niezaliczony, `open-folder`, umie czytać tylko Eksplorator Windows.
+- [x] „Otwórz folder nagrań” otwiera menedżer plików.
 - [ ] Transmisja przez godzinę: prędkość 1,0, brak spóźnionych klatek, pamięć nie rośnie.
 
 ## 6. Realizator
 
-- [ ] Dwa mikrofony i dwie kamery: scena zmienia się na mówiącego.
+- [x] Dwa mikrofony i dwie kamery: scena zmienia się na mówiącego.
+  - Działa, scena zmienia się po około sekundzie.
 - [ ] Wykrywanie twarzy pobiera się i działa.
+  - Pobiera się (12,7 MB) i działa: mówi, że na obrazie testowym nie ma twarzy. Prawdziwej twarzy przed kamerą nie było.
 
 ## 7. Zasobnik i skróty
 
 - [ ] Ikona i menu w KDE. W GNOME z rozszerzeniem AppIndicator. W GNOME bez rozszerzenia Bridge działa bez ikony.
-- [ ] Podczas nagrania zamknięcie z menu wymaga drugiego kliknięcia.
+  - Pasek Omarchy: ikona i menu są, działają wszystkie sprawdzone pozycje. KDE i GNOME nie sprawdzone.
+- [x] Podczas nagrania zamknięcie z menu wymaga drugiego kliknięcia.
+  - „Zakończ” otwiera podmenu z potwierdzeniem. Plik jest cały.
 - [ ] Skróty globalne (KDE, GNOME od 48): system pyta o klawisze, a Studio pokazuje te, które przydzielił. Skrót działa przy zamkniętym Studio.
 - [ ] Skróty działają po restarcie Bridge bez kolejnego pytania.
 - [ ] Start przy logowaniu włączony w menu działa po ponownym zalogowaniu, a ekran nadal da się przechwycić.
+  - Wpis powstaje i systemd go widzi. Ponownego logowania nie było.
 
 ## 8. Usługa, aktualizacja i usunięcie
 
 - [ ] `./install.sh --service` uruchamia usługę. Zasobnik, ekran i dźwięk działają także wtedy.
-- [ ] Ponowne `./install.sh` przy działającym Bridge nie przerywa nagrania.
+- [x] Ponowne `./install.sh` przy działającym Bridge nie przerywa nagrania.
 - [ ] `--uninstall` usuwa program z menu. Nagrania i dane zostają.
