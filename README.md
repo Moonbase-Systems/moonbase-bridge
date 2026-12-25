@@ -47,6 +47,18 @@ The two systems do **not** have the same features. All device code is for Window
   cargo install --locked cargo-about --version 0.9.3 --features cli
   ```
 
+- On Linux, the PipeWire headers and libclang (the bindings are generated while building):
+
+  ```bash
+  # Arch Linux
+  sudo pacman -S --needed pipewire clang pkgconf
+
+  # Debian and Ubuntu
+  sudo apt install libpipewire-0.3-dev libclang-dev pkg-config
+  ```
+
+  The Linux program will load `libpipewire-0.3.so.0` at run time once it captures screens or audio; a desktop with PipeWire has it.
+
 ### Running
 
 ```bash
