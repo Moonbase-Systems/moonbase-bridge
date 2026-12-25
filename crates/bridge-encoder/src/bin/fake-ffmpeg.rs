@@ -16,6 +16,7 @@
 //! | `slowreport` | `slowread` and `report` |
 //! | `slowaudio` | with `-i tcp://ADDR`: reads the audio at about half its speed |
 //! | `noaudio` | with `-i tcp://ADDR`: never opens the audio input |
+//! | `packets` | `report`, and takes the second frame only after 4096 frames of audio, as `ffmpeg` 8 does |
 //!
 //! ## Benchmark
 //!
@@ -121,7 +122,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const SCENARIOS: [&str; 17] = [
+const SCENARIOS: [&str; 18] = [
     "live",
     "slow",
     "refuse",
@@ -133,6 +134,7 @@ const SCENARIOS: [&str; 17] = [
     "slowreport",
     "slowaudio",
     "noaudio",
+    "packets",
     "nospace",
     "stuck",
     "nofile",
@@ -655,7 +657,8 @@ impl Seen {
 }
 
 /// Reads frames until EOF, counting them. With `report`, writes what it saw there at the end.
-/// `first` is signalled after the first frame: `ffmpeg` opens its other inputs only then.
+/// `first` is signalled after the first frame: `ffmpeg` opens its other inputs only then. The second
+/// frame waits for `first_packet` frames of audio.
 #[expect(clippy::too_many_arguments, reason = "a test tool")]
 fn read_frames(
     frame_bytes: usize,
@@ -666,6 +669,7 @@ fn read_frames(
     first: &mpsc::Sender<()>,
     audio: &AudioSeen,
     wait_for_audio: bool,
+    first_packet: u64,
 ) {
     let mut buffer = vec![0_u8; frame_bytes];
     let mut stdin = std::io::stdin().lock();
@@ -673,6 +677,9 @@ fn read_frames(
     while stdin.read_exact(&mut buffer).is_ok() {
         if frames.fetch_add(1, Ordering::SeqCst) == 0 {
             let _ = first.send(());
+            while audio.frames.load(Ordering::SeqCst) < first_packet {
+                thread::sleep(Duration::from_millis(1));
+            }
         }
         seen.frame(&buffer);
         if slow {
@@ -827,13 +834,14 @@ fn publish(
         let quit = Arc::clone(&quit);
         let read = Arc::clone(&read);
         let slow = scenario == "slowread" || scenario == "slowreport";
-        let report = (scenario == "report" || scenario == "slowreport").then(|| {
+        let report = ["report", "slowreport", "packets"].contains(&scenario).then(|| {
             let name = target.rsplit('/').next().unwrap_or_default();
             std::env::temp_dir().join(format!("fake-ffmpeg-{name}.report"))
         });
         let seen = Arc::new(AudioSeen::default());
         let (first_tx, first_rx) = mpsc::channel();
         let wait_for_audio = audio_addr.is_some() && scenario != "noaudio";
+        let first_packet = if scenario == "packets" { 4096 } else { 0 };
         if let Some(addr) = audio_addr {
             let (quit, seen, scenario) = (Arc::clone(&quit), Arc::clone(&seen), scenario.to_owned());
             thread::spawn(move || read_audio(&scenario, &addr, &first_rx, &seen, &quit));
@@ -848,6 +856,7 @@ fn publish(
                 &first_tx,
                 &seen,
                 wait_for_audio,
+                first_packet,
             );
         });
     } else if scenario != "hang" {
