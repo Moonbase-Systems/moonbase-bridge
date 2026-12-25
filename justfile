@@ -49,6 +49,33 @@ project-fixtures:
 build:
     cargo build --release --locked -p moonbase-bridge
 
+# Build the Linux package of this computer's architecture (x64 or arm64) in target/package. Give Studio's origin; without it the package is -dev. It needs the newest glibc Ubuntu 24.04 has, or older (checked)
+[linux]
+package-linux origins="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -n "{{ origins }}" ]]; then
+        node tools/package-linux.mjs --check-origins "{{ origins }}"
+        export MOONBASE_BRIDGE_DEFAULT_ORIGINS="{{ origins }}"
+    else
+        unset MOONBASE_BRIDGE_DEFAULT_ORIGINS
+    fi
+    target="$(uname -m)-unknown-linux-gnu"
+    # The remaps keep the paths of this computer out of the program.
+    rustflags="CARGO_TARGET_$(echo "${target}" | tr 'a-z-' 'A-Z_')_RUSTFLAGS"
+    export "${rustflags}=--remap-path-prefix=${HOME}=/build --remap-path-prefix=${PWD}=/src"
+    cargo build --release --locked -p moonbase-bridge --target "${target}"
+    node tools/package-linux.mjs --exe "target/${target}/release/moonbase-bridge" --origins "{{ origins }}" --out target/package
+
+# Install the newest Linux package of this architecture into a temporary HOME, start Bridge, upgrade and remove it. Give the origins it was built with
+[linux]
+smoke-linux origins="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    arch="$(uname -m | sed 's/x86_64/x64/; s/aarch64/arm64/')"
+    tar="$(ls -t target/package/*-linux-"${arch}"*.tar.gz | head -1)"
+    node tools/smoke-linux.mjs "${tar}" --origins "{{ origins }}"
+
 # Run Bridge locally with debug logs
 run *args:
     cargo run -p moonbase-bridge -- --log-filter debug {{ args }}
