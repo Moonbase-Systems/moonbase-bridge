@@ -232,7 +232,13 @@ fn an_address_that_is_a_download_fails() {
 #[test]
 #[ignore = "needs the browser engine: just test-browser"]
 fn permissions_are_denied() {
-    let rig = Rig::new(|path, ports| match path {
+    // A computer without a camera answers `NotFoundError` before anybody is asked. These devices make
+    // the engine ask; they give no permission.
+    let timing = Timing {
+        switches: "use-fake-device-for-media-stream",
+        ..Timing::default()
+    };
+    let rig = Rig::with_timing(timing, |path, ports| match path {
         "/permissions" => Some(page(&format!(
             "const ask=async(n,f)=>{{const r=await Promise.race([Promise.resolve().then(f)\
                .then(()=>'granted',(e)=>'refused-'+(e.name||e.code)),sleep(3000).then(()=>'silent')]);await b(n+'-'+r)}};\
@@ -269,6 +275,12 @@ fn permissions_are_denied() {
         assert!(rig.ran(&format!("{what}-refused")), "{what}: {beacons:?}");
     }
     assert!(!beacons.iter().any(|beacon| beacon.contains("granted")), "{beacons:?}");
+    for what in ["camera", "microphone"] {
+        assert!(
+            rig.ran(&format!("{what}-refused-NotAllowedError")),
+            "{what}: {beacons:?}"
+        );
+    }
     refused("the camera, the microphone or the screen");
 }
 
@@ -292,15 +304,40 @@ fn autoplay_is_allowed_and_silent() {
     assert!(rig.ran("autoplay-played"), "{:?}", rig.beacons());
     assert!(rig.ran("sound-running"), "{:?}", rig.beacons());
     // The page plays a tone at full level. The engine was told to open no audio device, and it does
-    // not know where the audio server is.
-    for (pid, line) in descendants(rig.host().helper().expect("helper")) {
-        if line.contains("audio.mojom") {
-            assert!(line.contains("--mute-audio"), "{line}");
+    // not know where the audio server is: nothing of it is connected to one, and none holds a device.
+    let helper = rig.host().helper().expect("helper");
+    let mut processes = descendants(helper);
+    assert!(
+        processes.iter().any(|(_, line)| line.contains("--mute-audio")),
+        "no process was told to be silent: {processes:?}"
+    );
+    processes.push((helper, "the helper".to_owned()));
+    let mut looked = 0;
+    for (pid, line) in &processes {
+        // The system hides the files and the environment of the processes in the sandbox, which can
+        // open neither.
+        let Ok(environment) = std::fs::read(format!("/proc/{pid}/environ")) else {
+            continue;
+        };
+        assert!(
+            !String::from_utf8_lossy(&environment).contains("XDG_RUNTIME_DIR="),
+            "{line}"
+        );
+        for file in std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let target = std::fs::read_link(file.path()).unwrap_or_default();
+            assert!(!target.starts_with("/dev/snd"), "{line} holds {}", target.display());
         }
-        let environment = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
-        let environment = String::from_utf8_lossy(&environment).into_owned();
-        assert!(!environment.contains("XDG_RUNTIME_DIR="), "{line}");
+        looked += 1;
     }
+    assert!(
+        looked >= 2,
+        "only {looked} of {} processes could be read",
+        processes.len()
+    );
 }
 
 #[test]
@@ -595,6 +632,33 @@ fn a_redirect_to_bridges_port_is_not_followed() {
     bridge_untouched(&rig, "a redirect");
 }
 
+/// The limit of the rule: a foreign name that leads to this computer is not in the engine's list. Such a
+/// request arrives with that name as its host, and Bridge answers every foreign host with 403 (test
+/// `a_foreign_host_name_is_refused` of bridge-server).
+#[test]
+#[ignore = "needs the browser engine: just test-browser"]
+fn a_foreign_name_for_this_computer_keeps_its_name() {
+    let timing = Timing {
+        switches: "map-name=rebound.example",
+        ..Timing::default()
+    };
+    let rig = Rig::with_timing(timing, |path, ports| {
+        (path == "/rebound").then(|| {
+            page(&format!(
+                "await fetch('http://rebound.example:{}/rebound',{{mode:'no-cors'}}).catch(()=>0);await sleep(300);",
+                ports.bridge
+            ))
+        })
+    });
+    rig.run("/rebound");
+    let requests = rig.bridge.requests_for("/rebound");
+    assert!(!requests.is_empty(), "the name led nowhere, so this test shows nothing");
+    let host = format!("Host: rebound.example:{}", rig.bridge.port);
+    for request in requests {
+        assert!(request.head.contains(&host), "{}", request.head);
+    }
+}
+
 // ---- developer tools, private mode, the sandbox, reports, logs
 
 /// The ports that processes listen on: the inode of the socket and the line of the table.
@@ -687,32 +751,36 @@ fn the_engine_runs_in_its_sandbox() {
 fn nothing_is_kept_between_runs() {
     let mut rig = Rig::new(|path, _| match path {
         "/set" => Some(page(
-            "document.cookie='k=v;max-age=3600;path=/';localStorage.setItem('k','v');\
-             await b('set-cookie-'+document.cookie.includes('k=v'));\
-             await b('set-storage-'+(localStorage.getItem('k')==='v'));await sleep(500);",
+            "document.cookie='mb-cookie=mb-kept;max-age=3600;path=/';localStorage.setItem('mb-item','mb-kept');\
+             await sleep(500);",
         )),
-        "/get" => Some(page(
-            "await b('cookie-'+document.cookie.includes('k=v'));await b('storage-'+(localStorage.getItem('k')==='v'));",
-        )),
+        // Another document, so what it finds was kept somewhere.
+        "/same" | "/next" => Some(page(&format!(
+            "const n='{}-';await b(n+'cookie-'+document.cookie.includes('mb-cookie=mb-kept'));\
+             await b(n+'storage-'+(localStorage.getItem('mb-item')==='mb-kept'));",
+            path.trim_start_matches('/')
+        ))),
         _ => None,
     });
     rig.run("/set");
+    rig.run("/same");
     assert!(
-        rig.ran("set-cookie-true") && rig.ran("set-storage-true"),
-        "the page cannot keep anything at all"
+        rig.ran("same-cookie-true") && rig.ran("same-storage-true"),
+        "the engine keeps nothing even while it runs, so this test shows nothing: {:?}",
+        rig.beacons()
     );
     rig.restart(|folder| {
         std::fs::create_dir_all(folder.join("old").join("deeper")).expect("dirs");
         std::fs::write(folder.join("old").join("deeper").join("kept.txt"), "x").expect("file");
         std::fs::write(folder.join("left-over.txt"), "x").expect("file");
         assert!(
-            !holds(folder, b"max-age") && !holds(folder, b"127.0.0.1"),
+            !holds(folder, b"mb-cookie") && !holds(folder, b"mb-item") && !holds(folder, b"127.0.0.1"),
             "a page left something"
         );
     });
-    rig.run("/get");
-    assert!(rig.ran("cookie-false"), "a cookie came back");
-    assert!(rig.ran("storage-false"), "local storage came back");
+    rig.run("/next");
+    assert!(rig.ran("next-cookie-false"), "a cookie came back");
+    assert!(rig.ran("next-storage-false"), "local storage came back");
     assert!(
         !rig.folder.join("left-over.txt").exists() && !rig.folder.join("old").exists(),
         "what an earlier run left is still there"

@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::browser::{BrowserHost, Timing};
+use super::browser::{BrowserHost, EngineVerdict, Timing};
+use super::helper_program::HelperProgram;
 use crate::browser::{BrowserKey, BrowserSettings, check_address};
 use crate::frame::{FramePixels, VideoFrame};
 use crate::live::{LiveSink, LiveSource, LiveStatus};
@@ -185,6 +186,15 @@ impl Write for LogWriter {
     }
 }
 
+/// From here on [`log`] has what this process logs.
+pub(super) fn collect_log() {
+    let _ = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(|| LogWriter)
+        .try_init();
+}
+
 pub(super) fn log() -> String {
     String::from_utf8_lossy(&lock(&LOG)).into_owned()
 }
@@ -200,9 +210,12 @@ pub(super) fn settings(data_folder: &Path, bridge_port: u16) -> BrowserSettings 
         .map(|folder| folder.join("moonbase-bridge-browser"))
         .find(|program| program.is_file())
         .expect("the helper is not built: run `just test-browser`");
+    let verdict = EngineVerdict::default();
+    verdict.runs();
     BrowserSettings {
-        program,
+        program: HelperProgram::open(program).expect("the helper"),
         engine: engine.into(),
+        verdict,
         data_folder: data_folder.to_owned(),
         bridge_port,
     }
@@ -216,7 +229,7 @@ pub(super) struct Rig {
     pub(super) bridge: Server,
     timing: Timing,
     pub(super) folder: PathBuf,
-    _base: tempfile::TempDir,
+    base: tempfile::TempDir,
 }
 
 pub(super) struct Opened {
@@ -234,11 +247,7 @@ impl Rig {
         timing: Timing,
         pages: impl Fn(&str, Ports) -> Option<Reply> + Send + Sync + 'static,
     ) -> Self {
-        let _ = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::DEBUG)
-            .with_writer(|| LogWriter)
-            .try_init();
+        collect_log();
         // The Bridge of these tests: it answers anything, and lets any page read the answer.
         let bridge = Server::start(|_, _| {
             Reply::of(200, "text/plain", b"bridge")
@@ -266,7 +275,7 @@ impl Rig {
             bridge,
             timing,
             folder,
-            _base: base,
+            base,
         }
     }
 
@@ -286,6 +295,17 @@ impl Rig {
             BrowserHost::start(settings(&self.folder, self.bridge.port), self.timing)
                 .expect("the browser thread starts"),
         );
+    }
+
+    /// A new browser with its own copy of the helper, which a test may replace.
+    pub(super) fn own_helper(&mut self) -> PathBuf {
+        self.end();
+        let mut settings = settings(&self.folder, self.bridge.port);
+        let copy = self.base.path().join("moonbase-bridge-browser");
+        std::fs::copy(settings.program.path(), &copy).expect("copy");
+        settings.program = HelperProgram::open(&copy).expect("the helper");
+        self.host = Some(BrowserHost::start(settings, self.timing).expect("the browser thread starts"));
+        copy
     }
 
     pub(super) fn key(&self, url: &str) -> BrowserKey {

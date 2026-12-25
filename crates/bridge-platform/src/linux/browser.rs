@@ -28,13 +28,13 @@
 //!
 //! The address of a page never reaches a log or an error: only scheme and host do.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::{Child, Command as Program, ExitStatus, Stdio};
+use std::process::{Child, Command as Program, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::JoinHandle;
@@ -79,6 +79,11 @@ const PAINT_RETRY: Duration = Duration::from_millis(50);
 const PAINT_SETTLE: Duration = Duration::from_millis(100);
 /// A helper without pages ends after this: it holds a few hundred megabytes.
 const IDLE_HELPER: Duration = Duration::from_secs(30);
+/// How long `--check` may take. It loads the engine from the disk, 200 MB.
+const CHECK_LIMIT: Duration = Duration::from_secs(20);
+/// What one helper may write into Bridge's log: so many lines, of so many characters.
+const MOST_LOG_LINES: usize = 256;
+const MOST_LOG_TEXT: usize = 512;
 /// How long a helper that was asked to end may take.
 const END_WAIT: Duration = Duration::from_secs(2);
 
@@ -123,6 +128,35 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether the engine runs on this computer, told by the part of Bridge that tries it. Until then a page
+/// says `Starting`: trying it takes a second or more, and nothing waits for that.
+#[derive(Debug, Clone, Default)]
+pub struct EngineVerdict(Arc<Mutex<Option<Result<(), String>>>>);
+
+impl EngineVerdict {
+    /// The engine passed its check. From now on pages open.
+    pub fn runs(&self) {
+        *lock(&self.0) = Some(Ok(()));
+    }
+
+    /// The engine does not run, and `why` is the reason each page gives. A later check may change it.
+    pub fn fails(&self, why: impl Into<String>) {
+        *lock(&self.0) = Some(Err(why.into()));
+    }
+
+    /// Whether the engine passed its check.
+    pub fn is_good(&self) -> bool {
+        matches!(*lock(&self.0), Some(Ok(())))
+    }
+
+    /// `None` while nobody knows.
+    fn get(&self) -> Option<Result<(), LiveError>> {
+        lock(&self.0)
+            .clone()
+            .map(|result| result.map_err(|why| failure(UNSUPPORTED, why)))
+    }
+}
+
 // ------------------------------------------------------------------------------------------------
 // The picture of a page.
 
@@ -131,9 +165,12 @@ struct PageHandle {
     sink: LiveSink,
     size: (u32, u32),
     gate: Mutex<Gate>,
+    /// Taken before `gate`, never after it.
+    preview: Mutex<CpuPreview>,
 }
 
-/// Whether frames of the page go on air. Publishing holds the lock, so a change is exact.
+/// Whether frames of the page go on air. Publishing holds the lock, so a change is exact. The renderer
+/// asks for it in [`Session::consumers_changed`], so nothing that takes time happens under it.
 struct Gate {
     /// For good: the page failed or was closed.
     gone: bool,
@@ -142,7 +179,6 @@ struct Gate {
     /// Counts the blocks. A picture that was being copied when one began belongs to the past.
     blocks: u64,
     failed: bool,
-    preview: CpuPreview,
 }
 
 impl PageHandle {
@@ -156,8 +192,8 @@ impl PageHandle {
                 held: true,
                 blocks: 0,
                 failed: false,
-                preview: CpuPreview::default(),
             }),
+            preview: Mutex::default(),
         })
     }
 
@@ -167,26 +203,40 @@ impl PageHandle {
         (!gate.gone && !gate.held).then_some(gate.blocks)
     }
 
-    fn publish(&self, blocks: u64, captured_ns: u64, picture: Vec<u8>) {
-        let mut gate = lock(&self.gate);
-        if gate.gone || gate.held || gate.blocks != blocks {
-            return;
+    /// Does something with the sink while no block can begin, or nothing when one began since `blocks`.
+    fn if_open(&self, blocks: u64, act: impl FnOnce(&LiveSink)) {
+        let gate = lock(&self.gate);
+        if !gate.gone && !gate.held && gate.blocks == blocks {
+            act(&self.sink);
         }
+    }
+
+    fn publish(&self, blocks: u64, captured_ns: u64, picture: Vec<u8>) {
         let (width, height) = self.size;
-        let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let frame = VideoFrame::bgra(seq, captured_ns, width, height, width as usize * 4, picture);
-        gate.preview.offer(&self.sink, &frame);
-        self.sink.publish(frame);
+        self.if_open(blocks, |sink| {
+            let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let stride = width as usize * 4;
+            sink.publish(VideoFrame::bgra(seq, captured_ns, width, height, stride, picture));
+        });
+        self.offer_preview(blocks, &mut lock(&self.preview));
     }
 
     /// Makes the preview picture a page that stands still owes.
     fn flush_preview(&self) {
-        let mut gate = lock(&self.gate);
-        if !gate.gone
-            && !gate.held
-            && let Some(frame) = self.sink.frame()
+        // While the other thread makes one, nothing is owed.
+        if let Ok(mut preview) = self.preview.try_lock()
+            && let Some(blocks) = self.open_for()
         {
-            gate.preview.offer(&self.sink, &frame);
+            self.offer_preview(blocks, &mut preview);
+        }
+    }
+
+    /// Scales the newest frame for the previews, without the lock of the gate.
+    fn offer_preview(&self, blocks: u64, preview: &mut CpuPreview) {
+        if let Some(frame) = self.sink.frame()
+            && let Some(picture) = preview.make(&self.sink, &frame)
+        {
+            self.if_open(blocks, |sink| sink.publish_preview(picture));
         }
     }
 
@@ -299,6 +349,9 @@ impl BrowserHost {
         if !self.settings.engine.join(ENGINE_LIBRARY).is_file() {
             return Err(failure(UNSUPPORTED, "the browser engine is not downloaded"));
         }
+        if let Some(Err(error)) = self.settings.verdict.get() {
+            return Err(error);
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         sink.set_path(CapturePath::Cpu(CpuReason::GpuPathDisabled));
         sink.set_status(LiveStatus::Starting);
@@ -394,7 +447,11 @@ struct Helper {
 /// What the helper gets of Bridge's environment: where things are, the language, and the proxy. No
 /// display and no message bus, so the engine cannot reach the desktop, and nothing secret.
 fn environment(engine: &Path) -> Vec<(OsString, OsString)> {
-    const KEPT: [&str; 20] = [
+    environment_of(engine, |name| std::env::var_os(name))
+}
+
+fn environment_of(engine: &Path, own: impl Fn(&str) -> Option<OsString>) -> Vec<(OsString, OsString)> {
+    const KEPT: [&str; 24] = [
         "HOME",
         "PATH",
         "LANG",
@@ -414,11 +471,15 @@ fn environment(engine: &Path) -> Vec<(OsString, OsString)> {
         "https_proxy",
         "all_proxy",
         "no_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
         "MOONBASE_BROWSER_LOG",
     ];
     let mut kept: Vec<(OsString, OsString)> = KEPT
         .iter()
-        .filter_map(|name| Some((OsString::from(name), std::env::var_os(name)?)))
+        .filter_map(|name| Some((OsString::from(name), own(name)?)))
         .collect();
     kept.push(("LD_LIBRARY_PATH".into(), engine.into()));
     // An address that leads nowhere: without one the libraries look in the usual place.
@@ -434,13 +495,9 @@ pub(crate) fn check_engine(settings: &BrowserSettings) -> Result<(), LiveError> 
     if !settings.engine.join(ENGINE_LIBRARY).is_file() {
         return unsupported("the browser engine is not downloaded".to_owned());
     }
-    let output = Program::new(&settings.program)
-        .arg("--check")
-        .env_clear()
-        .envs(environment(&settings.engine))
-        .stdin(Stdio::null())
-        .output();
-    match output {
+    let mut check = settings.program.command();
+    check.arg("--check").env_clear().envs(environment(&settings.engine));
+    match output_in_time(check, CHECK_LIMIT) {
         Err(error) => unsupported(format!("the browser helper does not start: {error}")),
         Ok(output) => match output.status.code() {
             Some(0) => Ok(()),
@@ -457,6 +514,25 @@ pub(crate) fn check_engine(settings: &BrowserSettings) -> Result<(), LiveError> 
             _ => unsupported(format!("the browser engine does not run here ({})", output.status)),
         },
     }
+}
+
+/// Runs a program to its end, or ends it after `limit`. What it says on standard error is short.
+fn output_in_time(mut program: Program, limit: Duration) -> io::Result<Output> {
+    let mut child = program
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let end = Instant::now() + limit;
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= end {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "it gave no answer in time"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.wait_with_output()
 }
 
 /// The library in `error while loading shared libraries: libnss3.so: cannot open ...`.
@@ -481,7 +557,9 @@ impl Helper {
         } else {
             Stdio::null()
         };
-        let child = Program::new(&settings.program)
+        let child = settings
+            .program
+            .command()
             .env_clear()
             .envs(environment(&settings.engine))
             .env("MOONBASE_BROWSER_SWITCHES", switches)
@@ -572,7 +650,12 @@ impl Drop for Helper {
 }
 
 /// The thread `browser-frames` of one helper.
+///
+/// The helper is trusted with pictures and words, not with Bridge's time or its log: a slot whose
+/// release did not reach it stays taken, and it can write only so many lines.
 fn read_reports(helper: u64, channel: &Channel, stores: &Stores, commands: &mpsc::Sender<Command>) {
+    let mut taken: HashSet<(PageId, u8)> = HashSet::new();
+    let mut lines = 0_usize;
     loop {
         match channel.receive::<Report>() {
             Ok(Some((Report::Frame { page, slot }, _))) => {
@@ -581,18 +664,31 @@ fn read_reports(helper: u64, channel: &Channel, stores: &Stores, commands: &mpsc
                 let Some((handle, store)) = entry else {
                     continue;
                 };
+                if taken.contains(&(page, slot)) {
+                    continue;
+                }
                 if let Some(blocks) = handle.open_for()
                     && let Ok(picture) = store.read(slot)
                 {
                     handle.publish(blocks, captured_ns, picture);
                 }
-                let _ = channel.send(&Order::Release { page, slot }, None);
+                if channel.send(&Order::Release { page, slot }, None).is_err() {
+                    taken.insert((page, slot));
+                }
             }
-            Ok(Some((Report::Log { level, text }, _))) => match level {
-                Level::Warn => tracing::warn!("browser: {text}"),
-                Level::Info => tracing::info!("browser: {text}"),
-                Level::Debug => tracing::debug!("browser: {text}"),
-            },
+            Ok(Some((Report::Log { level, text }, _))) => {
+                lines += 1;
+                if lines <= MOST_LOG_LINES {
+                    let text = log_text(&text);
+                    match level {
+                        Level::Warn => tracing::warn!("browser: {text}"),
+                        Level::Info => tracing::info!("browser: {text}"),
+                        Level::Debug => tracing::debug!("browser: {text}"),
+                    }
+                } else if lines == MOST_LOG_LINES + 1 {
+                    tracing::warn!("the browser helper writes too much; the rest is left out");
+                }
+            }
             Ok(Some((report, _))) => {
                 if commands.send(Command::Report { helper, report }).is_err() {
                     return;
@@ -606,11 +702,20 @@ fn read_reports(helper: u64, channel: &Channel, stores: &Stores, commands: &mpsc
     }
 }
 
+/// One line of at most [`MOST_LOG_TEXT`] characters.
+fn log_text(text: &str) -> String {
+    text.chars()
+        .take(MOST_LOG_TEXT)
+        .map(|character| if character.is_control() { ' ' } else { character })
+        .collect()
+}
+
 // ------------------------------------------------------------------------------------------------
 // The browser thread.
 
 enum Phase {
-    /// Failed before, so it waits for its turn. The status says `Starting`.
+    /// Waits for its turn after a failure, or for the verdict on the engine. The status says
+    /// `Starting`.
     Waiting,
     /// Opened in the helper. `DOMContentLoaded` has not come.
     Loading,
@@ -786,6 +891,11 @@ impl Engine {
         }
         let error = if ready {
             failure(BROWSER_CRASHED, why)
+        } else if self.settings.program.was_replaced() {
+            failure(
+                PAGE_FAILED,
+                "the browser engine did not start; Bridge was updated, so restart it",
+            )
         } else {
             failure(PAGE_FAILED, "the browser engine did not start")
         };
@@ -906,7 +1016,12 @@ impl Engine {
         };
         page.consumers = count;
         tracing::debug!(page = ?page.key, count, "consumers of a page changed");
-        if let Some(kind) = page.life.consumers(count, now) {
+        let reload = page.life.consumers(count, now);
+        if page.life.hidden() && !page.handle.is_held() {
+            // A document that arrived after the block of `consumers_changed` ended it.
+            page.handle.block(true);
+        }
+        if let Some(kind) = reload {
             self.reload(id, kind);
         } else if count > 0
             && page.reload.is_none()
@@ -920,9 +1035,12 @@ impl Engine {
         }
     }
 
-    /// Lets frames through, and asks for one: a page that stands still would send none.
+    /// Lets frames through, and asks for one: a page that stands still would send none. A hidden page
+    /// stays dark: it reloads when it comes back.
     fn lift(&self, id: PageId) {
-        if let Some(page) = self.pages.get(&id) {
+        if let Some(page) = self.pages.get(&id)
+            && !page.life.hidden()
+        {
             page.handle.lift();
             self.send(&Order::Repaint { page: id });
         }
@@ -1010,7 +1128,8 @@ impl Engine {
                 script: ScriptPing::new(now, self.timing.script_every, self.timing.script_limit),
             },
         );
-        if turn.is_none() {
+        // Else `tick` starts it.
+        if turn.is_none() && self.settings.verdict.is_good() {
             self.start_page(id, now);
         }
     }
@@ -1098,9 +1217,14 @@ impl Engine {
         let mut lift = Vec::new();
         let mut reloads = Vec::new();
         let mut ask = Vec::new();
+        let verdict = self.settings.verdict.get();
         for (&id, page) in &mut self.pages {
             match page.phase {
-                Phase::Waiting if now >= page.start_at => start.push(id),
+                Phase::Waiting if now >= page.start_at => match &verdict {
+                    Some(Ok(())) => start.push(id),
+                    Some(Err(error)) => late.push((id, error.clone())),
+                    None => {}
+                },
                 Phase::Loading if now >= page.deadline => {
                     late.push((id, failure(PAGE_FAILED, "the page did not finish loading in time")));
                 }
@@ -1141,14 +1265,7 @@ impl Engine {
             self.start_page(id, now);
         }
         for id in lift {
-            // A page that must not show its old picture stays dark while nobody shows it.
-            if self
-                .pages
-                .get(&id)
-                .is_some_and(|page| page.consumers > 0 || !page.key.refresh_on_activate)
-            {
-                self.lift(id);
-            }
+            self.lift(id);
         }
         for (id, question) in ask {
             self.send(&Order::Ask { page: id, question });
@@ -1158,6 +1275,178 @@ impl Engine {
         }
         for (id, error) in late {
             self.fail_page(id, &error);
+        }
+    }
+}
+
+/// What needs no engine. The rest is in `browser_tests.rs` and `browser_rules_tests.rs`.
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::super::browser_rig::{collect_log, log, wait};
+    use super::*;
+    use crate::live::LiveSource;
+
+    fn page(size: (u32, u32)) -> (Arc<PageHandle>, LiveSource) {
+        let (sink, source) = LiveSink::new();
+        let handle = PageHandle::new(sink, size);
+        handle.lift();
+        (handle, source)
+    }
+
+    /// A picture that is being scaled for a preview must not hold up the renderer, and must not come
+    /// out after the page was hidden.
+    #[test]
+    fn hiding_a_page_does_not_wait_for_a_preview() {
+        let (handle, source) = page((4, 2));
+        let _watcher = source.lease_preview(4, 30);
+        let blocks = handle.open_for().unwrap();
+        // As if the scaling took long.
+        let scaling = lock(&handle.preview);
+        let publishing = {
+            let handle = Arc::clone(&handle);
+            std::thread::spawn(move || handle.publish(blocks, 1, vec![9; 32]))
+        };
+        assert!(wait(Duration::from_secs(5), || source.frames.borrow().is_some()));
+        let began = Instant::now();
+        handle.block(true);
+        assert!(began.elapsed() < Duration::from_millis(100), "{:?}", began.elapsed());
+        assert!(source.frames.borrow().is_none());
+        drop(scaling);
+        publishing.join().unwrap();
+        assert!(source.latest_preview().is_none(), "a preview of a hidden page");
+
+        handle.lift();
+        handle.publish(handle.open_for().unwrap(), 2, vec![9; 32]);
+        assert!(source.latest_preview().is_some());
+    }
+
+    #[test]
+    fn a_helper_cannot_fill_the_log_or_send_a_slot_it_does_not_have() {
+        collect_log();
+        let (ours, theirs) = Channel::pair().unwrap();
+        let (handle, source) = page((4, 2));
+        let store = Arc::new(FrameStore::create(4, 2).unwrap());
+        let stores: Stores = Arc::new(Mutex::new(HashMap::from([(1, (handle, store))])));
+        let (commands, received) = mpsc::channel();
+        let reader = std::thread::spawn(move || read_reports(1, &ours, &stores, &commands));
+
+        for number in 0..1000 {
+            let text = format!("line {number}\nsecond {}", "x".repeat(2000));
+            theirs
+                .send_waiting(&Report::Log {
+                    level: Level::Info,
+                    text,
+                })
+                .unwrap();
+        }
+        // The releases are not read, so after a while they do not arrive, and the slot stays taken.
+        let first = SEQUENCE.load(Ordering::Relaxed);
+        for _ in 0..5000 {
+            theirs.send_waiting(&Report::Frame { page: 1, slot: 0 }).unwrap();
+        }
+        theirs.send_waiting(&Report::Pong).unwrap();
+        assert!(matches!(
+            received.recv_timeout(Duration::from_secs(20)),
+            Ok(Command::Report {
+                report: Report::Pong,
+                ..
+            })
+        ));
+        let shown = SEQUENCE.load(Ordering::Relaxed) - first;
+        assert!(shown > 0 && source.frames.borrow().is_some());
+        assert!(shown < 4000, "{shown} pictures of a slot the helper did not get back");
+        drop(theirs);
+        reader.join().unwrap();
+
+        let log = log();
+        assert_eq!(log.matches("browser: line").count(), MOST_LOG_LINES);
+        assert_eq!(log.matches("writes too much").count(), 1);
+        assert!(log.lines().all(|line| line.len() < MOST_LOG_TEXT + 200));
+        assert!(
+            !log.lines().any(|line| line.starts_with("second")),
+            "a line of the helper's own"
+        );
+    }
+
+    /// The check of the engine runs beside the start of Bridge.
+    #[test]
+    fn a_page_waits_for_the_verdict_on_the_engine_and_gives_its_reason() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join(ENGINE_LIBRARY), "").unwrap();
+        let verdict = EngineVerdict::default();
+        let settings = BrowserSettings {
+            program: crate::HelperProgram::open("/bin/false").unwrap(),
+            engine: folder.path().to_owned(),
+            verdict: verdict.clone(),
+            data_folder: folder.path().join("data"),
+            bridge_port: 1,
+        };
+        let host = BrowserHost::start(settings, Timing::default()).unwrap();
+        let key = BrowserKey {
+            url: crate::check_address("http://127.0.0.1:2/", 1).unwrap(),
+            width: 4,
+            height: 2,
+            refresh_on_activate: false,
+            interval_ms: None,
+            bypass_cache: false,
+        };
+        let (sink, source) = LiveSink::new();
+        let _page = host.open(&key, sink).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(*source.status.borrow(), LiveStatus::Starting);
+        assert_eq!(host.helper(), None);
+
+        verdict.fails("a library is missing");
+        let why = failure(UNSUPPORTED, "a library is missing");
+        assert!(wait(Duration::from_secs(5), || {
+            *source.status.borrow() == LiveStatus::Failed(why.clone())
+        }));
+        assert_eq!(host.open(&key, LiveSink::new().0).err(), Some(why));
+        assert_eq!(host.helper(), None);
+        // The package was repaired: the next try opens the page.
+        verdict.runs();
+        assert!(host.open(&key, LiveSink::new().0).is_ok());
+    }
+
+    #[test]
+    fn a_check_that_hangs_is_ended() {
+        let shell = |script: &str| {
+            let mut program = Program::new("/bin/sh");
+            program.args(["-c", script]);
+            program
+        };
+        let ended = output_in_time(shell("echo why >&2; exit 3"), Duration::from_secs(20)).unwrap();
+        assert_eq!(ended.status.code(), Some(3));
+        assert_eq!(ended.stderr, b"why\n");
+        let began = Instant::now();
+        let error = output_in_time(shell("exec sleep 30"), Duration::from_millis(200)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(began.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn the_helper_gets_the_proxy_and_not_the_desktop() {
+        let environment = environment_of(Path::new("/engine"), |name| Some(format!("own {name}").into()));
+        let value = |name: &str| {
+            let mut found = environment.iter().filter(|(key, _)| key == name);
+            let value = found.next().map(|(_, value)| value.to_string_lossy().into_owned());
+            assert!(found.next().is_none(), "{name} twice");
+            value
+        };
+        for name in ["http_proxy", "https_proxy", "all_proxy", "no_proxy"] {
+            for name in [name.to_owned(), name.to_uppercase()] {
+                assert_eq!(value(&name), Some(format!("own {name}")));
+            }
+        }
+        assert_eq!(value("LD_LIBRARY_PATH").as_deref(), Some("/engine"));
+        assert_eq!(
+            value("DBUS_SESSION_BUS_ADDRESS").as_deref(),
+            Some("unix:path=/dev/null")
+        );
+        for name in ["DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "PULSE_SERVER"] {
+            assert_eq!(value(name), None);
         }
     }
 }

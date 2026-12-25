@@ -167,7 +167,8 @@ fn settings(engine: &Path, data: &Path) -> io::Result<Settings> {
         windowless_rendering_enabled: 1,
         // Nothing on the command line of this process reaches the engine.
         command_line_args_disabled: 1,
-        browser_subprocess_path: text(&std::env::current_exe()?)?,
+        // This very file, also when an upgrade put another one in its place.
+        browser_subprocess_path: CefString::from("/proc/self/exe"),
         root_cache_path: text(data)?,
         resources_dir_path: text(engine)?,
         locales_dir_path: text(&engine.join("locales"))?,
