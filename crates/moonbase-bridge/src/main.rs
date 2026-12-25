@@ -44,8 +44,8 @@ use bridge_encoder::{
     Telemetry, VideoSessions, shutdown_pair,
 };
 use bridge_platform::{
-    AudioManager, DeviceWatcher, GpuShareSlot, SourceManager, SyncTestAudio, SyncTestSessions, TestToneSessions,
-    TickHint, VideoSoundSessions, VideoSounds, test_tone_key,
+    AudioManager, CaptureSupport, DeviceWatcher, GpuShareSlot, SourceManager, SyncTestAudio, SyncTestSessions,
+    TestToneSessions, TickHint, VideoSoundSessions, VideoSounds, capture_support, test_tone_key,
 };
 use bridge_render::{
     AssetDir, Compositor, FrameBus, PreviewSubscription, ProgramHooks, ProgramRenderer, RendererSetup, Size,
@@ -459,7 +459,8 @@ impl AudioSetup {
     ///
     /// The program is the mix unless `--test-pattern` publishes a sine instead, and with a renderer
     /// or a simulated output, because without one `with_audio` is not wired. Then Bridge
-    /// advertises `audio_mix` and sends `audio.levels`, on Windows only, where devices open. It
+    /// advertises `audio_mix` and sends `audio.levels`, only where the platform opens audio
+    /// devices. It
     /// also advertises `system_audio`, and `audio_monitor` with the monitor, unless `--no-monitor`,
     /// and `overlay_sounds` when the asset store is open and `ffmpeg` is there. No output has to
     /// exist yet: one can be plugged in later.
@@ -489,7 +490,7 @@ impl AudioSetup {
             .ok()
             .map(Arc::new);
         let carries_mix = !cli.test_pattern && (cli.simulate_output || has_renderer);
-        let announce = cfg!(windows) && carries_mix && sessions.is_some();
+        let announce = capture_support().audio && carries_mix && sessions.is_some();
         let monitor = announce && !cli.no_monitor;
         if announce {
             features.push(FEATURE_AUDIO_MIX.to_owned());
@@ -1559,17 +1560,22 @@ fn wire<O: Output>(app: SessionApp<O>, devices: Option<watch::Receiver<Vec<Devic
         Some(list) => app.with_devices(list),
         None => app,
     };
-    if cfg!(windows) {
+    if capture_support().window {
         app.with_windows(Arc::new(bridge_platform::list_windows))
     } else {
         app
     }
 }
 
-/// Source previews, where sources are captured (Windows with a renderer).
+/// Whether there is a captured source a preview can show.
+const fn previews_supported(support: CaptureSupport) -> bool {
+    support.screen || support.window || support.camera
+}
+
+/// Source previews, where sources are captured (with a renderer).
 fn source_preview_hub(render: Option<&Render>, max: usize, features: &mut Vec<String>) -> Option<Arc<Hub>> {
     let manager = render?.sources.clone()?;
-    let hub = cfg!(windows).then(|| Arc::new(Hub::new(manager, max)))?;
+    let hub = previews_supported(capture_support()).then(|| Arc::new(Hub::new(manager, max)))?;
     features.push(FEATURE_SOURCE_PREVIEW.to_owned());
     features.push(FEATURE_SOURCE_STILL.to_owned());
     Some(hub)
@@ -1591,15 +1597,28 @@ fn preview_and_features(render: Option<&Render>, assets: bool) -> (Vec<String>, 
     if render.is_some_and(|render| render.films) {
         features.push(FEATURE_MEDIA_CONTROL.to_owned());
     }
-    if render.is_some() && cfg!(windows) {
-        features.push(FEATURE_SCREEN_CAPTURE.to_owned());
-        features.push(FEATURE_WINDOW_CAPTURE.to_owned());
-        features.push(FEATURE_CAMERA_CAPTURE.to_owned());
+    if render.is_some() {
+        capture_features(capture_support(), &mut features);
     }
     if render.is_some_and(|render| render.setup.browser_engine.is_some()) {
         features.push(FEATURE_BROWSER_SOURCE.to_owned());
     }
     (features, preview)
+}
+
+/// The feature of each kind of source this platform captures.
+fn capture_features(support: CaptureSupport, features: &mut Vec<String>) {
+    let kinds = [
+        (support.screen, FEATURE_SCREEN_CAPTURE),
+        (support.window, FEATURE_WINDOW_CAPTURE),
+        (support.camera, FEATURE_CAMERA_CAPTURE),
+    ];
+    features.extend(
+        kinds
+            .into_iter()
+            .filter(|(supported, _)| *supported)
+            .map(|(_, name)| name.to_owned()),
+    );
 }
 
 /// `GET /preview.mjpeg`, and its `scene_preview` feature: with a renderer, unless
@@ -1855,24 +1874,48 @@ mod tests {
     }
 
     #[test]
+    fn each_capture_feature_and_the_previews_follow_the_platform() {
+        let none = CaptureSupport::default();
+        let advertised = |support| {
+            let mut features = Vec::new();
+            capture_features(support, &mut features);
+            features
+        };
+        assert_eq!(advertised(none), Vec::<String>::new());
+        assert!(!previews_supported(CaptureSupport {
+            audio: true,
+            pick: true,
+            ..none
+        }));
+        for (support, name) in [
+            (CaptureSupport { screen: true, ..none }, FEATURE_SCREEN_CAPTURE),
+            (CaptureSupport { window: true, ..none }, FEATURE_WINDOW_CAPTURE),
+            (CaptureSupport { camera: true, ..none }, FEATURE_CAMERA_CAPTURE),
+        ] {
+            assert_eq!(advertised(support), [name]);
+            assert!(previews_supported(support), "{name}");
+        }
+    }
+
+    #[test]
     fn system_audio_is_advertised_with_the_mix_even_without_the_monitor() {
-        let windows = cfg!(windows);
+        let audio = capture_support().audio;
         let both = advertised(&["moonbase-bridge", "--simulate-output"]);
-        assert_eq!(both.iter().any(|name| name == FEATURE_AUDIO_MIX), windows);
-        assert_eq!(both.iter().any(|name| name == FEATURE_AUDIO_MONITOR), windows);
-        assert_eq!(both.iter().any(|name| name == FEATURE_SYSTEM_AUDIO), windows);
+        assert_eq!(both.iter().any(|name| name == FEATURE_AUDIO_MIX), audio);
+        assert_eq!(both.iter().any(|name| name == FEATURE_AUDIO_MONITOR), audio);
+        assert_eq!(both.iter().any(|name| name == FEATURE_SYSTEM_AUDIO), audio);
         let silent = advertised(&["moonbase-bridge", "--simulate-output", "--no-monitor"]);
         assert!(!silent.iter().any(|name| name == FEATURE_AUDIO_MONITOR));
-        assert_eq!(silent.iter().any(|name| name == FEATURE_SYSTEM_AUDIO), windows);
+        assert_eq!(silent.iter().any(|name| name == FEATURE_SYSTEM_AUDIO), audio);
     }
 
     #[test]
     fn director_is_announced_with_audio_mix_only() {
         assert!(director_announced(true));
         assert!(!director_announced(false));
-        let windows = cfg!(windows);
+        let audio = capture_support().audio;
         let features = advertised(&["moonbase-bridge", "--simulate-output"]);
-        assert_eq!(features.iter().any(|name| name == FEATURE_DIRECTOR), windows);
+        assert_eq!(features.iter().any(|name| name == FEATURE_DIRECTOR), audio);
         assert_eq!(
             features.iter().any(|name| name == FEATURE_DIRECTOR),
             features.iter().any(|name| name == FEATURE_AUDIO_MIX)
@@ -1914,7 +1957,7 @@ mod tests {
             let features = advertised_with(&simulate, files(ffmpeg, assets));
             assert_eq!(
                 has(&features),
-                cfg!(windows) && ffmpeg && assets,
+                capture_support().audio && ffmpeg && assets,
                 "ffmpeg {ffmpeg}, assets {assets}"
             );
         }
@@ -1956,7 +1999,7 @@ mod tests {
             let _audio = AudioSetup::new(&cli, true, &mut features, files(ffmpeg, assets));
             assert_eq!(
                 has(&features),
-                cfg!(windows) && ffmpeg && assets,
+                capture_support().audio && ffmpeg && assets,
                 "ffmpeg {ffmpeg}, assets {assets}"
             );
         }
