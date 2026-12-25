@@ -838,6 +838,10 @@ impl Packets {
 }
 
 #[cfg(test)]
+#[path = "audio_pw_tests.rs"]
+mod pw_tests;
+
+#[cfg(test)]
 mod tests {
     use super::super::pw_audio::{NodeDetails, PortEntry};
     use super::*;
