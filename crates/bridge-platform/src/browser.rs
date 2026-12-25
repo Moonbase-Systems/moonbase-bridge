@@ -54,14 +54,17 @@ pub fn pages_fit(shown: impl IntoIterator<Item = (u32, u32)>, page: (u32, u32)) 
 }
 
 /// Where the browser engine keeps its files, and which port is Bridge's own.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct BrowserSettings {
     /// The browser helper, `moonbase-bridge-browser`.
     #[cfg(target_os = "linux")]
-    pub program: std::path::PathBuf,
+    pub program: crate::HelperProgram,
     /// The folder of the downloaded engine. It may arrive while Bridge runs.
     #[cfg(target_os = "linux")]
     pub engine: std::path::PathBuf,
+    /// What came out of trying the engine. Pages wait for it.
+    #[cfg(target_os = "linux")]
+    pub verdict: crate::EngineVerdict,
     /// A folder for the browser's user data, used by this Bridge only (`{local data}/browser/{port}`).
     pub data_folder: std::path::PathBuf,
     /// The port Bridge listens on. The page rules (S4) keep pages away from it.

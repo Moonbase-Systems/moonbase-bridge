@@ -1,15 +1,21 @@
 //! The engine of browser sources: whether there is one, and since when.
 //!
 //! On Windows it is a part of the system, asked for once at start. On Linux it is the package
-//! `browser` (ADR-022): it is there at start, or Studio asks for it while Bridge runs. Then pages draw
-//! as soon as it passed its check, and `bridge.hello` of later connections has `browser_source`.
+//! `browser` (ADR-022): it is on the disk at start, or Studio asks for it while Bridge runs. A package
+//! whose files are all there turns `browser_source` on at once, and pages wait until the engine passed
+//! its check. One that comes later turns the feature on for later connections.
 
 use std::path::Path;
-use std::sync::Arc;
 
-use bridge_contract::{FEATURE_BROWSER_SOURCE, director_module, module_error};
-use bridge_modules::{Installer, ModulesHandle, Runtime};
+use bridge_contract::director_module;
+#[cfg(target_os = "linux")]
+use bridge_contract::{FEATURE_BROWSER_SOURCE, module_error};
+#[cfg(target_os = "linux")]
+use bridge_modules::Runtime;
+use bridge_modules::{Installer, ModulesHandle};
 use bridge_platform::{BrowserSettings, check_browser_engine};
+#[cfg(target_os = "linux")]
+use bridge_platform::{EngineVerdict, HelperProgram};
 use bridge_render::{BrowserEngine, BrowserEngineSlot};
 use bridge_server::LateFeatures;
 
@@ -34,14 +40,16 @@ pub(crate) fn settings(cli: &Cli, modules: &Path) -> Option<BrowserSettings> {
             unsupported("there is no browser engine for this processor");
             return None;
         };
-        let program = std::env::current_exe().map(|bridge| bridge.with_file_name(HELPER));
-        let Some(program) = program.ok().filter(|program| program.is_file()) else {
+        // Held open from here on: an upgrade puts another file in its place while this Bridge runs.
+        let program = std::env::current_exe().and_then(|bridge| HelperProgram::open(bridge.with_file_name(HELPER)));
+        let Ok(program) = program else {
             unsupported(&format!("{HELPER} is not beside Bridge"));
             return None;
         };
         Some(BrowserSettings {
             program,
             engine: bridge_modules::target(modules, &package),
+            verdict: EngineVerdict::default(),
             data_folder,
             bridge_port: cli.port,
         })
@@ -64,26 +72,19 @@ pub(crate) fn settings(cli: &Cli, modules: &Path) -> Option<BrowserSettings> {
 #[cfg(target_os = "linux")]
 const HELPER: &str = "moonbase-bridge-browser";
 
-/// Where the renderer learns that the engine is there. Filled when it is there already, so that the
-/// first `bridge.hello` says so.
+/// Where the renderer learns that the engine is there. Filled when it is, so that the first
+/// `bridge.hello` says so.
 ///
-/// On Linux this reads the package once (it is 330 MB, so a second at most) and starts the helper for
-/// a moment. [`follow`] says what is wrong with an engine that does not pass.
+/// On Linux this looks at the names and sizes of the files only. Reading the 330 MB and trying the
+/// engine takes a second or more and may hang, so [`follow`] does it beside the start of Bridge.
 pub(crate) fn slot(settings: &BrowserSettings, installers: &[Installer]) -> BrowserEngineSlot {
     let slot = BrowserEngineSlot::default();
-    let there = if cfg!(target_os = "linux") {
-        installers
+    let there = !cfg!(target_os = "linux")
+        || installers
             .iter()
-            .find(|installer| installer.package().id == director_module::BROWSER)
-            .is_some_and(|installer| installer.check().is_some())
-            && check_browser_engine(settings).is_ok()
-    } else {
-        true
-    };
+            .any(|installer| installer.package().id == director_module::BROWSER && installer.looks_complete());
     if there {
         fill(&slot, settings);
-    } else {
-        tracing::info!("no browser engine yet; browser sources are unsupported until its package is installed");
     }
     slot
 }
@@ -101,20 +102,24 @@ pub(crate) struct Waiting {
     pub late: LateFeatures,
 }
 
-/// Follows the package `browser`: checks the engine each time it is installed, tells the package's
-/// state, and turns browser sources on. Nothing turns them off again: only a package that failed its
-/// check is ever replaced.
-pub(crate) fn follow(waiting: Waiting, modules: ModulesHandle) {
-    if !cfg!(target_os = "linux") {
+/// Follows the package `browser`: tries the engine once Bridge runs and each time it is installed,
+/// tells the pages and the package's state what came out, and turns browser sources on. `modules` is
+/// `None` when nothing can say whether the package is right.
+#[cfg(target_os = "linux")]
+pub(crate) fn follow(waiting: Waiting, modules: Option<ModulesHandle>) {
+    let Some(modules) = modules else {
+        waiting.settings.verdict.fails("the browser engine cannot be checked");
         return;
-    }
+    };
     tokio::spawn(async move {
+        modules.checked().await;
         let mut package = modules.installed(director_module::BROWSER);
-        let waiting = Arc::new(waiting);
         loop {
             if package.borrow_and_update().is_some() {
                 let runtime = turn_on(&waiting).await;
                 modules.set_runtime(director_module::BROWSER, runtime);
+            } else {
+                waiting.settings.verdict.fails("the browser engine is not downloaded");
             }
             if package.changed().await.is_err() {
                 return;
@@ -123,14 +128,20 @@ pub(crate) fn follow(waiting: Waiting, modules: ModulesHandle) {
     });
 }
 
-async fn turn_on(waiting: &Arc<Waiting>) -> Runtime {
-    if waiting.slot.get().is_some() {
-        return Runtime::Running;
-    }
+/// The engine is a part of the system: it was there at start, or never.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn follow(waiting: Waiting, modules: Option<ModulesHandle>) {
+    drop((waiting, modules));
+}
+
+#[cfg(target_os = "linux")]
+async fn turn_on(waiting: &Waiting) -> Runtime {
+    let verdict = &waiting.settings.verdict;
     let settings = waiting.settings.clone();
     let checked = tokio::task::spawn_blocking(move || check_browser_engine(&settings)).await;
     let why = match checked {
         Ok(Ok(())) => {
+            verdict.runs();
             // The feature first: a source that recovers belongs to a Bridge that can show pages.
             waiting.late.add(FEATURE_BROWSER_SOURCE);
             fill(&waiting.slot, &waiting.settings);
@@ -141,6 +152,7 @@ async fn turn_on(waiting: &Arc<Waiting>) -> Runtime {
         Err(error) => error.to_string(),
     };
     tracing::error!("the browser engine does not run: {why}; browser sources are unsupported");
+    verdict.fails(why.clone());
     Runtime::Failed {
         code: module_error::LOAD_FAILED,
         message: why,

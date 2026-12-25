@@ -234,7 +234,32 @@ fn a_reload_on_return_shows_no_old_picture() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(rig.site.requests_for("/numbered").len(), 1, "reloaded while away");
-    // It comes back: the new document, never the old one.
+    comes_back_green(&rig, &page);
+}
+
+/// Hidden before its first document came: that document is old when the page returns.
+#[test]
+#[ignore = "needs the browser engine: just test-browser"]
+fn a_page_hidden_while_it_loads_shows_nothing_of_that_document() {
+    let rig = rig(Timing::default());
+    let page = rig.open_key(&numbered(&rig, "/numbered", true, None, false));
+    page.consumers(1);
+    page.consumers(0);
+    let captured = || log().contains("a browser page is captured");
+    let limit = Instant::now() + Duration::from_secs(40);
+    let mut after = 0;
+    // Until a second after the document came.
+    while after < 1000 {
+        assert!(page.frame().is_none(), "a frame came in while nobody showed the page");
+        assert!(Instant::now() < limit, "the page never loaded:\n{}", log());
+        std::thread::sleep(Duration::from_millis(1));
+        after += i32::from(captured());
+    }
+    comes_back_green(&rig, &page);
+}
+
+/// The page comes back with the new document, and never with a frame of the old one.
+fn comes_back_green(rig: &Rig, page: &Opened) {
     page.consumers(1);
     let end = Instant::now() + Duration::from_secs(20);
     let mut green = false;
@@ -508,6 +533,28 @@ fn a_fault_on_the_browser_thread_fails_all_pages_and_not_bridge() {
     fails(&late, Duration::from_secs(5), BROWSER_CRASHED);
 }
 
+/// `install.sh` puts a new helper in the place of the old one while Bridge runs.
+#[test]
+#[ignore = "needs the browser engine: just test-browser"]
+fn an_upgrade_while_bridge_runs_does_not_change_the_helper() {
+    let mut rig = rig(Timing::default());
+    let program = rig.own_helper();
+    let page = live(&rig, "/animated");
+    let first = rig.host().helper().expect("helper");
+    std::fs::copy("/bin/false", program.with_extension("mbnew")).expect("copy");
+    std::fs::rename(program.with_extension("mbnew"), &program).expect("rename");
+    // The page goes on, also with new processes: another site gets its own.
+    let other = rig.open_url(&format!("http://other.localhost:{}/animated", rig.site.port));
+    other.consumers(1);
+    wait_live(&other);
+    signal(first, Signal::KILL);
+    fails(&page, Duration::from_secs(5), BROWSER_CRASHED);
+    // A new helper starts, from the file this Bridge came with.
+    let again = live(&rig, "/colours");
+    assert_ne!(rig.host().helper(), Some(first));
+    live_patch(&again, RED);
+}
+
 // ---- processes
 
 #[test]
@@ -541,7 +588,13 @@ fn closing_pages_frees_their_processes() {
     rig.end();
     println!("MEASURED the engine ended in {:?}", ended.elapsed());
     assert!(ended.elapsed() < Duration::from_secs(3), "{:?}", ended.elapsed());
-    assert!(third.frame().is_some() || !third.is_live());
+    let last = third.frame().map(|frame| frame.seq);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        third.frame().map(|frame| frame.seq),
+        last,
+        "a picture came after the end"
+    );
     assert!(
         wait(Duration::from_secs(2), || descendants(std::process::id()).is_empty()),
         "processes are left: {:?}",

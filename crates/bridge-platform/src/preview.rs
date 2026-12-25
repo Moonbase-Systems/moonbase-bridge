@@ -226,17 +226,21 @@ impl CpuPreview {
     /// it makes the picture a still source owes: such a source sends no further frame when a preview
     /// starts to watch, or when its frame came too soon after the previous picture.
     pub(crate) fn offer(&mut self, sink: &LiveSink, frame: &VideoFrame) {
-        let Some(demand) = sink.preview_demand() else {
-            return;
-        };
-        if self.made == Some((frame.seq, demand.width)) || !self.pace.take(Instant::now(), demand.fps) {
-            return;
+        if let Some(picture) = self.make(sink, frame) {
+            sink.publish_preview(picture);
         }
-        let Some((width, height, rgba)) = frame.downscaled_rgba(demand.width) else {
-            return;
-        };
+    }
+
+    /// The picture [`Self::offer`] would publish. It takes milliseconds, so a caller with a lock that
+    /// others need makes it first and publishes it under the lock.
+    pub(crate) fn make(&mut self, sink: &LiveSink, frame: &VideoFrame) -> Option<PreviewPicture> {
+        let demand = sink.preview_demand()?;
+        if self.made == Some((frame.seq, demand.width)) || !self.pace.take(Instant::now(), demand.fps) {
+            return None;
+        }
+        let (width, height, rgba) = frame.downscaled_rgba(demand.width)?;
         self.made = Some((frame.seq, demand.width));
-        sink.publish_preview(PreviewPicture {
+        Some(PreviewPicture {
             seq: frame.seq,
             captured_ns: frame.captured_ns,
             ready_ns: MediaClock::now_ns(),
@@ -246,7 +250,7 @@ impl CpuPreview {
             gpu_resize_ns: 0,
             readback_ns: 0,
             path: PreviewPath::Cpu,
-        });
+        })
     }
 }
 

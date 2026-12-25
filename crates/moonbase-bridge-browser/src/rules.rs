@@ -87,6 +87,15 @@ pub(crate) fn switches(bridge_port: u16) -> Vec<(&'static str, Option<String>)> 
 /// More switches for a test, from the environment: one that takes a defence of Chromium away shows
 /// that the rule behind it holds. A release build has none.
 pub(crate) fn test_switches() -> Vec<String> {
+    let mut switches = test_words();
+    switches.retain(|word| !word.starts_with(MAP_NAME));
+    switches
+}
+
+/// A word of the tests that is no switch: a name that leads to this computer, as if a name server said so.
+const MAP_NAME: &str = "map-name=";
+
+fn test_words() -> Vec<String> {
     if cfg!(debug_assertions) {
         std::env::var("MOONBASE_BROWSER_SWITCHES")
             .unwrap_or_default()
@@ -99,7 +108,8 @@ pub(crate) fn test_switches() -> Vec<String> {
 }
 
 /// Below every request of the engine, whatever makes it: no connection to Bridge's port on this
-/// computer. The engine writes a host in one form before it looks here, so `127.1` is `127.0.0.1`.
+/// computer under a name or a number that means it. A foreign name whose name server says `127.0.0.1` is
+/// not seen here: Bridge refuses the host of such a request. The engine writes a host in one form before it looks here, so `127.1` is `127.0.0.1`.
 fn resolver_rules(port: u16) -> String {
     [
         "127.*",
@@ -114,6 +124,14 @@ fn resolver_rules(port: u16) -> String {
         "[::ffff:0:0]",
     ]
     .map(|host| format!("MAP {host}:{port} ~NOTFOUND"))
+    .into_iter()
+    .chain(
+        test_words()
+            .iter()
+            .filter_map(|word| word.strip_prefix(MAP_NAME))
+            .map(|name| format!("MAP {name} 127.0.0.1")),
+    )
+    .collect::<Vec<_>>()
     .join(",")
 }
 

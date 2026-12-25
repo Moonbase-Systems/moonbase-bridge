@@ -1223,10 +1223,7 @@ fn open_modules_with(dir: &Path, fetcher: &Arc<dyn bridge_modules::Fetcher>) -> 
     let Some(platform) = bridge_modules::Platform::current() else {
         return Vec::new();
     };
-    bridge_modules::packages(platform)
-        .into_iter()
-        .map(|package| Installer::open(dir.to_path_buf(), package, Arc::clone(fetcher)))
-        .collect::<Result<Vec<_>, _>>()
+    Installer::open_all(dir, bridge_modules::packages(platform), fetcher)
         .inspect_err(|error| {
             tracing::error!(%error, dir = %dir.display(), "cannot open the modules folder; packages are off");
         })
@@ -1294,11 +1291,11 @@ fn start_modules(setup: ModulesSetup, publisher: &Publisher) -> Option<bridge_mo
     });
     let modules = bridge_modules::spawn(setup.installers, publish)
         .inspect_err(|error| tracing::error!(%error, "cannot start the modules thread; packages are off"))
-        .ok()?;
+        .ok();
     if let Some(browser) = setup.browser {
         browser_engine::follow(browser, modules.clone());
     }
-    Some(modules)
+    modules
 }
 
 /// The output Bridge runs, the encoders that work with it, and what finishes their files at exit.

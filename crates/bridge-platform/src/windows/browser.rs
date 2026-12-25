@@ -1428,8 +1428,11 @@ impl Page {
     }
 
     /// Lets frames through again and asks for a series of frames: the page may stand still, and
-    /// paints a little after `DOMContentLoaded`.
+    /// paints a little after `DOMContentLoaded`. A hidden page stays dark: it reloads when it comes back.
     fn lift(&mut self, now: Instant) {
+        if self.life.hidden() {
+            return;
+        }
         self.handle.lift();
         self.settle = SETTLE.iter().map(|after| now + *after).collect();
     }
