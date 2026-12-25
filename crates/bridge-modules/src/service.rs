@@ -71,6 +71,8 @@ struct Inner {
     jobs: Mutex<Sender<usize>>,
     publish: PublishModules,
     packages: Vec<Offered>,
+    /// The packages on disk were checked.
+    checked: watch::Sender<bool>,
 }
 
 /// Handle to the modules thread.
@@ -163,6 +165,7 @@ pub fn spawn(installers: Vec<Installer>, publish: PublishModules) -> std::io::Re
         jobs: Mutex::new(jobs),
         publish,
         packages: packages.collect(),
+        checked: watch::channel(false).0,
     });
     let thread_inner = Arc::clone(&inner);
     std::thread::Builder::new()
@@ -182,6 +185,7 @@ pub fn spawn(installers: Vec<Installer>, publish: PublishModules) -> std::io::Re
                     });
                 }
                 thread_inner.send(&s);
+                thread_inner.checked.send_replace(true);
             }
         })?;
     Ok(ModulesHandle { inner })
@@ -206,6 +210,7 @@ fn run(inner: &Inner, installers: &[Installer], queue: &Receiver<usize>) {
             }
         }
     }
+    inner.checked.send_replace(true);
     while let Ok(index) = queue.recv() {
         if let Some(installer) = installers.get(index) {
             install_once(inner, index, installer);
@@ -234,7 +239,12 @@ fn install_once(inner: &Inner, index: usize, installer: &Installer) {
             inner.send(&s);
         }
     };
-    let result = installer.install(&mut progress);
+    // The files can be whole although the package did not run: a library or a permission of the system
+    // was missing. Then the part that uses it tries again, and nothing is downloaded.
+    let result = match installer.check() {
+        Some(found) => Ok(found),
+        None => installer.install(&mut progress),
+    };
     let mut s = inner.lock();
     let slot = &mut s.slots[index];
     slot.progress = None;
@@ -314,6 +324,14 @@ impl ModulesHandle {
         }
     }
 
+    /// Waits until the packages on disk were checked. Before that [`Self::installed`] has nothing, also for
+    /// a package that is there.
+    pub async fn checked(&self) {
+        let mut checked = self.inner.checked.subscribe();
+        // The sender is in `inner`, so it cannot go away.
+        let _ = checked.wait_for(|checked| *checked).await;
+    }
+
     /// From the part that uses the package `id`: it runs, or it failed.
     pub fn set_runtime(&self, id: &str, runtime: Runtime) {
         let Some(index) = self.inner.position(id) else {
@@ -340,7 +358,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
-    use crate::install::testing::{Fixture, fixture};
+    use crate::install::testing::{Fixture, fixture, open};
 
     type Seen = Arc<Mutex<Vec<DirectorModulesStatePayload>>>;
 
@@ -348,8 +366,7 @@ mod tests {
         let seen: Seen = Arc::default();
         let sink = Arc::clone(&seen);
         let publish: PublishModules = Arc::new(move |p| sink.lock().expect("lock").push(p.clone()));
-        let installer = Installer::open(root.to_path_buf(), fx.package.clone(), fx.fetcher.clone()).expect("open");
-        (spawn(vec![installer], publish).expect("spawn"), seen)
+        (spawn(vec![open(root, fx)], publish).expect("spawn"), seen)
     }
 
     fn states(seen: &Seen) -> Vec<(ModuleState, Option<f64>)> {
@@ -443,7 +460,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_runtime_shows_failed_and_allows_a_repair() {
+    fn a_failed_runtime_shows_failed_and_a_repair_downloads_only_what_is_damaged() {
         let fx = fixture();
         let dir = tempfile::tempdir().expect("dir");
         let (handle, seen) = start(&fx, dir.path());
@@ -462,6 +479,21 @@ mod tests {
             failed.modules[0].error.as_ref().map(|e| e.code.as_str()),
             Some("load_failed")
         );
+        // The files are whole: whoever uses them hears of them again, and nothing is downloaded.
+        let mut installed = handle.installed("face");
+        installed.borrow_and_update();
+        handle.install("face").expect("repair");
+        wait(&seen, |m| m.state == ModuleState::Ready);
+        assert_eq!(fx.fetcher.calls.load(Ordering::SeqCst), 3);
+        assert!(installed.has_changed().expect("the thread runs") && installed.borrow().is_some());
+
+        let library = installed.borrow().clone().expect("installed").library;
+        std::fs::write(&library, b"damaged").expect("write");
+        let failed = Runtime::Failed {
+            code: module_error::LOAD_FAILED,
+            message: "no dll".to_owned(),
+        };
+        handle.set_runtime("face", failed);
         handle.install("face").expect("repair");
         wait(&seen, |m| m.state == ModuleState::Ready);
         assert_eq!(fx.fetcher.calls.load(Ordering::SeqCst), 6);
@@ -519,10 +551,8 @@ mod tests {
         let seen: Seen = Arc::default();
         let sink = Arc::clone(&seen);
         let publish: PublishModules = Arc::new(move |p| sink.lock().expect("lock").push(p.clone()));
-        let open = |fx: &Fixture| {
-            Installer::open(dir.path().to_path_buf(), fx.package.clone(), fx.fetcher.clone()).expect("open")
-        };
-        let handle = spawn(vec![open(&one), open(&two)], publish).expect("spawn");
+        let installers = vec![open(dir.path(), &one), open(dir.path(), &two)];
+        let handle = spawn(installers, publish).expect("spawn");
         handle.install("browser").expect("install");
         let last = || seen.lock().expect("lock").last().cloned();
         let state = |index: usize| last().map(|p| p.modules[index].state);

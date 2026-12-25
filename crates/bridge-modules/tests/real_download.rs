@@ -13,14 +13,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use bridge_modules::{HttpsFetcher, Installer, Package, Platform, browser_package, face_package};
+use bridge_modules::{Fetcher, HttpsFetcher, Installer, Package, Platform, browser_package, face_package};
 
 #[allow(clippy::print_stderr)] // The time of the download is the point of running it by hand.
 fn download(package: Package, root: &Path) {
     let name = format!("{} for {:?}", package.id, package.platform);
     let total = package.size_bytes();
-    let fetcher = Arc::new(HttpsFetcher::new("test"));
-    let installer = Installer::open(root.to_path_buf(), package, fetcher).expect("open");
+    let fetcher: Arc<dyn Fetcher> = Arc::new(HttpsFetcher::new("test"));
+    let mut installers = Installer::open_all(root, vec![package], &fetcher).expect("open");
+    let installer = installers.remove(0);
     if installer.check().is_some() {
         eprintln!("{name}: installed already");
         return;
