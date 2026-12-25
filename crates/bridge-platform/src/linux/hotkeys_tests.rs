@@ -65,6 +65,8 @@ fn an_action_is_registered_when_the_system_names_keys_for_it() {
 #[derive(Clone, Default)]
 struct Portal {
     refuse: bool,
+    /// How long a session takes, as on Hyprland while a screen dialog is open.
+    wait: Duration,
     binds: Arc<AtomicUsize>,
     owner: Arc<Mutex<Option<String>>>,
 }
@@ -115,6 +117,7 @@ impl Portal {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> OwnedObjectPath {
+        tokio::time::sleep(self.wait).await;
         let sender = header.sender().expect("a sender").to_string();
         *self.owner.lock().expect("lock") = Some(sender.clone());
         let caller = sender.trim_start_matches(':').replace('.', "_");
@@ -251,5 +254,31 @@ async fn a_refusal_is_not_asked_about_again_until_switched_off_and_on() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     thread.set(&list);
     until("asked anew", || portal.binds.load(Ordering::SeqCst) == 2).await;
+    tokio::task::spawn_blocking(move || drop(thread)).await.expect("ended");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a session bus without a portal: just dbus-test"]
+async fn a_portal_that_is_busy_with_a_dialog_binds_the_shortcuts_later() {
+    let portal = Portal {
+        wait: ANSWER_TIMEOUT + Duration::from_secs(1),
+        ..Portal::default()
+    };
+    let _server = serve(portal.clone()).await;
+    let thread = tokio::task::spawn_blocking(|| PortalThread::start(Box::new(|_| {})))
+        .await
+        .expect("joined")
+        .expect("a portal");
+    thread.set(&[hotkey("scene.1", "Digit1")]);
+    tokio::time::sleep(SETTLE + ANSWER_TIMEOUT).await;
+    until("bound", || thread.current()[0].registered).await;
+    // Switched off while the next session waits: nothing is bound.
+    thread.set(&[]);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    thread.set(&[hotkey("scene.1", "Digit1")]);
+    tokio::time::sleep(SETTLE + Duration::from_millis(500)).await;
+    thread.set(&[]);
+    tokio::time::sleep(portal.wait).await;
+    assert_eq!(portal.binds.load(Ordering::SeqCst), 1);
     tokio::task::spawn_blocking(move || drop(thread)).await.expect("ended");
 }

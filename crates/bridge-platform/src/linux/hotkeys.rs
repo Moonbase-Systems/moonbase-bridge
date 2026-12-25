@@ -355,19 +355,17 @@ impl Worker {
             return true;
         }
         self.close().await;
-        let session = match tokio::time::timeout(
-            ANSWER_TIMEOUT,
-            self.portal.create_session(CreateSessionOptions::default()),
-        )
-        .await
-        {
-            Ok(Ok(session)) => session,
-            other => {
-                let error = other.map(|result| result.map(drop));
-                tracing::warn!(?error, "cannot make a shortcut session");
+        // No limit here either: the portal of Hyprland answers nobody while its screen dialog is open.
+        let work = self.portal.create_session(CreateSessionOptions::default());
+        let session = match unless_off(&mut self.wakes, &self.shared, work).await {
+            Waited::Done(Ok(session)) => session,
+            Waited::Done(Err(error)) => {
+                tracing::warn!(%error, "cannot make a shortcut session");
                 self.refused(&wanted);
                 return true;
             }
+            Waited::Off => return true,
+            Waited::Quit => return false,
         };
         let session = Arc::new(session);
         let closed = closed_of(Arc::clone(&session));
@@ -378,27 +376,16 @@ impl Worker {
                     .preferred_trigger(trigger(hotkey.chord).as_deref())
             })
             .collect();
-        let answer = {
-            let binding = async {
-                self.portal
-                    .bind_shortcuts(&session, &shortcuts, None, BindShortcutsOptions::default())
-                    .await?
-                    .response()
-            };
-            tokio::pin!(binding);
-            loop {
-                tokio::select! {
-                    answer = &mut binding => break Some(answer),
-                    wake = self.wakes.recv() => {
-                        if !matches!(wake, Some(Wake::Changed)) {
-                            break None;
-                        }
-                        if lock(&self.shared).wanted.is_empty() {
-                            break Some(Err(ashpd::Error::NoResponse));
-                        }
-                    }
-                }
-            }
+        let work = async {
+            self.portal
+                .bind_shortcuts(&session, &shortcuts, None, BindShortcutsOptions::default())
+                .await?
+                .response()
+        };
+        let answer = match unless_off(&mut self.wakes, &self.shared, work).await {
+            Waited::Done(answer) => Some(answer),
+            Waited::Off => Some(Err(ashpd::Error::NoResponse)),
+            Waited::Quit => None,
         };
         match answer {
             None => {
@@ -440,6 +427,35 @@ impl Worker {
             && catch_unwind(AssertUnwindSafe(|| (self.on_press)(index))).is_err()
         {
             tracing::error!("handling a global hotkey failed");
+        }
+    }
+}
+
+enum Waited<T> {
+    Done(T),
+    /// The hotkeys were switched off.
+    Off,
+    Quit,
+}
+
+/// Waits for `work` as long as it takes, unless the hotkeys are switched off or Bridge quits.
+async fn unless_off<T>(
+    wakes: &mut mpsc::UnboundedReceiver<Wake>,
+    shared: &Mutex<Shared>,
+    work: impl Future<Output = T>,
+) -> Waited<T> {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            done = &mut work => return Waited::Done(done),
+            wake = wakes.recv() => {
+                if !matches!(wake, Some(Wake::Changed)) {
+                    return Waited::Quit;
+                }
+                if lock(shared).wanted.is_empty() {
+                    return Waited::Off;
+                }
+            }
         }
     }
 }
