@@ -571,3 +571,7 @@ rtmp-play path=rtmp_path:
 # Play via HLS (lower latency tuning is server-side; good VLC fallback)
 rtmp-play-hls path=rtmp_path:
     ffplay -hide_banner "http://127.0.0.1:8888/{{ path }}/index.m3u8"
+
+# The audio tests of Linux on a private PipeWire and WirePlumber (needs both installed).
+pw-test:
+    tools/pw-test-env.sh cargo nextest run -p bridge-platform --locked --run-ignored ignored-only --test-threads 1 -E 'test(/::pw_tests::/)'
