@@ -14,6 +14,7 @@ pub(crate) mod hotkeys;
 mod pipewire_video;
 mod portal;
 mod portal_dbus;
+mod pw_audio;
 mod screen;
 mod tokens;
 
