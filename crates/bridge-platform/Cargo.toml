@@ -14,6 +14,7 @@ workspace = true
 
 [dependencies]
 bridge-contract.workspace = true
+bridge-pages.workspace = true
 bridge-project.workspace = true
 rtrb.workspace = true
 thiserror.workspace = true
@@ -70,7 +71,7 @@ futures-util.workspace = true
 ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "screencast", "global_shortcuts"] }
 # Ubuntu 24.04 ships PipeWire 1.0.5: never enable `v1_2_0`.
 pipewire = { version = "0.10.1", features = ["v1_0_0"] }
-rustix = { version = "1.1", features = ["time"] }
+rustix = { version = "1.1", features = ["process", "time"] }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 v4l = "0.14.0"
 zune-jpeg = "0.5.15"
@@ -86,6 +87,9 @@ image = { workspace = true, features = ["png"] }
 # The fake portal of the hotkey tests. The version `ashpd` uses.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 zbus = { version = "6", default-features = false, features = ["tokio"] }
+# A site with a certificate nobody trusts, for the rules of web pages.
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = ["Win32_System_Diagnostics_ToolHelp"] }

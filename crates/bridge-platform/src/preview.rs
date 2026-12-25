@@ -11,6 +11,10 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
+use crate::clock::MediaClock;
+use crate::frame::VideoFrame;
+use crate::live::LiveSink;
+
 /// How the small preview picture was produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewPath {
@@ -204,6 +208,45 @@ impl PreviewPace {
     /// Forgets the schedule. The next frame is due at once.
     pub fn reset(&mut self) {
         self.next = None;
+    }
+}
+
+/// Makes the preview pictures of a session whose frames are in memory.
+#[cfg_attr(windows, allow(dead_code, reason = "the frames of Windows stay on the GPU"))]
+#[derive(Debug, Default)]
+pub(crate) struct CpuPreview {
+    pace: PreviewPace,
+    /// The frame and width of the newest picture.
+    made: Option<(u64, u32)>,
+}
+
+#[cfg_attr(windows, allow(dead_code, reason = "the frames of Windows stay on the GPU"))]
+impl CpuPreview {
+    /// Publishes a picture of `frame` when a client wants one now. Offered the newest frame again,
+    /// it makes the picture a still source owes: such a source sends no further frame when a preview
+    /// starts to watch, or when its frame came too soon after the previous picture.
+    pub(crate) fn offer(&mut self, sink: &LiveSink, frame: &VideoFrame) {
+        let Some(demand) = sink.preview_demand() else {
+            return;
+        };
+        if self.made == Some((frame.seq, demand.width)) || !self.pace.take(Instant::now(), demand.fps) {
+            return;
+        }
+        let Some((width, height, rgba)) = frame.downscaled_rgba(demand.width) else {
+            return;
+        };
+        self.made = Some((frame.seq, demand.width));
+        sink.publish_preview(PreviewPicture {
+            seq: frame.seq,
+            captured_ns: frame.captured_ns,
+            ready_ns: MediaClock::now_ns(),
+            width,
+            height,
+            rgba,
+            gpu_resize_ns: 0,
+            readback_ns: 0,
+            path: PreviewPath::Cpu,
+        });
     }
 }
 
