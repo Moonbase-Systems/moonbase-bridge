@@ -36,3 +36,5 @@ lod = "lod"
 [default.extend-identifiers]
 # The buffer planes of the PipeWire crate.
 datas_mut = "datas_mut"
+datas = "datas"
+n_datas = "n_datas"

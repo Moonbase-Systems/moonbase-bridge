@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pipewire as pw;
+use pw::spa::buffer::meta::MetaVideoCrop;
 use pw::spa::buffer::{ChunkFlags, DataType};
 use pw::spa::param::ParamType;
 use pw::spa::param::format::{FormatProperties, MediaSubtype, MediaType};
@@ -164,11 +165,11 @@ fn listen(
                 if format.get().is_none() {
                     return;
                 }
-                let buffers = serialize(&buffers_param());
-                let Some(mut buffers) = Pod::from_bytes(&buffers).map(|pod| [pod]) else {
+                let (buffers, crop) = (serialize(&buffers_param()), serialize(&crop_param()));
+                let (Some(buffers), Some(crop)) = (Pod::from_bytes(&buffers), Pod::from_bytes(&crop)) else {
                     return;
                 };
-                if let Err(error) = stream.update_params(&mut buffers) {
+                if let Err(error) = stream.update_params(&mut [buffers, crop]) {
                     failure.set(format!("cannot ask for buffers: {error}"));
                 }
             }
@@ -201,6 +202,17 @@ fn process(stream: &pw::stream::Stream, format: Format, output: &Output) {
     let Some(mut buffer) = newest else {
         return;
     };
+    // Mutter sends a window in a buffer of the monitor's size and says here where the window is.
+    let crop = buffer.find_meta::<MetaVideoCrop>().map(|crop| {
+        let region = crop.meta_region();
+        let (position, size) = (region.position(), region.size());
+        Region {
+            x: position.x,
+            y: position.y,
+            width: size.width,
+            height: size.height,
+        }
+    });
     let Some(data) = buffer.datas_mut().first_mut() else {
         return;
     };
@@ -216,9 +228,51 @@ fn process(stream: &pw::stream::Stream, format: Format, output: &Output) {
         return;
     };
     // `None` for a buffer of the previous size, while the size changes.
-    if let Some(bgra) = xrgb_to_bgra(format.width, format.height, stride, bytes, format.swap_rb) {
-        output.frame(format.width, format.height, bgra);
+    if let Some((width, height, bgra)) = picture(format, stride, bytes, crop) {
+        output.frame(width, height, bgra);
     }
+}
+
+/// The part of a buffer that holds the picture, as `SPA_META_VideoCrop` gives it.
+#[derive(Debug, Clone, Copy)]
+struct Region {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+impl Region {
+    /// Its left and top edge, when it is not empty and lies inside a `width` by `height` frame.
+    fn inside(self, width: u32, height: u32) -> Option<(u32, u32)> {
+        let (x, y) = (u32::try_from(self.x).ok()?, u32::try_from(self.y).ok()?);
+        let fits =
+            |start: u32, length: u32, side: u32| length > 0 && start.checked_add(length).is_some_and(|end| end <= side);
+        (fits(x, self.width, width) && fits(y, self.height, height)).then_some((x, y))
+    }
+}
+
+/// The picture of one buffer as tight BGRA: the `crop` region when there is a usable one, else
+/// the whole frame. One pass over the bytes. `None` when `bytes` are too short.
+fn picture(format: Format, stride: usize, bytes: &[u8], crop: Option<Region>) -> Option<(u32, u32, Vec<u8>)> {
+    // Before the crop: a buffer of another size than the format says is not read at all.
+    let row = (format.width as usize).checked_mul(4)?;
+    let whole = stride
+        .checked_mul(format.height.checked_sub(1)? as usize)?
+        .checked_add(row)?;
+    if stride < row || bytes.len() < whole {
+        return None;
+    }
+    let cropped = crop.and_then(|crop| {
+        let (x, y) = crop.inside(format.width, format.height)?;
+        let start = (y as usize)
+            .checked_mul(stride)?
+            .checked_add((x as usize).checked_mul(4)?)?;
+        Some((start, crop.width, crop.height))
+    });
+    let (start, width, height) = cropped.unwrap_or((0, format.width, format.height));
+    let bgra = xrgb_to_bgra(width, height, stride, bytes.get(start..)?, format.swap_rb)?;
+    Some((width, height, bgra))
 }
 
 fn parse_format(param: &Pod) -> Option<Format> {
@@ -317,9 +371,102 @@ fn buffers_param() -> Object {
     }
 }
 
+/// The metadata with the region of the picture. Without asking for it the buffers carry none.
+fn crop_param() -> Object {
+    let size = size_of::<pw::spa::sys::spa_meta_region>();
+    Object {
+        type_: SpaTypes::ObjectParamMeta.as_raw(),
+        id: ParamType::Meta.as_raw(),
+        properties: vec![
+            Property::new(
+                pw::spa::sys::SPA_PARAM_META_type,
+                Value::Id(Id(pw::spa::sys::SPA_META_VideoCrop)),
+            ),
+            Property::new(
+                pw::spa::sys::SPA_PARAM_META_size,
+                Value::Int(i32::try_from(size).unwrap_or(i32::MAX)),
+            ),
+        ],
+    }
+}
+
 /// The bytes of a parameter. Writing into memory does not fail.
 fn serialize(object: &Object) -> Vec<u8> {
     PodSerializer::serialize(Cursor::new(Vec::new()), &Value::Object(object.clone()))
         .map(|(cursor, _)| cursor.into_inner())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 6 by 4 pixels with rows of 32 bytes; blue is the column, green the row.
+    fn buffer() -> (Format, Vec<u8>) {
+        let mut bytes = vec![0xee; 32 * 4];
+        for (y, row) in (0_u8..).zip(bytes.chunks_mut(32)) {
+            for (x, pixel) in (0_u8..6).zip(row.chunks_mut(4)) {
+                pixel.copy_from_slice(&[x, y, 7, 0]);
+            }
+        }
+        let format = Format {
+            width: 6,
+            height: 4,
+            swap_rb: false,
+        };
+        (format, bytes)
+    }
+
+    fn expected(xs: std::ops::Range<u8>, ys: std::ops::Range<u8>) -> Vec<u8> {
+        ys.flat_map(|y| xs.clone().flat_map(move |x| [x, y, 7, 255])).collect()
+    }
+
+    const fn region(x: i32, y: i32, width: u32, height: u32) -> Region {
+        Region { x, y, width, height }
+    }
+
+    #[test]
+    fn a_region_is_cut_out_of_padded_rows() {
+        let (format, bytes) = buffer();
+        let got = picture(format, 32, &bytes, Some(region(2, 1, 3, 2))).unwrap();
+        assert_eq!(got, (3, 2, expected(2..5, 1..3)));
+    }
+
+    #[test]
+    fn a_region_may_reach_the_edges() {
+        let (format, bytes) = buffer();
+        let corner = picture(format, 32, &bytes, Some(region(4, 3, 2, 1))).unwrap();
+        assert_eq!(corner, (2, 1, expected(4..6, 3..4)));
+        // The last row of a buffer needs no padding.
+        let tight = &bytes[..32 * 3 + 24];
+        assert_eq!(picture(format, 32, tight, Some(region(4, 3, 2, 1))).unwrap(), corner);
+    }
+
+    #[test]
+    fn without_a_usable_region_the_whole_frame_is_copied() {
+        let (format, bytes) = buffer();
+        let whole = (6, 4, expected(0..6, 0..4));
+        for crop in [
+            None,
+            Some(region(0, 0, 0, 0)),
+            Some(region(1, 1, 0, 2)),
+            Some(region(1, 1, 2, 0)),
+            Some(region(-1, 0, 3, 3)),
+            Some(region(0, -1, 3, 3)),
+            Some(region(4, 0, 3, 2)),
+            Some(region(0, 3, 2, 2)),
+            Some(region(6, 4, 1, 1)),
+            Some(region(0, 0, 7, 4)),
+            Some(region(1, 0, u32::MAX, 1)),
+        ] {
+            assert_eq!(picture(format, 32, &bytes, crop).unwrap(), whole, "{crop:?}");
+        }
+    }
+
+    #[test]
+    fn a_short_buffer_gives_nothing_even_when_the_region_would_fit() {
+        let (format, bytes) = buffer();
+        assert_eq!(picture(format, 32, &bytes[..100], Some(region(0, 0, 2, 2))), None);
+        assert_eq!(picture(format, 20, &bytes, None), None);
+    }
 }

@@ -4,6 +4,8 @@
 //! be private to the test: `BRIDGE_PIPEWIRE_TEST=1 cargo nextest run -p bridge-platform
 //! --run-ignored only -E 'test(pipewire)'`.
 
+#![allow(unsafe_code, reason = "the test source writes the metadata pipewire-rs only reads")]
+
 use std::cell::Cell;
 use std::io::Cursor;
 use std::rc::Rc;
@@ -30,6 +32,8 @@ struct Picture {
     width: u32,
     height: u32,
     format: VideoFormat,
+    /// `SPA_META_VideoCrop` of every buffer: x, y, width and height.
+    crop: Option<(i32, i32, u32, u32)>,
 }
 
 impl Picture {
@@ -39,12 +43,17 @@ impl Picture {
     }
 }
 
-/// Red, green, blue of the left and the right half.
-const LEFT: [u8; 3] = [200, 120, 30];
-const RIGHT: [u8; 3] = [10, 220, 90];
+/// Red, green and blue of the pixel at `x, y`. They differ along both axes, so a picture cut at
+/// the wrong place does not pass.
+fn colour(x: u32, y: u32) -> [u8; 3] {
+    let low = |value: u32| value.to_le_bytes()[0];
+    [200, low(x), low(y)]
+}
 
 enum Command {
     Change(Picture),
+    /// Only the metadata changes: no new format.
+    Crop(Option<(i32, i32, u32, u32)>),
     Stop,
 }
 
@@ -69,6 +78,10 @@ impl VideoSource {
 
     fn change(&self, picture: Picture) {
         assert!(self.commands.send(Command::Change(picture)).is_ok());
+    }
+
+    fn crop(&self, crop: Option<(i32, i32, u32, u32)>) {
+        assert!(self.commands.send(Command::Crop(crop)).is_ok());
     }
 
     fn stop(&mut self) {
@@ -133,22 +146,85 @@ fn buffers_of(picture: Picture) -> Vec<u8> {
     })
 }
 
+fn crop_meta() -> Vec<u8> {
+    let size = size_of::<pw::spa::sys::spa_meta_region>();
+    pod(Object {
+        type_: SpaTypes::ObjectParamMeta.as_raw(),
+        id: ParamType::Meta.as_raw(),
+        properties: vec![
+            Property::new(
+                pw::spa::sys::SPA_PARAM_META_type,
+                Value::Id(Id(pw::spa::sys::SPA_META_VideoCrop)),
+            ),
+            Property::new(
+                pw::spa::sys::SPA_PARAM_META_size,
+                Value::Int(i32::try_from(size).unwrap()),
+            ),
+        ],
+    })
+}
+
+/// Writes the crop region into the metadata of `buffer`. Zeros mean none.
+///
+/// # Safety
+///
+/// `buffer` is a dequeued buffer of the stream that has not been queued again.
+unsafe fn write_crop(buffer: *mut pw::sys::pw_buffer, crop: Option<(i32, i32, u32, u32)>) {
+    let (x, y, width, height) = crop.unwrap_or_default();
+    // SAFETY: the caller owns the buffer, and `PipeWire` returns either a null pointer or a
+    // pointer to metadata of at least the size asked for.
+    unsafe {
+        let meta = pw::spa::sys::spa_buffer_find_meta_data(
+            (*buffer).buffer,
+            pw::spa::sys::SPA_META_VideoCrop,
+            size_of::<pw::spa::sys::spa_meta_region>(),
+        )
+        .cast::<pw::spa::sys::spa_meta_region>();
+        if let Some(meta) = meta.as_mut() {
+            meta.region.position.x = x;
+            meta.region.position.y = y;
+            meta.region.size.width = width;
+            meta.region.size.height = height;
+        }
+    }
+}
+
 fn fill(stream: &pw::stream::Stream, picture: Picture) {
-    let Some(mut buffer) = stream.dequeue_buffer() else {
+    // SAFETY: the buffer is queued again below, on every path.
+    let raw = unsafe { stream.dequeue_raw_buffer() };
+    if raw.is_null() {
         return;
-    };
-    let Some(data) = buffer.datas_mut().first_mut() else {
-        return;
+    }
+    // SAFETY: `raw` was just dequeued and is not queued yet.
+    unsafe {
+        write_crop(raw, picture.crop);
+        paint(raw, picture);
+        stream.queue_raw_buffer(raw);
+    }
+}
+
+/// # Safety
+///
+/// As [`write_crop`].
+unsafe fn paint(buffer: *mut pw::sys::pw_buffer, picture: Picture) {
+    // SAFETY: a dequeued buffer has a `spa_buffer` with `n_datas` planes, and `Data` is a
+    // transparent wrapper of `spa_data`.
+    let data = unsafe {
+        let spa = (*buffer).buffer;
+        if (*spa).n_datas == 0 {
+            return;
+        }
+        &mut *(*spa).datas.cast::<pw::spa::buffer::Data>()
     };
     let size = picture.stride() * picture.height as usize;
     let Some(bytes) = data.data().filter(|bytes| bytes.len() >= size) else {
         return;
     };
     let swap = picture.format == VideoFormat::BGRx;
-    for row in bytes[..size].chunks_mut(picture.stride()) {
+    for (y, row) in (0_u32..).zip(bytes[..size].chunks_mut(picture.stride())) {
         row.fill(0xab);
-        for (x, pixel) in row[..picture.width as usize * 4].chunks_mut(4).enumerate() {
-            let [red, green, blue] = if x < picture.width as usize / 2 { LEFT } else { RIGHT };
+        for (x, pixel) in (0_u32..).zip(row[..picture.width as usize * 4].chunks_mut(4)) {
+            let [red, green, blue] = colour(x, y);
             let ordered = if swap { [blue, green, red] } else { [red, green, blue] };
             pixel[..3].copy_from_slice(&ordered);
             pixel[3] = 0;
@@ -195,8 +271,9 @@ fn produce(picture: Picture, commands: pw::channel::Receiver<Command>, ready: mp
                 };
                 let mut info = VideoInfoRaw::new();
                 info.parse(param).unwrap();
-                let buffers = buffers_of(current.get());
-                stream.update_params(&mut [Pod::from_bytes(&buffers).unwrap()]).unwrap();
+                let (buffers, crop) = (buffers_of(current.get()), crop_meta());
+                let mut params = [Pod::from_bytes(&buffers).unwrap(), Pod::from_bytes(&crop).unwrap()];
+                stream.update_params(&mut params).unwrap();
             }
         })
         .process({
@@ -236,6 +313,7 @@ fn produce(picture: Picture, commands: pw::channel::Receiver<Command>, ready: mp
                 let offer = format_of(picture);
                 stream.update_params(&mut [Pod::from_bytes(&offer).unwrap()]).unwrap();
             }
+            Command::Crop(crop) => current.set(Picture { crop, ..current.get() }),
             Command::Stop => main_loop.quit(),
         }
     });
@@ -248,28 +326,36 @@ fn enabled() -> bool {
 
 /// Waits for a frame of `picture` and checks every pixel.
 fn expect(source: &LiveSource, picture: Picture) {
+    expect_region(source, picture, (0, 0, picture.width, picture.height));
+}
+
+/// Waits for a frame that shows the region `x, y, width, height` of `picture`.
+fn expect_region(source: &LiveSource, picture: Picture, (x, y, width, height): (u32, u32, u32, u32)) {
     wait_until(|| {
         assert!(
             !matches!(*source.status.borrow(), LiveStatus::Failed(_)),
             "{:?}",
             *source.status.borrow()
         );
-        source
-            .frames
-            .borrow()
-            .as_ref()
-            .is_some_and(|frame| (frame.width, frame.height) == (picture.width, picture.height))
+        source.frames.borrow().as_ref().is_some_and(|frame| {
+            let FramePixels::Cpu { data, .. } = &frame.pixels else {
+                return false;
+            };
+            // The first colour tells two regions of one size apart.
+            let [red, green, blue] = colour(x, y);
+            (frame.width, frame.height) == (width, height) && data[..3] == [blue, green, red]
+        })
     });
     let frame = source.frames.borrow().clone().unwrap();
     let FramePixels::Cpu { data, planes, .. } = &frame.pixels else {
         panic!("not in memory");
     };
-    assert_eq!(planes[0].stride, picture.width as usize * 4);
-    assert_eq!(data.len(), (picture.width * picture.height) as usize * 4);
-    for (index, pixel) in data.chunks(4).enumerate() {
-        let left = index % (picture.width as usize) < picture.width as usize / 2;
-        let [red, green, blue] = if left { LEFT } else { RIGHT };
-        assert_eq!(pixel, [blue, green, red, 255], "pixel {index}");
+    assert_eq!(planes[0].stride, width as usize * 4);
+    assert_eq!(data.len(), (width * height) as usize * 4);
+    for (index, pixel) in (0_u32..).zip(data.chunks(4)) {
+        let (column, row) = (index % width, index / width);
+        let [red, green, blue] = colour(x + column, y + row);
+        assert_eq!(pixel, [blue, green, red, 255], "pixel {column},{row} of {picture:?}");
     }
 }
 
@@ -286,6 +372,7 @@ const FIRST: Picture = Picture {
     width: 322,
     height: 182,
     format: VideoFormat::BGRx,
+    crop: None,
 };
 
 #[test]
@@ -306,10 +393,37 @@ fn pipewire_frames_keep_their_colours_across_a_change_of_size() {
         width: 640,
         height: 360,
         format: VideoFormat::RGBx,
+        crop: None,
     };
     source.change(second);
     expect(&live, second);
     drop(session);
+}
+
+#[test]
+#[ignore = "needs PipeWire and BRIDGE_PIPEWIRE_TEST"]
+fn pipewire_frames_are_cut_to_the_crop_region_as_it_changes() {
+    if !enabled() {
+        return;
+    }
+    let first = Picture {
+        crop: Some((10, 20, 200, 100)),
+        ..FIRST
+    };
+    let source = VideoSource::start(first);
+    let (_session, live, _, _) = capture(&source);
+    expect_region(&live, first, (10, 20, 200, 100));
+    // Moved, resized, to the far edge, outside and gone, all in one format.
+    source.crop(Some((31, 7, 200, 100)));
+    expect_region(&live, first, (31, 7, 200, 100));
+    source.crop(Some((222, 82, 100, 100)));
+    expect_region(&live, first, (222, 82, 100, 100));
+    source.crop(Some((300, 100, 100, 100)));
+    expect(&live, first);
+    source.crop(Some((5, 5, 64, 48)));
+    expect_region(&live, first, (5, 5, 64, 48));
+    source.crop(None);
+    expect(&live, first);
 }
 
 #[test]
