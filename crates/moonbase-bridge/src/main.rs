@@ -5,6 +5,8 @@
 // Release builds on Windows start without a console window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod arenas;
 mod benchmark;
 mod cli;
 mod desktop;
@@ -1364,8 +1366,15 @@ async fn choose_output(
     }
 }
 
+fn main() -> Result<()> {
+    // Before the runtime starts its threads.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    arenas::limit();
+    start()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn start() -> Result<()> {
     let cli = Cli::parse();
     let log_dir = cli.log_dir.clone().map_or_else(logging::default_log_dir, Ok)?;
     let _log_guard = logging::init(&log_dir, &cli.log_filter)?;

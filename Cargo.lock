@@ -1991,6 +1991,7 @@ dependencies = [
  "bridge-tray",
  "clap",
  "directories",
+ "libc",
  "serde_json",
  "sysinfo",
  "tempfile",
