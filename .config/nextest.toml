@@ -6,6 +6,8 @@ slow-timeout = { period = "10s", terminate-after = 6 }
 # the whole desktop, and running out can freeze the screen.
 [test-groups]
 gpu = { max-threads = 2 }
+# Each test of the browser engine starts a browser of its own, and some measure time.
+browser = { max-threads = 2 }
 
 [[profile.default.overrides]]
 filter = """
@@ -19,6 +21,11 @@ test-group = "gpu"
 [[profile.default.overrides]]
 filter = "package(/^bridge-(render|encoder)$/) & binary(recovery)"
 threads-required = 2
+
+[[profile.default.overrides]]
+filter = "package(bridge-platform) & test(/linux::browser_(rules_)?tests::/)"
+test-group = "browser"
+slow-timeout = { period = "60s", terminate-after = 2 }
 
 [profile.ci]
 fail-fast = false

@@ -21,6 +21,8 @@ mod audio_output;
 mod audio_output_fake;
 mod audio_thread;
 mod browser;
+#[cfg(any(windows, target_os = "linux"))]
+mod browser_data;
 mod browser_life;
 mod browser_runtime;
 mod camera;
@@ -65,7 +67,7 @@ pub use browser::{
     AddressError, BROWSER_CRASHED, BrowserKey, BrowserSettings, MAX_ADDRESS_LEN, MAX_PAGE_SIDE, PAGE_FAILED,
     PageAddress, check_address, check_frame_address, page_size, pages_fit, process_failure,
 };
-pub use browser_runtime::browser_runtime_installed;
+pub use browser_runtime::check_browser_engine;
 pub use camera::{CameraFormat, CameraMode, CameraRequest, nv12_to_bgra, pick_mode, yuy2_to_bgra};
 pub use clock::{MediaClock, Tick, TickHint};
 pub use film::{FilmAction, FilmHold, FilmShared, FilmState};
@@ -208,7 +210,7 @@ pub fn system_sessions_with(slot: GpuShareSlot) -> Box<dyn SessionFactory> {
     #[cfg(target_os = "linux")]
     {
         let _ = slot;
-        Box::new(linux::LinuxSessions)
+        Box::new(linux::LinuxSessions::default())
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
@@ -221,7 +223,7 @@ pub fn system_sessions_with(slot: GpuShareSlot) -> Box<dyn SessionFactory> {
 /// Without one, a browser source fails as unsupported.
 #[cfg_attr(
     not(windows),
-    allow(clippy::needless_pass_by_value, reason = "Windows keeps the settings")
+    allow(clippy::needless_pass_by_value, reason = "Windows keeps the slot")
 )]
 pub fn system_sessions_with_browser(slot: GpuShareSlot, browser: BrowserSettings) -> Box<dyn SessionFactory> {
     #[cfg(windows)]
@@ -230,8 +232,8 @@ pub fn system_sessions_with_browser(slot: GpuShareSlot, browser: BrowserSettings
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = (slot, browser);
-        Box::new(linux::LinuxSessions)
+        let _ = slot;
+        Box::new(linux::LinuxSessions::default().with_browser(browser))
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
