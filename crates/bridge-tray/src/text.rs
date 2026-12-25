@@ -55,6 +55,13 @@ pub const KEYS: &[&str] = &[
     "notice.start_failed.title",
     "notice.start_failed.port",
     "notice.start_failed.other",
+    "autostart.linux",
+    "notice.update_found.linux",
+    "notice.already_running.linux",
+    "confirm.menu.info",
+    "confirm.menu.quit",
+    "confirm.menu.restart",
+    "confirm.menu.notice",
 ];
 
 /// Text for `key` in `language`; empty when the key is unknown.
@@ -151,6 +158,17 @@ pub fn english(key: &str) -> Option<&'static str> {
             "Port {port} is in use by another program. Close it or start Bridge on another port."
         }
         "notice.start_failed.other" => "An error occurred while starting. Details are in the logs folder.",
+        "autostart.linux" => "Start at login",
+        "notice.update_found.linux" => {
+            "Version {version} is out. Open the menu of the MoonBase Bridge icon to get it from the website."
+        }
+        "notice.already_running.linux" => "MoonBase Bridge is already running.",
+        "confirm.menu.info" => "A stream or recording is in progress",
+        "confirm.menu.quit" => "Cut it off and quit",
+        "confirm.menu.restart" => "Cut it off and restart",
+        "confirm.menu.notice" => {
+            "A stream or recording is in progress. To cut it off, open the menu again and confirm there."
+        }
         _ => return None,
     })
 }
