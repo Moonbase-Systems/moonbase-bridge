@@ -62,11 +62,15 @@ struct Format {
 /// Whether the source went quiet after it changed its size.
 ///
 /// The portal of Hyprland (seen in 1.5.0) stops for good when a window changes its size while a
-/// frame of it is copied. A stream that is paused and started again makes it go on. A still window
-/// sends nothing either, so this is done once after a change of size and never without one.
+/// frame of it is copied. A stream that is paused and started again makes it go on. GNOME (seen in
+/// 50.1) may leave a window as it was half way through the animation of its new size, until the
+/// window draws again; the pause brings the finished picture. A still window sends nothing either,
+/// so this is done once after a change of size and never without one.
 #[derive(Debug, Default)]
 struct ResizeWatch {
     size: Option<(u32, u32)>,
+    /// The size of the newest picture. Mutter keeps the size of the format and changes only this.
+    shown: Option<(u32, u32)>,
     /// The change or the newest picture after it.
     since: Option<Instant>,
 }
@@ -78,8 +82,9 @@ impl ResizeWatch {
         }
     }
 
-    fn picture(&mut self, now: Instant) {
-        if self.since.is_some() {
+    fn picture(&mut self, size: (u32, u32), now: Instant) {
+        let changed = self.shown.replace(size).is_some_and(|old| old != size);
+        if changed || self.since.is_some() {
             self.since = Some(now);
         }
     }
@@ -288,17 +293,17 @@ fn listen(
             let output = Arc::clone(output);
             let resize = Rc::clone(resize);
             move |stream, ()| {
-                if let Some(format) = format.get() {
-                    resize.borrow_mut().picture(Instant::now());
-                    process(stream, format, &output);
+                if let Some(size) = format.get().and_then(|format| process(stream, format, &output)) {
+                    resize.borrow_mut().picture(size, Instant::now());
                 }
             }
         })
         .register()
 }
 
-/// Copies the newest buffer that holds a picture. Buffers go back to `PipeWire` when dropped.
-fn process(stream: &pw::stream::Stream, format: Format, output: &Output) {
+/// Copies the newest buffer that holds a picture, and says the size of that picture. Buffers go
+/// back to `PipeWire` when dropped.
+fn process(stream: &pw::stream::Stream, format: Format, output: &Output) -> Option<(u32, u32)> {
     let mut newest = None;
     while let Some(mut buffer) = stream.dequeue_buffer() {
         // A buffer without a picture (only metadata) must not replace one with a picture.
@@ -310,9 +315,7 @@ fn process(stream: &pw::stream::Stream, format: Format, output: &Output) {
             newest = Some(buffer);
         }
     }
-    let Some(mut buffer) = newest else {
-        return;
-    };
+    let mut buffer = newest?;
     // Mutter sends a window in a buffer of the monitor's size and says here where the window is.
     let crop = buffer.find_meta::<MetaVideoCrop>().map(|crop| {
         let region = crop.meta_region();
@@ -324,24 +327,18 @@ fn process(stream: &pw::stream::Stream, format: Format, output: &Output) {
             height: size.height,
         }
     });
-    let Some(data) = buffer.datas_mut().first_mut() else {
-        return;
-    };
+    let data = buffer.datas_mut().first_mut()?;
     let offset = data.chunk().offset() as usize;
     let stride = usize::try_from(data.chunk().stride())
         .ok()
         .filter(|stride| *stride > 0)
         .unwrap_or(format.width as usize * 4);
-    let Some(bytes) = data.data() else {
-        return;
-    };
-    let Some(bytes) = bytes.get(offset % bytes.len().max(1)..) else {
-        return;
-    };
+    let bytes = data.data()?;
+    let bytes = bytes.get(offset % bytes.len().max(1)..)?;
     // `None` for a buffer of the previous size, while the size changes.
-    if let Some((width, height, bgra)) = picture(format, stride, bytes, crop) {
-        output.frame(width, height, bgra);
-    }
+    let (width, height, bgra) = picture(format, stride, bytes, crop)?;
+    output.frame(width, height, bgra);
+    Some((width, height))
 }
 
 /// The part of a buffer that holds the picture, as `SPA_META_VideoCrop` gives it.
@@ -523,10 +520,16 @@ mod tests {
         assert!(!watch.quiet(at(9000)), "the same size is no change");
         watch.format((640, 480), at(9000));
         assert!(!watch.quiet(at(9900)));
-        watch.picture(at(9900));
+        watch.picture((640, 480), at(9900));
         assert!(!watch.quiet(at(10_800)), "a picture starts the wait again");
         assert!(watch.quiet(at(10_900)));
         assert!(!watch.quiet(at(20_000)), "a still source is woken only once");
+        // Mutter: the format stays, the part with the window grows.
+        watch.picture((640, 480), at(20_000));
+        assert!(!watch.quiet(at(29_000)), "a picture of the same size is no change");
+        watch.picture((600, 400), at(29_000));
+        assert!(!watch.quiet(at(29_900)));
+        assert!(watch.quiet(at(30_000)));
     }
 
     /// 6 by 4 pixels with rows of 32 bytes; blue is the column, green the row.
