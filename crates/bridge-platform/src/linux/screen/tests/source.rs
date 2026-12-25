@@ -441,6 +441,50 @@ fn pipewire_source_that_goes_away_is_a_lost_device_and_keeps_the_token() {
     wait_until(|| portal.open_sessions() == 0);
 }
 
+/// The session manager of the private daemon, stopped until this is dropped, so that no policy
+/// helps Bridge.
+struct FrozenManager(String);
+
+impl FrozenManager {
+    /// `None` outside `tools/pw-test-env.sh`: the manager of a desktop is left alone.
+    fn freeze() -> Option<Self> {
+        std::env::var_os("BRIDGE_PIPEWIRE_PRIVATE")?;
+        let manager = Self(std::env::var("BRIDGE_PIPEWIRE_MANAGER").expect("the manager of the private daemon"));
+        manager.signal("-STOP");
+        Some(manager)
+    }
+
+    fn signal(&self, signal: &str) {
+        let sent = std::process::Command::new("kill").args([signal, &self.0]).status();
+        assert!(sent.is_ok_and(|status| status.success()), "kill {signal}");
+    }
+}
+
+impl Drop for FrozenManager {
+    fn drop(&mut self) {
+        self.signal("-CONT");
+    }
+}
+
+#[test]
+#[ignore = "needs PipeWire and BRIDGE_PIPEWIRE_TEST"]
+fn pipewire_source_that_goes_away_is_noticed_without_the_session_manager() {
+    if !enabled() {
+        return;
+    }
+    let mut source = VideoSource::start(FIRST);
+    let (_session, live, portal, tokens) = capture(&source);
+    expect(&live, FIRST);
+    let Some(_frozen) = FrozenManager::freeze() else {
+        return;
+    };
+    source.stop();
+    assert_eq!(failure_of(&live), source_error_code::DEVICE_LOST);
+    assert!(live.frames.borrow().is_none());
+    assert!(tokens.get("portal:a").is_some());
+    wait_until(|| portal.open_sessions() == 0);
+}
+
 #[test]
 #[ignore = "needs PipeWire and BRIDGE_PIPEWIRE_TEST"]
 fn pipewire_stream_of_a_stopped_share_fails_and_forgets_the_token() {

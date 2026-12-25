@@ -53,7 +53,11 @@ for _ in $(seq 50); do
 done
 wireplumber >> "$BRIDGE_PIPEWIRE_LOG" 2>&1 &
 manager=$!
+# A test freezes the session manager to see what Bridge notices on its own.
+export BRIDGE_PIPEWIRE_MANAGER=$manager
 stop() {
+  # A test that died may have left the manager frozen.
+  kill -CONT "$manager" 2> /dev/null || true
   kill "$manager" "$daemon" 2> /dev/null || true
   wait "$manager" "$daemon" 2> /dev/null || true
 }

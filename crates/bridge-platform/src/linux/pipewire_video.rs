@@ -2,6 +2,10 @@
 //! `VideoModifier`, so mutter, `KWin` and the wlroots portal send memory.
 //!
 //! A still screen sends no frames, which is not an error: there is no timeout.
+//!
+//! A source that goes away is seen in the registry. The session manager usually disconnects the
+//! stream then, but it is not sure to: without that the last picture would stay for ever. The
+//! state of the stream and its link say nothing here, as a still screen looks the same.
 
 use std::cell::{Cell, RefCell};
 use std::io::Cursor;
@@ -20,6 +24,7 @@ use pw::spa::pod::serialize::PodSerializer;
 use pw::spa::pod::{ChoiceValue, Object, Pod, Property, Value};
 use pw::spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Direction, Fraction, Id, Rectangle, SpaTypes};
 use pw::stream::{StreamFlags, StreamState};
+use pw::types::ObjectType;
 
 use super::screen::Output;
 use crate::frame::xrgb_to_bgra;
@@ -65,6 +70,32 @@ impl Failure {
     }
 }
 
+/// Whether the node of the source was there and is gone.
+#[derive(Debug, Clone, Copy)]
+struct SourceWatch {
+    node: u32,
+    seen: bool,
+}
+
+impl SourceWatch {
+    const fn added(&mut self, id: u32, is_node: bool) {
+        if id == self.node && is_node {
+            self.seen = true;
+        }
+    }
+
+    /// Whether this removal is the loss of the source. A node the registry never showed (a
+    /// portal shows only what it allows) is not one, and a later object with the same id is not
+    /// the source.
+    const fn removed(&mut self, id: u32) -> bool {
+        let lost = self.seen && id == self.node;
+        if lost {
+            self.seen = false;
+        }
+        lost
+    }
+}
+
 /// Reads the stream into `output` until [`Quit`] (`Ok`) or until it fails (`Err`, the reason).
 pub(super) fn run(source: Source, quit: pw::channel::Receiver<Quit>, output: &Arc<Output>) -> Result<(), String> {
     pw::init();
@@ -93,6 +124,32 @@ pub(super) fn run(source: Source, quit: pw::channel::Receiver<Quit>, output: &Ar
                 if id == pw::core::PW_ID_CORE {
                     failure.set(format!("PipeWire: {message}"));
                 }
+            }
+        })
+        .register();
+    let registry = core.get_registry_rc().map_err(text)?;
+    let watch = Rc::new(Cell::new(SourceWatch {
+        node: source.node,
+        seen: false,
+    }));
+    let _globals = registry
+        .add_listener_local()
+        .global({
+            let watch = Rc::clone(&watch);
+            move |global| {
+                let mut state = watch.get();
+                state.added(global.id, global.type_ == ObjectType::Node);
+                watch.set(state);
+            }
+        })
+        .global_remove({
+            let failure = failure.clone();
+            move |id| {
+                let mut state = watch.get();
+                if state.removed(id) {
+                    failure.set("its source is gone".to_owned());
+                }
+                watch.set(state);
             }
         })
         .register();
@@ -423,6 +480,23 @@ mod tests {
 
     const fn region(x: i32, y: i32, width: u32, height: u32) -> Region {
         Region { x, y, width, height }
+    }
+
+    #[test]
+    fn only_a_source_that_was_seen_can_be_lost() {
+        let mut watch = SourceWatch { node: 7, seen: false };
+        // Never shown: not lost.
+        assert!(!watch.removed(7));
+        // An object of another kind, or another node, is not the source.
+        watch.added(7, false);
+        watch.added(8, true);
+        assert!(!watch.removed(7) && !watch.removed(8));
+        watch.added(7, true);
+        assert!(!watch.removed(8));
+        assert!(watch.removed(7));
+        // The id is used again.
+        watch.added(7, false);
+        assert!(!watch.removed(7));
     }
 
     #[test]
