@@ -320,7 +320,11 @@ export function descendants(rows, root) {
   return rows.filter((row) => found.has(row.pid));
 }
 
-export const isBrowserProcess = (row) => row.name.toLowerCase() === 'msedgewebview2.exe';
+// WebView2 on Windows. On Linux every process of the engine is Bridge's helper. The program comes from the
+// command line there, because the name in /proc is cut to 15 characters. Chromium writes the command lines
+// of its children anew, with spaces between the arguments, so the program ends at the first ` --`.
+export const isBrowserProcess = (row) =>
+  row.name.toLowerCase() === 'msedgewebview2.exe' || /^\/.*\/moonbase-bridge-browser$/.test(row.command.split(' --')[0]);
 export const processType = (row) => (/--type=([\w-]+)/.exec(row.command)?.[1] ?? 'browser');
 
 // The processes of the page itself (not the browser, the GPU or the network).

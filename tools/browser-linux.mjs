@@ -21,10 +21,9 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { CELL_ROW, PATCH_ROW, SIZE, BG_HEX, judgePatches, judgeToken, pageHtml, readFrame } from './browser-check.mjs';
+import { CELL_ROW, PATCH_ROW, SIZE, BG_HEX, judgePatches, judgeToken, pageHtml, readFrame, descendants, isBrowserProcess, processType } from './browser-check.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const HELPER = 'moonbase-bridge-browser';
 const LARGE = { width: 1920, height: 1080 };
 const args = process.argv.slice(2);
 const option = (flag, fallback) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : fallback);
@@ -70,23 +69,14 @@ function processes() {
     if (state === 'Z' || state === 'X') return [];
     // Chromium writes the command lines of its children anew, with spaces between the arguments.
     const command = (read(`/proc/${pid}/cmdline`) ?? '').replaceAll('\0', ' ').trim();
-    return [{ pid: Number(pid), parent: Number(parent), ticks: Number(rest[9]) + Number(rest[10]), command }];
+    return [{ pid: Number(pid), parent: Number(parent), name: '', ticks: Number(rest[9]) + Number(rest[10]), command }];
   });
 }
 
-const isHelper = (row) => row.command.split(' --')[0].endsWith(`/${HELPER}`);
-const kind = (row) => / --type=([\w-]+)/.exec(row.command)?.[1] ?? 'helper';
+const kind = (row) => processType(row).replace(/^browser$/, 'helper');
 
 // The engine's processes below `bridge`, at any depth.
-function engineProcesses(bridge) {
-  const rows = processes();
-  const below = new Set([bridge]);
-  for (let size = 0; size !== below.size; ) {
-    size = below.size;
-    for (const row of rows) if (below.has(row.parent)) below.add(row.pid);
-  }
-  return rows.filter((row) => below.has(row.pid) && isHelper(row));
-}
+const engineProcesses = (bridge) => descendants(processes(), bridge).filter(isBrowserProcess);
 
 // The memory only this process has, plus its part of what it shares. A sandboxed process hides that,
 // so there it is what it holds in RAM without the files, which is a little more.

@@ -14,6 +14,7 @@ import {
   blend,
   classify,
   descendants,
+  isBrowserProcess,
   judgeCrash,
   judgeFrames,
   judgeGaps,
@@ -213,6 +214,25 @@ test('only what is below our Bridge counts, at any depth', () => {
   assert.deepEqual(descendants(table, 100).map((r) => r.pid), [200, 201, 202, 203, 400]);
   assert.deepEqual(pageProcesses(table, 100).map((r) => r.pid), [202]);
   assert.deepEqual(pageProcesses(table, 999), []);
+});
+
+// As /proc shows them: the helper as it was started, its children as Chromium names them.
+const helper = '/home/a user/.local/bin/moonbase-bridge-browser';
+const linuxTable = parseProcessLines([
+  '100 10 moonbase-bridge /home/a user/.local/bin/moonbase-bridge --port 9573',
+  `200 100 moonbase-bridge ${helper} --socket 3`,
+  `201 200 moonbase-bridge ${helper} --type=zygote --no-zygote-sandbox`,
+  `202 201 moonbase-bridge ${helper} --type=gpu-process --ozone-platform=headless`,
+  `203 201 moonbase-bridge ${helper} --type=renderer --lang=en`,
+  `204 200 moonbase-bridge ${helper} --type=utility --utility-sub-type=network.mojom.NetworkService`,
+  `300 10 moonbase-bridge ${helper} --type=renderer`,
+  '400 100 ffmpeg ffmpeg -i /tmp/moonbase-bridge-browser',
+  '401 100 sh sh -c ls --color /moonbase-bridge-browser',
+]);
+
+test('on Linux the helper of Bridge is the browser, and its renderers are the pages', () => {
+  assert.deepEqual(descendants(linuxTable, 100).filter(isBrowserProcess).map((r) => r.pid), [200, 201, 202, 203, 204]);
+  assert.deepEqual(pageProcesses(linuxTable, 100).map((r) => r.pid), [203]);
 });
 
 test('processes left after Bridge ended are a failure, and none to start with proves nothing', () => {
