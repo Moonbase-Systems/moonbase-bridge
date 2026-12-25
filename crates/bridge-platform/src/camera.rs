@@ -105,6 +105,28 @@ impl ColorInfo {
         }
     }
 
+    /// The color of a V4L2 format from its `colorspace`, `ycbcr_enc` and `quantization`. An
+    /// explicit encoding wins over the colorspace; a default or unknown value falls back to
+    /// [`Self::camera_default`].
+    pub const fn from_v4l2(colorspace: u32, ycbcr_enc: u32, quantization: u32, height: u32) -> Self {
+        let default = Self::camera_default(height);
+        Self {
+            matrix: match (ycbcr_enc, colorspace) {
+                // V4L2_YCBCR_ENC_709 and _XV709, or the default encoding of V4L2_COLORSPACE_REC709.
+                (2 | 4, _) | (0, 3) => ColorMatrix::Bt709,
+                // V4L2_YCBCR_ENC_601 and _XV601, or the default encoding of V4L2_COLORSPACE_SMPTE170M.
+                (1 | 3, _) | (0, 1) => ColorMatrix::Bt601,
+                _ => default.matrix,
+            },
+            range: match quantization {
+                // V4L2_QUANTIZATION_FULL_RANGE, then _LIM_RANGE.
+                1 => ColorRange::Full,
+                2 => ColorRange::Limited,
+                _ => default.range,
+            },
+        }
+    }
+
     /// Red, green and blue for one YUV sample. A frame that is already RGB is read as BT.709.
     pub fn yuv_to_rgb(self, y: u8, u: u8, v: u8) -> [u8; 3] {
         let (kr, kb) = match self.matrix {
@@ -237,6 +259,28 @@ mod tests {
             width,
             height,
             frame_rate,
+        }
+    }
+
+    #[test]
+    fn v4l2_colors_are_read_and_unknown_ones_get_the_default() {
+        let color = |matrix, range| ColorInfo { matrix, range };
+        let bt601_full = color(ColorMatrix::Bt601, ColorRange::Full);
+        let bt709 = color(ColorMatrix::Bt709, ColorRange::Limited);
+        // REC709 and SMPTE170M colorspaces with the default encoding.
+        assert_eq!(ColorInfo::from_v4l2(3, 0, 0, 480), bt709);
+        assert_eq!(ColorInfo::from_v4l2(1, 0, 1, 1080), bt601_full);
+        // An explicit encoding wins over the colorspace.
+        assert_eq!(ColorInfo::from_v4l2(3, 1, 1, 1080), bt601_full);
+        assert_eq!(ColorInfo::from_v4l2(1, 2, 2, 480), bt709);
+        // SRGB, BT.2020 and nonsense values.
+        for (colorspace, encoding, quantization) in [(8, 0, 0), (10, 6, 0), (99, 99, 99)] {
+            for height in [480, 1080] {
+                assert_eq!(
+                    ColorInfo::from_v4l2(colorspace, encoding, quantization, height),
+                    ColorInfo::camera_default(height)
+                );
+            }
         }
     }
 

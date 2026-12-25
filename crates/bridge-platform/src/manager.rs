@@ -16,6 +16,7 @@ use crate::camera::CameraRequest;
 use crate::film::{FilmAction, FilmHold, FilmState};
 use crate::frame::VideoFrame;
 use crate::live::{LiveError, LiveSink, LiveSource, LiveStatus};
+use crate::pick::PORTAL_ID_PREFIX;
 use crate::video::VideoKey;
 
 /// How long an unused session stays open.
@@ -75,9 +76,14 @@ pub enum SessionKey {
 impl SessionKey {
     /// Whether the session draws through the renderer's GPU share, and so must reopen when the
     /// renderer is rebuilt on a new device. Displays, windows and web pages do; cameras and video
-    /// files go through memory.
+    /// files go through memory. So do screens and windows of the Linux portal, and reopening one
+    /// would spend its restore token.
     pub fn shares_with_renderer(&self) -> bool {
-        matches!(self, Self::Display { .. } | Self::Window { .. } | Self::Browser(_))
+        match self {
+            Self::Display { id, .. } | Self::Window { id, .. } => !id.starts_with(PORTAL_ID_PREFIX),
+            Self::Browser(_) => true,
+            Self::Camera { .. } | Self::Video(_) => false,
+        }
     }
 }
 
@@ -1334,6 +1340,23 @@ mod tests {
             !counts.sinks.lock().expect("sinks")[1].gpu_failed(),
             "the new renderer gets to try the GPU path"
         );
+    }
+
+    #[test]
+    fn a_portal_screen_or_window_does_not_share_with_the_renderer() {
+        let display = |id: &str| SessionKey::Display {
+            id: id.to_owned(),
+            cursor: true,
+        };
+        let window = |id: &str| SessionKey::Window {
+            id: id.to_owned(),
+            title: None,
+            cursor: true,
+        };
+        assert!(!display("portal:0123").shares_with_renderer());
+        assert!(!window("portal:0123").shares_with_renderer());
+        assert!(display(r"\\?\DISPLAY#1").shares_with_renderer());
+        assert!(window("window:a.exe:b:0x1").shares_with_renderer());
     }
 
     #[test]
