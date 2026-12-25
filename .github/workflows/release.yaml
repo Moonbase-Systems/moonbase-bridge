@@ -1,6 +1,7 @@
 name: Release
 
-# A version tag makes a DRAFT release of the Windows x64 package. The owner publishes it by hand.
+# A version tag makes a DRAFT release of the packages for Windows x64 and Linux x64 and arm64. One
+# failed platform means no draft. The owner publishes it by hand.
 # There is no manual trigger. Before the first tag set the repository variable STUDIO_ORIGIN (the
 # production origin of Studio, e.g. https://studio.example) and, if the pinned FFmpeg zip is gone
 # from BtbN, FFMPEG_WIN_URL (a mirror of that exact zip; its SHA-256 is still checked).
@@ -136,9 +137,51 @@ jobs:
           Set-Location installer-run
           node installer-check-win.mjs $setup.Name --identity release --origins "$env:STUDIO_ORIGIN" --purge
 
+  # One job per architecture: each runner builds its own package (PipeWire cannot be cross-built
+  # without the other system's libraries). Ubuntu 24.04 gives the oldest glibc the package promises.
+  linux:
+    name: Package (linux-${{ matrix.arch }})
+    needs: [preflight]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      STUDIO_ORIGIN: ${{ vars.STUDIO_ORIGIN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install --no-self-update
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux-${{ matrix.arch }}
+          save-if: false
+      - name: Install PipeWire headers and libclang
+        run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev libclang-dev pkg-config
+      - name: Install just
+        run: cargo install --locked just --version 1.59.0
+      - name: Build, pack and check
+        run: just package-linux "$STUDIO_ORIGIN"
+      - name: Install, start, upgrade and remove it
+        run: just smoke-linux "$STUDIO_ORIGIN"
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-linux-${{ matrix.arch }}
+          path: target/package/*.tar.gz*
+          if-no-files-found: error
+          retention-days: 7
+
   draft:
     name: Draft release
-    needs: [smoke]
+    needs: [smoke, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -154,7 +197,13 @@ jobs:
         with:
           name: package
           path: dist
+      - name: Download the Linux packages
+        uses: actions/download-artifact@v7
+        with:
+          pattern: package-linux-*
+          merge-multiple: true
+          path: dist
       - name: Create the draft
         run: |
           gh release create "$TAG" --draft --verify-tag --title "MoonBase Bridge $TAG" \
-            --notes-file packaging/release-notes.md dist/*.zip dist/*-setup.exe dist/*.sha256
+            --notes-file packaging/release-notes.md dist/*.zip dist/*-setup.exe dist/*.tar.gz dist/*.sha256
