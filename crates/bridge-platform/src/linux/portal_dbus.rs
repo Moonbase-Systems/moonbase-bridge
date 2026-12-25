@@ -99,8 +99,11 @@ fn failure(error: &Error) -> PortalFailure {
 
 async fn probe(bus: Arc<OnceCell<zbus::Connection>>) -> Result<PortalInfo, PortalFailure> {
     let (_, proxy) = screencast(&bus).await?;
-    // Also the answer to "is the service there": a missing one fails here.
-    let types = proxy.available_source_types().await.map_err(|error| failure(&error))?;
+    // Also the answer to "is the service there": whatever fails here, there is no portal to use.
+    let types = proxy.available_source_types().await.map_err(|error| {
+        failure(&error);
+        PortalFailure::Unsupported
+    })?;
     Ok(PortalInfo {
         screen: types.contains(SourceType::MONITOR),
         window: types.contains(SourceType::WINDOW),
