@@ -5,7 +5,7 @@
 //! what it is and, once per camera, which modes it has. None of that starts a stream, so no LED
 //! lights and a camera another program holds is listed too.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -266,6 +266,8 @@ pub(super) struct Cameras<P = V4l> {
     probe: P,
     /// By id and node: the same camera on another node is read again.
     formats: HashMap<(String, PathBuf), Tried>,
+    /// Nodes this user may not open, each warned about once.
+    refused: HashSet<PathBuf>,
 }
 
 impl Default for Cameras {
@@ -280,6 +282,7 @@ impl<P: Probe> Cameras<P> {
             dev,
             probe,
             formats: HashMap::new(),
+            refused: HashSet::new(),
         }
     }
 
@@ -288,14 +291,28 @@ impl<P: Probe> Cameras<P> {
         let nodes = nodes(&self.dev).map_err(|error| DeviceError(format!("/dev could not be read: {error}")))?;
         let mut devices = Vec::new();
         let mut present = Vec::new();
+        self.refused
+            .retain(|refused| nodes.iter().any(|(node, _)| node == refused));
         for (node, id) in nodes {
             let info = match self.probe.info(&node) {
                 Ok(info) => info,
+                // EACCES or EPERM: without a word the camera would just be missing.
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    if self.refused.insert(node.clone()) {
+                        tracing::warn!(
+                            %error,
+                            node = %node.display(),
+                            "this user may not open a camera: add the user to the video group and sign in again"
+                        );
+                    }
+                    continue;
+                }
                 Err(error) => {
                     tracing::debug!(%error, node = %node.display(), "a video node could not be asked what it is");
                     continue;
                 }
             };
+            self.refused.remove(&node);
             // A camera has a second node for metadata, and there are output and codec nodes.
             if info.capabilities & VIDEO_CAPTURE == 0 {
                 continue;
@@ -476,6 +493,31 @@ mod tests {
         let probe = Fake::with(&[("video1", "Cam", VIDEO_CAPTURE)]);
         let list = Cameras::new(dev.path().to_owned(), probe).list().unwrap();
         assert_eq!(ids(&list, dev.path()), ["/dev/video1"]);
+    }
+
+    #[test]
+    fn a_refused_node_is_remembered_until_it_is_readable_or_gone() {
+        let dev = tree(&["video0"], &[]);
+        let node = dev.path().join("video0");
+        let mut cameras = Cameras::new(dev.path().to_owned(), Fake::default());
+        assert_eq!(cameras.list().unwrap(), Vec::new());
+        assert_eq!(cameras.list().unwrap(), Vec::new());
+        assert!(cameras.refused.contains(&node));
+        // The user got access.
+        cameras
+            .probe
+            .nodes
+            .borrow_mut()
+            .insert("video0".to_owned(), ("Cam".to_owned(), VIDEO_CAPTURE));
+        assert_eq!(cameras.list().unwrap().len(), 1);
+        assert!(cameras.refused.is_empty());
+        // Refused again, then unplugged.
+        cameras.probe.nodes.borrow_mut().clear();
+        cameras.list().unwrap();
+        assert!(cameras.refused.contains(&node));
+        std::fs::remove_file(&node).unwrap();
+        cameras.list().unwrap();
+        assert!(cameras.refused.is_empty());
     }
 
     #[test]

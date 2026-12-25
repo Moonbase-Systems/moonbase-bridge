@@ -6,6 +6,7 @@
 //! become BGRA here. A device that is busy, closed to this user, or gone becomes a [`LiveError`]
 //! with the matching `source.error` code.
 
+use std::borrow::Cow;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -510,9 +511,63 @@ fn frame_of(layout: &Layout, data: &[u8], seq: u64, captured_ns: u64) -> Option<
     Some(frame).filter(VideoFrame::is_consistent)
 }
 
+/// An `APP0` segment that says `AVI1`: motion JPEG, which may leave its Huffman tables out.
+const AVI1_SEGMENT: [u8; 9] = [0xff, 0xe0, 0x00, 0x07, b'A', b'V', b'I', b'1', 0x00];
+
+/// Many UVC cameras send JPEG without Huffman tables and mean the standard ones. `zune-jpeg`
+/// fills those in only for a picture marked `AVI1`, so such a picture is copied with the mark
+/// after its start. Everything else, a damaged picture too, is returned as it is.
+fn with_default_tables(data: &[u8]) -> Cow<'_, [u8]> {
+    if !lacks_tables(data) {
+        return Cow::Borrowed(data);
+    }
+    let (start, rest) = data.split_at(2);
+    Cow::Owned([start, &AVI1_SEGMENT, rest].concat())
+}
+
+/// Whether the segments up to the start of the scan hold neither Huffman tables nor the `AVI1`
+/// mark. `false` when they cannot be walked to the scan.
+fn lacks_tables(data: &[u8]) -> bool {
+    if !data.starts_with(&[0xff, 0xd8]) {
+        return false;
+    }
+    // Every turn moves forward, so damaged data ends the walk.
+    let mut at = 2;
+    loop {
+        let Some(&[0xff, marker]) = data.get(at..at + 2) else {
+            return false;
+        };
+        match marker {
+            // A fill byte before a marker.
+            0xff => at += 1,
+            // Start of the scan.
+            0xda => return true,
+            // Huffman tables, and the end of a picture that never had a scan.
+            0xc4 | 0xd9 => return false,
+            // Markers without a length.
+            0x01 | 0xd0..=0xd8 => at += 2,
+            _ => {
+                let Some(&[high, low]) = data.get(at + 2..at + 4) else {
+                    return false;
+                };
+                // The length counts its own two bytes.
+                let length = usize::from(u16::from_be_bytes([high, low]));
+                let Some(body) = data.get(at + 4..at + 2 + length) else {
+                    return false;
+                };
+                if marker == 0xe0 && body.starts_with(b"AVI1\0") {
+                    return false;
+                }
+                at += 2 + length;
+            }
+        }
+    }
+}
+
 fn jpeg_to_bgra(width: u32, height: u32, data: &[u8]) -> Option<Vec<u8>> {
+    let data = with_default_tables(data);
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::BGRA);
-    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data.as_ref()), options);
     decoder.decode_headers().ok()?;
     // Checked before the pixels are allocated.
     if decoder.dimensions()? != (width as usize, height as usize) {
@@ -679,6 +734,83 @@ mod tests {
         assert!(frame_of(&layout(*b"MJPG", 8, 8, 0), &picture, 1, 0).is_none());
         assert!(frame_of(&layout(*b"MJPG", 16, 8, 0), &picture[..20], 1, 0).is_none());
         assert!(frame_of(&layout(*b"MJPG", 16, 8, 0), &[0; 64], 1, 0).is_none());
+    }
+
+    /// A small baseline JPEG with the standard Huffman tables and detail that uses them.
+    fn detailed_jpeg() -> Vec<u8> {
+        let pixels: Vec<u8> = (0..16 * 8 * 3_u32)
+            .map(|index| u8::try_from(index * 37 % 256).unwrap())
+            .collect();
+        let mut out = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90)
+            .encode(&pixels, 16, 8, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        out
+    }
+
+    /// Where each segment before the scan starts and ends.
+    fn segments(data: &[u8]) -> Vec<(u8, std::ops::Range<usize>)> {
+        let mut at = 2;
+        let mut found = Vec::new();
+        while data[at + 1] != 0xda {
+            let end = at + 2 + usize::from(u16::from_be_bytes([data[at + 2], data[at + 3]]));
+            found.push((data[at + 1], at..end));
+            at = end;
+        }
+        found
+    }
+
+    fn without_tables(data: &[u8]) -> Vec<u8> {
+        let mut out = data.to_vec();
+        for (marker, range) in segments(data).into_iter().rev() {
+            if marker == 0xc4 {
+                out.drain(range);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_picture_without_huffman_tables_decodes_with_the_standard_ones() {
+        let whole = detailed_jpeg();
+        let bare = without_tables(&whole);
+        assert!(bare.len() < whole.len());
+        assert!(segments(&bare).iter().all(|(marker, _)| *marker != 0xc4));
+        let expected = jpeg_to_bgra(16, 8, &whole).unwrap();
+        assert_eq!(jpeg_to_bgra(16, 8, &bare), Some(expected));
+    }
+
+    #[test]
+    fn only_a_picture_without_tables_and_mark_is_copied() {
+        let whole = detailed_jpeg();
+        assert!(matches!(with_default_tables(&whole), Cow::Borrowed(_)));
+        let marked = with_default_tables(&without_tables(&whole)).into_owned();
+        assert_eq!(marked[2..11], AVI1_SEGMENT);
+        assert!(matches!(with_default_tables(&marked), Cow::Borrowed(_)));
+        for other in [&[][..], &[0xff, 0xd8], &[0xff, 0xd8, 0xff, 0xd9], b"not a jpeg"] {
+            assert!(matches!(with_default_tables(other), Cow::Borrowed(_)), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn damaged_segment_lengths_end_without_a_panic() {
+        let whole = detailed_jpeg();
+        for picture in [without_tables(&whole), whole] {
+            for (_, range) in segments(&picture) {
+                for length in [0_u16, 1, 2, 3, 0x7fff, 0xffff] {
+                    let mut damaged = picture.clone();
+                    damaged[range.start + 2..range.start + 4].copy_from_slice(&length.to_be_bytes());
+                    let _ = jpeg_to_bgra(16, 8, &damaged);
+                }
+            }
+            for end in 0..picture.len() {
+                let _ = jpeg_to_bgra(16, 8, &picture[..end]);
+            }
+        }
+        // Lengths of zero one after another, and nothing but fill bytes.
+        let zeros = [&[0xff, 0xd8][..], &[0xff, 0xe1, 0x00, 0x00].repeat(64)].concat();
+        assert!(!lacks_tables(&zeros));
+        assert!(!lacks_tables(&[&[0xff, 0xd8][..], &[0xff; 4096]].concat()));
     }
 
     #[test]
