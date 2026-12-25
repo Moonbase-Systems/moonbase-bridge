@@ -27,10 +27,10 @@ use super::portal::{Closed, Portal, PortalFailure, PortalInfo, PortalStream, Sta
 use super::tokens::Token;
 use crate::PickTarget;
 
-/// How long the portal may take to answer what needs no user. Only a slow start takes long: it may
-/// have to be activated just after login. A desktop without a bus or without the service answers
-/// with an error at once; a portal that hangs never does.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the question whether there is a portal may take. Only a slow start takes long: the
+/// portal may have to be activated just after login. A desktop without a bus or without the
+/// service answers with an error at once.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// App id Bridge registers with the portal; the menu entry of the package has the same name.
 const APP_ID: &str = "pl.moonbasestudio.Bridge";
@@ -43,7 +43,7 @@ static CURSOR_SAID: AtomicBool = AtomicBool::new(false);
 pub(super) struct DbusPortal {
     runtime: OnceLock<Option<Handle>>,
     bus: Arc<Bus>,
-    answer_timeout: Duration,
+    probe_timeout: Duration,
 }
 
 impl Default for DbusPortal {
@@ -51,7 +51,7 @@ impl Default for DbusPortal {
         Self {
             runtime: OnceLock::new(),
             bus: session_bus(),
-            answer_timeout: ANSWER_TIMEOUT,
+            probe_timeout: PROBE_TIMEOUT,
         }
     }
 }
@@ -129,11 +129,11 @@ fn start_runtime() -> io::Result<Handle> {
 impl DbusPortal {
     /// A portal on another bus, for the tests.
     #[cfg(test)]
-    fn new(address: Option<String>, answer_timeout: Duration) -> Self {
+    fn new(address: Option<String>, probe_timeout: Duration) -> Self {
         Self {
             runtime: OnceLock::new(),
             bus: Bus::new(address),
-            answer_timeout,
+            probe_timeout,
         }
     }
 
@@ -249,19 +249,8 @@ async fn cursor_mode(proxy: &Screencast, cursor: bool) -> Option<CursorMode> {
     None
 }
 
-/// A session that knows what it is asked for and is not started yet.
-struct Prepared {
-    proxy: Screencast,
-    session: Arc<Session<Screencast>>,
-    closed: Arc<Closed>,
-    /// Closes the session on every way out.
-    guard: OpenSession,
-}
-
-/// The part of a start that asks the user nothing, so a portal that hangs can be told from one that
-/// shows its dialog.
-async fn prepare(bus: &Bus, request: &StartRequest) -> Result<Prepared, PortalFailure> {
-    let proxy = screencast(bus).await?;
+async fn start(bus: Arc<Bus>, request: StartRequest) -> Result<Started, PortalFailure> {
+    let proxy = screencast(&bus).await?;
     let session = Arc::new(
         proxy
             .create_session(CreateSessionOptions::default())
@@ -270,6 +259,7 @@ async fn prepare(bus: &Bus, request: &StartRequest) -> Result<Prepared, PortalFa
     );
     let closed = Arc::new(Closed::default());
     let watcher = watch(Arc::clone(&session), Arc::clone(&closed)).await;
+    // Closes the session on every way out from here.
     let guard = OpenSession {
         session: Some(Arc::clone(&session)),
         watcher,
@@ -290,26 +280,6 @@ async fn prepare(bus: &Bus, request: &StartRequest) -> Result<Prepared, PortalFa
         .await
         .and_then(|request| request.response())
         .map_err(|error| failure(&error))?;
-    Ok(Prepared {
-        proxy,
-        session,
-        closed,
-        guard,
-    })
-}
-
-async fn start(bus: Arc<Bus>, request: StartRequest, limit: Duration) -> Result<Started, PortalFailure> {
-    let Prepared {
-        proxy,
-        session,
-        closed,
-        guard,
-    } = tokio::time::timeout(limit, prepare(&bus, &request))
-        .await
-        .map_err(|_| {
-            tracing::warn!("the screen cast portal did not answer in time");
-            PortalFailure::Failed
-        })??;
     let streams = proxy
         .start(&session, None, StartCastOptions::default())
         .await
@@ -353,7 +323,7 @@ async fn start(bus: Arc<Bus>, request: StartRequest, limit: Duration) -> Result<
 impl Portal for DbusPortal {
     fn probe(&self) -> Result<PortalInfo, PortalFailure> {
         let answer = self.spawn(probe(Arc::clone(&self.bus)))?;
-        match answer.recv_timeout(self.answer_timeout) {
+        match answer.recv_timeout(self.probe_timeout) {
             Ok(info) => info,
             Err(RecvTimeoutError::Timeout) => {
                 tracing::warn!("the screen cast portal did not answer in time");
@@ -364,7 +334,7 @@ impl Portal for DbusPortal {
     }
 
     fn start(&self, request: StartRequest) -> Result<Started, PortalFailure> {
-        self.spawn(start(Arc::clone(&self.bus), request, self.answer_timeout))?
+        self.spawn(start(Arc::clone(&self.bus), request))?
             .recv()
             .unwrap_or(Err(PortalFailure::Failed))
     }
@@ -379,7 +349,7 @@ mod tests {
 
     use super::*;
 
-    /// Far under [`ANSWER_TIMEOUT`], far over what a refusal takes on a busy machine.
+    /// Far under [`PROBE_TIMEOUT`], far over what a refusal takes on a busy machine.
     const AT_ONCE: Duration = Duration::from_secs(2);
 
     fn refused(address: String, limit: Duration) -> Duration {
@@ -393,7 +363,7 @@ mod tests {
     fn without_a_bus_the_probe_answers_at_once() {
         let folder = tempfile::tempdir().unwrap();
         let address = format!("unix:path={}", folder.path().join("no-bus").display());
-        assert!(refused(address, ANSWER_TIMEOUT) < AT_ONCE);
+        assert!(refused(address, PROBE_TIMEOUT) < AT_ONCE);
     }
 
     /// A bus of the test's own, without any service to activate.
@@ -434,7 +404,7 @@ mod tests {
         let printed = BufReader::new(daemon.stdout.take().unwrap()).read_line(&mut address);
         let _bus = PrivateBus(daemon);
         assert!(printed.unwrap() > 0, "dbus-daemon did not start");
-        assert!(refused(address.trim().to_owned(), ANSWER_TIMEOUT) < AT_ONCE);
+        assert!(refused(address.trim().to_owned(), PROBE_TIMEOUT) < AT_ONCE);
         let bus = Bus::new(Some(address.trim().to_owned()));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -451,24 +421,6 @@ mod tests {
         let _listener = UnixListener::bind(&socket).unwrap();
         let limit = Duration::from_millis(200);
         let waited = refused(format!("unix:path={}", socket.display()), limit);
-        assert!(waited >= limit && waited < AT_ONCE, "{waited:?}");
-    }
-
-    #[test]
-    fn a_start_on_a_portal_that_hangs_is_given_up_after_the_limit() {
-        let folder = tempfile::tempdir().unwrap();
-        let socket = folder.path().join("silent");
-        let _listener = UnixListener::bind(&socket).unwrap();
-        let limit = Duration::from_millis(200);
-        let portal = DbusPortal::new(Some(format!("unix:path={}", socket.display())), limit);
-        let start = Instant::now();
-        let answer = portal.start(StartRequest {
-            target: PickTarget::Display,
-            cursor: true,
-            token: None,
-        });
-        assert!(matches!(answer, Err(PortalFailure::Failed)));
-        let waited = start.elapsed();
         assert!(waited >= limit && waited < AT_ONCE, "{waited:?}");
     }
 }
