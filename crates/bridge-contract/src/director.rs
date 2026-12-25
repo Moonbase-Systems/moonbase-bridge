@@ -202,6 +202,9 @@ pub struct DirectorModulesStatePayload {
 pub mod director_module {
     /// Face detection: ONNX Runtime and the `UltraFace` model.
     pub const FACE: &str = "face";
+    /// The engine of `browser` sources on Linux. While it is `ready`, pages draw, and the
+    /// `browser_source` feature is in `bridge.hello` of every connection that opens. Added in 1.23.
+    pub const BROWSER: &str = "browser";
 }
 
 /// `ModuleError.code` values.

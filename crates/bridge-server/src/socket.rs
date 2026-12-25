@@ -28,9 +28,9 @@ pub(crate) async fn run<A: Application>(mut socket: WebSocket, state: AppState<A
     tracing::info!(origin, "websocket opened");
     let mut shutdown = state.shutdown.clone();
 
-    let hello = ServerFrame::BridgeHello {
-        payload: (*state.hello).clone(),
-    };
+    let mut payload = (*state.hello).clone();
+    state.late_features.extend(&mut payload.capabilities.features);
+    let hello = ServerFrame::BridgeHello { payload };
     if let Err(failure) = write_frames(&mut socket, &mut shutdown, None, &[hello]).await {
         explain(&mut socket, &origin, failure).await;
         return;
