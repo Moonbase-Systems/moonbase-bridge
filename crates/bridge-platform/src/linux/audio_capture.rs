@@ -299,23 +299,40 @@ fn run(
     debug!("{name} stopped");
 }
 
-/// Says which sink the fallback captures, and again when the default moves.
+/// The name of the sink whose monitor the input node `own` is linked from.
+fn linked_sink(graph: &Graph, own: u32) -> Option<String> {
+    let link = graph.links.values().find(|link| link.input_node == own)?;
+    graph.nodes.get(&link.output_node).map(|node| node.name.clone())
+}
+
+/// Says which sink the fallback captures, and again when the session manager moves it. The links
+/// say so, not the default metadata: what is reported is what is captured, and a connection that
+/// has been open for long can miss a change of the metadata under load.
 fn report_fallback(running: &Running, state: Option<&LoopbackState>, reported: &mut Option<String>) {
     let (Some(state), Target::DefaultMonitor) = (state, &running.target) else {
         return;
     };
-    let sink = running.connection.graph.borrow().default_sink.clone();
-    if sink != *reported {
-        info!(endpoint = sink, "system audio follows the default output");
-        state.set_endpoint(sink.clone());
-        *reported = sink;
+    let linked = linked_sink(&running.connection.graph.borrow(), running.stream.node_id());
+    // Between two links, while it moves, the previous sink stays.
+    if linked.is_some() && linked != *reported {
+        info!(
+            endpoint = linked,
+            "system audio takes the monitor of the default output"
+        );
+        state.set_endpoint(linked.clone());
+        *reported = linked;
     }
 }
 
 /// Opens `target`. System audio that cannot link programs becomes the monitor of the default
 /// sink.
 fn open(target: &Target, sink: &AudioSink) -> Result<Running, LiveError> {
-    let connect = || Connection::open(true).map_err(|_| unreachable_daemon(target.device()));
+    let connect = || {
+        Connection::open(true).map_err(|error| {
+            debug!(%error, "cannot connect to PipeWire");
+            unreachable_daemon(target.device())
+        })
+    };
     if *target != Target::Programs(Rule::AllButBridge) {
         return Running::open(connect()?, target.clone(), sink);
     }
@@ -543,6 +560,7 @@ impl Running {
         let device = self.target.device();
         let (connection, stream, shared, node) = (&self.connection, &self.stream, &self.shared, self.node);
         let programs = matches!(self.target, Target::Programs(_));
+        let fallback = self.target == Target::DefaultMonitor;
         wait_for(connection, device, || {
             if shared.error.borrow().is_some() {
                 return true;
@@ -556,6 +574,7 @@ impl Running {
                 Some(target) => linked_only_to(&graph, own, target) == Some(true),
                 // Without its ports nothing could ever be linked to it.
                 None if programs => graph.ports_of(own, false).len() == 2,
+                None if fallback => linked_sink(&graph, own).is_some(),
                 None => true,
             }
         })?;
