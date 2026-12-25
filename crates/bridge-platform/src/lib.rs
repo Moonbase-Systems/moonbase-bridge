@@ -74,7 +74,9 @@ pub use frame::{
     ColorInfo, ColorMatrix, ColorRange, FramePixels, GpuShare, NtHandle, PixelFormat, Plane, SLOTS, SharedFrame,
     SlotGuard, VideoFrame, xrgb_to_bgra,
 };
-pub use hotkeys::{Chord, Hotkeys, OnPress, can_register_hotkeys, is_bare_function_key, virtual_key};
+pub use hotkeys::{
+    Chord, Hotkey, Hotkeys, OnChange, OnPress, Registration, can_register_hotkeys, is_bare_function_key, virtual_key,
+};
 pub use list::{DeviceBackend, DeviceError, DeviceWatcher, NoDevices, POLL_INTERVAL, order};
 pub use live::{CapturePath, CpuReason, LiveError, LiveSink, LiveSource, LiveStatus, PathChoice, choose_path};
 pub use loopback_state::LoopbackState;

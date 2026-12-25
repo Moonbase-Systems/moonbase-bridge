@@ -83,5 +83,9 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["time", "rt"] }
 image = { workspace = true, features = ["png"] }
 
+# The fake portal of the hotkey tests. The version `ashpd` uses.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+zbus = { version = "6", default-features = false, features = ["tokio"] }
+
 [target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = ["Win32_System_Diagnostics_ToolHelp"] }

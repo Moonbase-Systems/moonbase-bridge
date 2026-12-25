@@ -2053,7 +2053,7 @@ mod tests {
 
     /// On Windows this starts the hotkey thread and registers nothing.
     #[test]
-    fn global_hotkeys_is_announced_only_on_windows_and_not_with_no_hotkeys() {
+    fn global_hotkeys_is_announced_where_keys_can_be_registered_and_not_with_no_hotkeys() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("hotkeys.json");
         let open = |extra: &[&str]| {
@@ -2065,7 +2065,10 @@ mod tests {
         };
         let (started, features) = open(&[]);
         assert_eq!(started, cfg!(windows));
-        assert_eq!(features.iter().any(|f| f == FEATURE_GLOBAL_HOTKEYS), cfg!(windows));
+        assert_eq!(
+            features.iter().any(|f| f == FEATURE_GLOBAL_HOTKEYS),
+            bridge_platform::can_register_hotkeys()
+        );
         assert_eq!(open(&["--no-hotkeys"]), (false, Vec::new()));
     }
 

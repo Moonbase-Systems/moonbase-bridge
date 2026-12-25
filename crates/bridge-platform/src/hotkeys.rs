@@ -1,14 +1,23 @@
 //! Global hotkeys: keys that reach Bridge while another program has the focus.
 //!
-//! The names of the keys and the chords are plain code, tested on every system. Registering them is
-//! Windows only (`RegisterHotKey`), on a thread of its own: it does not depend on the tray.
+//! The names of the keys and the chords are plain code, tested on every system. Windows registers
+//! them with `RegisterHotKey`; Linux asks the `GlobalShortcuts` portal, where the system decides
+//! which keys they get. Both use a thread of their own: they do not depend on the tray.
 
 use std::io;
 
-/// Whether this system can register global hotkeys. Only Windows can for now.
+/// Whether this system can register global hotkeys: Windows, and Linux with the
+/// `GlobalShortcuts` portal. Linux asks the session bus, once.
 #[must_use]
-pub const fn can_register_hotkeys() -> bool {
-    cfg!(windows)
+pub fn can_register_hotkeys() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::hotkeys::available()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        cfg!(windows)
+    }
 }
 
 /// One key with its modifiers, as the system registers it.
@@ -73,13 +82,41 @@ pub fn is_bare_function_key(vk: u16) -> bool {
 /// [`Hotkeys::set`].
 pub type OnPress = Box<dyn Fn(usize) + Send + 'static>;
 
+/// Called on the hotkey thread when [`Hotkeys::current`] changed by itself.
+pub type OnChange = Box<dyn Fn() + Send + Sync + 'static>;
+
+/// One hotkey to register.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hotkey {
+    /// The keys asked for.
+    pub chord: Chord,
+    /// Stable name of what the key does. A system that keeps its own assignments knows the hotkey
+    /// by it.
+    pub id: String,
+    /// What the user reads where the system lets them assign keys.
+    pub description: String,
+}
+
+/// What the system did with one hotkey.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Registration {
+    /// The hotkey works. On Linux: the system assigned keys to it, which need not be the ones
+    /// asked for.
+    pub registered: bool,
+    /// The assigned keys in the system's words, for display only. `None` when they are the ones
+    /// asked for (Windows) or there are none.
+    pub system_keys: Option<String>,
+}
+
 /// The hotkey thread. Dropping it gives every key back to the system.
 #[derive(Debug)]
 pub struct Hotkeys {
     #[cfg(windows)]
     thread: crate::windows::HotkeyThread,
+    #[cfg(target_os = "linux")]
+    thread: crate::linux::hotkeys::PortalThread,
     /// There is no way to make one here.
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     never: std::convert::Infallible,
 }
 
@@ -88,23 +125,25 @@ impl Hotkeys {
     ///
     /// # Errors
     ///
-    /// The thread cannot be started. Other systems than Windows give
-    /// [`io::ErrorKind::Unsupported`].
-    #[cfg(windows)]
+    /// The thread cannot be started, or the system has no hotkeys to give (no portal on Linux).
+    /// Other systems give [`io::ErrorKind::Unsupported`].
+    #[cfg(any(windows, target_os = "linux"))]
     pub fn start(on_press: OnPress) -> io::Result<Self> {
-        Ok(Self {
-            thread: crate::windows::HotkeyThread::start(on_press)?,
-        })
+        #[cfg(windows)]
+        let thread = crate::windows::HotkeyThread::start(on_press)?;
+        #[cfg(target_os = "linux")]
+        let thread = crate::linux::hotkeys::PortalThread::start(on_press)?;
+        Ok(Self { thread })
     }
 
     /// Starts the thread. Nothing is registered yet.
     ///
     /// # Errors
     ///
-    /// The thread cannot be started. Other systems than Windows give
-    /// [`io::ErrorKind::Unsupported`].
-    #[cfg(not(windows))]
-    #[expect(clippy::needless_pass_by_value, reason = "Windows keeps it")]
+    /// The thread cannot be started, or the system has no hotkeys to give (no portal on Linux).
+    /// Other systems give [`io::ErrorKind::Unsupported`].
+    #[cfg(not(any(windows, target_os = "linux")))]
+    #[expect(clippy::needless_pass_by_value, reason = "Windows and Linux keep it")]
     pub fn start(on_press: OnPress) -> io::Result<Self> {
         let _ = on_press;
         Err(io::Error::new(
@@ -113,18 +152,62 @@ impl Hotkeys {
         ))
     }
 
-    /// Replaces the registered chords. One result per chord: `true` when the system accepted it.
+    /// Replaces the registered hotkeys and returns, per hotkey, what is known now. It does not
+    /// wait for the user: on Linux later answers arrive through [`Hotkeys::watch`].
     #[cfg(windows)]
     #[must_use]
-    pub fn set(&self, chords: &[Chord]) -> Vec<bool> {
-        self.thread.set(chords)
+    pub fn set(&self, hotkeys: &[Hotkey]) -> Vec<Registration> {
+        let chords: Vec<Chord> = hotkeys.iter().map(|hotkey| hotkey.chord).collect();
+        let taken = self.thread.set(&chords);
+        taken
+            .into_iter()
+            .map(|registered| Registration {
+                registered,
+                system_keys: None,
+            })
+            .collect()
     }
 
-    /// Replaces the registered chords. One result per chord: `true` when the system accepted it.
-    #[cfg(not(windows))]
+    /// Replaces the registered hotkeys and returns, per hotkey, what is known now. It does not
+    /// wait for the user: on Linux later answers arrive through [`Hotkeys::watch`].
+    #[cfg(target_os = "linux")]
     #[must_use]
-    pub fn set(&self, _chords: &[Chord]) -> Vec<bool> {
+    pub fn set(&self, hotkeys: &[Hotkey]) -> Vec<Registration> {
+        self.thread.set(hotkeys)
+    }
+
+    /// Replaces the registered hotkeys and returns, per hotkey, what is known now.
+    #[cfg(not(any(windows, target_os = "linux")))]
+    #[must_use]
+    pub fn set(&self, _hotkeys: &[Hotkey]) -> Vec<Registration> {
         match self.never {}
+    }
+
+    /// What is known now about the hotkeys of the last [`Hotkeys::set`], on Linux. Windows
+    /// answers in full in `set` and never calls [`Hotkeys::watch`].
+    #[must_use]
+    pub fn current(&self) -> Vec<Registration> {
+        #[cfg(target_os = "linux")]
+        {
+            self.thread.current()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Calls `on_change` whenever [`Hotkeys::current`] changes by itself. Linux only; it is
+    /// also called at once.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(clippy::needless_pass_by_value, clippy::unused_self, reason = "Linux keeps it")
+    )]
+    pub fn watch(&self, on_change: OnChange) {
+        #[cfg(target_os = "linux")]
+        self.thread.watch(on_change);
+        #[cfg(not(target_os = "linux"))]
+        drop(on_change);
     }
 }
 
@@ -186,7 +269,7 @@ mod tests {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     #[test]
     fn other_systems_have_no_hotkeys() {
         assert!(!can_register_hotkeys());
@@ -218,10 +301,16 @@ mod tests {
             vk: virtual_key("F24").expect("key"),
         };
         let first = Hotkeys::start(Box::new(|_| {})).expect("a thread");
-        assert_eq!(first.set(&[chord]), [true]);
+        let hotkey = Hotkey {
+            chord,
+            id: "scene.1".to_owned(),
+            description: String::new(),
+        };
+        let taken = |hotkeys: &Hotkeys| hotkeys.set(std::slice::from_ref(&hotkey))[0].registered;
+        assert!(taken(&first));
         let second = Hotkeys::start(Box::new(|_| {})).expect("a thread");
-        assert_eq!(second.set(&[chord]), [false]);
-        assert_eq!(first.set(&[]), Vec::<bool>::new());
-        assert_eq!(second.set(&[chord]), [true]);
+        assert!(!taken(&second));
+        assert!(first.set(&[]).is_empty());
+        assert!(taken(&second));
     }
 }

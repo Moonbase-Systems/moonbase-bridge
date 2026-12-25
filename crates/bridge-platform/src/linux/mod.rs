@@ -10,6 +10,7 @@ mod audio_list;
 mod audio_render;
 mod camera;
 mod cameras;
+pub(crate) mod hotkeys;
 mod pipewire_video;
 mod portal;
 mod portal_dbus;

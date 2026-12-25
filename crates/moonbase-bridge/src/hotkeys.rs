@@ -18,20 +18,51 @@ use bridge_contract::{
     HotkeysStatePayload, SceneId,
 };
 use bridge_director::SceneKeys;
-use bridge_platform::Chord;
+use bridge_platform::{Chord, Hotkey, OnChange, Registration};
 use bridge_project::Project;
 use bridge_session::ProgramView;
 use tokio::sync::watch;
 
 /// What registers the keys: the hotkey thread of the system, or a fake in tests.
 pub(crate) trait Registrar: Send + Sync {
-    /// Replaces the registered chords. One result per chord, `true` when it was accepted.
-    fn set(&self, chords: &[Chord]) -> Vec<bool>;
+    /// Replaces the registered hotkeys. One answer per hotkey, as far as it is known now.
+    fn set(&self, hotkeys: &[Hotkey]) -> Vec<Registration>;
+
+    /// The newest answers for the last list.
+    fn current(&self) -> Vec<Registration> {
+        Vec::new()
+    }
+
+    /// Calls `on_change` when [`Registrar::current`] changes by itself, where that can happen.
+    fn watch(&self, _on_change: OnChange) {}
 }
 
 impl Registrar for bridge_platform::Hotkeys {
-    fn set(&self, chords: &[Chord]) -> Vec<bool> {
-        Self::set(self, chords)
+    fn set(&self, hotkeys: &[Hotkey]) -> Vec<Registration> {
+        Self::set(self, hotkeys)
+    }
+
+    fn current(&self) -> Vec<Registration> {
+        Self::current(self)
+    }
+
+    fn watch(&self, on_change: OnChange) {
+        Self::watch(self, on_change);
+    }
+}
+
+/// What the user reads where the system lets them assign keys (Linux).
+fn description(action: &str) -> String {
+    #[cfg(target_os = "linux")]
+    let polish = bridge_tray::linux::language::from_env() == bridge_tray::api::Language::Polish;
+    #[cfg(not(target_os = "linux"))]
+    let polish = false;
+    match (action.split_once('.'), polish) {
+        (Some(("scene", n)), true) => format!("Scena reżysera {n}"),
+        (Some(("scene", n)), false) => format!("Director scene {n}"),
+        (Some((_, n)), true) => format!("Scena orbity {n}"),
+        (Some((_, n)), false) => format!("Orbit scene {n}"),
+        (None, _) => action.to_owned(),
     }
 }
 
@@ -175,7 +206,7 @@ pub(crate) fn save(path: &Path, stored: &HotkeysSet) -> std::io::Result<()> {
 struct State {
     stored: HotkeysSet,
     /// One per stored binding.
-    registered: Vec<bool>,
+    registrations: Vec<Registration>,
     /// Bridge is exiting: nothing is registered any more.
     closed: bool,
 }
@@ -200,7 +231,7 @@ impl HotkeysService {
             inner: Arc::new(Inner {
                 state: Mutex::new(State {
                     stored: load(&path),
-                    registered: Vec::new(),
+                    registrations: Vec::new(),
                     closed: false,
                 }),
                 registrar,
@@ -209,7 +240,28 @@ impl HotkeysService {
             }),
         };
         service.register(&mut service.lock());
+        // Held weakly: the service owns the registrar, which keeps this.
+        let weak = Arc::downgrade(&service.inner);
+        service.inner.registrar.watch(Box::new(move || {
+            if let Some(inner) = weak.upgrade() {
+                (HotkeysService { inner }).refresh();
+            }
+        }));
         service
+    }
+
+    /// Takes what the system says now and tells Studio when that is news.
+    fn refresh(&self) {
+        let mut state = self.lock();
+        if state.closed {
+            return;
+        }
+        let mut registrations = self.inner.registrar.current();
+        registrations.resize(state.stored.bindings.len(), Registration::default());
+        if registrations != state.registrations {
+            state.registrations = registrations;
+            self.publish(&state);
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -217,21 +269,31 @@ impl HotkeysService {
     }
 
     fn register(&self, state: &mut State) {
-        let chords: Vec<Chord> = if state.stored.enabled && !state.closed {
+        let hotkeys: Vec<Hotkey> = if state.stored.enabled && !state.closed {
             // The list was checked when it came in.
             validate(&state.stored)
-                .map(|checked| checked.into_iter().map(|(_, chord)| chord).collect())
+                .map(|checked| {
+                    checked
+                        .into_iter()
+                        .zip(&state.stored.bindings)
+                        .map(|((_, chord), binding)| Hotkey {
+                            chord,
+                            id: binding.action.clone(),
+                            description: description(&binding.action),
+                        })
+                        .collect()
+                })
                 .unwrap_or_default()
         } else {
             Vec::new()
         };
-        let mut registered = self.inner.registrar.set(&chords);
-        let refused = registered.iter().filter(|accepted| !**accepted).count();
-        if !chords.is_empty() {
-            tracing::info!(hotkeys = chords.len(), refused, "global hotkeys registered");
+        let mut registrations = self.inner.registrar.set(&hotkeys);
+        let registered = registrations.iter().filter(|one| one.registered).count();
+        if !hotkeys.is_empty() {
+            tracing::info!(hotkeys = hotkeys.len(), registered, "global hotkeys set");
         }
-        registered.resize(state.stored.bindings.len(), false);
-        state.registered = registered;
+        registrations.resize(state.stored.bindings.len(), Registration::default());
+        state.registrations = registrations;
     }
 
     /// Published under the lock, so an older state is never sent after a newer one.
@@ -240,11 +302,11 @@ impl HotkeysService {
             .stored
             .bindings
             .iter()
-            .zip(&state.registered)
-            .map(|(binding, &registered)| HotkeyBindingState {
+            .zip(&state.registrations)
+            .map(|(binding, registration)| HotkeyBindingState {
                 action: binding.action.clone(),
                 keys: binding.keys.clone(),
-                registered,
+                registered: registration.registered,
             })
             .collect();
         (self.inner.publish)(HotkeysStatePayload {
@@ -363,12 +425,28 @@ mod tests {
     struct Fake {
         refuse: Vec<usize>,
         calls: Mutex<Vec<Vec<Chord>>>,
+        later: Mutex<Vec<Registration>>,
+        watcher: Mutex<Option<OnChange>>,
     }
 
     impl Registrar for Fake {
-        fn set(&self, chords: &[Chord]) -> Vec<bool> {
-            self.calls.lock().unwrap().push(chords.to_vec());
-            (0..chords.len()).map(|at| !self.refuse.contains(&at)).collect()
+        fn set(&self, hotkeys: &[Hotkey]) -> Vec<Registration> {
+            let chords = hotkeys.iter().map(|hotkey| hotkey.chord).collect();
+            self.calls.lock().unwrap().push(chords);
+            (0..hotkeys.len())
+                .map(|at| Registration {
+                    registered: !self.refuse.contains(&at),
+                    system_keys: None,
+                })
+                .collect()
+        }
+
+        fn current(&self) -> Vec<Registration> {
+            self.later.lock().unwrap().clone()
+        }
+
+        fn watch(&self, on_change: OnChange) {
+            *self.watcher.lock().unwrap() = Some(on_change);
         }
     }
 
@@ -572,6 +650,30 @@ mod tests {
         assert_eq!(error.details.expect("details")["reason"], "hotkeys_not_saved");
         assert_eq!(fake.calls.lock().unwrap().last().map(Vec::len), Some(18));
         assert!(published.lock().unwrap().last().is_some_and(|state| state.enabled));
+    }
+
+    #[test]
+    fn a_later_answer_of_the_system_is_published_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let fake = Arc::new(Fake {
+            refuse: vec![0],
+            ..Fake::default()
+        });
+        let (service, published) = start(&dir.path().join("hotkeys.json"), &fake);
+        service
+            .set(&list(true, vec![binding("scene.1", &[HotkeyModifier::Ctrl], "Digit1")]))
+            .expect("accepted");
+        assert!(!published.lock().unwrap()[0].bindings[0].registered);
+        *fake.later.lock().unwrap() = vec![Registration {
+            registered: true,
+            system_keys: Some("Super+1".to_owned()),
+        }];
+        let changed = fake.watcher.lock().unwrap().take().expect("watching");
+        changed();
+        changed();
+        let states = published.lock().unwrap();
+        assert_eq!(states.len(), 2);
+        assert!(states[1].bindings[0].registered);
     }
 
     #[test]
