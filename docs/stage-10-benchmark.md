@@ -35,7 +35,7 @@ Testy z atrapą pomiarów (czas wstrzymany): kolejność przebiegów, próg 89,9
 
 ## Czego nie sprawdzono
 
-- Na Windows nic: ani rzeczywiste kodery NVENC, AMF i QSV, ani rzeczywisty GPU. Liczby z Linuksa (`llvmpipe`, `libx264`) nie mówią nic o tym sprzęcie.
+- NVENC i QSV: tego sprzętu tu nie ma. AMF, x264 i prawdziwe GPU zmierzono na Windows (niżej). Liczby z Linuksa (`llvmpipe`, `libx264`) nie mówią nic o tym sprzęcie.
 - Pomiar jest krótki (około 3 s na przebieg). Nie widzi dławienia termicznego ani pracy z jednoczesnym obciążeniem gry czy przeglądarki.
 - Kolejka, rura i procesor transmisji nie są mierzone razem: wynik kodera to górna granica, nie obietnica.
 - Zabicie dziecka po anulowaniu (`reap`) nie ma testu, który wykryłby jego brak poza czasem: `kill_on_drop` łapie ten sam przypadek.
@@ -50,4 +50,25 @@ RX 9070 XT, wersja `debug` programu Bridge, kontrakt 1.10. Cały pomiar trwał 2
 | AMD AMF | 297 kl./s | 165 kl./s |
 | x264 (CPU) | 151 kl./s | 88 kl./s |
 
-Anulowanie, start transmisji i start nagrania w trakcie pomiaru nie były jeszcze sprawdzone na Windows. Zrobi to przypadek `bench` w `av-check`.
+## `av-check` na Windows (16 grudnia 2026)
+
+Przypadki `bench`, `bench-preempt` i `bench-refuse` w `tools/av-check.mjs`: 70 z 70 sprawdzeń. Są w domyślnym zestawie.
+
+- Renderer 271 kl./s w 1080p i 206 w 1440p, AMF 305 i 169, x264 159 i 89.
+- `benchmark.cancel` kończy pomiar po 39 ms i nie zostawia procesu pomiarowego. Wyjście ostatniej karty też go kończy (`no_clients`).
+- Transmisja i nagranie nie czekają na pomiar: potwierdzenie `stream.start` po 33 ms, `recording.start` po 114 ms, a pomiar kończy się jako `stream_started` i `recording_started`.
+- W czasie transmisji i nagrania `benchmark.start` jest odrzucany, a liczniki strumienia (`filledMs`, `droppedMs`, pominięte klatki) stoją w miejscu.
+
+## Dlaczego tak
+
+- **Bridge mierzy, Studio decyduje.** Próg jest w jednym miejscu i da się go zmienić bez wydania Bridge.
+- **Zapas w ocenie Studio.** Koder sprzętowy musi mieć 1,5 raza więcej klatek na sekundę, niż trzeba, a programowy 2 razy. Renderer i koder pracują razem, więc liczy się ich wspólna szybkość: `1 / (1/render + 1/koder)`.
+- **Bez `-re`**, bo wtedy `ffmpeg` trzymałby tempo zegara. Liczone są klatki z `-progress`, a nie pole `speed`.
+- **Szum zamiast planszy.** Koder dostaje w kółko 8 klatek z ruchem i szumem na ćwiartce obrazu, bo nieruchomy obraz koduje się zbyt łatwo.
+
+## Zaplanowane, niezbudowane
+
+W kodzie nie ma nic z tej listy. Zasady ustalono w planie kreatora i warto od nich zacząć.
+
+- **Wybór karty renderera w czasie pracy.** Dziś kartę wybiera tylko `--gpu` przy starcie. Plan: plik ustawień Bridge (z osobną ścieżką w testach), stały identyfikator karty i polecenie z Studio. Kolejność: oddać klatki, zamknąć renderer, otworzyć nowy, a do pliku zapisać dopiero po sukcesie. Gdy nowa karta zawiedzie, wraca poprzednia. `--gpu` blokuje wybór ze Studio, a w czasie transmisji i nagrania polecenie jest odrzucane. Na komputerze właściciela da się sprawdzić tylko przełączenie na kartę programową.
+- **Test łącza.** Tylko z Twitchem, który ma tryb testowy (`bandwidthtest=true`), a host musi być sprawdzony po rozłożeniu adresu, nie szukaniem fragmentu tekstu. YouTube i własne serwery odpadają, bo test mógłby pokazać się publicznie. Test uruchamia tylko operator po potwierdzeniu, a testy automatyczne nie łączą się z Twitchem. Dziś kreator pyta operatora o prędkość wysyłania.

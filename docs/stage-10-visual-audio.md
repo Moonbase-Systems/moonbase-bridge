@@ -1,6 +1,6 @@
 # Etap 10, część 3: dźwięk warstw wideo i animacji
 
-Cel: warstwa wideo albo animacja z plikiem wideo gra swój dźwięk w miksie Program, razem z obrazem, z tą samą pętlą, tą samą pauzą i tym samym przewijaniem. Plan: `plans-stage10/plan-visual-audio-opus.md`. Ten dokument opisuje to, co jest zrobione po stronie Bridge (kroki 0 do 4). Kontrakt 1.11 dodaje cechę `visual_audio`. Studio jest osobno.
+Cel: warstwa wideo albo animacja z plikiem wideo gra swój dźwięk w miksie Program, razem z obrazem, z tą samą pętlą, tą samą pauzą i tym samym przewijaniem. Ten dokument opisuje to, co jest zrobione po stronie Bridge (kroki 0 do 4). Kontrakt 1.11 dodaje cechę `visual_audio`. Studio jest osobno.
 
 ## Jak to działa
 
@@ -33,7 +33,7 @@ Gdy nikt nie ogląda Programu (brak strumienia, nagrania i podglądu), renderer 
 
 ## Sterowanie filmem (`media.control`, kontrakt 1.12)
 
-Operator pauzuje, zatrzymuje, wznawia i restartuje film. Plan: `plans-stage10/plan-media-control-opus.md`, poprawki: `review-film-fable.md` (sekcje B i C). Cecha `media_control` jest ogłaszana z rendererem, który ma menedżer źródeł, otwartym magazynem assetów i `ffmpeg`. Miks nie jest potrzebny, a z `--test-pattern` cecha nie jest ogłaszana.
+Operator pauzuje, zatrzymuje, wznawia i restartuje film. Cecha `media_control` jest ogłaszana z rendererem, który ma menedżer źródeł, otwartym magazynem assetów i `ffmpeg`. Miks nie jest potrzebny, a z `--test-pattern` cecha nie jest ogłaszana.
 
 - **Polecenie i zdarzenie.** `media.control {sourceId, action: play|pause|stop|restart}` dotyczy źródła animacji z `mediaKind: video` (plik w magazynie i `sha256`). Kody błędów: `not_supported` bez cechy, `invalid_state` bez dokumentu albo w stanie innym niż Ready, Running i Stopping, `invalid_payload` dla innego źródła. Polecenie niczego nie zmienia w dokumencie (rewizja stoi w miejscu). `media.state {films:[{sourceId, state}]}` wymienia tylko filmy, które NIE grają: `paused`, `stopped` albo `ended`. Film, którego nie ma na liście, gra. Zdarzenie idzie po migawce każdego uścisku dłoni, po każdym załadowanym dokumencie (po `session.state`) i przy każdej zmianie. Niezmieniony stan nie jest wysyłany drugi raz.
 - **Zatrzymanie trzyma film, nie źródło.** Blokada (`hold`: Paused albo Stopped) leży w `SourceManager` pod kluczem filmu (`VideoKey` z `sound=false`, `film_key`), osobno od liczby odbiorców i od sesji. Przeżywa linger, ponowienie po błędzie i zmianę `sound`. Odbiorcy dołączający i odchodzący (renderer, udział miksu) nie wznawiają wstrzymanego filmu: zegar dekodera chodzi tylko, gdy `!idle && hold.is_none()`. Udział miksu trzyma licznik odbiorców na 1, a blokada i tak trzyma film.
@@ -177,4 +177,4 @@ Wszystkie pary mieszczą się w 40 ms i nic nie rośnie od pierwszej pętli do o
 - Pamięć prywatna Bridge 576,9 do 577,2 MB, uchwyty 469 do 471. `filledMs`, `droppedMs` i pominięte klatki: 0. Transmisja bez błędu RTMP.
 - Rdzenie: Bridge 0,07, `ffmpeg` 0,04. Prędkość kodera od 0,871 do 1, dryf zegara od −2,7 do 0,4 ppm.
 
-Log: `plans-stage10/win-logs/long-video.log` poza repozytorium.
+Liczby są z logu tego przebiegu, którego repozytorium nie przechowuje.

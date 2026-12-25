@@ -138,7 +138,7 @@ Nie sprawdzono: prawdziwie zawieszonego dysku (test zawiesza proces, nie dysk), 
 
 ## Kamień milowy
 
-Windows, MediaMTX i AMF, według rozdziału 4 planu (`plan-stage10-recording-opus.md`):
+Windows, MediaMTX i AMF:
 
 1. `just test` i `just test-win` na zielono, bez zmiany istniejącego testu i tolerancji.
 2. `record` (20 s, bez transmisji): sesja zostaje `ready`, 600 ± 3 % klatek przy 30 fps, średnia synchronizacji w ±8 ms, brak pominiętych klatek.
@@ -168,4 +168,4 @@ Windows, MediaMTX i AMF, według rozdziału 4 planu (`plan-stage10-recording-opu
 - Pamięć prywatna Bridge 622,0 do 622,5 MB, uchwyty 474 do 475 po rozgrzewce. `filledMs`, `droppedMs` i pominięte klatki kodera: 0 przez cały czas. Transmisja bez błędu RTMP.
 - Rdzenie po rozgrzewce: Bridge 0,43, `ffmpeg` transmisji 0,46, `ffmpeg` nagrania 0,51. Prędkość kodera od 0,917 do 1.
 
-Log: `plans-stage10/win-logs/long-record.log` poza repozytorium.
+Liczby są z logu tego przebiegu, którego repozytorium nie przechowuje.

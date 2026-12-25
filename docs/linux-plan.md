@@ -2,6 +2,8 @@
 
 Plan kroku H z [stage-8-devices.md](./stage-8-devices.md), przesuniętego na koniec (decyzja operatora z 12 grudnia 2026). Cel: Bridge na Linuksie przechwytuje ekran, okno i kamery take jak na Windows. Document zbiera wszystko, co trzeba wiedzieć, żeby zrobić to szybko, bez ponownego rozpoznania kodu.
 
+**Stan na 25 grudnia 2026: nic z tego planu nie jest zbudowane.** Od jego napisania doszły rzeczy, których plan nie obejmuje: dźwięk (etap 9), strony `browser` (WebView2 jest tylko na Windows), realizator (działa tylko z miksem programu) i skróty globalne.
+
 Stan kodu, na którym plan stoi: gałąź `feature/devices-cameras` po krokach D–J, G i animacjach (`f7867d7` w Bridge). Gdy kod się zmieni, sprawdź punkty styku z rozdziału „Gdzie wpiąć”.
 
 ## W skrócie

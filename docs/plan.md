@@ -1,8 +1,8 @@
 # Plan prac
 
-Bridge to proces w Rust bez okna. Studio edytuje dokument, Bridge go wykonuje: jeden Program Output, miks, RTMP przez FFmpeg. Termin to 18 grudnia 2026. Zadania są w Linearze, projekt **MoonBase Bridge**. Zasady są w [architecture.md](./architecture.md), [decisions.md](./decisions.md) i w ADR-010 w `moonbase-studio-web`.
+Bridge to proces w Rust bez okna (na Windows z ikoną w zasobniku). Studio edytuje dokument, Bridge go wykonuje: jeden Program Output, miks, RTMP przez FFmpeg. Termin był 18 grudnia 2026. Mapa kodu i dokumentów: [README.md](./README.md). Zadania są w Linearze, projekt **MoonBase Bridge**. Zasady są w [architecture.md](./architecture.md), [decisions.md](./decisions.md) i w ADR-010 w `moonbase-studio-web`.
 
-Stan na 16 grudnia 2026: na Windows działają kontrakt `1.7`, renderer, kamery i ekrany, miks programu z odsłuchem i RTMP przez FFmpeg (etapy 1–9). Z etapu 9 zostało sprawdzenie z operatorem ([stage-9-audio.md](./stage-9-audio.md)). Urządzeń na Linuksie jeszcze nie ma ([linux-plan.md](./linux-plan.md)).
+Stan na 25 grudnia 2026: etapy 1–10 są zamknięte na Windows, a etap 11 (realizator, instalator, zasobnik, skróty globalne, podgląd następnej sceny) jest zrobiony po stronie Bridge. Próby realizatora z ludźmi i kamerami jeszcze nie było. Wydania 0.1.0, 0.1.1, 0.2.0 i 0.3.0 (kontrakt `1.17`) wyszły 21 grudnia. Na `dev` jest kontrakt `1.21`, jeszcze niewydany. Urządzeń na Linuksie nie ma ([linux-plan.md](./linux-plan.md)). Co zostało: rozdział 11.
 
 Kolejność idzie dwoma szkieletami „od końca do końca”. Najpierw Studio widzi żywy Bridge. Potem Bridge publikuje planszę testową na RTMP. Render, kamery i miks wchodzą dopiero do działającej rury.
 
@@ -105,7 +105,7 @@ Zamknięty na Windows 14 grudnia 2026: kamień milowy sprawdzony (RX 9070 XT), 2
 - [x] Blur, maska alfa, obrys i cień tekstu w `bridge-render` (przeniesione z etapu 7).
 - [x] Podgląd pojedynczego źródła z Bridge (kamera, ekran) jako tekstura w edytorze Pixi.
 - [x] Najpierw Windows: lista kamer z Media Foundation, `deviceId` to symbolic link. Klatki do renderu.
-- [x] Lista wejść i wyjść audio przez `cpal`.
+- [x] Lista wejść i wyjść audio z Windows (`IMMDeviceEnumerator`, `windows/audio.rs`; pierwotnie planowany `cpal` nie jest używany).
 - [x] Ekran: Windows.Graphics.Capture.
 - [ ] Linux: V4L2 (`/dev/v4l/by-id/...`), portal ScreenCast + PipeWire z tokenem przywrócenia.
 - [x] Studio: wybór `deviceId` kamery, `displayId`, okna i mikrofonu z listy Bridge.
@@ -126,8 +126,9 @@ Zamknięty 20 grudnia 2026, po terminie 18 grudnia, przez przebiegi dwugodzinne.
 - [x] Nagrywanie na maszynie Bridge: katalog, `mkv`, koder sprzętowy, statystyki nagrania, otwieranie folderu, czuwak zawieszonego zapisu ([stage-10-recording.md](./stage-10-recording.md)). Dwugodzinne nagranie 1080p30 z transmisją 19 i 20 grudnia: 52 z 52, plik 7196,8 s bez brakujących klatek, synchronizacja początek do końca 0,6 ms, pamięć +0,5 MB. Nie sprawdzono NVENC i QSV.
 - [x] Dźwięk warstw wideo i animacji w miksie Program, sterowanie filmem, zgodność obrazu w edytorze z dźwiękiem i film bez migania przy zmianie dźwięku ([stage-10-visual-audio.md](./stage-10-visual-audio.md)). Dwugodzinny przebieg `video-sound-long` 19 grudnia: 38 z 38, średnia początek do końca −0,5 ms, pamięć +0,3 MB, uchwyty +2.
 - [x] Kreator konfiguracji w Studio: pomiar renderera i koderów, propozycja rozdzielczości, klatkażu i kodera, cofanie zmian ([stage-10-benchmark.md](./stage-10-benchmark.md)). Wybór karty renderera i test łącza z Twitchem przeniesione do rozdziału 11.
-- [x] Paczka `windows-x64` z CI i `release.yaml` (szkic wydania po tagu), sprawdzona na Windows z rozpakowanego zipa ([stage-10-release.md](./stage-10-release.md)). Nic nie jest opublikowane.
-- [ ] Paczki `windows-arm64`, `linux-x64`, `linux-arm64` i link „Pobierz Bridge” w Studio: rozdział 11.
+- [x] Paczka `windows-x64` z CI i `release.yaml` (szkic wydania po tagu), sprawdzona na Windows z rozpakowanego zipa ([stage-10-release.md](./stage-10-release.md)). `release.yaml` na tagach dotąd pada w Preflight (brak `STUDIO_ORIGIN`), więc wydania powstają lokalnie ([releasing.md](./releasing.md)).
+- [x] Przycisk „Pobierz Bridge” w Studio (czyta najnowsze wydanie z GitHuba).
+- [ ] Paczki `windows-arm64`, `linux-x64`, `linux-arm64`: rozdział 11.
 - [x] Źródło `browser` (nakładki StreamElements i Streamlabs), sam obraz: WebView2 w procesie Bridge (ADR-014), kontrakt 1.14, odświeżanie przy powrocie i co `intervalMs`, limity stron, powrót po awarii ([stage-10-browser.md](./stage-10-browser.md)). Dźwięk strony: rozdział 11.
 - [x] Automatyczny realizator w Bridge zamiast osobnego MoonBase AI: rozdział 11, punkt 7.
 
@@ -136,14 +137,15 @@ Zamknięty 20 grudnia 2026, po terminie 18 grudnia, przez przebiegi dwugodzinne.
 Kolejność proponowana, do uzgodnienia z właścicielem.
 
 1. **Domknięcie z operatorem (krótkie, ręczne).** Słuchawki w `live` (zmiana wyjścia i odłączenie), dwa mikrofony naraz, echo przy dźwięku systemu, pomiary z tonem (`just monitor-win 60`, `600`, `just loopback-win`) za zgodą, klaśnięcie przed prawdziwą kamerą, dwa prawdziwe projekty z filmami. Lista w [stage-9-audio.md](./stage-9-audio.md) i [stage-10-visual-audio.md](./stage-10-visual-audio.md).
-2. **`main`.** PR z `dev` do `main` w Bridge (jeden commit na wersji z `main`) i scalenie PR Studio, które wdraża stronę. Nagłówki produkcyjne Studio są poprawione i sprawdzone na buildzie produkcyjnym. Zostaje dostęp do sieci lokalnej z prawdziwej strony HTTPS ([stage-10-release.md](./stage-10-release.md)).
-3. **Pierwsze wydanie Windows.** Decyzje właściciela: gdzie trzymać paczkę, adres produkcyjny Studio wkompilowany w Bridge, podpis kodu, licencja repozytorium. Potem tag `v0.1.0`, pierwsze uruchomienie `release.yaml`, sprawdzenie na czystym Windowsie (podwójne kliknięcie, SmartScreen, `stop-bridge.cmd`) i link „Pobierz Bridge” w Studio.
+2. **`main`.** Zrobione: `dev` wchodzi do `main` jednym commitem na wydanie ([releasing.md](./releasing.md)), Studio wdraża się ze swojego `main`. Zostaje sprawdzenie dostępu do sieci lokalnej z prawdziwej strony HTTPS w różnych przeglądarkach ([stage-10-release.md](./stage-10-release.md)).
+3. **Wydania Windows.** Zrobione: wydania na GitHubie (0.1.0 do 0.3.0), adres `https://app.moonbasestudio.pl` w paczce, licencja `MIT OR Apache-2.0`, bez podpisu. Zostaje: sprawdzenie na czystym Windowsie (podwójne kliknięcie, SmartScreen), wydanie kontraktu 1.21, działający `release.yaml` (zmienne `STUDIO_ORIGIN` i `FFMPEG_WIN_URL` albo nowszy przypięty FFmpeg) i podpis kodu. Decyzje: [releasing.md](./releasing.md).
 3a. **Instalator Windows** ([stage-11-installer.md](./stage-11-installer.md), ADR-015). Zrobione: NSIS budowany na Linuksie, instalacja dla użytkownika bez uprawnień administratora, pliki sprawdzane z zipem, `just installer-win` i `just installer-check-win` (96 z 96 na Windowsie), kroki w `release.yaml` i `ci.yaml`. Zostaje: ręczne strony w obu językach, SmartScreen na pobranym pliku, Windows 10 i ARM64, sprawdzenie tożsamości wydania w CI przy pierwszym tagu, decyzje właściciela (ikona, VirusTotal, podpis). Pierwsza wersja z instalatorem: 0.1.1.
 3b. **Ikona w zasobniku i aktualizacja jednym kliknięciem** ([stage-11-tray.md](./stage-11-tray.md), ADR-017). Zrobione: nowy crate `bridge-tray`, menu po polsku i angielsku z „Zatrzymaj transmisję” i „Zatrzymaj nagrywanie”, sprawdzanie wydań na GitHub co dobę, pobranie z sumą kontrolną i instalator uruchamiany z `/LAUNCH` i `/WAITPID`, opcje `--no-tray` i `--no-update-check`. Testy: `just test` 1388 zaliczonych (12 pominiętych), `smoke-win` 17 z 17, `installer-check-win` w trybie `--failure-path` 143 z 143. Zostaje: oko właściciela na ikonę, menu i dymki, prawdziwa aktualizacja między dwiema opublikowanymi wersjami, podpis aktualizacji.
-4. **Kreator, część C i D.** Wybór karty renderera w czasie pracy z plikiem ustawień Bridge, potem test łącza z Twitchem (plan w `plans-stage10` poza repozytorium). Na tym komputerze da się sprawdzić tylko przełączenie na kartę programową.
+4. **Kreator, część C i D.** Wybór karty renderera w czasie pracy z plikiem ustawień Bridge, potem test łącza z Twitchem (zasady ustalone, kodu nie ma: [stage-10-benchmark.md](./stage-10-benchmark.md), „Zaplanowane, niezbudowane”). Na tym komputerze da się sprawdzić tylko przełączenie na kartę programową.
 5. **Dźwięk źródła `browser`.** Dźwięk strony w miksie Program ze sterowaną głośnością (funkcja `browser_audio`). Przed publicznym użyciem decyzja właściciela, czy WebView2 przenieść do osobnego procesu, i czy wyłączyć SmartScreen dla stron. Ręcznie: zablokowany ekran i wygaszony monitor przy stronie na Program.
 6. **Linux** według [linux-plan.md](./linux-plan.md): kamery V4L2, ekran przez portal i PipeWire, dźwięk z etapu 9, paczki `linux-x64` i `linux-arm64`. Paczka `windows-arm64` przy okazji CI.
-7. **Automatyczny realizator** (etap 11, ADR-016, [stage-11-director.md](./stage-11-director.md)). Zrobione A–J, K6, K8 i K7 po stronie Bridge (podgląd następnej sceny, kontrakt 1.20; bez Studia i bez pomiaru na Windows): mowa, zasłonięta kamera, pakiet twarzy do pobrania, automat z wyborem operatora i wstrzymaniem (także przyciskiem, `director.pause`), kontrakt 1.15–1.18. Wydanie 0.2.0. Awaria realizatora nie gasi RTMP.
+7. **Automatyczny realizator** (etap 11, ADR-016, [stage-11-director.md](./stage-11-director.md)). Zrobione A–J, K6, K8 i K7 (podgląd następnej sceny, kontrakt 1.20; bez pomiaru na Windows): mowa, zasłonięta kamera, pakiet twarzy do pobrania, automat z wyborem operatora i wstrzymaniem (także przyciskiem, `director.pause`), kontrakt 1.15–1.20. W wydaniu 0.2.0 jest część do 1.17. Awaria realizatora nie gasi RTMP. **Zostaje próba** z trzema kamerami i dwiema osobami według [stage-11-director-trial.md](./stage-11-director-trial.md) (progi i czasy to na razie szacunki), pomiar podglądu i ręczne listy K6, K7 i K8b.
+7a. **Suwaki i miniatury na żywo** (STU-91, kontrakt 1.21). Zrobione po stronie Bridge: `mixer.set` zmienia głośność, balans i wyciszenie w około 20 ms bez rewizji dokumentu, a `GET /sources/{id}.jpg` daje jedną klatkę źródła na klawisz pulpitu. Opis: [contract.md](./contract.md).
 8. **Sprzęt, którego tu nie ma.** NVENC i QSV (nagrywanie i transmisja, limit sesji NVENC), opóźnienie słuchawek Bluetooth, laptop z dwiema kartami.
 
 Drobne rzeczy do zrobienia przy okazji: próg wolnego miejsca dla 1080p60, zapis pliku nagrania co kilka sekund (dziś świadomie pominięty), zachowanie przejść z prawdziwymi kamerami, czy kanały sceny mają przenikać z obrazem.
@@ -159,8 +161,8 @@ Drobne rzeczy do zrobienia przy okazji: próg wolnego miejsca dla 1080p60, zapis
 
 ## Otwarte pytania
 
-- [x] STU-23: zestaw komend i stanów jest w [contract.md](./contract.md). Kontrakt jest w wersji 1.0.
-- [x] Port `9473` na `127.0.0.1`, flaga `--port` / `MOONBASE_BRIDGE_PORT`. Produkcyjna domena Studio wchodzi na listę `Origin` przez `--origin` albo `MOONBASE_BRIDGE_ORIGIN`, gdy adres będzie znany. Domyślnie dev to `http://localhost:3000` i `http://127.0.0.1:3000`.
+- [x] STU-23: zestaw komend i stanów jest w [contract.md](./contract.md). Kontrakt był wtedy w wersji 1.0, dziś jest 1.21.
+- [x] Port `9473` na `127.0.0.1`, flaga `--port` / `MOONBASE_BRIDGE_PORT`. Produkcyjna domena Studio (`https://app.moonbasestudio.pl`) jest wkompilowana w wydane paczki; `--origin` albo `MOONBASE_BRIDGE_ORIGIN` ją zastępuje. W buildzie deweloperskim domyślnie `http://localhost:3000` i `http://127.0.0.1:3000`.
 - [x] Wielu klientów naraz (ADR-007).
 - [x] Format klatki programu w Studio: MJPEG po HTTP (stage-7-render.md, D13).
 - Sprawdzenie Local Network Access na produkcyjnym HTTPS Studio.

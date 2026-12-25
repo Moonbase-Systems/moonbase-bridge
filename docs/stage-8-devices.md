@@ -613,3 +613,9 @@ Bridge na Windows (`just run-win`), MediaMTX w WSL, Studio w przeglądarce na ho
 | Wideo z pliku, blur, maska, obrys i cień tekstu | Bridge | G | — |
 | Linux: ekran i kamery | Bridge, Studio | H | C, E |
 | Kamień milowy | Bridge, Studio | M | A–J |
+
+## Dopisane później: częstość klatek przechwytywania
+
+Windows.Graphics.Capture czeka na pełną liczbę odświeżeń monitora, a domyślny najkrótszy odstęp klatek to 16 ms. Na monitorze 200 Hz dawało to najwyżej 50 kl./s, zauważone przy stronach `browser` 20 grudnia 2026. Bridge prosi teraz o 9 ms dla ekranów, okien i stron (`crates/bridge-platform/src/capture_pace.rs`).
+
+Zmierzone na 200 Hz: odstęp 1 ms daje 200 kl./s, 8 ms 100, 9 ms 99, 12 ms 67, 15 ms 59. Wybrano 9 ms, bo daje co najmniej 60 kl./s przy każdym popularnym odświeżaniu (60 do 360 Hz, test w tym samym pliku) i nie leży na granicy całych odświeżeń, gdzie odstępy klatek skakały.
