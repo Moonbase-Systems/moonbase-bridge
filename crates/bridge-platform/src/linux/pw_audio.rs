@@ -20,6 +20,7 @@ use pw::loop_::Timeout;
 use pw::main_loop::MainLoopRc;
 use pw::metadata::{Metadata, MetadataListener};
 use pw::node::{Node as NodeProxy, NodeListener};
+use pw::properties::PropertiesBox;
 use pw::registry::{GlobalObject, Listener as RegistryListener, RegistryRc};
 use pw::spa::param::ParamType;
 use pw::spa::param::audio::{AudioFormat as SampleFormat, AudioInfoRaw};
@@ -35,7 +36,7 @@ use crate::live::LiveError;
 /// The node property that marks a stream of this Bridge, next to the check by process id.
 pub(super) const INSTANCE_PROPERTY: &str = "moonbase.bridge.instance";
 /// How long one round trip to the daemon may take.
-pub(super) const SYNC_LIMIT: Duration = Duration::from_secs(1);
+pub(super) const SYNC_LIMIT: Duration = Duration::from_secs(2);
 /// One turn of a loop: how often a thread looks at its stop flag.
 pub(super) const TURN: Duration = Duration::from_millis(50);
 
@@ -129,6 +130,8 @@ struct Bound {
 struct BoundMetadata {
     _listener: MetadataListener,
     _metadata: Metadata,
+    /// Kept to bind it again.
+    global: GlobalObject<PropertiesBox>,
 }
 
 #[derive(Default)]
@@ -144,9 +147,9 @@ pub(super) struct Connection {
     // Fields drop in this order: listeners and proxies before what they belong to.
     _registry_listener: RegistryListener,
     _bound: Rc<RefCell<HashMap<u32, Bound>>>,
-    _metadata: Rc<RefCell<Option<BoundMetadata>>>,
+    metadata: Rc<RefCell<Option<BoundMetadata>>>,
     _core_listener: pw::core::Listener,
-    _registry: RegistryRc,
+    registry: RegistryRc,
     pub(super) core: CoreRc,
     _context: ContextRc,
     mainloop: MainLoopRc,
@@ -252,9 +255,9 @@ impl Connection {
         let connection = Self {
             _registry_listener: registry_listener,
             _bound: bound,
-            _metadata: metadata,
+            metadata,
             _core_listener: core_listener,
-            _registry: registry,
+            registry,
             core,
             _context: context,
             mainloop,
@@ -268,6 +271,16 @@ impl Connection {
             }
         }
         Ok(connection)
+    }
+
+    /// Asks for the defaults anew: binding their metadata again sends every value. A connection
+    /// that stays open can miss a change under load (seen with `PipeWire` 1.0.5 and `WirePlumber`
+    /// 0.4), and then holds the old default for good.
+    pub(super) fn refresh_defaults(&self) {
+        let Some(bound) = self.metadata.borrow_mut().take() else {
+            return;
+        };
+        bind_defaults(&self.registry, &self.graph, &self.metadata, bound.global);
     }
 
     /// Runs the loop for at most `wait`.
@@ -372,7 +385,7 @@ fn on_global(
         }
         ObjectType::Metadata => {
             if props.get("metadata.name") == Some("default") {
-                bind_defaults(registry, graph, metadata, global);
+                bind_defaults(registry, graph, metadata, global.to_owned());
             }
             return;
         }
@@ -427,9 +440,9 @@ fn bind_defaults(
     registry: &RegistryRc,
     graph: &Rc<RefCell<Graph>>,
     metadata: &Rc<RefCell<Option<BoundMetadata>>>,
-    global: &GlobalObject<&DictRef>,
+    global: GlobalObject<PropertiesBox>,
 ) {
-    let Ok(proxy) = registry.bind::<Metadata, _>(global) else {
+    let Ok(proxy) = registry.bind::<Metadata, _>(&global) else {
         return;
     };
     let listener = proxy
@@ -454,6 +467,7 @@ fn bind_defaults(
     *metadata.borrow_mut() = Some(BoundMetadata {
         _listener: listener,
         _metadata: proxy,
+        global,
     });
 }
 

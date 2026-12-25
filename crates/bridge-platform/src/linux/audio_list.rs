@@ -75,6 +75,7 @@ fn serve(requests: &mpsc::Receiver<Answer>) {
     loop {
         match requests.recv_timeout(TURN * 4) {
             Ok(answer) => {
+                connection.refresh_defaults();
                 let result = if connection.sync(SYNC_LIMIT) {
                     Ok(devices(&connection.graph.borrow(), Identity::this()))
                 } else {
