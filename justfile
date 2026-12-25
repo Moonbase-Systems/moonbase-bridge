@@ -58,7 +58,7 @@ hooks:
     prek run --all-files
 
 # --- Linux desktop ------------------------------------------------------------
-# These need a real desktop session with a screen cast portal; WSL has none.
+# These run on a real Linux machine: WSL has no camera and no screen cast portal.
 
 # Linux: open a camera, print its formats and the real frame rate, and save the last frame as camera.png
 [linux]
