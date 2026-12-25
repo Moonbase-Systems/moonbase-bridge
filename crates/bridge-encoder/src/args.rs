@@ -1,6 +1,7 @@
 //! The `ffmpeg` command line for one publication.
 
 use crate::encoders::{colour_args, global_args, recording_video_args, video_args};
+use crate::input_queue;
 use crate::target::Destination;
 use bridge_project::Rate;
 
@@ -59,7 +60,7 @@ impl EncoderJob {
 /// The PCM input is always the mixer's format (D2); the output format is the job's.
 const PCM_RATE: &str = "48000";
 const PCM_CHANNELS: &str = "2";
-/// Packets `ffmpeg` may queue per input before it blocks the reader.
+/// Packets `ffmpeg` 6 may queue per input before it blocks the reader.
 const THREAD_QUEUE: &str = "1024";
 /// Bytes `ffmpeg` may read to probe the PCM input. The format is given, so none are needed. With
 /// the default it wants about a second of sound before it reads the second video frame, but the
@@ -80,7 +81,7 @@ const FILE_CLUSTER_MS: &str = "1000";
 /// The arguments after `ffmpeg`. The last one is the address with the key, `file:` and the path,
 /// or `-` for a benchmark.
 pub fn build_args(job: &EncoderJob) -> Vec<String> {
-    let mut args = with_output(job, job.destination.full());
+    let mut args = with_output(job, job.destination.full(), input_queue::needed());
     args.shrink_to_fit();
     args
 }
@@ -92,19 +93,20 @@ pub fn redacted_args(job: &EncoderJob) -> Vec<String> {
         // A path is no secret.
         Destination::File(_) | Destination::Discard => job.destination.full(),
     };
-    with_output(job, output)
+    with_output(job, output, input_queue::needed())
 }
 
-fn with_output(job: &EncoderJob, output: String) -> Vec<String> {
+/// `queue`: name the queue of the inputs, see [`input_queue`].
+fn with_output(job: &EncoderJob, output: String, queue: bool) -> Vec<String> {
     let discard = matches!(job.destination, Destination::Discard);
     let mut args = header(if discard { BENCH_STATS_PERIOD } else { STATS_PERIOD });
     args.extend(global_args(&job.encoder));
-    video_input(job, &mut args);
+    video_input(job, queue, &mut args);
     if discard {
         // Speed only: no sound, so no second input and no `-re`.
         args.extend(["-map", "0:v"].map(str::to_owned));
     } else {
-        audio_input(job, &mut args);
+        audio_input(job, queue, &mut args);
         args.extend(["-map", "0:v", "-map", "1:a"].map(str::to_owned));
     }
     args.extend(colour_args(&job.encoder));
@@ -134,7 +136,7 @@ fn header(period: &str) -> Vec<String> {
 }
 
 /// The picture input: a test pattern, or raw RGBA frames on stdin.
-fn video_input(job: &EncoderJob, args: &mut Vec<String>) {
+fn video_input(job: &EncoderJob, queue: bool, args: &mut Vec<String>) {
     match job.input {
         Input::TestPattern => {
             args.extend([
@@ -146,7 +148,7 @@ fn video_input(job: &EncoderJob, args: &mut Vec<String>) {
             ]);
         }
         Input::RawPipe => {
-            if job.pcm_port.is_some() {
+            if queue && job.pcm_port.is_some() {
                 args.extend(["-thread_queue_size", THREAD_QUEUE].map(str::to_owned));
             }
             args.extend(["-f", "rawvideo", "-pix_fmt", "rgba", "-s"].map(str::to_owned));
@@ -162,7 +164,7 @@ fn video_input(job: &EncoderJob, args: &mut Vec<String>) {
 }
 
 /// The sound input, second after the picture: a tone, the program mix over TCP, or silence.
-fn audio_input(job: &EncoderJob, args: &mut Vec<String>) {
+fn audio_input(job: &EncoderJob, queue: bool, args: &mut Vec<String>) {
     match job.input {
         Input::TestPattern => {
             args.extend([
@@ -175,10 +177,11 @@ fn audio_input(job: &EncoderJob, args: &mut Vec<String>) {
         }
         Input::RawPipe => {
             if let Some(port) = job.pcm_port {
+                if queue {
+                    args.extend(["-thread_queue_size", THREAD_QUEUE].map(str::to_owned));
+                }
                 args.extend(
                     [
-                        "-thread_queue_size",
-                        THREAD_QUEUE,
                         "-probesize",
                         PCM_PROBE_BYTES,
                         "-f",
@@ -369,8 +372,8 @@ mod tests {
         assert_eq!(
             build_args(&job).join(" "),
             "-hide_banner -loglevel warning -nostats -progress pipe:1 -stats_period 1 \
-             -thread_queue_size 1024 -f rawvideo -pix_fmt rgba -s 1920x1080 -framerate 30000/1001 -i pipe:0 \
-             -thread_queue_size 1024 -probesize 32 -f f32le -ar 48000 -ac 2 -i tcp://127.0.0.1:50123 \
+             -f rawvideo -pix_fmt rgba -s 1920x1080 -framerate 30000/1001 -i pipe:0 \
+             -probesize 32 -f f32le -ar 48000 -ac 2 -i tcp://127.0.0.1:50123 \
              -map 0:v -map 1:a \
              -vf scale=out_color_matrix=bt709:out_range=tv \
              -colorspace bt709 -color_primaries bt709 -color_trc bt709 \
@@ -444,6 +447,18 @@ mod tests {
     }
 
     #[test]
+    fn ffmpeg_6_gets_a_queue_for_both_inputs() {
+        let mut job = job("libx264", 30.0);
+        job.input = Input::RawPipe;
+        job.pcm_port = Some(50123);
+        let args = with_output(&job, "out".to_owned(), true).join(" ");
+        assert!(args.contains(" -thread_queue_size 1024 -f rawvideo "), "{args}");
+        assert!(args.contains(" -thread_queue_size 1024 -probesize 32 "), "{args}");
+        job.pcm_port = None;
+        assert!(!with_output(&job, "out".to_owned(), true).contains(&"-thread_queue_size".to_owned()));
+    }
+
+    #[test]
     fn a_recording_from_program_output_with_sound() {
         let mut job = file_job("libx264");
         job.input = Input::RawPipe;
@@ -452,8 +467,8 @@ mod tests {
             build_args(&job).join(" "),
             format!(
                 "-hide_banner -loglevel warning -nostats -progress pipe:1 -stats_period 1 \
-                 -thread_queue_size 1024 -f rawvideo -pix_fmt rgba -s 1920x1080 -framerate 30000/1001 -i pipe:0 \
-                 -thread_queue_size 1024 -probesize 32 -f f32le -ar 48000 -ac 2 -i tcp://127.0.0.1:50123 \
+                 -f rawvideo -pix_fmt rgba -s 1920x1080 -framerate 30000/1001 -i pipe:0 \
+                 -probesize 32 -f f32le -ar 48000 -ac 2 -i tcp://127.0.0.1:50123 \
                  -map 0:v -map 1:a {FILE_COLOUR} \
                  -c:v libx264 -preset veryfast -crf 20 -profile:v high -pix_fmt yuv420p {FILE_KEYS} file:{MOVIE}"
             )

@@ -306,7 +306,7 @@ Kandydaci:
 
 **Wybór: TCP.**
 
-- Bridge słucha na `127.0.0.1:0`, a `ffmpeg` łączy się jako klient: `-thread_queue_size 1024 -probesize 32 -f f32le -ar 48000 -ac 2 -i tcp://127.0.0.1:{port}`. To zastępuje `-re -f lavfi -i anullsrc` w `args.rs:108-113`. Wejście obrazu też dostaje `-thread_queue_size 1024`.
+- Bridge słucha na `127.0.0.1:0`, a `ffmpeg` łączy się jako klient: `-thread_queue_size 1024 -probesize 32 -f f32le -ar 48000 -ac 2 -i tcp://127.0.0.1:{port}`. To zastępuje `-re -f lavfi -i anullsrc` w `args.rs:108-113`. Wejście obrazu też dostaje `-thread_queue_size 1024`. **Zmiana (25.12.2026):** tę opcję dostaje tylko `ffmpeg` 6. Od wersji 7 nic nie robi przy wejściu, a wersja 9.1 z nią nie startuje (`input_queue.rs`).
 - Bridge przyjmuje dokładnie jedno połączenie, w ciągu 5 s od startu procesu (dłużej to `spawn_failed`), i zamyka gniazdo nasłuchujące. `TCP_NODELAY`.
 - Nasłuch na loopbacku nie wywołuje zapory Windows, tak jak port 9473.
 - Nazwany potok zostaje zapasem, gdy pomiar w kroku E pokaże problem.
