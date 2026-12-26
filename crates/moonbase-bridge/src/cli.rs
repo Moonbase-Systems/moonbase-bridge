@@ -44,6 +44,14 @@ pub(crate) struct Cli {
     #[arg(long, env = "MOONBASE_BRIDGE_SIMULATE_OUTPUT", value_parser = BoolishValueParser::new())]
     pub(crate) simulate_output: bool,
 
+    /// Offers the cameras and microphones of a recorded studio beside the real ones: a folder with
+    /// `symulacja.json`, video files and WAV files (`docs/simulation.md`).
+    ///
+    /// All of them play one timeline in a loop. Needs `ffmpeg`. Studio sees `simulated_studio` in
+    /// the features. Bridge does not start when the folder is not a valid pack.
+    #[arg(long, env = "MOONBASE_BRIDGE_SIMULATE_STUDIO", value_name = "DIR")]
+    pub(crate) simulate_studio: Option<PathBuf>,
+
     /// Path to `ffmpeg`. Defaults to `ffmpeg` next to this executable, then `PATH`.
     #[arg(long, env = "MOONBASE_BRIDGE_FFMPEG")]
     pub(crate) ffmpeg: Option<PathBuf>,
@@ -205,6 +213,13 @@ mod tests {
         let cli = Cli::try_parse_from(["moonbase-bridge", "--modules-dir", "/tmp/m"]).unwrap();
         assert_eq!(cli.modules_dir, Some(PathBuf::from("/tmp/m")));
         assert_eq!(Cli::try_parse_from(["moonbase-bridge"]).unwrap().modules_dir, None);
+    }
+
+    #[test]
+    fn the_simulated_studio_is_an_option() {
+        let cli = Cli::try_parse_from(["moonbase-bridge", "--simulate-studio", "/tmp/pack"]).unwrap();
+        assert_eq!(cli.simulate_studio, Some(PathBuf::from("/tmp/pack")));
+        assert_eq!(Cli::try_parse_from(["moonbase-bridge"]).unwrap().simulate_studio, None);
     }
 
     #[test]

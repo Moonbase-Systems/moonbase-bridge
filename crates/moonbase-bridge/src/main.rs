@@ -40,17 +40,18 @@ use bridge_contract::{
     FEATURE_DIRECTOR, FEATURE_DIRECTOR_MODULES, FEATURE_DIRECTOR_PLUGINS, FEATURE_GLOBAL_HOTKEYS,
     FEATURE_MEDIA_CONTROL, FEATURE_MIXER_CONTROL, FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING,
     FEATURE_RECORDING_OPEN_FOLDER, FEATURE_SCENE_PREVIEW, FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE,
-    FEATURE_SCREEN_PICK, FEATURE_SOURCE_PREVIEW, FEATURE_SOURCE_STILL, FEATURE_SYSTEM_AUDIO, FEATURE_VISUAL_AUDIO,
-    FEATURE_WINDOW_CAPTURE, MonitorStatePayload, OverlayVoiceEnded, RecordingState, RendererInfo, SceneId, ServerFrame,
-    SessionState, SourceId,
+    FEATURE_SCREEN_PICK, FEATURE_SIMULATED_STUDIO, FEATURE_SOURCE_PREVIEW, FEATURE_SOURCE_STILL, FEATURE_SYSTEM_AUDIO,
+    FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE, MonitorStatePayload, OverlayVoiceEnded, RecordingState, RendererInfo,
+    SceneId, ServerFrame, SessionState, SourceId,
 };
 use bridge_encoder::{
     AudioClips, AudioFileSessions, FfmpegConfig, FfmpegOutput, FfmpegRecorder, Input, RecorderConfig, ShutdownTrigger,
-    Telemetry, VideoSessions, shutdown_pair,
+    SimulatedCameras, Telemetry, VideoSessions, shutdown_pair,
 };
 use bridge_platform::{
-    AudioManager, CaptureSupport, DeviceWatcher, GpuShareSlot, PageSound, SourceManager, SyncTestAudio,
-    SyncTestSessions, TestToneSessions, TickHint, VisualSoundSessions, VisualSounds, capture_support, test_tone_key,
+    AudioManager, CaptureSupport, DeviceWatcher, GpuShareSlot, PageSound, SimulatedDevices, SimulatedMicrophones,
+    SimulatedStudio, SourceManager, SyncTestAudio, SyncTestSessions, TestToneSessions, TickHint, VisualSoundSessions,
+    VisualSounds, capture_support, test_tone_key,
 };
 use bridge_render::{
     AssetDir, BrowserEngineSlot, Compositor, FrameBus, PreviewSubscription, ProgramHooks, ProgramRenderer,
@@ -443,6 +444,8 @@ struct AudioFiles {
     /// Where the sound of films and web pages goes: the mix registers its sinks here, and the video
     /// decoders of the renderer and the browser engine write to them.
     sounds: VisualSounds,
+    /// `--simulate-studio`: its microphones are played from files.
+    simulation: Option<Arc<SimulatedStudio>>,
 }
 
 impl AudioFiles {
@@ -452,6 +455,7 @@ impl AudioFiles {
             ffmpeg,
             assets: store.map(|store| store.dir().to_owned()),
             sounds: VisualSounds::default(),
+            simulation: None,
         }
     }
 }
@@ -483,6 +487,9 @@ impl AudioSetup {
     /// also advertises `system_audio`, and `audio_monitor` with the monitor, unless `--no-monitor`,
     /// and `overlay_sounds` when the asset store is open and `ffmpeg` is there. No output has to
     /// exist yet: one can be plugged in later.
+    ///
+    /// A simulated studio brings its own microphones, so the mix runs also where the system has no
+    /// audio. The monitor and system audio need the system's and stay off there.
     fn new(cli: &Cli, has_renderer: bool, features: &mut Vec<String>, files: AudioFiles) -> Self {
         let test_tone = cli.audio_test_tone;
         let loopback = bridge_platform::LoopbackState::default();
@@ -498,6 +505,9 @@ impl AudioSetup {
             factory = Box::new(SyncTestAudio::new(factory));
             tracing::warn!("the camera and microphone moonbase:sync-test flash and beep together (--av-sync-test)");
         }
+        if let Some(simulation) = &files.simulation {
+            factory = Box::new(SimulatedMicrophones::new(Arc::clone(simulation), factory));
+        }
         if test_tone {
             factory = Box::new(TestToneSessions::new(factory));
             tracing::warn!("the program mix carries a 1 kHz test tone at -12 dBFS (--audio-test-tone)");
@@ -509,8 +519,9 @@ impl AudioSetup {
             .ok()
             .map(Arc::new);
         let carries_mix = !cli.test_pattern && (cli.simulate_output || has_renderer);
-        let announce = capture_support().audio && carries_mix && sessions.is_some();
-        let monitor = announce && !cli.no_monitor;
+        let system_audio = capture_support().audio;
+        let announce = (system_audio || files.simulation.is_some()) && carries_mix && sessions.is_some();
+        let monitor = announce && system_audio && !cli.no_monitor;
         if announce {
             features.push(FEATURE_AUDIO_MIX.to_owned());
             features.push(FEATURE_MIXER_CONTROL.to_owned());
@@ -524,7 +535,7 @@ impl AudioSetup {
         }
         // Not tied to the monitor or to an output: without process loopback the capture falls back
         // on the loopback of the default output, and with no output it reports `source.error`.
-        if announce {
+        if announce && system_audio {
             features.push(FEATURE_SYSTEM_AUDIO.to_owned());
         }
         // The mix, the asset store and `ffmpeg` as for `overlay_sounds`, and a renderer, because the
@@ -1181,6 +1192,27 @@ fn monitor_config(
     }
 }
 
+/// Reads the pack of `--simulate-studio`. A pack that cannot be played stops Bridge at its start,
+/// rather than running with half a studio.
+fn load_simulation(cli: &Cli, decoder: bool) -> Result<Option<Arc<SimulatedStudio>>> {
+    let Some(dir) = &cli.simulate_studio else {
+        return Ok(None);
+    };
+    let studio =
+        SimulatedStudio::load(dir).with_context(|| format!("cannot simulate the studio of {}", dir.display()))?;
+    anyhow::ensure!(
+        decoder || studio.cameras().is_empty(),
+        "cannot simulate the studio: ffmpeg is needed to play the cameras and was not found"
+    );
+    tracing::warn!(
+        dir = %dir.display(),
+        cameras = studio.cameras().len(),
+        microphones = studio.microphones().len(),
+        "devices with ids \"sim:\" play recorded files (--simulate-studio)"
+    );
+    Ok(Some(Arc::new(studio)))
+}
+
 /// Opens the GPU for Program Output. `None` leaves Bridge without a renderer.
 ///
 /// The source manager starts first, reading the renderer's share from a slot: the renderer may
@@ -1191,6 +1223,7 @@ fn open_renderer(
     ffmpeg: Option<PathBuf>,
     sounds: &VisualSounds,
     browser: Option<(&bridge_platform::BrowserSettings, &BrowserEngineSlot)>,
+    simulation: Option<&Arc<SimulatedStudio>>,
 ) -> Option<(Render, RendererInfo)> {
     let (assets_open, decoder_found) = (assets.is_some(), ffmpeg.is_some());
     let slot = GpuShareSlot::resetting();
@@ -1208,6 +1241,9 @@ fn open_renderer(
     if cli.av_sync_test {
         // The camera `moonbase:sync-test` flashes; the audio side is wired in `AudioSetup`.
         sessions = Box::new(SyncTestSessions::new(sessions));
+    }
+    if let (Some(simulation), Some(ffmpeg)) = (simulation, &ffmpeg) {
+        sessions = Box::new(SimulatedCameras::new(Arc::clone(simulation), ffmpeg.clone(), sessions));
     }
     if let Some(assets) = &assets {
         // Video files are sources like the devices, decoded by `ffmpeg`.
@@ -1576,7 +1612,9 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
     let asset_dir_for_render = assets.as_deref().map(render_assets);
     // Video files need it even when nothing is streamed. `discover_ffmpeg` says when it is missing.
     let decoder = bridge_encoder::locate(cli.ffmpeg.as_deref());
-    let audio_files = AudioFiles::new(decoder.clone(), assets.as_deref());
+    let simulation = load_simulation(&cli, decoder.is_some())?;
+    let mut audio_files = AudioFiles::new(decoder.clone(), assets.as_deref());
+    audio_files.simulation.clone_from(&simulation);
     // Before the renderer and the features: both ask capture what this system can do.
     match logging::default_state_dir() {
         Ok(dir) => bridge_platform::configure_state_dir(dir),
@@ -1587,8 +1625,15 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
         .browser
         .as_ref()
         .map(|browser| (&browser.settings, &browser.slot));
-    let (render, renderer_info) =
-        open_renderer(&cli, asset_dir_for_render, decoder, &audio_files.sounds, browser).unzip();
+    let (render, renderer_info) = open_renderer(
+        &cli,
+        asset_dir_for_render,
+        decoder,
+        &audio_files.sounds,
+        browser,
+        simulation.as_ref(),
+    )
+    .unzip();
     if render.is_none() {
         // Nothing to draw a page on, so an engine that comes later turns nothing on.
         modules.browser = None;
@@ -1614,6 +1659,9 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
     } = choose_output(&cli, render.as_ref(), &audio, &recording_dir, &mut features).await;
 
     modules.announce(&mut features);
+    if simulation.is_some() {
+        features.push(FEATURE_SIMULATED_STUDIO.to_owned());
+    }
     let modules_dir = modules.dir.clone();
     let late_features = modules
         .browser
@@ -1622,7 +1670,11 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
     let hotkeys = open_hotkeys(&cli, &mut features)?;
     let hotkeys_slot = hotkeys.as_ref().map(|setup| Arc::clone(&setup.slot));
 
-    let devices = DeviceWatcher::spawn(bridge_platform::system_backend(), bridge_platform::POLL_INTERVAL)
+    let mut backend = bridge_platform::system_backend();
+    if let Some(simulation) = &simulation {
+        backend = Box::new(SimulatedDevices::new(backend, simulation));
+    }
+    let devices = DeviceWatcher::spawn(backend, bridge_platform::POLL_INTERVAL)
         .inspect_err(|error| tracing::error!(%error, "cannot start the device list; Studio sees no devices"))
         .ok();
 
@@ -2102,6 +2154,7 @@ mod tests {
             ffmpeg: ffmpeg.then(|| PathBuf::from("ffmpeg")),
             assets: assets.then(|| PathBuf::from("assets")),
             sounds: VisualSounds::default(),
+            simulation: None,
         }
     }
 
@@ -2142,6 +2195,31 @@ mod tests {
         let silent = advertised(&["moonbase-bridge", "--simulate-output", "--no-monitor"]);
         assert!(!silent.iter().any(|name| name == FEATURE_AUDIO_MONITOR));
         assert_eq!(silent.iter().any(|name| name == FEATURE_SYSTEM_AUDIO), audio);
+    }
+
+    #[test]
+    fn a_simulated_studio_brings_the_mix_to_a_system_without_audio() {
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::write(dir.path().join("a.wav"), wav_of_silence()).expect("wav");
+        let pack = r#"{"schema":1,"durationSeconds":1,"fps":25,"cameras":[],"microphones":[{"file":"a.wav"}]}"#;
+        std::fs::write(dir.path().join(bridge_platform::PACK_FILE), pack).expect("pack");
+        let mut with = files(false, false);
+        with.simulation = Some(Arc::new(SimulatedStudio::load(dir.path()).expect("pack")));
+        let features = advertised_with(&["moonbase-bridge", "--simulate-output"], with);
+        let has = |name: &str| features.iter().any(|feature| feature == name);
+        assert!(has(FEATURE_AUDIO_MIX) && has(FEATURE_DIRECTOR), "{features:?}");
+        // These need the sound system itself.
+        assert_eq!(has(FEATURE_AUDIO_MONITOR), capture_support().audio);
+        assert_eq!(has(FEATURE_SYSTEM_AUDIO), capture_support().audio);
+    }
+
+    /// 48 kHz mono, no samples.
+    fn wav_of_silence() -> Vec<u8> {
+        let mut file = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        file.extend(48_000_u32.to_le_bytes());
+        file.extend(96_000_u32.to_le_bytes());
+        file.extend(b"\x02\0\x10\0data\0\0\0\0");
+        file
     }
 
     #[test]
