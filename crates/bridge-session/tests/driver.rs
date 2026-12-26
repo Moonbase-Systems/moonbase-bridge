@@ -82,6 +82,7 @@ fn config() -> Config {
             features: Vec::new(),
             project_format_versions: vec![4],
             renderer: None,
+            effects: Vec::new(),
         },
     }
 }

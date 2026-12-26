@@ -147,7 +147,7 @@ pub struct DrawItem<'a> {
     /// Shows the frames of a live session (screen, camera, video, or an animation that is a video
     /// file), not a picture.
     pub live: bool,
-    /// Blur and mask, when the element has them.
+    /// The effects Program Output draws, when the element has them.
     pub effects: LiveEffects<'a>,
 }
 

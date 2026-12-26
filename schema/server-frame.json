@@ -332,6 +332,14 @@
           "$ref": "#/$defs/DevicePlatform",
           "description": "Device backend compiled into this process."
         },
+        "effects": {
+          "default": [],
+          "description": "Types of `element.effects[]` that Program Output draws, for example `chroma-key`.\nAdded in 1.26.\n\nEmpty when Bridge has no renderer. A Bridge before 1.26 omits it and draws `blur` and\n`mask` (alpha, not inverted) only.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "encoders": {
           "description": "H.264 encoders that work on this machine, most preferred first. Filled from 1.2.\n\nEmpty when `ffmpeg` is missing. Then `stream.start` answers `not_supported`.",
           "items": {
@@ -693,7 +701,7 @@
       "type": "object"
     },
     "DirectorNext": {
-      "description": "The scene the plugin announced it will cut to. Added in 1.26.",
+      "description": "The scene the plugin announced it will cut to. Added in 1.27.",
       "properties": {
         "at": {
           "description": "RFC 3339: the announced time of the cut, `null` without one.",
@@ -841,8 +849,13 @@
       "type": "object"
     },
     "DirectorPluginsStatePayload": {
-      "description": "Body of `director.plugins.state`. Added in 1.26.",
+      "description": "Body of `director.plugins.state`. Added in 1.27.",
       "properties": {
+        "canOpenFolder": {
+          "default": false,
+          "description": "Whether `director.plugins.openFolder` works: Bridge can open a folder in the file manager.",
+          "type": "boolean"
+        },
         "dir": {
           "description": "The directors folder of this machine.",
           "type": "string"
@@ -905,7 +918,7 @@
             }
           ],
           "default": null,
-          "description": "The announced next scene. Added in 1.26."
+          "description": "The announced next scene. Added in 1.27."
         },
         "paused": {
           "default": false,
@@ -914,7 +927,7 @@
         },
         "plugin": {
           "default": null,
-          "description": "Id of the running plugin. Added in 1.26.",
+          "description": "Id of the running plugin. Added in 1.27.",
           "type": [
             "string",
             "null"
@@ -2361,7 +2374,7 @@
       "description": "Share of one rule in a score.",
       "properties": {
         "rule": {
-          "description": "The `tool` of the plugin (1.26). Before that a rule of Bridge.",
+          "description": "The `tool` of the plugin (1.27). Before that a rule of Bridge.",
           "type": "string"
         },
         "value": {
@@ -3101,9 +3114,9 @@
       "type": "object"
     }
   },
-  "$id": "bridge-contract://server-frame/1.26",
+  "$id": "bridge-contract://server-frame/1.27",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Frames Bridge sends to Studio. Contract 1.26.",
+  "description": "Frames Bridge sends to Studio. Contract 1.27.",
   "oneOf": [
     {
       "description": "The command was accepted. The effect arrives later as an event.",
@@ -3426,7 +3439,7 @@
       "type": "object"
     },
     {
-      "description": "The director plugins of the machine. Sent with `director_plugins` only. Added in 1.26.",
+      "description": "The director plugins of the machine. Sent with `director_plugins` only. Added in 1.27.",
       "properties": {
         "payload": {
           "$ref": "#/$defs/DirectorPluginsStatePayload"

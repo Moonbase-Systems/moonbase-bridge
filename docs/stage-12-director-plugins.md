@@ -9,10 +9,10 @@ Ustalenia właściciela z 26 grudnia 2026: Bridge jest gospodarzem i niczego nie
 | Część | Gdzie | Co | Stan |
 | --- | --- | --- | --- |
 | A | Bridge | Standard, ADR, plan | zrobione |
-| B1 | Bridge | Kontrakt 1.26: typy, schematy, przykłady; format 6 w `bridge-project`; manifest i jego sprawdzanie | |
+| B1 | Bridge | Kontrakt 1.27: typy, schematy, przykłady; format 6 w `bridge-project`; manifest i jego sprawdzanie | |
 | B2 | Bridge | Gospodarz: folder, proces, protokół, bezpieczniki, `director.state` z `next`; punkt HTTP z klatkami; usunięcie analiz, reguł, `bridge-faces` i pakietu `face` | |
 | B3 | Bridge | Testy z udawaną wtyczką (program testowy), dokumenty, uwagi licencyjne | |
-| S1 | Studio | Typy 1.26, format 6 z migracją, stan wtyczek w sklepie | |
+| S1 | Studio | Typy 1.27, format 6 z migracją, stan wtyczek w sklepie | |
 | S2 | Studio | Karta „Realizator”: lista wtyczek, wybór, formularz z manifestu; tablica: zapowiedź z odliczaniem i anulowaniem, nazwy narzędzi, sygnałów i powodów z manifestu | |
 | P1 | paczka | Protokół, narzędzia: mówca, ujęcie, priorytet, zasłonięcie, twarz; decyzja z zapowiedzią | |
 | P2 | paczka | Budowanie paczki dla Windows i Linuksa, dokument `docs/jak-to-dziala.md` | |
@@ -29,7 +29,7 @@ Lista rośnie w trakcie prac; każdy wpis ma przyjęte założenie, na którym p
 
 | Sprawa | Przyjęte założenie |
 | --- | --- |
-| Numer kontraktu | 1.26. Gałąź `bridge-efekty` też ma 1.26; kto scali się drugi, przesuwa numer |
+| Numer kontraktu | 1.27, po scaleniu efektów (1.26) |
 | Repozytorium paczki na GitHubie | Tylko lokalne, bez wysyłania |
 | Surowy dźwięk dla wtyczek | Poza API 1; wtyczka dostaje poziomy |
 | Wybrana wtyczka | Zapisana w dokumencie projektu, nie w Bridge |

@@ -1,4 +1,4 @@
-//! Pictures on the GPU, by the SHA-256 of their file (ADR-010).
+//! Pictures and lookup tables on the GPU, by the SHA-256 of their file (ADR-010).
 //!
 //! Files come from the asset directory `bridge-server` fills. Decoding runs on a worker thread,
 //! never in a frame tick. A finished picture is premultiplied, uploaded, and kept until it has
@@ -13,6 +13,7 @@ use bridge_project::{Asset, AssetLocation};
 use tokio::sync::watch;
 
 use crate::geometry::Size;
+use crate::lut::{Cube, MAX_CUBE_BYTES, parse_cube};
 
 /// A picture nobody drew for this many revisions is freed.
 pub const KEEP_REVISIONS: u64 = 2;
@@ -49,12 +50,47 @@ pub(crate) struct Texture {
     last_used: u64,
 }
 
+/// The 3D table of a `.cube` file on the GPU.
 #[derive(Debug)]
-enum Entry {
+pub(crate) struct LutTexture {
+    pub(crate) table: LutTable,
+    pub(crate) bind_group: wgpu::BindGroup,
+    last_used: u64,
+}
+
+/// What a shader needs to know to read a [`LutTexture`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LutTable {
+    /// Lattice points per axis.
+    pub(crate) size: u32,
+    pub(crate) domain_min: [f32; 3],
+    pub(crate) domain_max: [f32; 3],
+}
+
+#[derive(Debug)]
+enum Entry<T> {
     Loading,
-    Ready(Texture),
+    Ready(T),
     Missing,
     Failed(String),
+}
+
+impl<T> Entry<T> {
+    fn status(&self) -> TextureStatus {
+        match self {
+            Self::Loading => TextureStatus::Loading,
+            Self::Ready(_) => TextureStatus::Ready,
+            Self::Missing => TextureStatus::Missing,
+            Self::Failed(error) => TextureStatus::Failed(error.clone()),
+        }
+    }
+}
+
+/// What the worker thread makes of a file.
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    Picture,
+    Lut,
 }
 
 /// A decoded, premultiplied picture.
@@ -64,14 +100,19 @@ struct Decoded {
     pixels: Vec<u8>,
 }
 
-type DecodeResult = (String, Result<Decoded, String>);
+enum DecodeResult {
+    Picture(String, Result<Decoded, String>),
+    Lut(String, Result<Cube, String>),
+}
 
 /// The picture cache of one compositor.
 #[derive(Debug)]
 pub(crate) struct Textures {
     assets: Option<AssetDir>,
-    entries: HashMap<String, Entry>,
-    jobs: mpsc::Sender<(String, PathBuf)>,
+    entries: HashMap<String, Entry<Texture>>,
+    /// Apart from the pictures: one file is read as what the document asks for.
+    luts: HashMap<String, Entry<LutTexture>>,
+    jobs: mpsc::Sender<(Kind, String, PathBuf)>,
     results: mpsc::Receiver<DecodeResult>,
     revision: u64,
     /// Counts revision changes. Revisions are Studio timestamps, so their difference says
@@ -81,14 +122,17 @@ pub(crate) struct Textures {
 
 impl Textures {
     pub(crate) fn new(max_side: u32) -> Self {
-        let (jobs, job_rx) = mpsc::channel::<(String, PathBuf)>();
+        let (jobs, job_rx) = mpsc::channel::<(Kind, String, PathBuf)>();
         let (result_tx, results) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("picture-decoder".to_owned())
             .spawn(move || {
-                for (sha256, path) in job_rx {
-                    let decoded = decode(&path, max_side);
-                    if result_tx.send((sha256, decoded)).is_err() {
+                for (kind, sha256, path) in job_rx {
+                    let result = match kind {
+                        Kind::Picture => DecodeResult::Picture(sha256, decode(&path, max_side)),
+                        Kind::Lut => DecodeResult::Lut(sha256, read_cube(&path)),
+                    };
+                    if result_tx.send(result).is_err() {
                         return;
                     }
                 }
@@ -99,6 +143,7 @@ impl Textures {
         Self {
             assets: None,
             entries: HashMap::new(),
+            luts: HashMap::new(),
             jobs,
             results,
             revision: 0,
@@ -108,27 +153,44 @@ impl Textures {
 
     pub(crate) fn set_assets(&mut self, assets: AssetDir) {
         self.assets = Some(assets);
+        self.forget_missing();
+    }
+
+    fn forget_missing(&mut self) {
         self.entries.retain(|_, entry| !matches!(entry, Entry::Missing));
+        self.luts.retain(|_, entry| !matches!(entry, Entry::Missing));
     }
 
     /// Uploads finished decodes, forgets missing files when new ones arrived, and frees pictures
-    /// unused for [`KEEP_REVISIONS`] revisions.
+    /// and tables unused for [`KEEP_REVISIONS`] revisions.
     pub(crate) fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layout: &TextureLayout, revision: u64) {
-        while let Ok((sha256, result)) = self.results.try_recv() {
-            let entry = match result {
-                Ok(decoded) => Entry::Ready(upload(device, queue, layout, &decoded, self.generation)),
-                Err(error) => {
-                    tracing::warn!(%sha256, %error, "picture does not decode");
-                    Entry::Failed(error)
+        while let Ok(result) = self.results.try_recv() {
+            match result {
+                DecodeResult::Picture(sha256, result) => {
+                    let entry = match result {
+                        Ok(decoded) => Entry::Ready(upload(device, queue, layout, &decoded, self.generation)),
+                        Err(error) => {
+                            tracing::warn!(%sha256, %error, "picture does not decode");
+                            Entry::Failed(error)
+                        }
+                    };
+                    self.entries.insert(sha256, entry);
                 }
-            };
-            self.entries.insert(sha256, entry);
+                DecodeResult::Lut(sha256, result) => {
+                    // The element that asks for the table says why it is not one.
+                    let entry = match result {
+                        Ok(cube) => Entry::Ready(upload_cube(device, queue, layout, &cube, self.generation)),
+                        Err(error) => Entry::Failed(error),
+                    };
+                    self.luts.insert(sha256, entry);
+                }
+            }
         }
         if let Some(assets) = &mut self.assets
             && assets.arrivals.has_changed().unwrap_or(false)
         {
             assets.arrivals.mark_unchanged();
-            self.entries.retain(|_, entry| !matches!(entry, Entry::Missing));
+            self.forget_missing();
         }
         if revision != self.revision {
             self.revision = revision;
@@ -139,36 +201,39 @@ impl Textures {
                 Entry::Failed(_) => false,
                 Entry::Loading | Entry::Missing => true,
             });
+            self.luts.retain(|_, entry| match entry {
+                Entry::Ready(lut) => generation - lut.last_used < KEEP_REVISIONS,
+                Entry::Failed(_) => false,
+                Entry::Loading | Entry::Missing => true,
+            });
         }
     }
 
     /// The status of `asset`'s picture, starting its decode when it is not known yet.
     pub(crate) fn status(&mut self, asset: &Asset) -> TextureStatus {
-        if !matches!(asset.location, AssetLocation::StorageKey(_)) {
-            return TextureStatus::Unsupported;
-        }
-        let Some(sha256) = asset.sha256() else {
-            return TextureStatus::Missing;
-        };
-        if !self.entries.contains_key(sha256) {
-            let entry = match self.assets.as_ref().map(|assets| assets.dir.join(sha256)) {
-                Some(path) if path.is_file() => {
-                    touch(&path);
-                    if self.jobs.send((sha256.to_owned(), path)).is_ok() {
-                        Entry::Loading
-                    } else {
-                        Entry::Failed("the picture decoder is not running".to_owned())
-                    }
-                }
-                _ => Entry::Missing,
-            };
-            self.entries.insert(sha256.to_owned(), entry);
-        }
-        match &self.entries[sha256] {
-            Entry::Loading => TextureStatus::Loading,
-            Entry::Ready(_) => TextureStatus::Ready,
-            Entry::Missing => TextureStatus::Missing,
-            Entry::Failed(error) => TextureStatus::Failed(error.clone()),
+        status(
+            &mut self.entries,
+            self.assets.as_ref(),
+            &self.jobs,
+            Kind::Picture,
+            asset,
+        )
+    }
+
+    /// The status of `asset` as a `.cube` table, starting to read it when it is not known yet.
+    pub(crate) fn lut_status(&mut self, asset: &Asset) -> TextureStatus {
+        status(&mut self.luts, self.assets.as_ref(), &self.jobs, Kind::Lut, asset)
+    }
+
+    /// The uploaded table of `asset`, marked as drawn in this revision.
+    pub(crate) fn lut(&mut self, asset: &Asset) -> Option<&LutTexture> {
+        let generation = self.generation;
+        match self.luts.get_mut(asset.sha256()?)? {
+            Entry::Ready(lut) => {
+                lut.last_used = generation;
+                Some(lut)
+            }
+            _ => None,
         }
     }
 
@@ -192,16 +257,52 @@ impl Textures {
         }
     }
 
-    /// Whether any picture is still decoding. Tests wait on it.
+    /// Whether any picture or table is still loading. Tests wait on it.
     pub(crate) fn loading(&self) -> bool {
         self.entries.values().any(|entry| matches!(entry, Entry::Loading))
+            || self.luts.values().any(|entry| matches!(entry, Entry::Loading))
     }
+}
+
+/// The status of `asset` in `entries`, asking the worker for a file seen for the first time.
+fn status<T>(
+    entries: &mut HashMap<String, Entry<T>>,
+    assets: Option<&AssetDir>,
+    jobs: &mpsc::Sender<(Kind, String, PathBuf)>,
+    kind: Kind,
+    asset: &Asset,
+) -> TextureStatus {
+    if !matches!(asset.location, AssetLocation::StorageKey(_)) {
+        return TextureStatus::Unsupported;
+    }
+    let Some(sha256) = asset.sha256() else {
+        return TextureStatus::Missing;
+    };
+    if let Some(entry) = entries.get(sha256) {
+        return entry.status();
+    }
+    let entry = match assets.map(|assets| assets.dir.join(sha256)) {
+        Some(path) if path.is_file() => {
+            touch(&path);
+            if jobs.send((kind, sha256.to_owned(), path)).is_ok() {
+                Entry::Loading
+            } else {
+                Entry::Failed("the picture decoder is not running".to_owned())
+            }
+        }
+        _ => Entry::Missing,
+    };
+    let status = entry.status();
+    entries.insert(sha256.to_owned(), entry);
+    status
 }
 
 /// Bind group layout and samplers every picture shares.
 #[derive(Debug)]
 pub(crate) struct TextureLayout {
     pub(crate) bind_layout: wgpu::BindGroupLayout,
+    /// A 3D table, read texel by texel.
+    pub(crate) lut_layout: wgpu::BindGroupLayout,
     linear: wgpu::Sampler,
     nearest: wgpu::Sampler,
 }
@@ -241,8 +342,22 @@ impl TextureLayout {
                 ..wgpu::SamplerDescriptor::default()
             })
         };
+        let lut_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lut"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D3,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
         Self {
             bind_layout,
+            lut_layout,
             linear: sampler(wgpu::FilterMode::Linear, "picture-linear"),
             nearest: sampler(wgpu::FilterMode::Nearest, "picture-nearest"),
         }
@@ -315,6 +430,79 @@ fn upload(
         bind_group,
         last_used: generation,
     }
+}
+
+/// A table of `size`³ RGBA texels, red along x, green along y, blue along z, and its bind group.
+/// The values are floats: the file's may leave 0..1 and are clamped after interpolation.
+pub(crate) fn lut_bind_group(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &TextureLayout,
+    size: u32,
+    table: &[f32],
+) -> wgpu::BindGroup {
+    let extent = wgpu::Extent3d {
+        width: size,
+        height: size,
+        depth_or_array_layers: size,
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("lut"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        texture.as_image_copy(),
+        bytemuck::cast_slice(table),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(size * 16),
+            rows_per_image: Some(size),
+        },
+        extent,
+    );
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("lut"),
+        layout: &layout.lut_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(&texture.create_view(&wgpu::TextureViewDescriptor::default())),
+        }],
+    })
+}
+
+fn upload_cube(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &TextureLayout,
+    cube: &Cube,
+    generation: u64,
+) -> LutTexture {
+    LutTexture {
+        table: LutTable {
+            size: cube.size,
+            domain_min: cube.domain_min,
+            domain_max: cube.domain_max,
+        },
+        bind_group: lut_bind_group(device, queue, layout, cube.size, &cube.table),
+        last_used: generation,
+    }
+}
+
+/// Reads and parses the `.cube` file at `path`.
+fn read_cube(path: &std::path::Path) -> Result<Cube, String> {
+    let length = std::fs::metadata(path).map_err(|error| error.to_string())?.len();
+    if length > MAX_CUBE_BYTES {
+        return Err("the file is too large for a .cube table".to_owned());
+    }
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    // A title in another encoding does not spoil the table.
+    parse_cube(&String::from_utf8_lossy(&bytes))
 }
 
 /// Decodes `path` to premultiplied RGBA, shrunk to fit `max_side` on the GPU.

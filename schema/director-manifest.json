@@ -390,9 +390,9 @@
       "type": "object"
     }
   },
-  "$id": "bridge-contract://director-manifest/1.26",
+  "$id": "bridge-contract://director-manifest/1.27",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "manifest.json of a director plugin, API 1. Contract 1.26.",
+  "description": "manifest.json of a director plugin, API 1. Contract 1.27.",
   "properties": {
     "api": {
       "description": "Must be 1.",

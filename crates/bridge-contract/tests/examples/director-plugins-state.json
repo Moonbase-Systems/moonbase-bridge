@@ -2,6 +2,7 @@
   "type": "director.plugins.state",
   "payload": {
     "dir": "C:\\Users\\Ola\\AppData\\Local\\MoonBase\\Bridge\\directors",
+    "canOpenFolder": true,
     "selected": { "id": "moonbase.podcast", "installed": true },
     "plugins": [
       {

@@ -90,14 +90,14 @@ pub struct DirectorDecision {
     pub reason: DecisionReason,
 }
 
-/// Body of `director.cancelNext`. Added in 1.26.
+/// Body of `director.cancelNext`. Added in 1.27.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DirectorCancelNext {
     /// The `id` of the announcement (`director.state.next.id`).
     pub id: String,
 }
 
-/// The scene the plugin announced it will cut to. Added in 1.26.
+/// The scene the plugin announced it will cut to. Added in 1.27.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DirectorNext {
@@ -115,7 +115,7 @@ pub struct DirectorNext {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RuleContribution {
-    /// The `tool` of the plugin (1.26). Before that a rule of Bridge.
+    /// The `tool` of the plugin (1.27). Before that a rule of Bridge.
     pub rule: String,
     /// Weighted share of the score, as the plugin reports it. May be negative.
     pub value: f64,
@@ -154,10 +154,10 @@ pub struct DirectorStatePayload {
     pub signals: Vec<Signal>,
     /// Scores of the available scenes, in document order, in both modes.
     pub scores: Vec<SceneScore>,
-    /// Id of the running plugin. Added in 1.26.
+    /// Id of the running plugin. Added in 1.27.
     #[serde(default)]
     pub plugin: Option<String>,
-    /// The announced next scene. Added in 1.26.
+    /// The announced next scene. Added in 1.27.
     #[serde(default)]
     pub next: Option<DirectorNext>,
 }

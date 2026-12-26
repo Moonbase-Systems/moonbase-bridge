@@ -103,6 +103,8 @@ Zamknięty na Windows 14 grudnia 2026: kamień milowy sprawdzony (RX 9070 XT), 2
 
 - [x] Wideo z pliku przez `ffmpeg` jako dekoder (przeniesione z etapu 7).
 - [x] Blur, maska alfa, obrys i cień tekstu w `bridge-render` (przeniesione z etapu 7).
+- [x] Pozostałe efekty elementu fali A (kontrakt `1.26`): chroma key, luma key, korekcja koloru, wyostrzanie, pikselizacja, winieta, miękkie krawędzie, odwrócona maska, cień, poświata i obrys, według [element-effects.md](./element-effects.md). Sprawdzone testami pikseli; bez próby na prawdziwej karcie i na antenie.
+- [x] Efekty fali B (w tym samym kontrakcie `1.26`): LUT z pliku `.cube`, duotone i rozmycie tła (`backdrop-blur`). Sprawdzone testami pikseli; bez próby na prawdziwej karcie i na antenie, koszt rozmycia tła nie jest zmierzony.
 - [x] Podgląd pojedynczego źródła z Bridge (kamera, ekran) jako tekstura w edytorze Pixi.
 - [x] Najpierw Windows: lista kamer z Media Foundation, `deviceId` to symbolic link. Klatki do renderu.
 - [x] Lista wejść i wyjść audio z Windows (`IMMDeviceEnumerator`, `windows/audio.rs`; pierwotnie planowany `cpal` nie jest używany).

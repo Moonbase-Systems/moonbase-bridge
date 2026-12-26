@@ -1,5 +1,5 @@
 //! Director plugins: what a plugin's manifest declares, what Studio gets of it, and the lines
-//! Bridge and a plugin exchange. Added in 1.26.
+//! Bridge and a plugin exchange. Added in 1.27.
 //!
 //! The standard is `docs/director-plugins.md`. `schema/director-manifest.json` and
 //! `schema/director-plugin-messages.json` are generated from these types for plugin authors.
@@ -343,11 +343,15 @@ pub struct SelectedPlugin {
     pub installed: bool,
 }
 
-/// Body of `director.plugins.state`. Added in 1.26.
+/// Body of `director.plugins.state`. Added in 1.27.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct DirectorPluginsStatePayload {
     /// The directors folder of this machine.
     pub dir: String,
+    /// Whether `director.plugins.openFolder` works: Bridge can open a folder in the file manager.
+    #[serde(default)]
+    pub can_open_folder: bool,
     /// `null` when the document names no plugin or none is loaded.
     pub selected: Option<SelectedPlugin>,
     /// Every sub-folder, ordered by folder name.

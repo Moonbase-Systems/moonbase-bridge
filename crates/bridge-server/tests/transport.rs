@@ -216,6 +216,7 @@ fn test_config(port: u16) -> Config {
             features: Vec::new(),
             project_format_versions: Vec::new(),
             renderer: None,
+            effects: Vec::new(),
         },
     }
 }

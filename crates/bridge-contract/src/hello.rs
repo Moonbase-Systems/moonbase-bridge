@@ -97,7 +97,7 @@ pub const FEATURE_DIRECTOR: &str = "director";
 
 /// `capabilities.features` value: director plugins run. `director.plugins.state` is sent,
 /// `director.plugins.rescan`, `.restart`, `.openFolder` and `director.cancelNext` work, and
-/// `director.state` carries `plugin` and `next`. Added in 1.26.
+/// `director.state` carries `plugin` and `next`. Added in 1.27.
 pub const FEATURE_DIRECTOR_PLUGINS: &str = "director_plugins";
 
 /// `capabilities.features` value: `director.modules.install` works and `director.modules.state`
@@ -179,6 +179,13 @@ pub struct Capabilities {
     /// `details.reason = "render_unavailable"`. Absent from a 1.3 Bridge, which reads as `null`.
     #[serde(default)]
     pub renderer: Option<RendererInfo>,
+    /// Types of `element.effects[]` that Program Output draws, for example `chroma-key`.
+    /// Added in 1.26.
+    ///
+    /// Empty when Bridge has no renderer. A Bridge before 1.26 omits it and draws `blur` and
+    /// `mask` (alpha, not inverted) only.
+    #[serde(default)]
+    pub effects: Vec<String>,
 }
 
 /// First frame Bridge sends after the socket opens. It has no request id.

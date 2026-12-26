@@ -172,7 +172,7 @@ Wybór: C. Kopia dzieje się sama, więc dla operatora to jest „Bridge ma plik
 
 Program nie pokazuje plansz zastępczych z podpisami, jak edytor Pixi. Na antenie pusta warstwa jest lepsza niż napis „loading image”.
 
-Efekty (`effects[]`): poza etapem, blur i maska alfa w etapie 8. Pixi ma blur i maskę alfa, więc to jedyna znana różnica z podglądem poza tekstem. Efekt jest pomijany z `warn` raz na element.
+Efekty (`effects[]`): poza etapem, blur i maska alfa w etapie 8. Pixi ma blur i maskę alfa, więc to jedyna znana różnica z podglądem poza tekstem. Efekt jest pomijany z `warn` raz na element. Od kontraktu `1.26` rysowane są wszystkie efekty z [element-effects.md](./element-effects.md).
 
 ### D9. Wideo z pliku: etap 8
 

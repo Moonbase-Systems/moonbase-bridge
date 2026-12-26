@@ -333,13 +333,13 @@ Raw sound is not part of API 1. A plugin gets levels only.
 - Nothing promises real time: a `cut` is executed when Bridge reads it, usually within a few milliseconds.
 - A plugin runs with the rights of the operator's account. Bridge does not sandbox it. Install only plugins you trust.
 
-## The contract with Studio (1.26)
+## The contract with Studio (1.27)
 
 The feature `director_plugins` says all of this works. `director` stays: `director.setMode`, `director.pause` and `director.state`.
 
 | Frame | Body | Meaning |
 | --- | --- | --- |
-| `director.plugins.state` (event) | `{ dir, selected, plugins }` | Sent after the handshake and on every change |
+| `director.plugins.state` (event) | `{ dir, canOpenFolder, selected, plugins }` | Sent after the handshake and on every change |
 | `director.plugins.rescan` (command) | `{}` | Read the folder again |
 | `director.plugins.restart` (command) | `{}` | Start the plugin of the loaded document again. `invalid_state` when the document names none or it is not installed |
 | `director.plugins.openFolder` (command) | `{}` | Open the directors folder in the file manager, where Bridge can (as `recording.openFolder`) |
@@ -349,6 +349,7 @@ The feature `director_plugins` says all of this works. `director` stays: `direct
 
 ```json
 { "dir": "C:\\Users\\…\\directors",
+  "canOpenFolder": true,
   "selected": { "id": "moonbase.podcast", "installed": true },
   "plugins": [
     { "id": "moonbase.podcast", "folder": "moonbase-podcast", "state": "running",
@@ -361,6 +362,7 @@ The feature `director_plugins` says all of this works. `director` stays: `direct
 ```
 
 - `state`: `available` (valid, not running), `starting`, `running`, `failed` (with `error`), `invalid` (with `error`; only `folder` is certain), `unsupported` (no program for this machine).
+- `canOpenFolder`: `director.plugins.openFolder` works on this machine (Bridge can open a folder in the file manager; it does not depend on recording). When `false` the command answers `not_supported`.
 - `selected` is `null` when the document names no plugin or none is loaded; `installed: false` when it names a plugin that is not in the folder.
 - `fields`, `tools`, `reasons` and `signals` are the manifest's, checked, so Studio can draw the form without reading files.
 
