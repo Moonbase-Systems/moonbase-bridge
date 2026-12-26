@@ -13,7 +13,7 @@ Studio works on its own (**Standalone**): edit, undo, and save. With Bridge runn
 
 Bridge is also the host of one director plugin ([docs/director-plugins.md](./docs/director-plugins.md)): a program the operator unpacks into the directors folder, which picks one of the scenes marked in Studio. The director does not write the project. Its failure turns automatic switching off and does not stop the program.
 
-> **Status (25 December 2026):** [release 0.3.0](https://github.com/Moonbase-Systems/moonbase-bridge/releases/latest) for Windows x64 is out (contract 1.17). The code is at contract 1.23. On Windows Bridge renders and mixes the program, streams, records, plays web pages and runs the director. On Linux everything is built and passes automated tests; it has not been tried with real devices and desktops yet. What is left is in [`docs/plan.md`](./docs/plan.md) (Polish). Work is tracked in Linear, project **Moonbase Bridge**.
+> **Status (25 December 2026):** [release 0.3.0](https://github.com/Moonbase-Systems/moonbase-bridge/releases/latest) for Windows x64 is out (contract 1.17). The code is at contract 1.27. On Windows Bridge renders and mixes the program, streams, records, plays web pages and runs the director. On Linux everything is built and passes automated tests; it has not been tried with real devices and desktops yet. What is left is in [`docs/plan.md`](./docs/plan.md) (Polish). Work is tracked in Linear, project **Moonbase Bridge**.
 >
 > **New to the code?** Start with the map: [`docs/README.md`](./docs/README.md).
 
