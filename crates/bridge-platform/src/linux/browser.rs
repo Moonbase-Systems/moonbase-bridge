@@ -139,6 +139,28 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The folder of the engine in use. It changes when Bridge moves to another version: the browser thread
+/// then ends the helper of the old one, and its pages load again in the new one.
+#[derive(Debug, Clone)]
+pub struct EngineFolder(Arc<Mutex<PathBuf>>);
+
+impl EngineFolder {
+    /// The engine Bridge begins with.
+    pub fn new(folder: impl Into<PathBuf>) -> Self {
+        Self(Arc::new(Mutex::new(folder.into())))
+    }
+
+    /// Changes to another engine, for every copy of this.
+    pub fn set(&self, folder: impl Into<PathBuf>) {
+        *lock(&self.0) = folder.into();
+    }
+
+    /// Where the engine is now.
+    pub fn get(&self) -> PathBuf {
+        lock(&self.0).clone()
+    }
+}
+
 /// Whether the engine runs on this computer, told by the part of Bridge that tries it. Until then a page
 /// says `Starting`: trying it takes a second or more, and nothing waits for that.
 #[derive(Debug, Clone, Default)]
@@ -358,7 +380,7 @@ impl BrowserHost {
     /// browser thread and the helper, and its failures arrive as `Failed` on `sink`.
     pub(crate) fn open(&self, key: &BrowserKey, sink: LiveSink) -> Result<Box<dyn Session>, LiveError> {
         key.check_size()?;
-        if !self.settings.engine.join(ENGINE_LIBRARY).is_file() {
+        if !self.settings.engine.get().join(ENGINE_LIBRARY).is_file() {
             return Err(failure(UNSUPPORTED, "the browser engine is not downloaded"));
         }
         if let Some(Err(error)) = self.settings.verdict.get() {
@@ -445,6 +467,8 @@ type Stores = Arc<Mutex<HashMap<PageId, (Arc<PageHandle>, Arc<FrameStore>)>>>;
 /// A running helper.
 struct Helper {
     number: u64,
+    /// The folder of the engine it runs.
+    engine: PathBuf,
     child: Child,
     channel: Arc<Channel>,
     reader: Option<JoinHandle<()>>,
@@ -504,11 +528,12 @@ fn environment_of(engine: &Path, own: impl Fn(&str) -> Option<OsString>) -> Vec<
 /// sandbox. It takes a moment, and is asked once when Bridge starts or the engine arrives.
 pub(crate) fn check_engine(settings: &BrowserSettings) -> Result<(), LiveError> {
     let unsupported = |why: String| Err(failure(UNSUPPORTED, why));
-    if !settings.engine.join(ENGINE_LIBRARY).is_file() {
+    let engine = settings.engine.get();
+    if !engine.join(ENGINE_LIBRARY).is_file() {
         return unsupported("the browser engine is not downloaded".to_owned());
     }
     let mut check = settings.program.command();
-    check.arg("--check").env_clear().envs(environment(&settings.engine));
+    check.arg("--check").env_clear().envs(environment(&engine));
     match output_in_time(check, CHECK_LIMIT) {
         Err(error) => unsupported(format!("the browser helper does not start: {error}")),
         Ok(output) => match output.status.code() {
@@ -525,6 +550,54 @@ pub(crate) fn check_engine(settings: &BrowserSettings) -> Result<(), LiveError> 
             )),
             _ => unsupported(format!("the browser engine does not run here ({})", output.status)),
         },
+    }
+}
+
+/// Starts the engine in `folder` beside the one in use, until it says that it is ready. It takes a
+/// second or more, and up to a minute and a half for an engine that is new to this computer.
+pub(crate) fn try_engine(settings: &BrowserSettings, folder: &Path) -> Result<(), LiveError> {
+    try_engine_in(settings, folder, START_LIMIT)
+}
+
+fn try_engine_in(settings: &BrowserSettings, folder: &Path, limit: Duration) -> Result<(), LiveError> {
+    let mut name = settings.data_folder.file_name().unwrap_or_default().to_owned();
+    name.push("-trial");
+    let trial = BrowserSettings {
+        engine: EngineFolder::new(folder),
+        data_folder: settings.data_folder.with_file_name(name),
+        ..settings.clone()
+    };
+    check_engine(&trial)?;
+    let failed = |why: String| failure(PAGE_FAILED, why);
+    prepare_data_folder(&trial.data_folder).map_err(|error| failed(format!("no folder for the trial: {error}")))?;
+    let (commands, reports) = mpsc::channel();
+    let result = Helper::start(&trial, "", 0, &commands)
+        .map_err(|error| failed(format!("the browser helper did not start: {error}")))
+        .and_then(|mut helper| {
+            let result = wait_until_ready(&reports, Instant::now() + limit).map_err(failed);
+            let _ = helper.end(END_WAIT);
+            result
+        });
+    if let Err(error) = std::fs::remove_dir_all(&trial.data_folder) {
+        tracing::debug!(%error, "the folder of the trial stays");
+    }
+    result
+}
+
+fn wait_until_ready(reports: &mpsc::Receiver<Command>, deadline: Instant) -> Result<(), String> {
+    loop {
+        match reports.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Command::Report {
+                report: Report::Ready, ..
+            }) => return Ok(()),
+            Ok(Command::Report {
+                report: Report::StartFailed { why },
+                ..
+            }) => return Err(why),
+            Ok(Command::Lost { .. }) => return Err("the browser process stopped".to_owned()),
+            Ok(_) => {}
+            Err(_) => return Err("the browser engine did not start in time".to_owned()),
+        }
     }
 }
 
@@ -569,11 +642,12 @@ impl Helper {
         } else {
             Stdio::null()
         };
+        let engine = settings.engine.get();
         let child = settings
             .program
             .command()
             .env_clear()
-            .envs(environment(&settings.engine))
+            .envs(environment(&engine))
             .env("MOONBASE_BROWSER_SWITCHES", switches)
             .current_dir("/")
             .stdin(Stdio::from(OwnedFd::from(theirs)))
@@ -587,6 +661,7 @@ impl Helper {
         let now = Instant::now();
         let mut helper = Self {
             number,
+            engine,
             child,
             channel: Arc::clone(&channel),
             reader: None,
@@ -605,7 +680,7 @@ impl Helper {
         );
         helper.channel.send(
             &Order::Start {
-                engine: settings.engine.clone(),
+                engine: helper.engine.clone(),
                 data: settings.data_folder.clone(),
                 bridge_port: settings.bridge_port,
             },
@@ -916,13 +991,13 @@ impl Engine {
     }
 
     fn ran_before(&self) -> bool {
-        std::fs::read(self.ran_file()).is_ok_and(|engine| engine == self.settings.engine.as_os_str().as_bytes())
+        std::fs::read(self.ran_file()).is_ok_and(|engine| engine == self.settings.engine.get().as_os_str().as_bytes())
     }
 
     /// Writes down that this engine became ready here.
     fn remember_run(&self) {
         if !self.ran_before()
-            && let Err(error) = std::fs::write(self.ran_file(), self.settings.engine.as_os_str().as_bytes())
+            && let Err(error) = std::fs::write(self.ran_file(), self.settings.engine.get().as_os_str().as_bytes())
         {
             tracing::debug!(%error, "the start of the browser engine was not written down");
         }
@@ -956,6 +1031,35 @@ impl Engine {
             .collect();
         for id in lost {
             self.fail_page(id, &error);
+        }
+    }
+
+    /// Bridge moved to another engine: the helper of the old one ends, and its pages load in the new
+    /// one. Their last picture stays until then.
+    fn change_engine(&mut self, now: Instant) {
+        let engine = self.settings.engine.get();
+        let Some(mut helper) = self.helper.take_if(|helper| helper.engine != engine) else {
+            return;
+        };
+        tracing::info!(
+            pages = self.pages.len(),
+            "the browser engine changes; its pages load again"
+        );
+        let _ = helper.end(END_WAIT);
+        for page in self.pages.values_mut() {
+            if page.helper != helper.number || matches!(page.phase, Phase::Failed) {
+                continue;
+            }
+            page.handle.block(false);
+            page.phase = Phase::Waiting;
+            page.start_at = now;
+            page.life = PageLife::new(&page.key);
+            let _ = page.life.consumers(page.consumers, now);
+            page.reload = None;
+            page.painting = None;
+            page.paint_retry_at = None;
+            page.latest_navigation = 0;
+            page.script = ScriptPing::new(now, self.timing.script_every, self.timing.script_limit);
         }
     }
 
@@ -1273,6 +1377,7 @@ impl Engine {
     // ---- ticks
 
     fn tick(&mut self, now: Instant) {
+        self.change_engine(now);
         self.warm_up();
         self.tick_helper(now);
         let mut late = Vec::new();
@@ -1454,7 +1559,7 @@ mod tests {
         let verdict = EngineVerdict::default();
         let settings = BrowserSettings {
             program: crate::HelperProgram::open("/bin/false").unwrap(),
-            engine: folder.path().to_owned(),
+            engine: EngineFolder::new(folder.path()),
             verdict: verdict.clone(),
             data_folder: folder.path().join("data"),
             bridge_port: 1,
@@ -1493,7 +1598,7 @@ mod tests {
         verdict.runs();
         let settings = BrowserSettings {
             program: crate::HelperProgram::open_script(&helper).unwrap(),
-            engine: folder.path().to_owned(),
+            engine: EngineFolder::new(folder.path()),
             verdict,
             data_folder: folder.path().join("data"),
             bridge_port: 1,
@@ -1576,6 +1681,46 @@ mod tests {
             wait(Duration::from_secs(10), || data.exists()),
             "a new version did not start"
         );
+    }
+
+    /// Bridge moves to another version while a page is open.
+    #[test]
+    fn a_new_folder_moves_the_pages_to_a_new_helper() {
+        let (_folder, host) = scripted("printf %s \"$READY\" >&0", Timing::default());
+        let (sink, source) = LiveSink::new();
+        let _page = host.open(&any_key(), sink).unwrap();
+        assert!(wait(Duration::from_secs(10), || host.helper().is_some()));
+        let first = host.helper();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(host.helper(), first, "the same engine keeps its helper");
+
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join(ENGINE_LIBRARY), "").unwrap();
+        host.settings.engine.set(other.path());
+        assert!(wait(Duration::from_secs(10), || {
+            host.helper().is_some_and(|helper| Some(helper) != first)
+        }));
+        assert!(matches!(*source.status.borrow(), LiveStatus::Starting));
+    }
+
+    #[test]
+    fn a_trial_says_whether_an_engine_becomes_ready() {
+        let timing = Timing {
+            start_limit: Duration::from_millis(1500),
+            ..Timing::default()
+        };
+        let answers = |script: &str| {
+            let script = format!("[ \"$1\" = --check ] && exit 0\n{script}");
+            let (folder, host) = scripted(&script, timing);
+            let result = try_engine_in(&host.settings, folder.path(), timing.start_limit);
+            assert!(!folder.path().join("data-trial").exists(), "the trial leaves nothing");
+            result.map_err(|error| error.message)
+        };
+        assert_eq!(answers("printf %s \"$READY\" >&0"), Ok(()));
+        let failed = answers("exit 1").unwrap_err();
+        assert!(failed.contains("stopped"), "{failed}");
+        let failed = answers("").unwrap_err();
+        assert!(failed.contains("in time"), "{failed}");
     }
 
     #[test]

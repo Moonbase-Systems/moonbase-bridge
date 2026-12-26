@@ -16,6 +16,7 @@ workspace = true
 bridge-contract.workspace = true
 bzip2.workspace = true
 flate2.workspace = true
+lzma-rust2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -27,11 +28,14 @@ tracing.workspace = true
 zip.workspace = true
 
 # TLS is built only where a package exists (Windows x64 and Linux x64): `ring` needs a C
-# compiler on Windows ARM64 and the packages are not offered there.
+# compiler on Windows ARM64 and the packages are not offered there. `ring` also checks the signature
+# of the list of browser engines.
 [target.'cfg(target_arch = "x86_64")'.dependencies]
+ring.workspace = true
 rustls.workspace = true
 ureq.workspace = true
 
 [dev-dependencies]
+lzma-rust2 = { workspace = true, features = ["encoder"] }
 pretty_assertions.workspace = true
 tempfile.workspace = true

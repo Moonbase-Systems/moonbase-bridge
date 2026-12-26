@@ -144,6 +144,16 @@ pub struct DirectorModulesInstall {
     pub id: String,
 }
 
+/// Body of `director.modules.choose`. Added in 1.24.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectorModulesChoose {
+    /// Id of a package with `versions`, see [`director_module`].
+    pub id: String,
+    /// One of `versions.offered`, or `null` for automatic updates.
+    pub version: Option<String>,
+}
+
 /// Where a package is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -188,6 +198,75 @@ pub struct DirectorModule {
     pub error: Option<ModuleError>,
     /// `Signal.kind` values the package sends in this Bridge now. Empty until it runs.
     pub signals: Vec<String>,
+    /// The versions to choose from. Only for a package that has several. Added in 1.24.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub versions: Option<ModuleVersions>,
+}
+
+/// The versions of a package, and how Bridge moves between them. Added in 1.24.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModuleVersions {
+    /// The version the operator chose, which turns updates off. `null`: Bridge updates by itself.
+    pub chosen: Option<String>,
+    /// What `director.modules.choose` takes, newest first. Never empty.
+    pub offered: Vec<ModuleVersion>,
+    /// The version Bridge moves to, while the package goes on with the one in `version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<ModuleNextVersion>,
+    /// Why Bridge uses another version than the operator or an update asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<ModuleNotice>,
+}
+
+/// One version of a package. Added in 1.24.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModuleVersion {
+    /// Its name, for example `158.0.7`.
+    pub version: String,
+    /// Bytes Bridge downloads for it.
+    pub size_bytes: u64,
+    /// Its files are on this machine.
+    pub installed: bool,
+}
+
+/// Where the next version of a package is. Added in 1.24.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NextVersionState {
+    /// Bridge downloads and checks it.
+    Downloading,
+    /// It is here. Bridge tries it and changes to it when nothing is streamed or recorded.
+    Waiting,
+    /// The download failed. `error` says why. Bridge tries again later.
+    Failed,
+}
+
+/// The version a package moves to. Added in 1.24.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModuleNextVersion {
+    /// Its name.
+    pub version: String,
+    /// Where it is.
+    pub state: NextVersionState,
+    /// 0..1 while `downloading`, otherwise absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<f64>,
+    /// Set when `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ModuleError>,
+}
+
+/// Something the operator should know about a version. Added in 1.24.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModuleNotice {
+    /// Stable string, see [`module_notice`]. Studio builds the text.
+    pub code: String,
+    /// The version it is about.
+    pub version: String,
 }
 
 /// Body of `director.modules.state`. Added in 1.16.
@@ -223,6 +302,15 @@ pub mod module_error {
     pub const MODEL_FAILED: &str = "model_failed";
     /// A fault in Bridge itself.
     pub const INTERNAL: &str = "internal";
+}
+
+/// `ModuleNotice.code` values. Added in 1.24.
+pub mod module_notice {
+    /// The version is not offered any more, for example because of a security fault. Bridge moves to
+    /// another one.
+    pub const WITHDRAWN: &str = "withdrawn";
+    /// The version did not start on this machine. Bridge stays with the one before it.
+    pub const DID_NOT_START: &str = "did_not_start";
 }
 
 /// `DecisionReason.code` values.
@@ -339,10 +427,12 @@ mod tests {
             size_bytes: 10,
             error: None,
             signals: Vec::new(),
+            versions: None,
         };
         let value = serde_json::to_value(&module).expect("serializes");
         assert!(value.get("progress").is_none());
         assert!(value.get("error").is_none());
+        assert!(value.get("versions").is_none());
         assert_eq!(value["state"], "ready");
         assert_eq!(value["sizeBytes"], 10);
     }

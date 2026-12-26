@@ -26,7 +26,7 @@ mod pw_audio;
 mod screen;
 mod tokens;
 
-pub use browser::EngineVerdict;
+pub use browser::{EngineFolder, EngineVerdict};
 pub use helper_program::HelperProgram;
 
 use std::path::PathBuf;
@@ -168,7 +168,7 @@ impl LinuxSessions {
     }
 }
 
-pub(crate) use browser::check_engine;
+pub(crate) use browser::{check_engine, try_engine};
 
 impl SessionFactory for LinuxSessions {
     fn open(&self, key: &SessionKey, sink: LiveSink) -> Result<Box<dyn Session>, LiveError> {

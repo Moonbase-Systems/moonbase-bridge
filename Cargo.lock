@@ -552,7 +552,9 @@ dependencies = [
  "bridge-contract",
  "bzip2",
  "flate2",
+ "lzma-rust2",
  "pretty_assertions",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
@@ -2244,6 +2246,15 @@ name = "lru"
 version = "0.16.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f66e8d5d03f609abc3a39e6f08e4164ebf1447a732906d39eb9b99b7919ef39"
+
+[[package]]
+name = "lzma-rust2"
+version = "0.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20067898f0c218545f6e00c366a15d9e266ef4214de13dd68923f4d57a62ce9f"
+dependencies = [
+ "sha2",
+]
 
 [[package]]
 name = "matchers"

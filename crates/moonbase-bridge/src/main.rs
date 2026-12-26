@@ -27,6 +27,7 @@ mod usage;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -699,6 +700,7 @@ impl App {
         hotkeys: Option<HotkeysSetup>,
     ) -> Self {
         let clock: Clock = Arc::new(rfc3339_now);
+        let on_air = Arc::clone(&modules.on_air);
         let modules = start_modules(modules, &publisher);
         let device_list = devices.as_ref().map(DeviceWatcher::devices);
         let monitor_devices = device_list.clone();
@@ -766,6 +768,7 @@ impl App {
             recording: session.recording(),
             clients: Arc::new(move || counter.subscribers()),
             bus: render.as_ref().map(|render| render.bus.clone()),
+            on_air,
         });
         let mixer = start_mixer(
             program.clone(),
@@ -899,6 +902,11 @@ impl bridge_server::Application for App {
             && let Some(modules) = &self.modules
         {
             return modules.install(&payload.id);
+        }
+        if let bridge_contract::ClientFrame::DirectorModulesChoose { payload, .. } = &command
+            && let Some(modules) = &self.modules
+        {
+            return modules.choose(&payload.id, payload.version.as_deref());
         }
         // Bridge's own keys. Without them the session answers `not_supported`.
         if let bridge_contract::ClientFrame::HotkeysSet { payload, .. } = &command
@@ -1211,10 +1219,13 @@ fn open_folders(cli: &Cli) -> Result<(PathBuf, PathBuf, Option<Arc<AssetStore>>)
     Ok((asset_dir, recording_dir, assets))
 }
 
+/// The installers of the packages, and the versions of the browser engine where it is one of them.
+type OpenModules = (Vec<Installer>, Option<bridge_modules::Versions>);
+
 /// The installers of the downloadable packages, when this platform has any and the folder opens.
 /// The check of the files on disk and the thread are started later, in [`App::new`], where the
 /// publisher exists.
-fn open_modules(dir: &Path) -> Vec<Installer> {
+fn open_modules(dir: &Path) -> OpenModules {
     #[cfg(target_arch = "x86_64")]
     {
         let fetcher: Arc<dyn bridge_modules::Fetcher> =
@@ -1224,16 +1235,16 @@ fn open_modules(dir: &Path) -> Vec<Installer> {
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = dir;
-        Vec::new()
+        OpenModules::default()
     }
 }
 
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-fn open_modules_with(dir: &Path, fetcher: &Arc<dyn bridge_modules::Fetcher>) -> Vec<Installer> {
+fn open_modules_with(dir: &Path, fetcher: &Arc<dyn bridge_modules::Fetcher>) -> OpenModules {
     let Some(platform) = bridge_modules::Platform::current() else {
-        return Vec::new();
+        return OpenModules::default();
     };
-    Installer::open_all(dir, bridge_modules::packages(platform), fetcher)
+    bridge_modules::open_packages(dir, platform, env!("CARGO_PKG_VERSION"), fetcher)
         .inspect_err(|error| {
             tracing::error!(%error, dir = %dir.display(), "cannot open the modules folder; packages are off");
         })
@@ -1245,6 +1256,12 @@ struct ModulesSetup {
     dir: PathBuf,
     /// Empty when there are none.
     installers: Vec<Installer>,
+    /// The versions of the browser engine, where it is a package.
+    versions: Option<Box<bridge_modules::Versions>>,
+    /// Whether the engine may update by itself.
+    update: bool,
+    /// Set while a stream or a recording runs.
+    on_air: Arc<AtomicBool>,
     /// The browser engine, where it is one of them and there is a renderer to draw pages.
     browser: Option<browser_engine::Waiting>,
 }
@@ -1252,8 +1269,12 @@ struct ModulesSetup {
 /// The installers of the packages and the folder they use.
 fn modules_setup(cli: &Cli) -> Result<ModulesSetup> {
     let dir = cli.modules_dir.clone().map_or_else(logging::default_modules_dir, Ok)?;
-    let installers = open_modules(&dir);
-    let browser = browser_engine::settings(cli, &dir).map(|settings| browser_engine::Waiting {
+    let (installers, versions) = open_modules(&dir);
+    let engine = installers
+        .iter()
+        .find(|installer| installer.package().id == bridge_contract::director_module::BROWSER)
+        .map(Installer::target);
+    let browser = browser_engine::settings(cli, engine).map(|settings| browser_engine::Waiting {
         slot: browser_engine::slot(&settings, &installers),
         settings,
         late: LateFeatures::default(),
@@ -1261,6 +1282,9 @@ fn modules_setup(cli: &Cli) -> Result<ModulesSetup> {
     Ok(ModulesSetup {
         dir,
         installers,
+        versions: versions.map(Box::new),
+        update: !cli.no_update_check,
+        on_air: Arc::default(),
         browser,
     })
 }
@@ -1299,7 +1323,16 @@ fn start_modules(setup: ModulesSetup, publisher: &Publisher) -> Option<bridge_mo
             payload: payload.clone(),
         });
     });
-    let modules = bridge_modules::spawn(setup.installers, publish)
+    let engine = setup
+        .versions
+        .zip(setup.browser.as_ref())
+        .and_then(|(versions, browser)| {
+            let on_air = setup.on_air;
+            let busy = Arc::new(move || on_air.load(Ordering::Relaxed));
+            let trial = browser_engine::trial(browser.settings.clone())?;
+            Some((*versions, bridge_modules::EngineUpdates::new(setup.update, busy, trial)))
+        });
+    let modules = bridge_modules::spawn_with(setup.installers, engine, publish)
         .inspect_err(|error| tracing::error!(%error, "cannot start the modules thread; packages are off"))
         .ok();
     if let Some(browser) = setup.browser {
@@ -2105,13 +2138,17 @@ mod tests {
     fn director_modules_is_announced_only_on_supported_platforms() {
         let dir = tempfile::tempdir().unwrap();
         let no_fetch: Arc<dyn bridge_modules::Fetcher> = Arc::new(NoFetch);
-        let installers = open_modules_with(&dir.path().join("modules"), &no_fetch);
+        let (installers, versions) = open_modules_with(&dir.path().join("modules"), &no_fetch);
+        assert_eq!(
+            versions.is_some(),
+            cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        );
         assert_eq!(!installers.is_empty(), bridge_modules::Platform::current().is_some());
 
         // A file where the folder should be: the packages are off.
         let file = dir.path().join("not-a-folder");
         std::fs::write(&file, b"x").unwrap();
-        assert_eq!(open_modules_with(&file, &no_fetch).len(), 0);
+        assert_eq!(open_modules_with(&file, &no_fetch).0.len(), 0);
     }
 
     /// Where keys can be registered this starts the hotkey thread; it registers nothing.

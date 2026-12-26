@@ -61,7 +61,7 @@ pub struct BrowserSettings {
     pub program: crate::HelperProgram,
     /// The folder of the downloaded engine. It may arrive while Bridge runs.
     #[cfg(target_os = "linux")]
-    pub engine: std::path::PathBuf,
+    pub engine: crate::EngineFolder,
     /// What came out of trying the engine. Pages wait for it.
     #[cfg(target_os = "linux")]
     pub verdict: crate::EngineVerdict,

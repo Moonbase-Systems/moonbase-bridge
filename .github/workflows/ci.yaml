@@ -190,7 +190,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: target/browser-engine
-          key: browser-engine-${{ hashFiles('crates/bridge-modules/src/catalog.rs') }}
+          key: browser-engine-${{ hashFiles('crates/bridge-modules/engines/linux-x86_64.json') }}
       - name: Install nextest and just
         uses: taiki-e/install-action@v2
         with:

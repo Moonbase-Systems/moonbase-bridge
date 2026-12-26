@@ -33,6 +33,10 @@ Silnika stron nie ma w paczce. Bridge pobiera go, gdy poprosisz o to w Studio: 3
 330 MB na dysku (~/.local/share/moonbase/bridge/modules). Strona nie ma dźwięku i nie odtwarza H.264
 ani AAC. install.sh mówi, których bibliotek systemu brakuje silnikowi.
 
+Pobrany silnik aktualizuje się sam, nigdy podczas transmisji ani nagrania. Raz na dobę Bridge pyta
+o nową wersję GitHub, który widzi wtedy adres IP i wersję Bridge. W Studio (zakładka Pakiety) możesz
+wybrać starszą wersję, wtedy aktualizacji nie ma. Wyłącza je też opcja --no-update-check.
+
 Ubuntu 23.10 i nowsze nie pozwala programom na piaskownicę, a silnik bez niej nie działa. Zgoda dla
 tego jednego programu (raz, przez administratora), potem uruchom Bridge ponownie:
 
@@ -88,6 +92,10 @@ Web pages (the "Browser" source, x64 processors only)
 The engine of web pages is not in the package. Bridge downloads it when you ask for it in Studio:
 340 MB to download, 330 MB on disk (~/.local/share/moonbase/bridge/modules). A page has no sound and
 plays no H.264 or AAC. install.sh says which system libraries the engine lacks.
+
+A downloaded engine updates by itself, never during a stream or a recording. Once a day Bridge asks
+GitHub for a new version, and GitHub sees your IP address and the Bridge version. In Studio (Packages
+tab) you can choose an older version, which stops the updates. So does the option --no-update-check.
 
 Ubuntu 23.10 and newer does not let programs make a sandbox, and the engine does not run without
 one. A permission for this one program (once, as the administrator), then restart Bridge:

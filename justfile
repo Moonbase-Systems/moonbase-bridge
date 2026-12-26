@@ -54,6 +54,14 @@ notices:
     cargo fetch --locked
     node tools/notices.mjs
 
+# Look for, add or withdraw a browser engine of Linux: `newest`, `add [version]`, `withdraw <version>`.
+browser-engine *args:
+    node tools/browser-engine.mjs {{ args }}
+
+# Sign the merged list of browser engines and publish it. Needs the key of the project's owner.
+publish-browser-engines *args:
+    node tools/browser-engine.mjs publish {{ args }}
+
 # Write schema/*.json from the bridge-contract types
 schema:
     UPDATE_SCHEMA=1 cargo nextest run -p bridge-contract -E 'test(schema)'
