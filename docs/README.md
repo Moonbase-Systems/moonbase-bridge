@@ -31,7 +31,7 @@ Outside `crates/`:
 | Place | What is there |
 | --- | --- |
 | `schema/` | JSON Schema for Studio, written by `just schema`. Never edit it by hand |
-| `tools/` | Node scripts without npm packages. `av-check.mjs` tests a real Bridge on Windows (picture, sound, recording, pages); `package-win`, `installer-win`, `smoke-win`, `installer-check-win` make and check a Windows release, `package-linux`, `check-package-linux`, `smoke-linux` a Linux one; `notices.mjs` writes the licence notices; `pins.mjs` holds pinned versions |
+| `tools/` | Node scripts without npm packages. `av-check.mjs` tests a real Bridge on Windows (picture, sound, recording, pages); `simulation-check.mjs` runs a director plugin on a simulated studio; `package-win`, `installer-win`, `smoke-win`, `installer-check-win` make and check a Windows release, `package-linux`, `check-package-linux`, `smoke-linux` a Linux one; `notices.mjs` writes the licence notices; `pins.mjs` holds pinned versions |
 | `packaging/` | Icons, installer script (`windows/installer/installer.nsi`), Linux install script (`linux/install.sh`), files for the packages, notices, release notes template |
 | `.github/workflows/` | `ci.yaml` (pull requests to `main` or `dev`, and `main`), `release.yaml` (tags `v*`, see [releasing.md](./releasing.md)) |
 | `justfile` | Every command. `just` lists them |
@@ -67,6 +67,7 @@ Outside `crates/`:
 | Stream address, key, failure reasons | `bridge-encoder/src/{target,classify,output}.rs` | [stage-6-encoder.md](./stage-6-encoder.md) |
 | Recording folder, disk space | `bridge-encoder/src/{recorder,recording_file,disk}.rs` | [stage-10-recording.md](./stage-10-recording.md), ADR-013 |
 | Setup wizard measurement | `moonbase-bridge/src/benchmark.rs` | [stage-10-benchmark.md](./stage-10-benchmark.md) |
+| Trying the whole path without hardware | `bridge-platform/src/simulated_studio.rs`, `bridge-encoder/src/simulated_camera.rs`, `tools/simulation-check.mjs` | [simulation.md](./simulation.md) |
 | Why the director switched | The plugin decides; Bridge logs `the director switches Program` and copies the plugin's stderr to its log | [director-plugins.md](./director-plugins.md), ADR-025. An example plugin: [examples/director-plugin-python](./examples/director-plugin-python) |
 | Global hotkeys | `bridge-platform/src/windows/hotkeys.rs`, `moonbase-bridge/src/hotkeys.rs` | [stage-11-director.md](./stage-11-director.md), ADR-018 |
 | Tray and updates | `bridge-tray/`, `moonbase-bridge/src/desktop.rs` | [stage-11-tray.md](./stage-11-tray.md), ADR-017 |
@@ -88,6 +89,7 @@ Outside `crates/`:
 | [rtmp-dev.md](./rtmp-dev.md) | Polish | Local RTMP server for tests |
 | [preview-pipeline.md](./preview-pipeline.md) | Polish | How a source preview reaches the editor, with measurements |
 | [director-plugins.md](./director-plugins.md) | English | The standard of a director plugin: folder, manifest, messages, camera pictures, guards |
+| [simulation.md](./simulation.md) | English | `--simulate-studio`: a recorded studio as cameras and microphones, the pack format, `just simulation-check` |
 | [stage-12-director-plugins.md](./stage-12-director-plugins.md) | Polish | Plan and state of the move to plugins |
 | [stage-11-director.md](./stage-11-director.md) | Polish | Hotkeys and scene preview; its director and face package are replaced by stage 12 |
 | [stage-11-director-trial.md](./stage-11-director-trial.md) | Polish | The trial of the built-in director with people and cameras. It was never done, and that director is gone |

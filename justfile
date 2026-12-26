@@ -660,3 +660,13 @@ pw-test:
 [linux]
 dbus-test:
     dbus-run-session --config-file=tools/test-bus.conf -- cargo nextest run -p bridge-platform -p bridge-tray --locked --run-ignored ignored-only --test-threads 1 -E 'test(/linux::hotkeys::tests/) | test(/linux::tray::tests/)'
+
+# Run Bridge with a simulated studio: the cameras and microphones of a pack (docs/simulation.md)
+simulate pack *args:
+    cargo run --release --locked -p moonbase-bridge -- --simulate-studio "{{ pack }}" --no-update-check {{ args }}
+
+# Run a real Bridge and a director plugin on a simulated studio, and report what the director did (Linux)
+[linux]
+simulation-check pack *args:
+    cargo build --release --locked -p moonbase-bridge
+    node tools/simulation-check.mjs "{{ pack }}" {{ args }}
