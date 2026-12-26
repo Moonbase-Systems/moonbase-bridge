@@ -19,7 +19,7 @@ Paths are relative to `crates/`. Dependencies go one way: `bridge-contract` depe
 | `bridge-audio` | Program mix, effects, meters, headphone monitor, overlay sounds | `src/plan.rs`, `graph.rs`, `engine.rs`, `mixer.rs`, `drift.rs`, `pcm.rs`, `monitor.rs`, `overlay.rs`, `effects/` |
 | `bridge-encoder` | `ffmpeg` as a child process: stream, recording, encoder probe, and decoding of films and audio files | `src/output.rs`, `process.rs` (frame writer), `args.rs`, `avsync.rs`, `recorder.rs`, `target.rs` (hides the key), `decode/` |
 | `bridge-director` | The automatic director: signals, rules, decision | `src/core.rs`, `runner.rs` (thread), `rules.rs`, `decide.rs`, `speaker.rs`, `occlusion.rs`, `face.rs`, `stage.rs` |
-| `bridge-modules` | Download, check and install of the optional packages: the face model, and the browser engine of Linux | `src/catalog.rs` (addresses and hashes), `fetch.rs`, `install.rs`, `service.rs` |
+| `bridge-modules` | Download, check and install of the optional packages: the face model, and the browser engine of Linux | `src/catalog.rs` (addresses and hashes), `engines.rs` (versions of the browser engine), `fetch.rs`, `install.rs`, `service.rs` |
 | `bridge-faces` | Face detection with ONNX Runtime and UltraFace | `src/lib.rs`, `detector.rs` |
 | `bridge-tray` | Tray icon, its menu and one-click updates (Windows) | `src/controller.rs`, `menu.rs`, `update.rs`, `install.rs`, `win/` |
 | `bridge-pages` | What Bridge and the browser helper of Linux share: rules for addresses, messages, frames | `src/address.rs`, `wire.rs`, `frames.rs` |
@@ -112,6 +112,7 @@ The [README](../README.md) has the requirements and all recipes. In short:
 | Tests as Windows programs | `just test-win`, `just lint-win` |
 | Test a real Bridge on Windows | `just rtmp-up`, then `just av-check-win` or one case: `just av-check-win browser` |
 | Web pages on Linux, with the real engine | `just test-browser` (every rule), `just check-browser-linux` (a real Bridge) |
+| A new browser engine for Linux | [stage-10-browser.md](./stage-10-browser.md#changing-the-engine): `just browser-engine add`, `just publish-browser-engines` |
 | Two-hour runs | `just av-check-win record-long --minutes 120 --fps 30 --size 1920x1080` (also `video-sound-long`, `sync-long`; they run only by name) |
 | Release | [releasing.md](./releasing.md) |
 

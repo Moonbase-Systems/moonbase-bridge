@@ -12,7 +12,9 @@ use crate::command::{
     DevicesList, MediaControl, OverlayVoiceGain, OverlayVoiceStart, OverlayVoiceStop, ProgramSetScene, ProjectUpdate,
     SessionLoad,
 };
-use crate::director::{DirectorModulesInstall, DirectorModulesStatePayload, DirectorSetMode, DirectorStatePayload};
+use crate::director::{
+    DirectorModulesChoose, DirectorModulesInstall, DirectorModulesStatePayload, DirectorSetMode, DirectorStatePayload,
+};
 use crate::error::{ErrorCode, ErrorPayload};
 use crate::event::{
     AudioLevels, DevicesChanged, OverlayVoiceEnded, RuntimeStats, SourceError, SourceRecovered, WindowsListed,
@@ -64,6 +66,7 @@ pub const CLIENT_COMMANDS: &[&str] = &[
     "director.setMode",
     "director.pause",
     "director.modules.install",
+    "director.modules.choose",
     "hotkeys.set",
     "preview.setScene",
     "mixer.set",
@@ -171,6 +174,13 @@ pub enum ClientFrame {
     DirectorModulesInstall {
         id: RequestId,
         payload: DirectorModulesInstall,
+    },
+    /// Choose the version of a package, or automatic updates. For a package with `versions` only.
+    /// Added in 1.24.
+    #[serde(rename = "director.modules.choose")]
+    DirectorModulesChoose {
+        id: RequestId,
+        payload: DirectorModulesChoose,
     },
     /// Replace the global hotkeys and turn them on or off. Sent with `global_hotkeys` only.
     /// Added in 1.19.

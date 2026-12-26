@@ -366,7 +366,7 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 
 **Decision:** On Linux a `browser` source shows its page with the Chromium Embedded Framework (CEF), through the crate `cef`. The engine runs in the program `moonbase-bridge-browser`, which Bridge starts with the first page and ends when no page is left. The same program is the one of the engine's own processes. Pages are drawn off screen by the CPU. The frames come over through shared memory (`memfd`), commands and events through a Unix socket, and in Bridge a page is an ordinary session with frames in memory. This replaces "CEF rejected for now" of ADR-014 for Linux. Windows keeps WebView2 inside Bridge.
 
-**The engine is not in the package.** It is the package `browser` of `bridge-modules` (contract 1.23), installed by the command that also installs the face model: one address of CEF's own server, with its size and SHA-256 fixed in the source. 340 MB are downloaded. The library in the archive is 1.5 GB, nearly all of it names for a debugger, so Bridge keeps only the part that a program loads (285 MB, itself with a fixed SHA-256). The whole package takes 330 MB on disk. The build links against an empty `libcef.so` with the same names, so neither a build nor the CI downloads anything.
+**The engine is not in the package.** It is the package `browser` of `bridge-modules` (contract 1.23), installed by the command that also installs the face model: one address of CEF's own server, with its size and SHA-256 fixed in the source, or in a list the project signed (ADR-023). 340 MB are downloaded. The library in the archive is 1.5 GB, nearly all of it names for a debugger, so Bridge keeps only the part that a program loads (285 MB, itself with a fixed SHA-256). The whole package takes 330 MB on disk. The build links against an empty `libcef.so` with the same names, so neither a build nor the CI downloads anything.
 
 **Why:**
 
@@ -379,7 +379,7 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 - **The sandbox stays on.** It is built from user namespaces. Where the system does not allow them (Ubuntu since 23.10, through AppArmor), pages are `unsupported` and the log says so. README.txt of the package shows the permission for this one program. Bridge has no option that turns the sandbox off.
 - **The rules for a page** are those of Windows, set by the helper and tested one by one with the real engine ([stage-10-browser.md](./stage-10-browser.md#on-linux)). Both known gaps of ADR-014 are closed here: the engine makes no connection to Bridge's port under any name or number that means this computer, which also stops a WebSocket and a request from a worker, and a redirect of the main page is refused before it is sent. One way stays, as on Windows: a public name whose name server answers `127.0.0.1` leads the engine to the port. The request then carries that name as its host, and Bridge answers every foreign host with 403, on every path.
 - **Nothing is kept.** Pages share one private profile in memory. With the default profile the engine wrote the addresses of pages, tokens included, into files of the data folder, even without a cache folder. The helper gets a short list of environment variables, no address of a session bus and no display, writes no core dump and sends no reports.
-- **The version of `cef` and the pinned engine change together,** and `just test-browser` runs before such a change is merged.
+- **`just test-browser` runs with every engine before it is listed.** The crate `cef` may stay behind: CEF keeps the interface of older versions (ADR-023).
 
 **Alternatives rejected:**
 
@@ -389,7 +389,7 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 
 **Consequences:**
 
-- **Somebody has to follow Chromium.** A new version comes about every four weeks, with security fixes in between. Bridge does not update the engine by itself: a new engine comes with a new version of Bridge. Until then pages run in an old browser. The sandbox, the private profile and the rules limit what a bad page can do, but only known overlays should be sources.
+- **Somebody has to follow Chromium.** A new version comes about every four weeks, with security fixes in between. Bridge gets a new engine without a new version of itself (ADR-023). Between a release of Chromium and the signed list pages run in an old browser. The sandbox, the private profile and the rules limit what a bad page can do, but only known overlays should be sources.
 - **x86-64 only.** CEF has builds for arm64, but they are not tried, so on arm64 pages stay `unsupported` and its package has no helper.
 - **No H.264, no AAC and no WebGL.** The stock builds of CEF have no such codecs. A page with WebGL needs the graphics card, or a software renderer that is not installed.
 - **No sound yet,** as on Windows. CEF can hand the sound of a page over, which keeps `browser_audio` possible.
@@ -398,3 +398,39 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 - **`browser_source` may come late.** A Bridge that installs the engine while it runs shows pages at once and announces the feature to later connections.
 - **An upgrade does not change the engine's program of a Bridge that runs.** Bridge holds the file of the helper open from its start and runs that file, and the engine starts its own processes from it. On a system where a permission names the program by its path (AppArmor on Ubuntu), a helper that starts after the upgrade has no permission: its pages fail, and the reason says to restart Bridge.
 - **Bridges share the modules folder.** Each holds a shared lock on it, and only one that is alone cleans it.
+
+## ADR-023: The browser engine of Linux updates by itself, from a list the project signs
+
+**Decision:** Bridge knows the versions of the engine from a list: address, size and SHA-256 of the archive and of every file kept. One list is built in. A newer one is on the branch `browser-engines` of this repository, signed with Ed25519; the public key is in Bridge. Once the engine is installed, Bridge looks at that list a minute after its start and then once a day. It downloads the version it should use beside the one in use, starts it once on trial, and changes to it. In Studio the operator can choose one of the newest three versions instead, which turns the updates off (contract 1.24).
+
+**Why:**
+
+- **The engine opens pages from the internet,** and Chromium closes security faults every one to four weeks. Releases of Bridge are rarer.
+- **A list of the project and not "the newest of CEF".** Every version on the list passed the page rules with the real engine. The checksum on CEF's server protects nothing when that server is the one that was changed.
+- **A signature, although GitHub serves the list over HTTPS.** Whoever can push to the repository still cannot hand programs to every Bridge. The key is on the computer of the project's owner, not in GitHub.
+- **Only the engine changes, not the helper.** CEF keeps the interface of older versions; the helper built for 158 passed all tests with 160. An entry can name the oldest and the newest Bridge it works with (`minBridge`, `maxBridge`).
+
+**Rules:**
+
+- **Never on air.** While Bridge streams or records, no update begins, a running download of one stops, and no engine is changed, also when the stream began while the new one was on trial. Only the download of a version chosen by hand goes on. Unpacking that began before the stream ends first, on one core.
+- **The old engine stays until the new one is ready.** If the new one does not start, Bridge keeps the old one, says so (`did_not_start`), and does not try that version again until Bridge itself is updated or somebody chooses it. The files of the version before stay on the disk. A new engine that takes Bridge down during two trials counts as one that does not start.
+- **The serial number of the list only grows.** Bridge refuses an older signed list.
+- **An entry is withdrawn, never removed.** A Bridge that runs the version still needs its sums. It moves to another version, also when that one was chosen, and says so (`withdrawn`).
+- **Open pages load again** when the engine changes, with their last picture until then.
+- **A failed download does not repeat every hour.** After a broken connection the wait doubles up to a day. After a wrong checksum or a full disk Bridge waits a day, or for a new list.
+- **`--no-update-check`** also turns these updates off. A version chosen in Studio still comes, and Bridge still leaves a version it knows to be withdrawn.
+- **One Bridge takes care of a modules folder.** A second one on the same folder uses what is there and changes the engine only on command, and nothing it chose is remembered.
+
+**Alternatives rejected:**
+
+- **Another engine to choose from:** each needs its own rules for pages and its own tests, and no other one gives pictures off screen in a supported way (ADR-022).
+- **The browser of the system:** every distribution has another version, and pictures from it were never measured.
+- **The key in GitHub Actions:** no work by hand, but then a stolen token or a changed workflow is enough to reach every Bridge.
+
+**Consequences:**
+
+- **Somebody has to publish.** The workflow `browser-engine.yaml` finds and tests a new version every day and opens an issue. A person merges the change, and the owner of the key runs one command that shows what is new before it signs. Without the owner nothing is published.
+- **Whoever holds back the list holds back the updates,** and Bridge cannot tell. It only cannot be given a wrong or an older one.
+- **A lost key needs a new version of Bridge** with another public key. Until then Bridges keep the engine they have, or take the one built into a new Bridge.
+- **The disk holds two engines,** about 660 MB. Bridge removes the others at its next start.
+- **Bridge asks `raw.githubusercontent.com` once a day,** with its version and nothing else about the user, and only where the engine is installed.

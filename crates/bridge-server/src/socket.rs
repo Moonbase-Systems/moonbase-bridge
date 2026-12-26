@@ -431,6 +431,7 @@ fn request_id(frame: &ClientFrame) -> &RequestId {
         | ClientFrame::DirectorSetMode { id, .. }
         | ClientFrame::DirectorPause { id, .. }
         | ClientFrame::DirectorModulesInstall { id, .. }
+        | ClientFrame::DirectorModulesChoose { id, .. }
         | ClientFrame::HotkeysSet { id, .. }
         | ClientFrame::PreviewSetScene { id, .. }
         | ClientFrame::MixerSet { id, .. }
@@ -462,6 +463,7 @@ fn command_name(frame: &ClientFrame) -> &'static str {
         ClientFrame::DirectorSetMode { .. } => "director.setMode",
         ClientFrame::DirectorPause { .. } => "director.pause",
         ClientFrame::DirectorModulesInstall { .. } => "director.modules.install",
+        ClientFrame::DirectorModulesChoose { .. } => "director.modules.choose",
         ClientFrame::HotkeysSet { .. } => "hotkeys.set",
         ClientFrame::PreviewSetScene { .. } => "preview.setScene",
         ClientFrame::MixerSet { .. } => "mixer.set",

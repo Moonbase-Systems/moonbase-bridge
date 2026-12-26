@@ -31,6 +31,13 @@ pub fn check_browser_engine(settings: &BrowserSettings) -> Result<(), LiveError>
     }
 }
 
+/// Starts the engine in `folder` beside the one in use, and says why it does not work. It may take a
+/// minute and a half.
+#[cfg(target_os = "linux")]
+pub fn try_browser_engine(settings: &BrowserSettings, folder: &std::path::Path) -> Result<(), LiveError> {
+    crate::linux::try_engine(settings, folder)
+}
+
 /// Whether Windows has an installed `WebView2` runtime (`GetAvailableCoreWebView2BrowserVersionString`
 /// with no fixed folder finds a version). Never on other systems.
 #[cfg(not(target_os = "linux"))]

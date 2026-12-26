@@ -5,17 +5,19 @@
 //! whose files are all there turns `browser_source` on at once, and pages wait until the engine passed
 //! its check. One that comes later turns the feature on for later connections.
 
-use std::path::Path;
+use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 
 use bridge_contract::director_module;
 #[cfg(target_os = "linux")]
 use bridge_contract::{FEATURE_BROWSER_SOURCE, module_error};
 #[cfg(target_os = "linux")]
 use bridge_modules::Runtime;
-use bridge_modules::{Installer, ModulesHandle};
+use bridge_modules::{EngineTrial, Installer, ModulesHandle};
 use bridge_platform::{BrowserSettings, check_browser_engine};
 #[cfg(target_os = "linux")]
-use bridge_platform::{EngineVerdict, HelperProgram};
+use bridge_platform::{EngineFolder, EngineVerdict, HelperProgram, try_browser_engine};
 use bridge_render::{BrowserEngine, BrowserEngineSlot};
 use bridge_server::LateFeatures;
 
@@ -24,8 +26,8 @@ use crate::logging;
 
 /// The browser engine's settings, or `None` when this Bridge can never have one: another system or
 /// processor, no `WebView2` runtime, no helper program, or no folder for the data of the pages. Then
-/// a browser source is reported once as `unsupported`.
-pub(crate) fn settings(cli: &Cli, modules: &Path) -> Option<BrowserSettings> {
+/// a browser source is reported once as `unsupported`. `engine` is the folder of the engine package.
+pub(crate) fn settings(cli: &Cli, engine: Option<PathBuf>) -> Option<BrowserSettings> {
     let unsupported = |why: &str| tracing::info!("{why}; browser sources are unsupported");
     let data_folder = match logging::browser_data_dir(cli.port) {
         Ok(folder) => folder,
@@ -36,7 +38,7 @@ pub(crate) fn settings(cli: &Cli, modules: &Path) -> Option<BrowserSettings> {
     };
     #[cfg(target_os = "linux")]
     {
-        let Some(package) = bridge_modules::Platform::current().and_then(bridge_modules::browser_package) else {
+        let Some(engine) = engine else {
             unsupported("there is no browser engine for this processor");
             return None;
         };
@@ -48,7 +50,7 @@ pub(crate) fn settings(cli: &Cli, modules: &Path) -> Option<BrowserSettings> {
         };
         Some(BrowserSettings {
             program,
-            engine: bridge_modules::target(modules, &package),
+            engine: EngineFolder::new(engine),
             verdict: EngineVerdict::default(),
             data_folder,
             bridge_port: cli.port,
@@ -56,7 +58,7 @@ pub(crate) fn settings(cli: &Cli, modules: &Path) -> Option<BrowserSettings> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = modules;
+        drop(engine);
         let settings = BrowserSettings {
             data_folder,
             bridge_port: cli.port,
@@ -66,6 +68,22 @@ pub(crate) fn settings(cli: &Cli, modules: &Path) -> Option<BrowserSettings> {
             .ok()
             .map(|()| settings)
     }
+}
+
+/// The trial of a package that wants to change to another version of the engine.
+#[cfg(target_os = "linux")]
+#[expect(clippy::unnecessary_wraps, reason = "other systems have none")]
+pub(crate) fn trial(settings: BrowserSettings) -> Option<EngineTrial> {
+    Some(Arc::new(move |installed| {
+        try_browser_engine(&settings, &installed.dir).map_err(|error| error.message)
+    }))
+}
+
+/// The engine of another system is no package.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn trial(settings: BrowserSettings) -> Option<EngineTrial> {
+    drop(settings);
+    None
 }
 
 /// The program that runs the engine, beside Bridge.
@@ -115,7 +133,10 @@ pub(crate) fn follow(waiting: Waiting, modules: Option<ModulesHandle>) {
         modules.checked().await;
         let mut package = modules.installed(director_module::BROWSER);
         loop {
-            if package.borrow_and_update().is_some() {
+            let installed = package.borrow_and_update().clone();
+            if let Some(installed) = installed {
+                // Another version: the pages move to it.
+                waiting.settings.engine.set(installed.dir);
                 let runtime = turn_on(&waiting).await;
                 modules.set_runtime(director_module::BROWSER, runtime);
             } else {

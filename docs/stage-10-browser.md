@@ -127,7 +127,18 @@ Pictures, reloads, failures, the watchdog and an upgrade under a running Bridge:
 
 ### Changing the engine
 
-1. `cef` in `crates/moonbase-bridge-browser/Cargo.toml` and the pins in `bridge-modules/src/catalog.rs` (address, sizes, SHA-256 of the archive and of each file) go to the same version.
+The versions are in `crates/bridge-modules/engines/linux-x86_64.json` (ADR-023). Every day the workflow `browser-engine.yaml` looks for a newer stable version, runs the page tests with it, pushes the branch `chore/browser-engine-<version>` and opens an issue with the steps:
+
+1. Open the pull request from the link in the issue, and merge it.
+2. The owner of the key runs `just publish-browser-engines`. It shows what is new in the list on `dev`, asks, signs the list and pushes it to the branch `browser-engines`. Bridges take it within a day.
+
+By hand, for example when the workflow does not run yet: `just browser-engine add`, then `just test-browser`, then a pull request. A version with a bad fault: `just browser-engine withdraw <version>`, a pull request, and publish.
+
+The key is `~/.config/moonbase/bridge-engine/list-signing-key.pem` on the owner's computer, or the file named by `MOONBASE_ENGINE_KEY`. It never goes into a repository or into GitHub.
+
+The helper keeps running newer engines without a change. To move the helper itself to a newer CEF:
+
+1. Change `cef` in `crates/moonbase-bridge-browser/Cargo.toml`. An engine older than it does not run any more: set `maxBridge` in its entry to the last Bridge with the old helper, so that the new one does not offer it.
 2. `cef-symbols.txt` lists the functions of the library that the crate names. When the link fails, add the missing ones.
 3. The libraries that the new `libcef.so` needs (`readelf -d`) go into `ENGINE_LIBS` of `packaging/linux/install.sh`.
 4. `just test-browser` and `just check-browser-linux --install`.
@@ -148,6 +159,7 @@ On 25 December 2026, a PC with Arch, 32 threads, a GTX 1660 Ti and ffmpeg 9.1, r
 | Bridge ends or is killed | No process of the engine is left after 0.2 to 0.9 s |
 | Installing the engine | 340 MB in 18 s here, ready after 50 s |
 | The first start of the engine, 2485 fonts, no font cache | Ready after 1.8 s, and the first page 0.07 s after that. With the cache 0.13 s |
+| Changing the engine under an open page, 158.0.7 to 160.1.0 (beta, only for this trial), debug build | Downloaded and unpacked during a simulated stream, in use 1.5 s after its end. The page loaded again without a `source.error` and drew every frame. Back to 158.0.7 in 0.5 s |
 
 On Ubuntu 26.04.1 started from a USB image, with AppArmor's restriction of user namespaces, 688 font files:
 

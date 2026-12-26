@@ -9,6 +9,7 @@
 //! - Neither, for [`HOLD`]: everything is let go. The sessions close after their linger time.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bridge_contract::{RecordingState, SessionState};
@@ -32,6 +33,8 @@ pub(crate) struct Inputs {
     pub(crate) clients: Arc<dyn Fn() -> usize + Send + Sync>,
     /// The bus of the renderer, which holds Program's sources.
     pub(crate) bus: Option<FrameBus>,
+    /// Set while a stream or a recording runs, for the updates of the browser engine.
+    pub(crate) on_air: Arc<AtomicBool>,
 }
 
 /// Decides whether anybody needs the sources.
@@ -65,6 +68,7 @@ async fn run(inputs: Inputs, attended: watch::Sender<bool>) {
         mut recording,
         clients,
         bus,
+        on_air: flag,
     } = inputs;
     let mut attendance = Attendance::default();
     let mut was_on_air = false;
@@ -72,6 +76,7 @@ async fn run(inputs: Inputs, attended: watch::Sender<bool>) {
         let on_air = stats::wanted(*session.borrow_and_update(), Some(*recording.borrow_and_update()));
         if on_air != was_on_air {
             was_on_air = on_air;
+            flag.store(on_air, Ordering::Relaxed);
             if let Some(bus) = &bus {
                 bus.keep_sources(on_air);
             }
@@ -114,19 +119,25 @@ mod tests {
     async fn the_usage_follows_the_stream_and_the_recording() {
         let (session, session_rx) = watch::channel(SessionState::Ready);
         let (recording, recording_rx) = watch::channel(RecordingState::Idle);
+        let flag = Arc::new(AtomicBool::new(false));
         let mut attended = spawn(Inputs {
             session: session_rx,
             recording: recording_rx,
             clients: Arc::new(|| 0),
             bus: None,
+            on_air: Arc::clone(&flag),
         });
         attended.wait_for(|attended| !attended).await.expect("alone");
+        assert!(!flag.load(Ordering::Relaxed));
         // A paused stream keeps the session running.
         session.send_replace(SessionState::Running);
         attended.wait_for(|attended| *attended).await.expect("a stream");
+        assert!(flag.load(Ordering::Relaxed));
         session.send_replace(SessionState::Ready);
         attended.wait_for(|attended| !attended).await.expect("alone again");
+        assert!(!flag.load(Ordering::Relaxed));
         recording.send_replace(RecordingState::Starting);
         attended.wait_for(|attended| *attended).await.expect("a recording");
+        assert!(flag.load(Ordering::Relaxed));
     }
 }

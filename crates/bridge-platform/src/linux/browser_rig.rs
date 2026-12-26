@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::browser::{BrowserHost, EngineVerdict, Timing};
+use super::browser::{BrowserHost, EngineFolder, EngineVerdict, Timing};
 use super::helper_program::HelperProgram;
 use crate::browser::{BrowserKey, BrowserSettings, check_address};
 use crate::frame::{FramePixels, VideoFrame};
@@ -214,7 +214,7 @@ pub(super) fn settings(data_folder: &Path, bridge_port: u16) -> BrowserSettings 
     verdict.runs();
     BrowserSettings {
         program: HelperProgram::open(program).expect("the helper"),
-        engine: engine.into(),
+        engine: EngineFolder::new(engine),
         verdict,
         data_folder: data_folder.to_owned(),
         bridge_port,

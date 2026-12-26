@@ -68,6 +68,8 @@ pub use browser::{
     PageAddress, check_address, check_frame_address, page_size, pages_fit, process_failure,
 };
 pub use browser_runtime::check_browser_engine;
+#[cfg(target_os = "linux")]
+pub use browser_runtime::try_browser_engine;
 pub use camera::{CameraFormat, CameraMode, CameraRequest, nv12_to_bgra, pick_mode, yuy2_to_bgra};
 pub use clock::{MediaClock, Tick, TickHint};
 pub use film::{FilmAction, FilmHold, FilmShared, FilmState};
@@ -81,7 +83,7 @@ pub use hotkeys::{
     is_bare_function_key, virtual_key,
 };
 #[cfg(target_os = "linux")]
-pub use linux::{EngineVerdict, HelperProgram};
+pub use linux::{EngineFolder, EngineVerdict, HelperProgram};
 pub use list::{DeviceBackend, DeviceError, DeviceWatcher, NoDevices, POLL_INTERVAL, order};
 pub use live::{CapturePath, CpuReason, LiveError, LiveSink, LiveSource, LiveStatus, PathChoice, choose_path};
 pub use loopback_state::LoopbackState;

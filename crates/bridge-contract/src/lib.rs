@@ -32,9 +32,10 @@ pub use command::{
 };
 pub use device::{Device, DeviceKind, VideoMode, WindowInfo};
 pub use director::{
-    DecisionReason, DirectorDecision, DirectorMode, DirectorModule, DirectorModulesInstall,
-    DirectorModulesStatePayload, DirectorSetMode, DirectorStatePayload, ModuleError, ModuleState, RuleContribution,
-    SceneScore, Signal, SignalSubject, SignalSubjectType, director_module, director_reason, module_error, signal_kind,
+    DecisionReason, DirectorDecision, DirectorMode, DirectorModule, DirectorModulesChoose, DirectorModulesInstall,
+    DirectorModulesStatePayload, DirectorSetMode, DirectorStatePayload, ModuleError, ModuleNextVersion, ModuleNotice,
+    ModuleState, ModuleVersion, ModuleVersions, NextVersionState, RuleContribution, SceneScore, Signal, SignalSubject,
+    SignalSubjectType, director_module, director_reason, module_error, module_notice, signal_kind,
 };
 pub use error::{ErrorCode, ErrorPayload};
 pub use event::{

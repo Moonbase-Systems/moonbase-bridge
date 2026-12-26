@@ -810,7 +810,9 @@ const fn belongs_to_the_executable(frame: &ClientFrame) -> Option<&'static str> 
     Some(match frame {
         ClientFrame::BenchmarkStart { .. } | ClientFrame::BenchmarkCancel { .. } => "this Bridge has no benchmark",
         ClientFrame::DirectorSetMode { .. } | ClientFrame::DirectorPause { .. } => "this Bridge has no director",
-        ClientFrame::DirectorModulesInstall { .. } => "this Bridge does not download packages",
+        ClientFrame::DirectorModulesInstall { .. } | ClientFrame::DirectorModulesChoose { .. } => {
+            "this Bridge does not download packages"
+        }
         ClientFrame::HotkeysSet { .. } => "this Bridge has no global hotkeys",
         ClientFrame::PreviewSetScene { .. } => "this Bridge has no scene preview",
         ClientFrame::RecordingOpenFolder { .. } => "this Bridge cannot open the recording folder",

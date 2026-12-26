@@ -9,6 +9,7 @@
 
 #![cfg(target_arch = "x86_64")]
 
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -28,7 +29,12 @@ fn download(package: Package, root: &Path) {
     }
     let started = Instant::now();
     let mut last = 0;
-    let package_dir = installer.install(&mut |done, _| last = done).expect("install");
+    let package_dir = installer
+        .install(&mut |done, _| {
+            last = done;
+            ControlFlow::Continue(())
+        })
+        .expect("install");
     eprintln!("{name}: {last} bytes in {:?}", started.elapsed());
     assert_eq!(last, total);
     assert!(package_dir.library.is_file());

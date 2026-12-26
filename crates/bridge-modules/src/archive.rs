@@ -39,6 +39,7 @@ pub fn extract(kind: ArchiveKind, archive: &Path, takes: &[Take<'_>]) -> Result<
         ArchiveKind::Zip => extract_zip(file, takes),
         ArchiveKind::TarGz => extract_tar(flate2::read::GzDecoder::new(file), takes),
         ArchiveKind::TarBz2 => extract_tar(bzip2::read::BzDecoder::new(BufReader::new(file)), takes),
+        ArchiveKind::TarXz => extract_tar(lzma_rust2::XzReader::new(BufReader::new(file), true), takes),
     }
 }
 
@@ -329,6 +330,30 @@ mod tests {
         };
         assert!(matches!(refused("top/LICENSE"), ArchiveError::Corrupt(_)));
         assert!(matches!(refused("top/none"), ArchiveError::Missing(_)));
+    }
+
+    #[test]
+    fn takes_one_file_out_of_a_tar_xz() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("a.tar.xz");
+        let options = lzma_rust2::XzOptions::with_preset(1);
+        let encoder = lzma_rust2::XzWriter::new(File::create(&path).expect("create"), options).expect("xz");
+        let mut builder = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(7);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "top/LICENSE", &b"licence"[..])
+            .expect("append");
+        builder.into_inner().expect("tar").finish().expect("xz");
+        let out = dir.path().join("out.bin");
+        assert_eq!(one(ArchiveKind::TarXz, &path, "top/LICENSE", &out).expect("extract"), 7);
+        assert_eq!(std::fs::read(&out).expect("read"), b"licence");
+
+        let whole = std::fs::read(&path).expect("read");
+        std::fs::write(&path, &whole[..whole.len() / 2]).expect("write");
+        one(ArchiveKind::TarXz, &path, "top/LICENSE", &out).expect_err("cut off");
     }
 
     #[test]

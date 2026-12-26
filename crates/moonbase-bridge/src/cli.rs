@@ -116,8 +116,8 @@ pub(crate) struct Cli {
     #[arg(long, env = "MOONBASE_BRIDGE_NO_TRAY", value_parser = BoolishValueParser::new())]
     pub(crate) no_tray: bool,
 
-    /// No automatic update checks; "Check for updates" in the tray menu still works. Accepted and
-    /// ignored where there is no tray.
+    /// No automatic update checks, neither for Bridge nor for the browser engine of Linux; "Check for
+    /// updates" in the tray menu and a version chosen in Studio still work.
     #[arg(long, env = "MOONBASE_BRIDGE_NO_UPDATE_CHECK", value_parser = BoolishValueParser::new())]
     pub(crate) no_update_check: bool,
 

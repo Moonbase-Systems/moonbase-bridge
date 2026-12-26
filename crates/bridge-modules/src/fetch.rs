@@ -52,6 +52,7 @@ pub use https::HttpsFetcher;
 mod https {
     use std::io::{self, Read};
     use std::sync::Arc;
+    use std::sync::mpsc::sync_channel;
     use std::time::Duration;
 
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
@@ -59,6 +60,48 @@ mod https {
     use super::{FetchError, Fetcher, allowed};
 
     const CHUNK: usize = 64 * 1024;
+    /// A server that sends nothing for this long is given up.
+    const SILENCE: Duration = Duration::from_secs(30);
+
+    /// Reads the body on a thread of its own, so that a connection that went silent (another network, a
+    /// computer that slept) ends after `silence` and not with the limit for the whole download.
+    fn pump(
+        mut body: impl Read + Send + 'static,
+        silence: Duration,
+        max_bytes: u64,
+        sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> Result<(), FetchError> {
+        let (sender, chunks) = sync_channel::<io::Result<Vec<u8>>>(4);
+        std::thread::Builder::new().name("download".to_owned()).spawn(move || {
+            loop {
+                let mut chunk = vec![0_u8; CHUNK];
+                let read = body.read(&mut chunk).map(|read| {
+                    chunk.truncate(read);
+                    chunk
+                });
+                let last = read.as_ref().map_or(true, Vec::is_empty);
+                // Nobody listens any more: the download was stopped.
+                if sender.send(read).is_err() || last {
+                    return;
+                }
+            }
+        })?;
+        let mut total = 0_u64;
+        loop {
+            let chunk = match chunks.recv_timeout(silence) {
+                Ok(read) => read.map_err(|error| FetchError::Network(error.to_string()))?,
+                Err(_) => return Err(FetchError::Network(format!("no data for {} s", silence.as_secs()))),
+            };
+            if chunk.is_empty() {
+                return Ok(());
+            }
+            total += chunk.len() as u64;
+            if total > max_bytes {
+                return Err(FetchError::TooLong(max_bytes));
+            }
+            sink(&chunk)?;
+        }
+    }
 
     /// The real fetcher: `ureq` over rustls with `ring` and the certificates of the system.
     #[derive(Debug)]
@@ -105,27 +148,37 @@ mod https {
             if !allowed(url) {
                 return Err(FetchError::Refused(url.to_owned()));
             }
-            let mut response = self
+            let response = self
                 .agent
                 .get(url)
                 .call()
                 .map_err(|e| FetchError::Network(e.to_string()))?;
-            let mut reader = response.body_mut().as_reader();
-            let mut buffer = vec![0_u8; CHUNK];
-            let mut total = 0_u64;
-            loop {
-                let read = reader
-                    .read(&mut buffer)
-                    .map_err(|e| FetchError::Network(e.to_string()))?;
-                if read == 0 {
-                    return Ok(());
-                }
-                total += read as u64;
-                if total > max_bytes {
-                    return Err(FetchError::TooLong(max_bytes));
-                }
-                sink(&buffer[..read])?;
-            }
+            pump(response.into_body().into_reader(), SILENCE, max_bytes, sink)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_body_arrives_whole_and_a_silent_server_is_given_up() {
+            let body: Vec<u8> = (0..200_000_u32).map(|n| n.to_le_bytes()[0]).collect();
+            let mut got = Vec::new();
+            let mut keep = |chunk: &[u8]| {
+                got.extend_from_slice(chunk);
+                Ok(())
+            };
+            let limit = Duration::from_secs(5);
+            pump(io::Cursor::new(body.clone()), limit, 200_000, &mut keep).expect("whole");
+            assert_eq!(got, body);
+            let long = pump(io::Cursor::new(body), limit, 1000, &mut |_| Ok(()));
+            assert!(matches!(long, Err(FetchError::TooLong(1000))));
+
+            // The other end stays open and says nothing.
+            let (silent, _open) = io::pipe().expect("pipe");
+            let error = pump(silent, Duration::from_millis(50), 1000, &mut |_| Ok(())).expect_err("silence");
+            assert!(matches!(error, FetchError::Network(_)), "{error}");
         }
     }
 }
@@ -151,8 +204,8 @@ mod tests {
     fn every_address_of_the_catalog_is_allowed() {
         for platform in [Platform::WindowsX64, Platform::LinuxX64] {
             for package in packages(platform) {
-                let plain = package.plain.iter().map(|(_, pinned)| pinned.url);
-                for url in plain.chain([package.archive.url]) {
+                let plain = package.plain.iter().map(|(_, pinned)| &pinned.url);
+                for url in plain.chain([&package.archive.url]) {
                     assert!(allowed(url), "{url}");
                 }
             }
