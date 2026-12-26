@@ -109,7 +109,7 @@ Okna i dymki:
 - Aktualizacja nie jest podpisana. Plik `.sha256` i pole `digest` pochodzą z tego samego wydania, więc wykrywają uszkodzenie, nie podmianę.
 - TLS chroni drogę, ale przejęcie konta GitHub pozwoliłoby wydać kod, który zainstalują wszyscy klikający „Zainstaluj aktualizację”.
 - Plik pobrany przez Bridge nie ma znaku Mark-of-the-Web, więc SmartScreen go nie sprawdza.
-- Na później: Authenticode z `WinVerifyTrust` i przypiętym wydawcą albo podpis ed25519 (minisign) z kluczem publicznym w Bridge. Decyzja właściciela razem z podpisem kodu.
+- Authenticode wymaga płatnego certyfikatu, a ten jest poza zakresem (decyzja właściciela z 26 grudnia 2026). Możliwy na później zostaje podpis ed25519 (minisign) z kluczem publicznym w Bridge.
 
 ## Prywatność
 

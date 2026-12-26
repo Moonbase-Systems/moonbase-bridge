@@ -114,9 +114,12 @@ The package for x64 has a second program, `moonbase-bridge-browser`, which shows
 
 Not tried yet: Fedora, Arch and Debian, a real arm64 machine, a real systemd user session, and a desktop (menu entry, icon, tray).
 
+## Decided: no code signing
+
+A paid certificate for the exe and the installer is out of scope (owner, 26 December 2026). SmartScreen keeps warning, and a `.sha256` file shows damage but not who made the file ([ADR-017](./decisions.md)).
+
 ## Open decisions of the owner
 
-- **Signing** of the exe, the installer and the updates. Until then SmartScreen warns, and a `.sha256` file shows damage but not who made the file ([ADR-017](./decisions.md)).
 - **Making `release.yaml` work:** set `STUDIO_ORIGIN` and host the FFmpeg zip under `FFMPEG_WIN_URL`, or pin a newer FFmpeg.
 - **FFmpeg sources (GPL).** The notes link to FFmpeg and to the BtbN scripts at fixed commits. An own archive of the sources would not depend on others.
 - **Microsoft runtime.** The releases were linked with the CRT that cargo-xwin downloads. Whether the terms allow giving that away was not checked.

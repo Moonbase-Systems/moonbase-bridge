@@ -87,7 +87,7 @@ Nie sprawdzono: Firefoksa i Safari, prawdziwej strony HTTPS (strona testowa był
 
 ## Decyzje właściciela
 
-Stan na 25 grudnia 2026: punkty 1, 2, 3, 5 i 6 są rozstrzygnięte (wydania na GitHubie, adres `https://app.moonbasestudio.pl` wkompilowany lokalnie, bo zmiennej `STUDIO_ORIGIN` nie ustawiono, wersję zmienia się przy każdym wydaniu, licencja wybrana). Punkt 4: pliki wychodzą bez podpisu, podpis zostaje na później. Otwarte: 7 do 11.
+Stan na 25 grudnia 2026: punkty 1, 2, 3, 5 i 6 są rozstrzygnięte (wydania na GitHubie, adres `https://app.moonbasestudio.pl` wkompilowany lokalnie, bo zmiennej `STUDIO_ORIGIN` nie ustawiono, wersję zmienia się przy każdym wydaniu, licencja wybrana). Punkt 4: pliki wychodzą bez podpisu, a płatny certyfikat jest poza zakresem (decyzja z 26 grudnia 2026). Otwarte: 7 do 11.
 
 1. **Zgoda na publikację** i kto wypycha tag `v*`.
 2. **Hosting:** wydania tego publicznego repozytorium (wystarczy token workflowu) albo inny serwer (wymaga sekretu). Potem adres dla Studio.
