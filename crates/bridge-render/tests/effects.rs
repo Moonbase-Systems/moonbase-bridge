@@ -10,28 +10,14 @@
 )]
 
 mod common;
+mod effect_common;
 
-use std::time::{Duration, Instant};
-
-use bridge_project::Project;
-use bridge_render::{AssetDir, Compositor, Frame, Size, layout};
-use common::{
-    IMAGE_SOURCE, assert_pixel, document_with, gpu, parse, picture, scene, set_image_asset, shape, store_png,
+use bridge_render::{Compositor, layout};
+use common::{IMAGE_SOURCE, assert_pixel, gpu, parse, picture, shape};
+use effect_common::{
+    RED_SQUARE, SIDE, SQUARE, document, draw, effect, render, render_loaded, size, square, with_picture,
 };
 use serde_json::{Value, json};
-use tokio::sync::watch;
-
-const SIDE: u32 = 64;
-/// Where the test squares sit: 20x20 at (22, 22).
-const SQUARE: [f64; 4] = [22.0, 22.0, 20.0, 20.0];
-const RED_SQUARE: &str = "#ff0000";
-
-fn effect(id: u32, enabled: bool, kind: &str, parameters: &Value) -> Value {
-    json!({
-        "id": format!("00000000-0000-4000-9000-{id:012}"),
-        "name": kind, "enabled": enabled, "type": kind, "parameters": parameters
-    })
-}
 
 fn blur(radius: f64) -> Value {
     effect(1, true, "blur", &json!({ "radius": radius }))
@@ -44,71 +30,6 @@ fn mask(source: &str) -> Value {
         "mask",
         &json!({ "sourceId": source, "mode": "alpha", "inverted": false }),
     )
-}
-
-fn square(color: &str, effects: Vec<Value>) -> Value {
-    let mut element = shape(10, SQUARE, &json!({ "fillColor": color }));
-    element["effects"] = Value::Array(effects);
-    element
-}
-
-/// The document with one 64x64 scene of these elements.
-fn document(elements: Vec<Value>, background: Value) -> Value {
-    let mut document = document_with(vec![scene(2, background, elements, &[])]);
-    let profile = &mut document["project"]["settings"]["outputProfile"];
-    profile["width"] = json!(SIDE);
-    profile["height"] = json!(SIDE);
-    document
-}
-
-fn size() -> Size {
-    Size::new(f64::from(SIDE), f64::from(SIDE))
-}
-
-fn draw(compositor: &mut Compositor, project: &Project) -> Frame {
-    let list = layout(project, &project.scenes[0], size(), &compositor.media_sizes());
-    compositor.render(&list).expect("frame")
-}
-
-fn render(elements: Vec<Value>) -> Option<Frame> {
-    let project = parse(document(elements, json!({ "kind": "none" })));
-    let mut compositor = Compositor::new(gpu()?, size());
-    Some(draw(&mut compositor, &project))
-}
-
-/// Loads the pictures of the scene, then draws.
-fn render_loaded(compositor: &mut Compositor, project: &Project) -> Frame {
-    let until = Instant::now() + Duration::from_secs(10);
-    // As the Program loop does for sources: ask for the picture, which starts its decode.
-    for asset in &project.assets {
-        compositor.texture_status(asset);
-    }
-    while compositor.textures_loading() && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(5));
-        compositor.update_textures(0);
-    }
-    draw(compositor, project)
-}
-
-/// A compositor reading pictures from a new directory, and a document whose image asset is
-/// `pixels`, `width` x `height`.
-fn with_picture(
-    elements: Vec<Value>,
-    [width, height]: [u32; 2],
-    pixels: &[u8],
-) -> Option<(Compositor, Project, tempfile::TempDir)> {
-    let gpu = gpu()?;
-    let dir = tempfile::tempdir().expect("dir");
-    let sha = store_png(dir.path(), width, height, pixels);
-    let mut document = document(elements, json!({ "kind": "none" }));
-    set_image_asset(&mut document, &sha, width, height);
-    let mut compositor = Compositor::new(gpu, size());
-    let (_arrivals, receiver) = watch::channel(0_u64);
-    compositor.set_assets(AssetDir {
-        dir: dir.path().to_owned(),
-        arrivals: receiver,
-    });
-    Some((compositor, parse(document), dir))
 }
 
 /// The mask of the left half: white, then opaque black. Pixi reads the red channel.

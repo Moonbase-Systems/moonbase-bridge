@@ -1,0 +1,449 @@
+//! The effects that change each pixel on its own, or by where it is in the element box: keys,
+//! color correction, vignette, feather, inverted mask (`docs/element-effects.md`). The formulas
+//! are written out again here.
+//!
+//! Frames are 64x64. A shape is drawn over black and over white, which gives its premultiplied
+//! color and its alpha. Without a GPU adapter the pixel tests skip, as in `gpu.rs`.
+
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::many_single_char_names,
+    reason = "pixel arithmetic on small numbers"
+)]
+
+mod common;
+mod effect_common;
+
+use bridge_project::EffectKind;
+use bridge_render::{Compositor, DRAWN_EFFECTS, Frame, MetadataSizes, layout};
+use common::{IMAGE_SOURCE, gpu, parse, shape};
+use effect_common::{Over, SIDE, document, draw, effect, render_loaded, size, square, with_picture};
+use serde_json::{Value, json};
+
+type Rgb = [f64; 3];
+
+/// A color and its alpha, straight.
+#[derive(Debug, Clone, Copy)]
+struct Pixel {
+    c: Rgb,
+    a: f64,
+}
+
+fn luma(c: Rgb) -> f64 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+fn smoothstep(low: f64, high: f64, x: f64) -> f64 {
+    if high <= low {
+        return if x < low { 0.0 } else { 1.0 };
+    }
+    let t = ((x - low) / (high - low)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn mix(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+fn chroma_key(p: Pixel, key: Rgb, similarity: f64, smoothness: f64, spill: f64) -> Pixel {
+    let cbcr = |c: Rgb| {
+        [
+            -0.114_572 * c[0] - 0.385_428 * c[1] + 0.5 * c[2],
+            0.5 * c[0] - 0.454_153 * c[1] - 0.045_847 * c[2],
+        ]
+    };
+    let [a, b] = [cbcr(p.c), cbcr(key)];
+    let d = (a[0] - b[0]).hypot(a[1] - b[1]);
+    let t = 0.5 * similarity;
+    let keep = smoothstep(t, t + 0.5 * smoothness, d);
+    let clean = smoothstep(t, t + 0.5 * spill, d);
+    let gray = luma(p.c);
+    Pixel {
+        c: p.c.map(|channel| mix(gray, channel, clean)),
+        a: p.a * keep,
+    }
+}
+
+fn color_key(p: Pixel, key: Rgb, similarity: f64, smoothness: f64) -> Pixel {
+    let d = (0..3).map(|i| (p.c[i] - key[i]).powi(2)).sum::<f64>().sqrt() / 3f64.sqrt();
+    Pixel {
+        c: p.c,
+        a: p.a * smoothstep(similarity, similarity + smoothness, d),
+    }
+}
+
+fn luma_key(p: Pixel, threshold: f64, smoothness: f64, inverted: bool) -> Pixel {
+    let mut keep = smoothstep(threshold, threshold + smoothness, luma(p.c));
+    if inverted {
+        keep = 1.0 - keep;
+    }
+    Pixel { c: p.c, a: p.a * keep }
+}
+
+fn color_correction(p: Pixel, [brightness, contrast, saturation, hue, gamma, temperature]: [f64; 6]) -> Pixel {
+    let mut c = p.c.map(|v| v + brightness);
+    c = c.map(|v| (v - 0.5) * (1.0 + contrast) + 0.5);
+    let gray = luma(c);
+    c = c.map(|v| mix(gray, v, 1.0 + saturation));
+    let (sin, co) = hue.to_radians().sin_cos();
+    let k = 1.0 / 3.0;
+    let s = (1.0_f64 / 3.0).sqrt() * sin;
+    let (same, minus, plus) = (co + (1.0 - co) * k, (1.0 - co) * k - s, (1.0 - co) * k + s);
+    c = [
+        same * c[0] + minus * c[1] + plus * c[2],
+        plus * c[0] + same * c[1] + minus * c[2],
+        minus * c[0] + plus * c[1] + same * c[2],
+    ];
+    c = [c[0] + temperature * 0.1, c[1], c[2] - temperature * 0.1];
+    c = c.map(|v| v.clamp(0.0, 1.0).powf(1.0 / gamma));
+    Pixel { c, a: p.a }
+}
+
+fn chroma(key: &str, similarity: f64, smoothness: f64, spill: f64, mode: &str) -> Value {
+    effect(
+        3,
+        true,
+        "chroma-key",
+        &json!({ "keyColor": key, "similarity": similarity, "smoothness": smoothness, "spill": spill, "mode": mode }),
+    )
+}
+
+fn luma_effect(threshold: f64, smoothness: f64, inverted: bool) -> Value {
+    effect(
+        4,
+        true,
+        "luma-key",
+        &json!({ "threshold": threshold, "smoothness": smoothness, "inverted": inverted }),
+    )
+}
+
+fn correction([brightness, contrast, saturation, hue, gamma, temperature]: [f64; 6]) -> Value {
+    effect(
+        5,
+        true,
+        "color-correction",
+        &json!({
+            "brightness": brightness, "contrast": contrast, "saturation": saturation,
+            "hue": hue, "gamma": gamma, "temperature": temperature
+        }),
+    )
+}
+
+/// The colors the keys and the correction are tried on: 8-bit, some with alpha.
+const COLORS: [[u8; 4]; 10] = [
+    [0, 255, 0, 255],
+    [30, 220, 60, 255],
+    [90, 200, 90, 255],
+    [140, 190, 120, 255],
+    [255, 0, 0, 255],
+    [255, 255, 255, 255],
+    [13, 13, 13, 255],
+    [40, 30, 20, 255],
+    [200, 120, 40, 153],
+    [60, 100, 180, 204],
+];
+
+fn input([r, g, b, a]: [u8; 4]) -> Pixel {
+    Pixel {
+        c: [r, g, b].map(|v| f64::from(v) / 255.0),
+        a: f64::from(a) / 255.0,
+    }
+}
+
+/// Draws a square of each color with `effects` and compares it with `want`.
+fn check(effects: &[Value], opacity: f64, want: impl Fn(Pixel) -> Pixel) {
+    let Some(mut over) = Over::new() else {
+        return;
+    };
+    for color in COLORS {
+        let [r, g, b, a] = color;
+        let mut element = square(&format!("#{r:02x}{g:02x}{b:02x}"), effects.to_vec());
+        element["settings"]["fillOpacity"] = json!(f64::from(a) / 255.0);
+        element["appearance"]["opacity"] = json!(opacity);
+        let got = over.pixel(&element, 32, 32);
+        let out = want(input(color));
+        got.assert_near(out.c, out.a * opacity, &format!("{color:?}"));
+    }
+}
+
+#[test]
+fn a_chroma_key_takes_the_color_difference_and_its_spill() {
+    for (similarity, smoothness, spill) in [(0.4, 0.1, 0.1), (0.2, 0.6, 0.9), (0.3, 0.0, 0.0)] {
+        check(
+            &[chroma("#00ff00", similarity, smoothness, spill, "chroma")],
+            1.0,
+            |p| chroma_key(p, [0.0, 1.0, 0.0], similarity, smoothness, spill),
+        );
+    }
+}
+
+#[test]
+fn a_color_key_takes_the_distance_of_all_channels() {
+    for (similarity, smoothness) in [(0.4, 0.1), (0.1, 0.8), (0.3, 0.0)] {
+        // `spill` is ignored.
+        check(&[chroma("#00ff00", similarity, smoothness, 1.0, "color")], 1.0, |p| {
+            color_key(p, [0.0, 1.0, 0.0], similarity, smoothness)
+        });
+    }
+}
+
+#[test]
+fn a_luma_key_removes_dark_or_bright_pixels() {
+    for (threshold, smoothness, inverted) in [(0.1, 0.1, false), (0.3, 0.6, true), (0.5, 0.0, false)] {
+        check(&[luma_effect(threshold, smoothness, inverted)], 1.0, |p| {
+            luma_key(p, threshold, smoothness, inverted)
+        });
+    }
+}
+
+#[test]
+fn color_correction_runs_its_steps_in_order() {
+    for params in [
+        [0.2, 0.0, 0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.5, 0.0, 0.0, 1.0, 0.0],
+        [0.0, -0.4, 0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, -1.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.8, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 90.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, -135.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 2.2, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.5, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 1.0, 1.0],
+        [0.1, 0.3, -0.2, 40.0, 1.4, -0.6],
+    ] {
+        check(&[correction(params)], 1.0, |p| color_correction(p, params));
+    }
+}
+
+#[test]
+fn parameters_outside_their_ranges_are_clamped() {
+    check(&[correction([0.0, 0.0, 0.0, 0.0, 40.0, -7.0])], 1.0, |p| {
+        color_correction(p, [0.0, 0.0, 0.0, 0.0, 3.0, -1.0])
+    });
+}
+
+#[test]
+fn the_keys_come_before_the_color_correction_and_opacity_comes_last() {
+    let params = [0.2, 0.3, -0.5, 60.0, 1.2, 0.4];
+    // The order in the list does not matter.
+    let effects = [
+        correction(params),
+        luma_effect(0.2, 0.4, false),
+        chroma("#00ff00", 0.4, 0.3, 0.5, "chroma"),
+    ];
+    check(&effects, 0.5, |p| {
+        let keyed = luma_key(chroma_key(p, [0.0, 1.0, 0.0], 0.4, 0.3, 0.5), 0.2, 0.4, false);
+        color_correction(keyed, params)
+    });
+}
+
+/// The square of these effects, white, against `alpha` and `shade` of each pixel's place in the
+/// box (box pixels, and 0..1).
+fn check_place(element: &Value, want: impl Fn([f64; 2]) -> (f64, f64), at: impl Fn(u32, u32) -> Option<[f64; 2]>) {
+    let Some(mut over) = Over::new() else {
+        return;
+    };
+    let (black, white) = over.frames(element);
+    let mut checked = 0;
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let Some(q) = at(x, y) else { continue };
+            let (shade, alpha) = want(q);
+            effect_common::Sample::of(&black, &white, x, y).assert_near([shade; 3], alpha, &format!("({x}, {y})"));
+            checked += 1;
+        }
+    }
+    assert!(checked > 100, "only {checked} pixels were checked");
+}
+
+/// The place in the 20x20 box at (22, 22) of the middle of a pixel inside it.
+fn in_square(x: u32, y: u32) -> Option<[f64; 2]> {
+    let q = [f64::from(x) + 0.5 - 22.0, f64::from(y) + 0.5 - 22.0];
+    q.iter().all(|v| (0.0..20.0).contains(v)).then_some(q)
+}
+
+#[test]
+fn a_vignette_darkens_toward_the_corners_of_the_box() {
+    for (strength, amount, softness) in [(0.8, 0.5, 0.5), (1.0, 1.0, 0.2), (0.5, 0.2, 0.0)] {
+        let vignette = effect(
+            6,
+            true,
+            "vignette",
+            &json!({ "strength": strength, "size": amount, "softness": softness }),
+        );
+        check_place(
+            &square("#ffffff", vec![vignette]),
+            |[x, y]| {
+                let uv = [x / 20.0, y / 20.0];
+                let d = ((uv[0] - 0.5) * 2.0).hypot((uv[1] - 0.5) * 2.0) / 2f64.sqrt();
+                let edge = 1.0 - amount;
+                let f = smoothstep(edge, edge + f64::max(softness, 0.001), d);
+                (1.0 - strength * f, 1.0)
+            },
+            in_square,
+        );
+    }
+}
+
+#[test]
+fn a_feather_fades_the_alpha_toward_the_edges_of_the_box() {
+    for amount in [6.0, 30.0] {
+        let feather = effect(7, true, "feather", &json!({ "amount": amount }));
+        check_place(
+            &square("#ffffff", vec![feather]),
+            |[x, y]| (1.0, smoothstep(0.0, amount, x.min(20.0 - x).min(y).min(20.0 - y))),
+            in_square,
+        );
+    }
+}
+
+#[test]
+fn a_feather_follows_the_scale_and_turn_of_the_element() {
+    let feather = effect(7, true, "feather", &json!({ "amount": 8 }));
+    let mut element = square("#ffffff", vec![feather]);
+    element["transform"]["scaleX"] = json!(1.5);
+    element["transform"]["rotation"] = json!(30);
+    // The box turns around its middle, (32, 32); its own pixels are 1.5 output pixels wide.
+    let place = |x: u32, y: u32| {
+        let (dx, dy) = (f64::from(x) + 0.5 - 32.0, f64::from(y) + 0.5 - 32.0);
+        let (sin, cos) = 30f64.to_radians().sin_cos();
+        let q = [(cos * dx + sin * dy) / 1.5 + 10.0, (-sin * dx + cos * dy) + 10.0];
+        // Away from the edges, where the shape's own antialiasing is.
+        q.iter().all(|v| (1.5..18.5).contains(v)).then_some(q)
+    };
+    check_place(
+        &element,
+        |[x, y]| (1.0, smoothstep(0.0, 8.0, x.min(20.0 - x).min(y).min(20.0 - y))),
+        place,
+    );
+}
+
+#[test]
+fn an_inverted_mask_keeps_what_the_picture_does_not_cover() {
+    // White on the left half of the box, black on the right.
+    const HALF: [u8; 8] = [255, 255, 255, 255, 0, 0, 0, 255];
+    let mask = effect(
+        2,
+        true,
+        "mask",
+        &json!({ "sourceId": IMAGE_SOURCE, "mode": "alpha", "inverted": true }),
+    );
+    // A stroke of 8 reaches 4 pixels outside the box.
+    let mut element = square("#ff0000", vec![mask]);
+    element["settings"]["strokeColor"] = json!("#ff0000");
+    element["settings"]["strokeWidth"] = json!(8);
+    let Some((mut compositor, project, _dir)) = with_picture(vec![element], [2, 1], &HALF) else {
+        return;
+    };
+    let frame = render_loaded(&mut compositor, &project);
+    common::assert_pixel(&frame, 24, 32, [0, 0, 0, 255]);
+    common::assert_pixel(&frame, 39, 32, [255, 0, 0, 255]);
+    // Outside the box everything stays, on both sides.
+    common::assert_pixel(&frame, 19, 32, [255, 0, 0, 255]);
+    common::assert_pixel(&frame, 44, 32, [255, 0, 0, 255]);
+    common::assert_pixel(&frame, 24, 19, [255, 0, 0, 255]);
+}
+
+#[test]
+fn effects_that_change_nothing_leave_the_element_as_it_was() {
+    let neutral = vec![
+        correction([0.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+        effect(6, true, "vignette", &json!({ "strength": 0 })),
+        effect(7, true, "feather", &json!({ "amount": 0 })),
+    ];
+    let project = parse(document(vec![square("#ffffff", neutral)], json!({ "kind": "none" })));
+    let list = layout(&project, &project.scenes[0], size(), &MetadataSizes);
+    assert!(!list.items[0].effects.any());
+}
+
+#[test]
+fn a_parameter_that_is_no_number_turns_its_effect_off() {
+    let mut project = parse(document(
+        vec![square("#ffffff", vec![correction([0.5, 0.0, 0.0, 0.0, 1.0, 0.0])])],
+        json!({ "kind": "none" }),
+    ));
+    let EffectKind::ColorCorrection(color) = &mut project.scenes[0].elements[0].effects[0].kind else {
+        panic!("a color correction");
+    };
+    color.hue = f64::NAN;
+    let list = layout(&project, &project.scenes[0], size(), &MetadataSizes);
+    assert!(!list.items[0].effects.any());
+}
+
+/// Parameters with which each listed type changes the picture.
+fn telling(kind: &str) -> Value {
+    match kind {
+        "chroma-key" => json!({ "keyColor": "#00ff00", "similarity": 0.4, "smoothness": 0.1, "spill": 0.1 }),
+        "color-correction" => json!({
+            "brightness": 0.1, "contrast": 0, "saturation": 0, "hue": 0, "gamma": 1, "temperature": 0
+        }),
+        "blur" => json!({ "radius": 4 }),
+        "mask" => json!({ "sourceId": IMAGE_SOURCE, "mode": "alpha", "inverted": false }),
+        "luma-key" | "vignette" | "feather" => json!({}),
+        other => panic!("no parameters for {other}"),
+    }
+}
+
+#[test]
+fn every_listed_effect_is_drawn() {
+    for &kind in DRAWN_EFFECTS {
+        let element = square("#ffffff", vec![effect(1, true, kind, &telling(kind))]);
+        let project = parse(document(vec![element], json!({ "kind": "none" })));
+        let list = layout(&project, &project.scenes[0], size(), &MetadataSizes);
+        assert!(list.items[0].effects.any(), "{kind} is listed and not drawn");
+    }
+}
+
+/// One entry of `effects.golden.json`, which Studio writes from its own formulas.
+#[derive(Debug, serde::Deserialize)]
+struct Golden {
+    #[serde(rename = "type")]
+    kind: String,
+    parameters: Value,
+    input: [f64; 4],
+    output: [f64; 4],
+}
+
+#[test]
+fn the_golden_colors_of_studio_come_out_the_same() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../bridge-project/tests/fixtures/effects.golden.json");
+    if !path.exists() {
+        eprintln!("skipping: {} is not there yet", path.display());
+        return;
+    }
+    let text = std::fs::read_to_string(&path).expect("golden file");
+    let entries: Vec<Golden> = serde_json::from_str(&text).expect("golden entries");
+    assert!(!entries.is_empty(), "the golden file is empty");
+    let Some(mut over) = Over::new() else {
+        return;
+    };
+    for entry in entries {
+        let [r, g, b, a] = entry.input;
+        let byte = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let mut element = square(
+            &format!("#{:02x}{:02x}{:02x}", byte(r), byte(g), byte(b)),
+            vec![effect(1, true, &entry.kind, &entry.parameters)],
+        );
+        element["settings"]["fillOpacity"] = json!(a);
+        let got = over.pixel(&element, 32, 32);
+        let [r, g, b, a] = entry.output;
+        got.assert_near([r, g, b], a, &format!("{entry:?}"));
+    }
+}
+
+/// Keeps the helpers of the other effect tests in use.
+#[test]
+fn a_shape_without_effects_reads_as_it_is() {
+    let Some(mut compositor) = gpu().map(|gpu| Compositor::new(gpu, size())) else {
+        return;
+    };
+    let project = parse(document(
+        vec![shape(10, [22.0, 22.0, 20.0, 20.0], &json!({}))],
+        json!({ "kind": "none" }),
+    ));
+    let frame: Frame = draw(&mut compositor, &project);
+    common::assert_pixel(&frame, 32, 32, [0, 0, 255, 255]);
+}

@@ -12,6 +12,7 @@ pub mod color;
 pub mod effects;
 pub mod geometry;
 pub mod gpu;
+mod layers;
 pub mod layout;
 mod live;
 pub mod order;

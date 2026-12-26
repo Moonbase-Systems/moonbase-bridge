@@ -16,8 +16,9 @@ use bridge_project::{
 use bytemuck::{Pod, Zeroable};
 
 use crate::color::{self, Rgba};
-use crate::effects::{self, BlurKernel, CompositeUniform, EffectLayers, IRect};
+use crate::effects::{self, BlurKernel, IRect};
 use crate::geometry::{Affine, Rect, Size};
+use crate::layers::{self, CompositeUniform, EffectLayers};
 use crate::layout::{Background, DrawItem, DrawList, MediaSizes, MetadataSizes, element_asset, shows_live};
 use crate::live::{self, BrowserEngineSlot, LiveReport, LiveTextures};
 use crate::text::{Placement, TextLayer};
@@ -1249,12 +1250,21 @@ impl Compositor {
         let mask = match item.effects.mask {
             Some(mask) => {
                 let ready = self.texture_status_ready(mask.asset);
-                let (true, Some(asset), Some(inverse)) = (ready, mask.asset, item.transform.inverse()) else {
+                let (true, Some(asset)) = (ready, mask.asset) else {
                     return;
                 };
-                Some((asset, inverse))
+                Some(asset)
             }
             None => None,
+        };
+        // A box squeezed to nothing has no inside for a vignette, a feather or a mask.
+        let place = if item.effects.needs_box() {
+            let Some(inverse) = item.transform.inverse() else {
+                return;
+            };
+            Some((inverse, item.size))
+        } else {
+            None
         };
         let Some((content, bounds)) = self.content(item) else {
             return;
@@ -1268,10 +1278,9 @@ impl Compositor {
             return;
         }
 
-        let kernel = item.effects.blur.map(BlurKernel::pixi);
+        let pad = item.effects.blur.map_or(0, |radius| BlurKernel::pixi(radius).padding);
         let corners = bounds.corners().map(|point| item.transform.apply(point));
-        let pad = kernel.map_or(0, |kernel| kernel.padding);
-        let Some(rect) = effects::layer_rect(corners, pad, logical) else {
+        let Some(rect) = effects::layer_rect(corners, 0, pad, logical) else {
             return;
         };
         if !self.effects.prepare(
@@ -1279,9 +1288,9 @@ impl Compositor {
             &self.texture_layout,
             &item.element.id,
             rect,
-            kernel.as_ref(),
+            &item.effects,
         ) {
-            // Too large for the GPU: the blur goes, but a masked element stays hidden.
+            // Too large for the GPU: the effects go, but a masked element stays hidden.
             if mask.is_none()
                 && let Some(draw) = Self::emit(item, &content, blend, frame, plan)
             {
@@ -1289,8 +1298,11 @@ impl Compositor {
             }
             return;
         }
-        // Inside the layer the element draws normally; its blend mode applies to the whole layer.
-        let Some(draw) = Self::emit(item, &content, 0, Mapping::layer(rect), plan) else {
+        // Inside the layer the element draws normally and opaque; its opacity and blend mode
+        // apply to the whole layer at the end.
+        let mut opaque = item.clone();
+        opaque.opacity = 1.0;
+        let Some(draw) = Self::emit(&opaque, &content, 0, Mapping::layer(rect), plan) else {
             return;
         };
         plan.layers.push(LayerJob {
@@ -1301,12 +1313,14 @@ impl Compositor {
             blend,
             index: plan.composites.len(),
             element: &item.element.id,
-            mask: mask.map(|(asset, _)| asset),
+            mask,
         });
-        plan.composites.push(effects::composite_uniform(
+        plan.composites.push(layers::composite_uniform(
             rect,
             logical,
-            mask.map(|(_, inverse)| (inverse, item.size)),
+            place,
+            &item.effects,
+            item.opacity,
         ));
     }
 
@@ -1468,7 +1482,7 @@ impl Compositor {
                 let mut pass = effects::begin_pass(&mut encoder, &view, "layer");
                 self.encode_draw(&mut pass, &layer.content);
             }
-            self.effects.record_blur(&mut encoder, layer.element);
+            self.effects.record(&mut encoder, layer.element);
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

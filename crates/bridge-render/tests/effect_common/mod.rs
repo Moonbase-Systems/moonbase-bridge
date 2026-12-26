@@ -1,0 +1,159 @@
+//! Helpers of the effect tests: a 64x64 scene, and reading a layer's alpha back.
+
+#![allow(dead_code, reason = "each test crate uses a different part")]
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "pixel arithmetic on small numbers"
+)]
+
+use std::time::{Duration, Instant};
+
+use bridge_project::Project;
+use bridge_render::{AssetDir, Compositor, Frame, Size, layout};
+use serde_json::{Value, json};
+use tokio::sync::watch;
+
+use crate::common::{document_with, gpu, parse, scene, set_image_asset, shape, store_png};
+
+pub(crate) const SIDE: u32 = 64;
+/// Where the test squares sit: 20x20 at (22, 22).
+pub(crate) const SQUARE: [f64; 4] = [22.0, 22.0, 20.0, 20.0];
+pub(crate) const RED_SQUARE: &str = "#ff0000";
+
+pub(crate) fn effect(id: u32, enabled: bool, kind: &str, parameters: &Value) -> Value {
+    json!({
+        "id": format!("00000000-0000-4000-9000-{id:012}"),
+        "name": kind, "enabled": enabled, "type": kind, "parameters": parameters
+    })
+}
+
+pub(crate) fn square(color: &str, effects: Vec<Value>) -> Value {
+    let mut element = shape(10, SQUARE, &json!({ "fillColor": color }));
+    element["effects"] = Value::Array(effects);
+    element
+}
+
+/// The document with one 64x64 scene of these elements.
+pub(crate) fn document(elements: Vec<Value>, background: Value) -> Value {
+    let mut document = document_with(vec![scene(2, background, elements, &[])]);
+    let profile = &mut document["project"]["settings"]["outputProfile"];
+    profile["width"] = json!(SIDE);
+    profile["height"] = json!(SIDE);
+    document
+}
+
+pub(crate) fn size() -> Size {
+    Size::new(f64::from(SIDE), f64::from(SIDE))
+}
+
+pub(crate) fn draw(compositor: &mut Compositor, project: &Project) -> Frame {
+    let list = layout(project, &project.scenes[0], size(), &compositor.media_sizes());
+    compositor.render(&list).expect("frame")
+}
+
+pub(crate) fn render(elements: Vec<Value>) -> Option<Frame> {
+    let project = parse(document(elements, json!({ "kind": "none" })));
+    let mut compositor = Compositor::new(gpu()?, size());
+    Some(draw(&mut compositor, &project))
+}
+
+/// Loads the pictures of the scene, then draws.
+pub(crate) fn render_loaded(compositor: &mut Compositor, project: &Project) -> Frame {
+    let until = Instant::now() + Duration::from_secs(10);
+    // As the Program loop does for sources: ask for the picture, which starts its decode.
+    for asset in &project.assets {
+        compositor.texture_status(asset);
+    }
+    while compositor.textures_loading() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+        compositor.update_textures(0);
+    }
+    draw(compositor, project)
+}
+
+/// A compositor reading pictures from a new directory, and a document whose image asset is
+/// `pixels`, `width` x `height`.
+pub(crate) fn with_picture(
+    elements: Vec<Value>,
+    [width, height]: [u32; 2],
+    pixels: &[u8],
+) -> Option<(Compositor, Project, tempfile::TempDir)> {
+    let gpu = gpu()?;
+    let dir = tempfile::tempdir().expect("dir");
+    let sha = store_png(dir.path(), width, height, pixels);
+    let mut document = document(elements, json!({ "kind": "none" }));
+    set_image_asset(&mut document, &sha, width, height);
+    let mut compositor = Compositor::new(gpu, size());
+    let (_arrivals, receiver) = watch::channel(0_u64);
+    compositor.set_assets(AssetDir {
+        dir: dir.path().to_owned(),
+        arrivals: receiver,
+    });
+    Some((compositor, parse(document), dir))
+}
+
+/// A compositor that draws one element over black and over white.
+pub(crate) struct Over {
+    compositor: Compositor,
+}
+
+/// A pixel as its premultiplied color and alpha, from the two frames.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Sample {
+    premultiplied: [f64; 3],
+    alpha: f64,
+}
+
+impl Sample {
+    pub(crate) fn of(black: &Frame, white: &Frame, x: u32, y: u32) -> Self {
+        let value = |frame: &Frame, channel: usize| f64::from(frame.pixel(x, y)[channel]) / 255.0;
+        Self {
+            premultiplied: [value(black, 0), value(black, 1), value(black, 2)],
+            alpha: 1.0 - (value(white, 0) - value(black, 0)),
+        }
+    }
+
+    /// Compares with a straight color and its alpha, 2/255 apart at most in each channel of
+    /// both frames.
+    #[track_caller]
+    pub(crate) fn assert_near(self, color: [f64; 3], alpha: f64, what: &str) {
+        for (channel, (got, want)) in self.premultiplied.into_iter().zip(color).enumerate() {
+            let want = want * alpha;
+            let off = 255.0 * (got - want).abs();
+            assert!(
+                off <= 2.0,
+                "{what}: channel {channel} over black is {got:.4}, want {want:.4}"
+            );
+            let (got, want) = (got + 1.0 - self.alpha, want + 1.0 - alpha);
+            let off = 255.0 * (got - want).abs();
+            assert!(
+                off <= 2.0,
+                "{what}: channel {channel} over white is {got:.4}, want {want:.4}"
+            );
+        }
+    }
+}
+
+impl Over {
+    pub(crate) fn new() -> Option<Self> {
+        Some(Self {
+            compositor: Compositor::new(gpu()?, size()),
+        })
+    }
+
+    pub(crate) fn frames(&mut self, element: &Value) -> (Frame, Frame) {
+        let mut over = |color: &str| {
+            let background = json!({ "kind": "color", "color": color });
+            let project = parse(document(vec![element.clone()], background));
+            draw(&mut self.compositor, &project)
+        };
+        (over("#000000"), over("#ffffff"))
+    }
+
+    pub(crate) fn pixel(&mut self, element: &Value, x: u32, y: u32) -> Sample {
+        let (black, white) = self.frames(element);
+        Sample::of(&black, &white, x, y)
+    }
+}

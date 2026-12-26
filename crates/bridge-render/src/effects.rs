@@ -1,43 +1,57 @@
-//! Element effects: blur and alpha mask, as the Studio preview draws them.
+//! Element effects (`docs/element-effects.md`): which of them Program Output draws, their
+//! parameters, and the blur.
 //!
 //! An element with a live effect is not drawn straight into the frame. It goes into its own
-//! off-screen layer in output pixels, the layer is blurred, and the frame pass composites it as
-//! one quad, multiplied by the mask, with the element's blend mode. The order is content, blur,
-//! mask, as in Pixi.
+//! off-screen layer in output pixels, the effects run over that layer (`layers.rs`), and the frame
+//! pass composites it as one quad with the element's opacity and blend mode.
 //!
 //! Blur is Pixi's `BlurFilter` with its defaults: four passes per axis of a 5-tap Gaussian, the
 //! step halving each pass. It works on output axes, so the element's scale and rotation do not
-//! change it. The mask is a picture stretched over the element box, and rotates with it. Pixi
-//! reads its red channel times its alpha, and so does Bridge.
-
-use std::collections::{HashMap, HashSet};
+//! change it.
 
 use bridge_contract::SourceId;
-use bridge_project::{
-    Asset, BlendMode, EffectKind, ElementEffect, ElementId, MaskMode, Project, SceneElement, SourceKind,
-};
+use bridge_project::{Asset, ChromaKeyMode, EffectKind, ElementEffect, MaskMode, Project, SceneElement, SourceKind};
+
 use bytemuck::{Pod, Zeroable};
 
-use crate::geometry::{Affine, Size};
-use crate::gpu::{FORMAT, Uniforms, pipeline};
-use crate::textures::{KEEP_REVISIONS, TextureLayout};
+use crate::color;
+use crate::geometry::Size;
+use crate::gpu::{FORMAT, Uniforms};
+use crate::textures::TextureLayout;
 
 /// The effect types Program Output draws, as `capabilities.effects` lists them.
-pub const DRAWN_EFFECTS: &[&str] = &["blur", "mask"];
+pub const DRAWN_EFFECTS: &[&str] = &[
+    "chroma-key",
+    "luma-key",
+    "color-correction",
+    "blur",
+    "vignette",
+    "feather",
+    "mask",
+];
 
 /// Passes per axis (Pixi's `quality`).
 const PASSES: usize = 4;
 /// Standard deviation of the whole blur per unit of strength: the square root of the kernel's
 /// variance, 1.670026.
 const SIGMA_PER_STRENGTH: f64 = 1.292_29;
-/// Which channel of the mask counts: Pixi's default, red times alpha. `true` would take alpha.
-const MASK_ALPHA_CHANNEL: bool = false;
 
-/// The effects of an element that Program Output draws.
+/// The effects of an element that Program Output draws, with their parameters clamped to their
+/// ranges. A member is `None` when the effect is absent or would change nothing.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct LiveEffects<'a> {
+    /// `chroma-key`.
+    pub chroma_key: Option<ChromaKeyParams>,
+    /// `luma-key`.
+    pub luma_key: Option<LumaKeyParams>,
+    /// `color-correction`.
+    pub color: Option<ColorParams>,
     /// Blur strength in output pixels, above zero.
     pub blur: Option<f64>,
+    /// `vignette`.
+    pub vignette: Option<VignetteParams>,
+    /// Width of the soft edge in box pixels, above zero.
+    pub feather: Option<f32>,
     /// The mask over the element box.
     pub mask: Option<MaskRef<'a>>,
 }
@@ -45,8 +59,67 @@ pub struct LiveEffects<'a> {
 impl LiveEffects<'_> {
     /// Whether the element needs a layer of its own.
     pub fn any(&self) -> bool {
-        self.blur.is_some() || self.mask.is_some()
+        *self != LiveEffects::default()
     }
+
+    /// Whether an effect needs to know where the element box is.
+    pub(crate) fn needs_box(&self) -> bool {
+        self.vignette.is_some() || self.feather.is_some() || self.mask.is_some()
+    }
+}
+
+/// `chroma-key`, ready for the shader.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChromaKeyParams {
+    /// The straight key color.
+    pub key: [f32; 3],
+    /// 0 to 1.
+    pub similarity: f32,
+    /// 0 to 1.
+    pub smoothness: f32,
+    /// 0 to 1.
+    pub spill: f32,
+    /// `mode: color` instead of `chroma`.
+    pub by_color: bool,
+}
+
+/// `luma-key`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LumaKeyParams {
+    /// 0 to 1.
+    pub threshold: f32,
+    /// 0 to 1.
+    pub smoothness: f32,
+    /// Removes the bright pixels.
+    pub inverted: bool,
+}
+
+/// `color-correction`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColorParams {
+    /// −1 to 1.
+    pub brightness: f32,
+    /// −1 to 1.
+    pub contrast: f32,
+    /// −1 to 1.
+    pub saturation: f32,
+    /// Degrees, −180 to 180.
+    pub hue: f32,
+    /// 0.1 to 3.
+    pub gamma: f32,
+    /// −1 to 1.
+    pub temperature: f32,
+}
+
+/// `vignette`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VignetteParams {
+    /// 0 to 1.
+    pub strength: f32,
+    /// 0 to 1.
+    pub size: f32,
+    /// 0 to 1.
+    pub softness: f32,
 }
 
 /// The picture that masks an element.
@@ -56,54 +129,136 @@ pub struct MaskRef<'a> {
     pub source_id: &'a SourceId,
     /// The picture of an image source. `None` when the source is not one, or has no asset.
     pub asset: Option<&'a Asset>,
+    /// Keeps what the picture does not cover.
+    pub inverted: bool,
 }
 
-/// The first enabled blur and the first enabled straight alpha mask of `element`, as Studio's
-/// preview applies them.
+/// `value` clamped to `[low, high]`; `None` when it is not finite, which turns the effect off.
+#[expect(clippy::cast_possible_truncation, reason = "GPU math is f32")]
+fn param(value: f64, low: f64, high: f64) -> Option<f32> {
+    value.is_finite().then(|| value.clamp(low, high) as f32)
+}
+
+/// The straight channels of a CSS color.
+fn straight(css: &str) -> Option<[f32; 3]> {
+    let color = color::parse(css)?;
+    let scale = if color.a > 0.0 { 1.0 / color.a } else { 0.0 };
+    Some([color.r * scale, color.g * scale, color.b * scale])
+}
+
+/// The effects of `element` that change its picture, as Studio's preview applies them: of each
+/// type the first enabled one. A mask counts only in `alpha` mode.
 pub fn live_effects<'a>(project: &'a Project, element: &'a SceneElement) -> LiveEffects<'a> {
-    let (blur, mask) = live_indices(&element.effects);
-    LiveEffects {
-        blur: blur.and_then(|index| match &element.effects[index].kind {
-            EffectKind::Blur(blur) if blur.radius.is_finite() && blur.radius > 0.0 => Some(blur.radius),
-            _ => None,
-        }),
-        mask: mask.and_then(|index| match &element.effects[index].kind {
-            EffectKind::Mask(mask) => {
-                let asset = project.source(&mask.source_id).and_then(|source| match &source.kind {
-                    SourceKind::Image(image) => project.asset(&image.asset_id),
-                    _ => None,
-                });
-                Some(MaskRef {
-                    source_id: &mask.source_id,
-                    asset,
+    let mut live = LiveEffects::default();
+    let mut seen = Vec::new();
+    for effect in element.effects.iter().filter(|effect| counts(effect)) {
+        let kind = type_name(&effect.kind);
+        if seen.contains(&kind) {
+            continue;
+        }
+        seen.push(kind);
+        apply(&mut live, project, &effect.kind);
+    }
+    live
+}
+
+/// Whether `effect` can be the one of its type that is drawn.
+fn counts(effect: &ElementEffect) -> bool {
+    effect.enabled && !matches!(&effect.kind, EffectKind::Mask(mask) if mask.mode != MaskMode::Alpha)
+}
+
+/// Puts `kind` into `live`, unless it changes nothing or has a parameter that is not a number.
+fn apply<'a>(live: &mut LiveEffects<'a>, project: &'a Project, kind: &'a EffectKind) {
+    match kind {
+        EffectKind::ChromaKey(key) => {
+            live.chroma_key = (|| {
+                Some(ChromaKeyParams {
+                    key: straight(&key.key_color)?,
+                    similarity: param(key.similarity, 0.0, 1.0)?,
+                    smoothness: param(key.smoothness, 0.0, 1.0)?,
+                    spill: param(key.spill, 0.0, 1.0)?,
+                    by_color: match key.mode {
+                        ChromaKeyMode::Chroma => false,
+                        ChromaKeyMode::Color => true,
+                        ChromaKeyMode::Unknown => return None,
+                    },
                 })
-            }
-            _ => None,
-        }),
+            })();
+        }
+        EffectKind::LumaKey(key) => {
+            live.luma_key = (|| {
+                Some(LumaKeyParams {
+                    threshold: param(key.threshold, 0.0, 1.0)?,
+                    smoothness: param(key.smoothness, 0.0, 1.0)?,
+                    inverted: key.inverted,
+                })
+            })();
+        }
+        EffectKind::ColorCorrection(color) => {
+            let params = (|| {
+                Some(ColorParams {
+                    brightness: param(color.brightness, -1.0, 1.0)?,
+                    contrast: param(color.contrast, -1.0, 1.0)?,
+                    saturation: param(color.saturation, -1.0, 1.0)?,
+                    hue: param(color.hue, -180.0, 180.0)?,
+                    gamma: param(color.gamma, 0.1, 3.0)?,
+                    temperature: param(color.temperature, -1.0, 1.0)?,
+                })
+            })();
+            let neutral = ColorParams {
+                brightness: 0.0,
+                contrast: 0.0,
+                saturation: 0.0,
+                hue: 0.0,
+                gamma: 1.0,
+                temperature: 0.0,
+            };
+            live.color = params.filter(|params| *params != neutral);
+        }
+        EffectKind::Blur(blur) => {
+            live.blur = (blur.radius.is_finite() && blur.radius > 0.0).then(|| blur.radius.min(200.0));
+        }
+        EffectKind::Vignette(vignette) => {
+            live.vignette = (|| {
+                Some(VignetteParams {
+                    strength: param(vignette.strength, 0.0, 1.0)?,
+                    size: param(vignette.size, 0.0, 1.0)?,
+                    softness: param(vignette.softness, 0.0, 1.0)?,
+                })
+            })()
+            .filter(|params| params.strength > 0.0);
+        }
+        EffectKind::Feather(feather) => {
+            live.feather = param(feather.amount, 0.0, 500.0).filter(|amount| *amount > 0.0);
+        }
+        EffectKind::Mask(mask) => {
+            let asset = project.source(&mask.source_id).and_then(|source| match &source.kind {
+                SourceKind::Image(image) => project.asset(&image.asset_id),
+                _ => None,
+            });
+            live.mask = Some(MaskRef {
+                source_id: &mask.source_id,
+                asset,
+                inverted: mask.inverted,
+            });
+        }
+        EffectKind::Sharpen(_)
+        | EffectKind::Pixelate(_)
+        | EffectKind::Shadow(_)
+        | EffectKind::Glow(_)
+        | EffectKind::Outline(_)
+        | EffectKind::Unknown { .. } => {}
     }
 }
 
-/// Where the blur and the mask that count sit in `effects`.
-fn live_indices(effects: &[ElementEffect]) -> (Option<usize>, Option<usize>) {
-    let blur = effects
-        .iter()
-        .position(|effect| effect.enabled && matches!(effect.kind, EffectKind::Blur(_)));
-    let mask = effects.iter().position(|effect| {
-        effect.enabled
-            && matches!(&effect.kind, EffectKind::Mask(mask) if mask.mode == MaskMode::Alpha && !mask.inverted)
-    });
-    (blur, mask)
-}
-
 /// The enabled effects Program Output does not draw, by type name.
-fn skipped(element: &SceneElement) -> impl Iterator<Item = &str> {
-    let (blur, mask) = live_indices(&element.effects);
+pub(crate) fn skipped(element: &SceneElement) -> impl Iterator<Item = &str> {
     element
         .effects
         .iter()
-        .enumerate()
-        .filter(move |(index, effect)| effect.enabled && Some(*index) != blur && Some(*index) != mask)
-        .map(|(_, effect)| type_name(&effect.kind))
+        .filter(|effect| effect.enabled)
+        .filter(|effect| !counts(effect) || !DRAWN_EFFECTS.contains(&type_name(&effect.kind)))
+        .map(|effect| type_name(&effect.kind))
 }
 
 /// The `type` string of an effect.
@@ -166,14 +321,15 @@ pub(crate) struct IRect {
 }
 
 /// The layer of an element whose content has these corners, as Pixi sizes a filter: the bounds
-/// of the content inside the frame, snapped outward, then grown by `pad`. `None` when nothing of
-/// the content is inside the frame.
+/// of the content inside the frame, snapped outward, then grown by `pad`. `reach` is how far
+/// outside the frame content still shows in it, through a shadow or an outline. `None` when
+/// nothing of the content is within it.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "clamped to the frame"
 )]
-pub(crate) fn layer_rect(corners: [(f64, f64); 4], pad: u32, frame: Size) -> Option<IRect> {
+pub(crate) fn layer_rect(corners: [(f64, f64); 4], reach: u32, pad: u32, frame: Size) -> Option<IRect> {
     let mut low = (f64::INFINITY, f64::INFINITY);
     let mut high = (f64::NEG_INFINITY, f64::NEG_INFINITY);
     for (x, y) in corners {
@@ -185,10 +341,11 @@ pub(crate) fn layer_rect(corners: [(f64, f64); 4], pad: u32, frame: Size) -> Opt
     }
     // A hair inside, so rounding noise in a rotation does not add a row of pixels.
     let snap = 1e-6;
-    let left = (low.0.max(0.0) + snap).floor();
-    let top = (low.1.max(0.0) + snap).floor();
-    let right = (high.0.min(frame.width) - snap).ceil();
-    let bottom = (high.1.min(frame.height) - snap).ceil();
+    let reach = f64::from(reach.min(1_000_000));
+    let left = (low.0.max(-reach) + snap).floor();
+    let top = (low.1.max(-reach) + snap).floor();
+    let right = (high.0.min(frame.width + reach) - snap).ceil();
+    let bottom = (high.1.min(frame.height + reach) - snap).ceil();
     if right <= left || bottom <= top {
         return None;
     }
@@ -380,251 +537,10 @@ pub(crate) fn begin_pass<'e>(
     })
 }
 
-/// Uniform block of `composite.wgsl`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub(crate) struct CompositeUniform {
-    /// The layer in output pixels: x, y, width, height.
-    rect: [f32; 4],
-    /// Output width and height, mask on, mask channel is alpha.
-    frame: [f32; 4],
-    /// Output pixels to box pixels.
-    row0: [f32; 4],
-    row1: [f32; 4],
-    /// Box width and height.
-    boxed: [f32; 4],
-}
-
-/// The composite block of a layer at `rect` on a frame of `frame` size. `mask` maps output
-/// pixels to the element box of `size`, when the element has a mask.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    reason = "GPU math is f32"
-)]
-pub(crate) fn composite_uniform(rect: IRect, frame: Size, mask: Option<(Affine, Size)>) -> CompositeUniform {
-    let (inverse, size) = mask.unwrap_or((Affine::IDENTITY, Size::new(1.0, 1.0)));
-    CompositeUniform {
-        rect: [rect.x as f32, rect.y as f32, rect.width as f32, rect.height as f32],
-        frame: [
-            frame.width as f32,
-            frame.height as f32,
-            f32::from(u8::from(mask.is_some())),
-            f32::from(u8::from(MASK_ALPHA_CHANNEL)),
-        ],
-        row0: [inverse.a as f32, inverse.c as f32, inverse.tx as f32, 0.0],
-        row1: [inverse.b as f32, inverse.d as f32, inverse.ty as f32, 0.0],
-        boxed: [size.width as f32, size.height as f32, 0.0, 0.0],
-    }
-}
-
-/// The textures of one element's layer.
-#[derive(Debug)]
-struct Layer {
-    size: (u32, u32),
-    content: Surface,
-    /// The other side of the blur's ping-pong, made when the element is blurred.
-    spare: Option<Surface>,
-    /// Where this frame's blur passes start, when the element is blurred.
-    blur: Option<usize>,
-    last_used: u64,
-}
-
-/// The layers of one compositor, and the pipelines that draw them.
-#[derive(Debug)]
-pub(crate) struct EffectLayers {
-    blur: BlurPipeline,
-    composite_pipelines: [wgpu::RenderPipeline; 4],
-    composite: Uniforms,
-    /// Bound where a layer has no mask.
-    white: wgpu::BindGroup,
-    layers: HashMap<ElementId, Layer>,
-    warned: HashSet<(ElementId, String)>,
-    revision: u64,
-    /// Counts revision changes; see `Textures`.
-    generation: u64,
-    max_side: u32,
-}
-
-impl EffectLayers {
-    pub(crate) fn new(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        textures: &TextureLayout,
-        blends: [BlendMode; 4],
-        max_side: u32,
-    ) -> Self {
-        let composite = Uniforms::new(device, "composite", size_of::<CompositeUniform>());
-        let shader = device.create_shader_module(wgpu::include_wgsl!("composite.wgsl"));
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("composite"),
-            bind_group_layouts: &[
-                Some(composite.layout()),
-                Some(&textures.bind_layout),
-                Some(&textures.bind_layout),
-            ],
-            immediate_size: 0,
-        });
-        let composite_pipelines = blends.map(|blend| pipeline(device, &layout, &shader, blend, "composite"));
-        Self {
-            blur: BlurPipeline::new(device, textures),
-            composite_pipelines,
-            composite,
-            white: white(device, queue, textures),
-            layers: HashMap::new(),
-            warned: HashSet::new(),
-            revision: 0,
-            generation: 0,
-            max_side,
-        }
-    }
-
-    /// Drops layers nobody has drawn for [`KEEP_REVISIONS`] document revisions.
-    pub(crate) fn begin_frame(&mut self, revision: u64) {
-        if revision == self.revision {
-            return;
-        }
-        self.revision = revision;
-        self.generation += 1;
-        let generation = self.generation;
-        self.layers
-            .retain(|_, layer| generation - layer.last_used < KEEP_REVISIONS);
-    }
-
-    /// Forgets the passes of the last frame.
-    pub(crate) fn clear(&mut self) {
-        self.blur.clear();
-    }
-
-    /// Says once that `element` has effects Program Output does not draw.
-    pub(crate) fn warn_skipped(&mut self, element: &SceneElement) {
-        for kind in skipped(element) {
-            if self.warned.insert((element.id.clone(), kind.to_owned())) {
-                tracing::warn!(element = %element.id, effect = kind, "Program Output does not draw this effect");
-            }
-        }
-    }
-
-    /// Makes the textures of `element`'s layer for this frame. `false` when the GPU cannot hold
-    /// a texture of that size.
-    pub(crate) fn prepare(
-        &mut self,
-        device: &wgpu::Device,
-        textures: &TextureLayout,
-        element: &ElementId,
-        rect: IRect,
-        kernel: Option<&BlurKernel>,
-    ) -> bool {
-        let size = (rect.width, rect.height);
-        if size.0 > self.max_side || size.1 > self.max_side {
-            if self.warned.insert((element.clone(), "layer".to_owned())) {
-                tracing::warn!(element = %element, width = size.0, height = size.1, "the layer of the effects is larger than the GPU allows");
-            }
-            return false;
-        }
-        if self.layers.get(element).is_none_or(|layer| layer.size != size) {
-            self.layers.insert(
-                element.clone(),
-                Layer {
-                    size,
-                    content: Surface::new(device, textures, size),
-                    spare: None,
-                    blur: None,
-                    last_used: self.generation,
-                },
-            );
-        }
-        let Some(layer) = self.layers.get_mut(element) else {
-            return false;
-        };
-        layer.last_used = self.generation;
-        layer.blur = kernel.map(|kernel| self.blur.prepare(kernel, size));
-        if layer.blur.is_some() && layer.spare.is_none() {
-            layer.spare = Some(Surface::new(device, textures, size));
-        }
-        true
-    }
-
-    /// Writes this frame's blocks.
-    pub(crate) fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, composites: &[CompositeUniform]) {
-        self.blur.upload(device, queue);
-        self.composite.write(device, queue, composites);
-    }
-
-    /// Where the content of `element`'s layer is drawn.
-    pub(crate) fn content_view(&self, element: &ElementId) -> Option<&wgpu::TextureView> {
-        self.layers.get(element).map(|layer| &layer.content.view)
-    }
-
-    /// Blurs the content of `element`'s layer in place, when it is blurred.
-    pub(crate) fn record_blur(&self, encoder: &mut wgpu::CommandEncoder, element: &ElementId) {
-        if let Some(layer) = self.layers.get(element)
-            && let Some(start) = layer.blur
-            && let Some(spare) = &layer.spare
-        {
-            // Eight passes end where they began: in the content.
-            self.blur
-                .record(encoder, start, &layer.content.bind_group, [spare, &layer.content]);
-        }
-    }
-
-    /// Sets up the composite of `element`'s layer: block `index`, blend pipeline `blend`, and
-    /// the mask's bind group. `false` when there is no layer.
-    pub(crate) fn bind_composite(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        element: &ElementId,
-        blend: usize,
-        index: usize,
-        mask: Option<&wgpu::BindGroup>,
-    ) -> bool {
-        let Some(layer) = self.layers.get(element) else {
-            return false;
-        };
-        pass.set_pipeline(&self.composite_pipelines[blend]);
-        pass.set_bind_group(0, self.composite.bind_group(), &[self.composite.offset(index)]);
-        pass.set_bind_group(1, &layer.content.bind_group, &[]);
-        pass.set_bind_group(2, mask.unwrap_or(&self.white), &[]);
-        true
-    }
-}
-
-fn white(device: &wgpu::Device, queue: &wgpu::Queue, textures: &TextureLayout) -> wgpu::BindGroup {
-    let extent = wgpu::Extent3d {
-        width: 1,
-        height: 1,
-        depth_or_array_layers: 1,
-    };
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("white"),
-        size: extent,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: FORMAT,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    queue.write_texture(
-        texture.as_image_copy(),
-        &[255; 4],
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(4),
-            rows_per_image: Some(1),
-        },
-        extent,
-    );
-    textures.bind(
-        device,
-        &texture.create_view(&wgpu::TextureViewDescriptor::default()),
-        "white",
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geometry::Affine;
 
     /// Weights of the 5-tap kernel in `blur.wgsl`, from the outer tap to the middle one.
     const WEIGHTS: [f64; 3] = [0.153_388, 0.221_461, 0.250_301];
@@ -661,7 +577,7 @@ mod tests {
         let frame = Size::new(100.0, 100.0);
         let square = [(10.5, 20.0), (30.0, 20.0), (30.0, 40.25), (10.5, 40.25)];
         assert_eq!(
-            layer_rect(square, 3, frame),
+            layer_rect(square, 0, 3, frame),
             Some(IRect {
                 x: 7,
                 y: 17,
@@ -676,7 +592,7 @@ mod tests {
         let transform = Affine::translate(50.0, 50.0).then_after(Affine::rotate(std::f64::consts::FRAC_PI_4));
         let corners = [(-10.0, -10.0), (10.0, -10.0), (10.0, 10.0), (-10.0, 10.0)].map(|point| transform.apply(point));
         assert_eq!(
-            layer_rect(corners, 0, Size::new(100.0, 100.0)),
+            layer_rect(corners, 0, 0, Size::new(100.0, 100.0)),
             Some(IRect {
                 x: 35,
                 y: 35,
@@ -691,7 +607,7 @@ mod tests {
         let frame = Size::new(100.0, 50.0);
         let corners = [(-20.0, -20.0), (120.0, -20.0), (120.0, 70.0), (-20.0, 70.0)];
         assert_eq!(
-            layer_rect(corners, 2, frame),
+            layer_rect(corners, 0, 2, frame),
             Some(IRect {
                 x: -2,
                 y: -2,
@@ -700,6 +616,6 @@ mod tests {
             })
         );
         let outside = [(200.0, 0.0), (210.0, 0.0), (210.0, 10.0), (200.0, 10.0)];
-        assert_eq!(layer_rect(outside, 5, frame), None);
+        assert_eq!(layer_rect(outside, 0, 5, frame), None);
     }
 }
