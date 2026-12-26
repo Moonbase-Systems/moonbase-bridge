@@ -452,3 +452,30 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 - **Cost.** The signal takes about 4 % of one core for each page with a channel. A page without one plays no signal.
 - **Windows stays silent.** WebView2 has no such interface. Whether the capture of a program's sound can replace it is not known yet.
 - **Still no H.264 and no AAC** in a page (ADR-022), so most MP4 files have neither picture nor sound there.
+
+## ADR-025: The director is a plugin outside Bridge; Bridge is its host
+
+**Decision:** Bridge has no scoring and no switching rules of its own. A director is a program in a folder of the operator's computer (a director plugin), described by a `manifest.json`. Bridge starts the plugin the loaded document names, as a child process, and talks to it in lines of JSON over stdin and stdout. Bridge sends the studio, the settings, the mode, the Program scene and the levels, and serves camera pictures over HTTP. The plugin decides which scene goes on Program and when, announces it (`next`) and cuts (`cut`). Bridge executes the cut and shows the plugin's scores, signals and reasons. One plugin runs at a time. The standard is [director-plugins.md](./director-plugins.md). This replaces the analyses, rules and decision of ADR-016; the thread, the modes and the race with the operator of ADR-016 stay.
+
+Bridge keeps three guards and nothing else: the operator wins over a late cut, a cut goes only to a scene the operator made available, and a plugin that died or went silent turns the automatic off (`failed`, `manual`). Bridge checks no timing and no rate: how long a shot lasts is the plugin's business.
+
+Bridge downloads no plugin. The operator puts a folder into the directors folder. The settings a plugin declares are stored in the document (format 6), and Studio draws their form from the manifest.
+
+**Why:** The owner's decision of 26 December 2026. One built-in set of rules fits a podcast and nothing else: a race, a concert or a lecture need other signals and another rhythm, and the project cannot write them all. With a standard, others can. ADR-016 rejected a separate process because it gained nothing for the first rules; it now gains an open director, in any language, whose crash cannot touch the stream.
+
+**Alternatives rejected:**
+
+- **A library loaded into Bridge:** its fault ends the stream, and it fixes the language and the ABI.
+- **WebAssembly:** safe, but runs no PyTorch, no ONNX Runtime with a GPU, no existing model code.
+- **Bridge keeps `minShotMs` and `switchMargin` as a guard:** it would force one rhythm on every director. The owner chose to leave timing to the plugin.
+- **Several plugins at once, or analyses of Bridge on top of a plugin:** their scores would fight. A plugin is the whole set of tools.
+- **A socket with a token instead of stdin and stdout:** a second port and a secret to keep, for nothing: Bridge starts the process anyway, and the end of the pipe tells both sides the other is gone.
+- **The plugin chosen per Bridge, not per document:** the settings are the document's, and a project made for a race should not open with the podcast director.
+
+**Consequences:**
+
+- A fresh Bridge has no automatic director until the operator installs a plugin. The podcast director is the first one and lives in its own repository.
+- A plugin is someone's code running with the operator's rights, unsigned and not sandboxed. Bridge only checks the manifest.
+- `bridge-faces`, the package `face` and the dependency on `ort` leave Bridge. `bridge-modules` stays for the browser engine.
+- The contract gains `director_plugins` and the document format 6; Studio 1.25 keeps working with a Bridge that has it, without a director.
+- Raw sound is not in API 1. A plugin sees levels and pictures.
