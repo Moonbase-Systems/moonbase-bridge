@@ -94,6 +94,30 @@ pub(crate) fn with_picture(
     Some((compositor, parse(document), dir))
 }
 
+/// The blur of one axis on the CPU, as `blur.wgsl` computes it: linear taps at fractional
+/// offsets, clamped to the layer.
+pub(crate) fn reference_axis(mut row: Vec<f64>, strength: f64) -> Vec<f64> {
+    let read = |row: &[f64], at: f64| {
+        let at = at.clamp(0.0, (row.len() - 1) as f64);
+        let low = at.floor() as usize;
+        let high = (low + 1).min(row.len() - 1);
+        row[low] + (row[high] - row[low]) * (at - low as f64)
+    };
+    let mut step = strength / 1.328_125_f64.sqrt();
+    for _ in 0..4 {
+        row = (0..row.len())
+            .map(|x| {
+                let x = x as f64;
+                (read(&row, x - 2.0 * step) + read(&row, x + 2.0 * step)) * 0.153_388
+                    + (read(&row, x - step) + read(&row, x + step)) * 0.221_461
+                    + read(&row, x) * 0.250_301
+            })
+            .collect();
+        step *= 0.5;
+    }
+    row
+}
+
 /// A compositor that draws one element over black and over white.
 pub(crate) struct Over {
     compositor: Compositor,
@@ -119,17 +143,23 @@ impl Sample {
     /// both frames.
     #[track_caller]
     pub(crate) fn assert_near(self, color: [f64; 3], alpha: f64, what: &str) {
+        self.assert_within(2.0, color, alpha, what);
+    }
+
+    /// [`Self::assert_near`] with another tolerance, in 1/255.
+    #[track_caller]
+    pub(crate) fn assert_within(self, tolerance: f64, color: [f64; 3], alpha: f64, what: &str) {
         for (channel, (got, want)) in self.premultiplied.into_iter().zip(color).enumerate() {
             let want = want * alpha;
             let off = 255.0 * (got - want).abs();
             assert!(
-                off <= 2.0,
+                off <= tolerance,
                 "{what}: channel {channel} over black is {got:.4}, want {want:.4}"
             );
             let (got, want) = (got + 1.0 - self.alpha, want + 1.0 - alpha);
             let off = 255.0 * (got - want).abs();
             assert!(
-                off <= 2.0,
+                off <= tolerance,
                 "{what}: channel {channel} over white is {got:.4}, want {want:.4}"
             );
         }

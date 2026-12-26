@@ -10,7 +10,10 @@
 //! change it.
 
 use bridge_contract::SourceId;
-use bridge_project::{Asset, ChromaKeyMode, EffectKind, ElementEffect, MaskMode, Project, SceneElement, SourceKind};
+use bridge_project::{
+    Asset, ChromaKey, ChromaKeyMode, ColorCorrection, EffectKind, ElementEffect, Glow, LumaKey, Mask, MaskMode,
+    Outline, Project, SceneElement, Shadow, SourceKind, Vignette,
+};
 
 use bytemuck::{Pod, Zeroable};
 
@@ -29,6 +32,9 @@ pub const DRAWN_EFFECTS: &[&str] = &[
     "vignette",
     "feather",
     "mask",
+    "shadow",
+    "glow",
+    "outline",
 ];
 
 /// Passes per axis (Pixi's `quality`).
@@ -59,12 +65,46 @@ pub struct LiveEffects<'a> {
     pub feather: Option<f32>,
     /// The mask over the element box.
     pub mask: Option<MaskRef<'a>>,
+    /// `shadow`.
+    pub shadow: Option<ShadowParams>,
+    /// `glow`.
+    pub glow: Option<GlowParams>,
+    /// `outline`.
+    pub outline: Option<OutlineParams>,
 }
 
 impl LiveEffects<'_> {
     /// Whether the element needs a layer of its own.
     pub fn any(&self) -> bool {
         *self != LiveEffects::default()
+    }
+
+    /// Whether an effect is drawn from the alpha of the finished layer, under it.
+    pub(crate) fn has_edges(&self) -> bool {
+        self.shadow.is_some() || self.glow.is_some() || self.outline.is_some()
+    }
+
+    /// How far the edge effects reach beyond the alpha they are drawn from, in output pixels.
+    pub(crate) fn edge_reach(&self) -> u32 {
+        let shadow = self.shadow.map_or(0.0, |shadow| {
+            let [x, y] = shadow.offset;
+            2.0 * shadow.blur + x.abs().max(y.abs())
+        });
+        let glow = self.glow.map_or(0.0, |glow| 2.0 * glow.blur);
+        let outline = self.outline.map_or(0.0, |outline| outline.width);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "parameters are clamped"
+        )]
+        let reach = shadow.max(glow).max(outline).ceil() as u32;
+        reach
+    }
+
+    /// How much the layer grows around the content: the blur, and the edge effects it feeds.
+    pub(crate) fn padding(&self) -> u32 {
+        let blur = self.blur.map_or(0, |radius| BlurKernel::pixi(radius).padding);
+        blur + self.edge_reach()
     }
 
     /// Whether an effect needs to know where the element box is.
@@ -127,6 +167,43 @@ pub struct VignetteParams {
     pub softness: f32,
 }
 
+/// `shadow`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShadowParams {
+    /// Straight color.
+    pub color: [f32; 3],
+    /// Offset in output pixels, −500 to 500.
+    pub offset: [f32; 2],
+    /// Standard deviation in pixels, 0 to 200.
+    pub blur: f32,
+    /// 0 to 1.
+    pub opacity: f32,
+}
+
+/// `glow`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlowParams {
+    /// Straight color.
+    pub color: [f32; 3],
+    /// Standard deviation in pixels, 0 to 200.
+    pub blur: f32,
+    /// 0 to 4.
+    pub strength: f32,
+    /// 0 to 1.
+    pub opacity: f32,
+}
+
+/// `outline`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OutlineParams {
+    /// Straight color.
+    pub color: [f32; 3],
+    /// Pixels, 0 to 32.
+    pub width: f32,
+    /// 0 to 1.
+    pub opacity: f32,
+}
+
 /// The picture that masks an element.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MaskRef<'a> {
@@ -144,7 +221,7 @@ fn param(value: f64, low: f64, high: f64) -> Option<f32> {
     value.is_finite().then(|| value.clamp(low, high) as f32)
 }
 
-/// `#rrggbb` as 0..1, as Studio's `parseHexColor` reads a key color; `None` for anything else.
+/// `#rrggbb` as 0..1, as Studio's `parseHexColor` reads the colors of effects; `None` for anything else.
 fn hex(text: &str) -> Option<[f32; 3]> {
     let digits = text.strip_prefix('#')?;
     if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -175,95 +252,149 @@ fn counts(effect: &ElementEffect) -> bool {
     effect.enabled && !matches!(&effect.kind, EffectKind::Mask(mask) if mask.mode != MaskMode::Alpha)
 }
 
-/// Puts `kind` into `live`, unless it changes nothing or has a parameter that is not a number.
+/// Puts `kind` into `live`, unless it changes nothing or has a parameter that is not a number
+/// or a color that is not `#rrggbb`.
 fn apply<'a>(live: &mut LiveEffects<'a>, project: &'a Project, kind: &'a EffectKind) {
     match kind {
-        EffectKind::ChromaKey(key) => {
-            live.chroma_key = (|| {
-                Some(ChromaKeyParams {
-                    key: hex(&key.key_color)?,
-                    similarity: param(key.similarity, 0.0, 1.0)?,
-                    smoothness: param(key.smoothness, 0.0, 1.0)?,
-                    spill: param(key.spill, 0.0, 1.0)?,
-                    by_color: match key.mode {
-                        ChromaKeyMode::Chroma => false,
-                        ChromaKeyMode::Color => true,
-                        ChromaKeyMode::Unknown => return None,
-                    },
-                })
-            })();
-        }
-        EffectKind::LumaKey(key) => {
-            live.luma_key = (|| {
-                Some(LumaKeyParams {
-                    threshold: param(key.threshold, 0.0, 1.0)?,
-                    smoothness: param(key.smoothness, 0.0, 1.0)?,
-                    inverted: key.inverted,
-                })
-            })();
-        }
-        EffectKind::ColorCorrection(color) => {
-            let params = (|| {
-                Some(ColorParams {
-                    brightness: param(color.brightness, -1.0, 1.0)?,
-                    contrast: param(color.contrast, -1.0, 1.0)?,
-                    saturation: param(color.saturation, -1.0, 1.0)?,
-                    hue: param(color.hue, -180.0, 180.0)?,
-                    gamma: param(color.gamma, 0.1, 3.0)?,
-                    temperature: param(color.temperature, -1.0, 1.0)?,
-                })
-            })();
-            let neutral = ColorParams {
-                brightness: 0.0,
-                contrast: 0.0,
-                saturation: 0.0,
-                hue: 0.0,
-                gamma: 1.0,
-                temperature: 0.0,
-            };
-            live.color = params.filter(|params| *params != neutral);
-        }
+        EffectKind::ChromaKey(key) => live.chroma_key = ChromaKeyParams::live(key),
+        EffectKind::LumaKey(key) => live.luma_key = LumaKeyParams::live(key),
+        EffectKind::ColorCorrection(color) => live.color = ColorParams::live(color),
         EffectKind::Sharpen(sharpen) => {
             live.sharpen = param(sharpen.strength, 0.0, 2.0).filter(|strength| *strength > 0.0);
         }
-        EffectKind::Pixelate(pixelate) => {
-            live.pixelate = param(pixelate.size, 1.0, 256.0)
-                .map(|size| {
-                    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "1 to 256")]
-                    let size = size.round() as u32;
-                    size
-                })
-                // A block of one pixel is the pixel.
-                .filter(|size| *size > 1);
-        }
+        EffectKind::Pixelate(pixelate) => live.pixelate = block_side(pixelate.size),
         EffectKind::Blur(blur) => {
             live.blur = (blur.radius.is_finite() && blur.radius > 0.0).then(|| blur.radius.min(200.0));
         }
-        EffectKind::Vignette(vignette) => {
-            live.vignette = (|| {
-                Some(VignetteParams {
-                    strength: param(vignette.strength, 0.0, 1.0)?,
-                    size: param(vignette.size, 0.0, 1.0)?,
-                    softness: param(vignette.softness, 0.0, 1.0)?,
-                })
-            })()
-            .filter(|params| params.strength > 0.0);
-        }
+        EffectKind::Vignette(vignette) => live.vignette = VignetteParams::live(vignette),
         EffectKind::Feather(feather) => {
             live.feather = param(feather.amount, 0.0, 500.0).filter(|amount| *amount > 0.0);
         }
-        EffectKind::Mask(mask) => {
-            let asset = project.source(&mask.source_id).and_then(|source| match &source.kind {
-                SourceKind::Image(image) => project.asset(&image.asset_id),
-                _ => None,
-            });
-            live.mask = Some(MaskRef {
-                source_id: &mask.source_id,
-                asset,
-                inverted: mask.inverted,
-            });
+        EffectKind::Mask(mask) => live.mask = Some(MaskRef::live(project, mask)),
+        EffectKind::Shadow(shadow) => live.shadow = ShadowParams::live(shadow),
+        EffectKind::Glow(glow) => live.glow = GlowParams::live(glow),
+        EffectKind::Outline(outline) => live.outline = OutlineParams::live(outline),
+        EffectKind::Unknown { .. } => {}
+    }
+}
+
+/// The side of a `pixelate` block in whole pixels, when it is more than the pixel itself.
+fn block_side(size: f64) -> Option<u32> {
+    let size = param(size, 1.0, 256.0)?.round();
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "1 to 256")]
+    let size = size as u32;
+    (size > 1).then_some(size)
+}
+
+impl ChromaKeyParams {
+    fn live(key: &ChromaKey) -> Option<Self> {
+        Some(Self {
+            key: hex(&key.key_color)?,
+            similarity: param(key.similarity, 0.0, 1.0)?,
+            smoothness: param(key.smoothness, 0.0, 1.0)?,
+            spill: param(key.spill, 0.0, 1.0)?,
+            by_color: match key.mode {
+                ChromaKeyMode::Chroma => false,
+                ChromaKeyMode::Color => true,
+                ChromaKeyMode::Unknown => return None,
+            },
+        })
+    }
+}
+
+impl LumaKeyParams {
+    fn live(key: &LumaKey) -> Option<Self> {
+        Some(Self {
+            threshold: param(key.threshold, 0.0, 1.0)?,
+            smoothness: param(key.smoothness, 0.0, 1.0)?,
+            inverted: key.inverted,
+        })
+    }
+}
+
+impl ColorParams {
+    /// `None` also for the values that change nothing.
+    fn live(color: &ColorCorrection) -> Option<Self> {
+        let neutral = Self {
+            brightness: 0.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            hue: 0.0,
+            gamma: 1.0,
+            temperature: 0.0,
+        };
+        let params = Self {
+            brightness: param(color.brightness, -1.0, 1.0)?,
+            contrast: param(color.contrast, -1.0, 1.0)?,
+            saturation: param(color.saturation, -1.0, 1.0)?,
+            hue: param(color.hue, -180.0, 180.0)?,
+            gamma: param(color.gamma, 0.1, 3.0)?,
+            temperature: param(color.temperature, -1.0, 1.0)?,
+        };
+        (params != neutral).then_some(params)
+    }
+}
+
+impl VignetteParams {
+    fn live(vignette: &Vignette) -> Option<Self> {
+        let params = Self {
+            strength: param(vignette.strength, 0.0, 1.0)?,
+            size: param(vignette.size, 0.0, 1.0)?,
+            softness: param(vignette.softness, 0.0, 1.0)?,
+        };
+        (params.strength > 0.0).then_some(params)
+    }
+}
+
+impl<'a> MaskRef<'a> {
+    fn live(project: &'a Project, mask: &'a Mask) -> Self {
+        let asset = project.source(&mask.source_id).and_then(|source| match &source.kind {
+            SourceKind::Image(image) => project.asset(&image.asset_id),
+            _ => None,
+        });
+        Self {
+            source_id: &mask.source_id,
+            asset,
+            inverted: mask.inverted,
         }
-        EffectKind::Shadow(_) | EffectKind::Glow(_) | EffectKind::Outline(_) | EffectKind::Unknown { .. } => {}
+    }
+}
+
+impl ShadowParams {
+    fn live(shadow: &Shadow) -> Option<Self> {
+        let params = Self {
+            color: hex(&shadow.color)?,
+            offset: [
+                param(shadow.offset_x, -500.0, 500.0)?,
+                param(shadow.offset_y, -500.0, 500.0)?,
+            ],
+            blur: param(shadow.blur, 0.0, 200.0)?,
+            opacity: param(shadow.opacity, 0.0, 1.0)?,
+        };
+        (params.opacity > 0.0).then_some(params)
+    }
+}
+
+impl GlowParams {
+    fn live(glow: &Glow) -> Option<Self> {
+        let params = Self {
+            color: hex(&glow.color)?,
+            blur: param(glow.blur, 0.0, 200.0)?,
+            strength: param(glow.strength, 0.0, 4.0)?,
+            opacity: param(glow.opacity, 0.0, 1.0)?,
+        };
+        (params.opacity > 0.0 && params.strength > 0.0).then_some(params)
+    }
+}
+
+impl OutlineParams {
+    fn live(outline: &Outline) -> Option<Self> {
+        let params = Self {
+            color: hex(&outline.color)?,
+            width: param(outline.width, 0.0, 32.0)?,
+            opacity: param(outline.opacity, 0.0, 1.0)?,
+        };
+        (params.opacity > 0.0 && params.width > 0.0).then_some(params)
     }
 }
 

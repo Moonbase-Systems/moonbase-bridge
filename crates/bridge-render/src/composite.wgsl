@@ -1,5 +1,5 @@
 // The layer of an element with effects, drawn into the frame as one quad with the element's
-// blend mode. Layer texels are output pixels, premultiplied. By where a pixel is in the element
+// blend mode, or, before its edge effects, into another surface of the layer. Layer texels are output pixels, premultiplied. By where a pixel is in the element
 // box, the vignette darkens it and the feather and the mask take from its alpha; then comes the
 // element's opacity. The mask is a picture over the box: its red channel times its alpha, as
 // Pixi's alpha mask reads it, and nothing outside the box, or the opposite when inverted.
@@ -7,8 +7,10 @@
 struct Layer {
     // The layer in output pixels: x, y, width, height.
     rect: vec4<f32>,
-    // Output width and height, mask on, mask channel is alpha.
-    frame: vec4<f32>,
+    // What is drawn into, in output pixels: x, y, width, height.
+    target_rect: vec4<f32>,
+    // Mask on, mask channel is alpha.
+    flags: vec4<f32>,
     // Output pixels to box pixels.
     row0: vec4<f32>,
     row1: vec4<f32>,
@@ -37,7 +39,8 @@ fn vs_main(@builtin(vertex_index) index: u32) -> Varyings {
     );
     let at = layer.rect.xy + corners[index] * layer.rect.zw;
     var out: Varyings;
-    out.position = vec4(at.x / layer.frame.x * 2.0 - 1.0, 1.0 - at.y / layer.frame.y * 2.0, 0.0, 1.0);
+    let clip = (at - layer.target_rect.xy) / layer.target_rect.zw;
+    out.position = vec4(clip.x * 2.0 - 1.0, 1.0 - clip.y * 2.0, 0.0, 1.0);
     out.at = at;
     return out;
 }
@@ -71,10 +74,10 @@ fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
         let to_edge = min(local, layer.boxed.xy - local);
         texel *= ramp(0.0, layer.shade.w, min(to_edge.x, to_edge.y));
     }
-    if (layer.frame.z != 0.0) {
+    if (layer.flags.x != 0.0) {
         let inside = all(uv >= vec2(0.0)) && all(uv <= vec2(1.0));
         let sample = textureSampleLevel(mask, mask_sampler, uv, 0.0);
-        var cover = select(sample.a * sample.r, sample.a, layer.frame.w == 1.0);
+        var cover = select(sample.a * sample.r, sample.a, layer.flags.y == 1.0);
         if (layer.boxed.z == 1.0) {
             cover = 1.0 - cover;
         }

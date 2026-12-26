@@ -16,7 +16,7 @@ use bridge_project::{
 use bytemuck::{Pod, Zeroable};
 
 use crate::color::{self, Rgba};
-use crate::effects::{self, BlurKernel, IRect};
+use crate::effects::{self, IRect};
 use crate::geometry::{Affine, Rect, Size};
 use crate::layers::{self, CompositeUniform, EffectLayers};
 use crate::layout::{Background, DrawItem, DrawList, MediaSizes, MetadataSizes, element_asset, shows_live};
@@ -610,6 +610,7 @@ enum Draw<'a> {
 struct LayerJob<'a> {
     element: &'a ElementId,
     content: Draw<'a>,
+    mask: Option<&'a Asset>,
 }
 
 /// The draws of one frame and their uniform blocks.
@@ -1278,18 +1279,25 @@ impl Compositor {
             return;
         }
 
-        let pad = item.effects.blur.map_or(0, |radius| BlurKernel::pixi(radius).padding);
         let corners = bounds.corners().map(|point| item.transform.apply(point));
-        let Some(rect) = effects::layer_rect(corners, 0, pad, logical) else {
+        let Some(rect) = effects::layer_rect(corners, item.effects.edge_reach(), item.effects.padding(), logical)
+        else {
             return;
         };
-        if !self.effects.prepare(
+        let placed = layers::Placed {
+            rect,
+            frame: logical,
+            place,
+            effects: &item.effects,
+            opacity: item.opacity,
+        };
+        let Some(composite) = self.effects.prepare(
             &self.gpu.device,
             &self.texture_layout,
             &item.element.id,
-            rect,
-            &item.effects,
-        ) {
+            &placed,
+            &mut plan.composites,
+        ) else {
             // Too large for the GPU: the effects go, but a masked element stays hidden.
             if mask.is_none()
                 && let Some(draw) = Self::emit(item, &content, blend, frame, plan)
@@ -1297,7 +1305,7 @@ impl Compositor {
                 plan.draws.push(draw);
             }
             return;
-        }
+        };
         // Inside the layer the element draws normally and opaque; its opacity and blend mode
         // apply to the whole layer at the end.
         let mut opaque = item.clone();
@@ -1308,20 +1316,14 @@ impl Compositor {
         plan.layers.push(LayerJob {
             element: &item.element.id,
             content: draw,
+            mask,
         });
         plan.draws.push(Draw::Layer {
             blend,
-            index: plan.composites.len(),
+            index: composite,
             element: &item.element.id,
             mask,
         });
-        plan.composites.push(layers::composite_uniform(
-            rect,
-            logical,
-            place,
-            &item.effects,
-            item.opacity,
-        ));
     }
 
     /// What `item` draws and the box-local rectangle it covers. `None` when it draws nothing yet.
@@ -1482,7 +1484,9 @@ impl Compositor {
                 let mut pass = effects::begin_pass(&mut encoder, &view, "layer");
                 self.encode_draw(&mut pass, &layer.content);
             }
-            self.effects.record(&mut encoder, layer.element);
+            let mask = layer.mask.and_then(|asset| self.textures.get(asset));
+            self.effects
+                .record(&mut encoder, layer.element, mask.map(|texture| &texture.bind_group));
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

@@ -15,7 +15,7 @@ mod effect_common;
 use bridge_render::{Compositor, layout};
 use common::{IMAGE_SOURCE, assert_pixel, gpu, parse, picture, shape};
 use effect_common::{
-    RED_SQUARE, SIDE, SQUARE, document, draw, effect, render, render_loaded, size, square, with_picture,
+    RED_SQUARE, SIDE, SQUARE, document, draw, effect, reference_axis, render, render_loaded, size, square, with_picture,
 };
 use serde_json::{Value, json};
 
@@ -84,30 +84,6 @@ fn only_the_first_enabled_blur_and_alpha_mask_count() {
     assert!(!list.items[1].effects.any(), "a blur of 0 draws nothing special");
     // A mask source that is no picture still counts: the element is hidden, not drawn bare.
     assert!(list.items[2].effects.mask.expect("mask").asset.is_none());
-}
-
-/// The blur of one axis on the CPU, as `blur.wgsl` computes it: linear taps at fractional
-/// offsets, clamped to the layer.
-fn reference_axis(mut row: Vec<f64>, strength: f64) -> Vec<f64> {
-    let read = |row: &[f64], at: f64| {
-        let at = at.clamp(0.0, (row.len() - 1) as f64);
-        let low = at.floor() as usize;
-        let high = (low + 1).min(row.len() - 1);
-        row[low] + (row[high] - row[low]) * (at - low as f64)
-    };
-    let mut step = strength / 1.328_125_f64.sqrt();
-    for _ in 0..4 {
-        row = (0..row.len())
-            .map(|x| {
-                let x = x as f64;
-                (read(&row, x - 2.0 * step) + read(&row, x + 2.0 * step)) * 0.153_388
-                    + (read(&row, x - step) + read(&row, x + step)) * 0.221_461
-                    + read(&row, x) * 0.250_301
-            })
-            .collect();
-        step *= 0.5;
-    }
-    row
 }
 
 #[test]
