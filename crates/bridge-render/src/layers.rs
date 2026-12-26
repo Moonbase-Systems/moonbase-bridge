@@ -82,12 +82,12 @@ fn composite_uniform(
     }
 }
 
-/// Uniform block of `grade.wgsl`: the keys and the color correction.
+/// Uniform block of `grade.wgsl`: the keys and the color steps.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
 struct GradeUniform {
     /// Chroma key (0 off, 1 `chroma`, 2 `color`), luma key (0 off, 1 on, 2 inverted), color
-    /// correction on.
+    /// correction on, duotone on.
     mode: [f32; 4],
     /// The key color and the similarity.
     key: [f32; 4],
@@ -97,10 +97,16 @@ struct GradeUniform {
     adjust: [f32; 4],
     /// The rows of the hue matrix; the last value of the third is the gamma.
     hue: [[f32; 4]; 3],
+    /// The duotone's color of black and its amount, then its color of white.
+    duotone: [[f32; 4]; 2],
 }
 
 fn grade_uniform(effects: &LiveEffects<'_>) -> Option<GradeUniform> {
-    if effects.chroma_key.is_none() && effects.luma_key.is_none() && effects.color.is_none() {
+    if effects.chroma_key.is_none()
+        && effects.luma_key.is_none()
+        && effects.color.is_none()
+        && effects.duotone.is_none()
+    {
         return None;
     }
     let mut uniform = GradeUniform::default();
@@ -128,6 +134,13 @@ fn grade_uniform(effects: &LiveEffects<'_>) -> Option<GradeUniform> {
             [third + s, cos + third, third - s, 0.0],
             [third - s, third + s, cos + third, color.gamma],
         ];
+    }
+    if let Some(duotone) = effects.duotone {
+        uniform.mode[3] = 1.0;
+        let [r, g, b] = duotone.shadow;
+        uniform.duotone[0] = [r, g, b, duotone.amount];
+        let [r, g, b] = duotone.highlight;
+        uniform.duotone[1] = [r, g, b, 0.0];
     }
     Some(uniform)
 }
@@ -333,7 +346,7 @@ impl Passes {
         self.edges.uniforms.write(device, queue, &self.edges.blocks);
     }
 
-    /// The keys, the color correction, sharpen, pixelate and blur, in this order.
+    /// The keys, the color steps, sharpen, pixelate and blur, in this order.
     fn picture(&mut self, chain: &mut Chain, effects: &LiveEffects<'_>, rect: IRect) {
         if let Some(uniform) = grade_uniform(effects) {
             let block = self.grade.push(uniform);

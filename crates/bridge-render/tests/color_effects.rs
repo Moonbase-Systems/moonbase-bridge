@@ -131,6 +131,28 @@ fn correction([brightness, contrast, saturation, hue, gamma, temperature]: [f64;
     )
 }
 
+fn duotone_effect(shadow: &str, highlight: &str, amount: f64) -> Value {
+    effect(
+        13,
+        true,
+        "duotone",
+        &json!({ "shadowColor": shadow, "highlightColor": highlight, "amount": amount }),
+    )
+}
+
+fn duotone(p: Pixel, shadow: [u8; 3], highlight: [u8; 3], amount: f64) -> Pixel {
+    let t = luma(p.c);
+    let tone = |i: usize| mix(f64::from(shadow[i]) / 255.0, f64::from(highlight[i]) / 255.0, t);
+    Pixel {
+        c: [0, 1, 2].map(|i| mix(p.c[i], tone(i), amount)),
+        a: p.a,
+    }
+}
+
+/// The default duotone colors.
+const INK: [u8; 3] = [0x1b, 0x14, 0x64];
+const PAPER: [u8; 3] = [0xff, 0xd1, 0x66];
+
 /// The colors the keys and the correction are tried on: 8-bit, some with alpha.
 const COLORS: [[u8; 4]; 10] = [
     [0, 255, 0, 255],
@@ -237,6 +259,41 @@ fn the_keys_come_before_the_color_correction_and_opacity_comes_last() {
         let keyed = luma_key(chroma_key(p, [0.0, 1.0, 0.0], 0.4, 0.3, 0.5), 0.2, 0.4, false);
         color_correction(keyed, params)
     });
+}
+
+#[test]
+fn a_duotone_maps_the_brightness_between_its_colors() {
+    for amount in [1.0, 0.5] {
+        check(&[duotone_effect("#1B1464", "#ffd166", amount)], 1.0, |p| {
+            duotone(p, INK, PAPER, amount)
+        });
+    }
+    // The defaults, and a duotone after the color correction, whatever the order of the list.
+    check(&[effect(13, true, "duotone", &json!({}))], 1.0, |p| {
+        duotone(p, INK, PAPER, 1.0)
+    });
+    let params = [0.2, 0.3, -0.5, 60.0, 1.2, 0.4];
+    check(
+        &[duotone_effect("#000000", "#40c0ff", 0.75), correction(params)],
+        0.5,
+        |p| duotone(color_correction(p, params), [0, 0, 0], [0x40, 0xc0, 0xff], 0.75),
+    );
+}
+
+#[test]
+fn a_duotone_of_no_amount_or_an_unreadable_color_is_off() {
+    for effect in [
+        duotone_effect("#000000", "#ffffff", 0.0),
+        duotone_effect("black", "#ffffff", 1.0),
+        duotone_effect("#000000", "#fff", 1.0),
+    ] {
+        let project = parse(document(
+            vec![square("#336699", vec![effect])],
+            json!({ "kind": "none" }),
+        ));
+        let list = layout(&project, &project.scenes[0], size(), &MetadataSizes);
+        assert!(!list.items[0].effects.any());
+    }
 }
 
 /// The square of these effects, white, against `alpha` and `shade` of each pixel's place in the
@@ -401,7 +458,7 @@ fn telling(kind: &str) -> Value {
         "mask" => json!({ "sourceId": IMAGE_SOURCE, "mode": "alpha", "inverted": false }),
         "shadow" => json!({ "color": "#000000", "offsetX": 4, "offsetY": 4, "blur": 8, "opacity": 0.5 }),
         "outline" => json!({ "color": "#ffffff", "width": 2, "opacity": 1 }),
-        "luma-key" | "pixelate" | "vignette" | "feather" | "glow" => json!({}),
+        "luma-key" | "pixelate" | "vignette" | "feather" | "glow" | "duotone" => json!({}),
         other => panic!("no parameters for {other}"),
     }
 }

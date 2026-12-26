@@ -1,9 +1,9 @@
-// The per-pixel color steps over a layer: chroma key, luma key, color correction. They work on
-// the straight color; the result is premultiplied again with the alpha they leave.
+// The per-pixel color steps over a layer: chroma key, luma key, color correction, duotone. They
+// work on the straight color; the result is premultiplied again with the alpha they leave.
 
 struct Grade {
     // Chroma key (0 off, 1 chroma, 2 color), luma key (0 off, 1 on, 2 inverted), color
-    // correction on.
+    // correction on, duotone on.
     mode: vec4<f32>,
     // The key color and the similarity.
     key: vec4<f32>,
@@ -15,6 +15,9 @@ struct Grade {
     hue0: vec4<f32>,
     hue1: vec4<f32>,
     hue2: vec4<f32>,
+    // The duotone's color of black and its amount, then its color of white.
+    duo_shadow: vec4<f32>,
+    duo_highlight: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> grade: Grade;
@@ -84,6 +87,11 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         c = clamp(c, vec3(0.0), vec3(1.0));
         // pow(0, y) is not defined by every driver.
         c = select(pow(c, vec3(1.0 / grade.hue2.w)), vec3(0.0), c <= vec3(0.0));
+    }
+
+    if (grade.mode.w != 0.0) {
+        let tone = mix(grade.duo_shadow.rgb, grade.duo_highlight.rgb, luma(c));
+        c = mix(c, tone, grade.duo_shadow.w);
     }
 
     return vec4(c * a, a);

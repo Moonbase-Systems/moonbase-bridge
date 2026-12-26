@@ -11,8 +11,8 @@
 
 use bridge_contract::SourceId;
 use bridge_project::{
-    Asset, ChromaKey, ChromaKeyMode, ColorCorrection, EffectKind, ElementEffect, Glow, LumaKey, Mask, MaskMode,
-    Outline, Project, SceneElement, Shadow, SourceKind, Vignette,
+    Asset, ChromaKey, ChromaKeyMode, ColorCorrection, Duotone, EffectKind, ElementEffect, Glow, LumaKey, Mask,
+    MaskMode, Outline, Project, SceneElement, Shadow, SourceKind, Vignette,
 };
 
 use bytemuck::{Pod, Zeroable};
@@ -26,6 +26,7 @@ pub const DRAWN_EFFECTS: &[&str] = &[
     "chroma-key",
     "luma-key",
     "color-correction",
+    "duotone",
     "sharpen",
     "pixelate",
     "blur",
@@ -53,6 +54,8 @@ pub struct LiveEffects<'a> {
     pub luma_key: Option<LumaKeyParams>,
     /// `color-correction`.
     pub color: Option<ColorParams>,
+    /// `duotone`.
+    pub duotone: Option<DuotoneParams>,
     /// Sharpen strength, above zero.
     pub sharpen: Option<f32>,
     /// Side of a `pixelate` block in output pixels, at least 2.
@@ -154,6 +157,17 @@ pub struct ColorParams {
     pub gamma: f32,
     /// −1 to 1.
     pub temperature: f32,
+}
+
+/// `duotone`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DuotoneParams {
+    /// The straight color of black.
+    pub shadow: [f32; 3],
+    /// The straight color of white.
+    pub highlight: [f32; 3],
+    /// 0 to 1, above zero.
+    pub amount: f32,
 }
 
 /// `vignette`.
@@ -259,6 +273,7 @@ fn apply<'a>(live: &mut LiveEffects<'a>, project: &'a Project, kind: &'a EffectK
         EffectKind::ChromaKey(key) => live.chroma_key = ChromaKeyParams::live(key),
         EffectKind::LumaKey(key) => live.luma_key = LumaKeyParams::live(key),
         EffectKind::ColorCorrection(color) => live.color = ColorParams::live(color),
+        EffectKind::Duotone(duotone) => live.duotone = DuotoneParams::live(duotone),
         EffectKind::Sharpen(sharpen) => {
             live.sharpen = param(sharpen.strength, 0.0, 2.0).filter(|strength| *strength > 0.0);
         }
@@ -274,7 +289,7 @@ fn apply<'a>(live: &mut LiveEffects<'a>, project: &'a Project, kind: &'a EffectK
         EffectKind::Shadow(shadow) => live.shadow = ShadowParams::live(shadow),
         EffectKind::Glow(glow) => live.glow = GlowParams::live(glow),
         EffectKind::Outline(outline) => live.outline = OutlineParams::live(outline),
-        EffectKind::Lut(_) | EffectKind::Duotone(_) | EffectKind::BackdropBlur(_) | EffectKind::Unknown { .. } => {}
+        EffectKind::Lut(_) | EffectKind::BackdropBlur(_) | EffectKind::Unknown { .. } => {}
     }
 }
 
@@ -332,6 +347,17 @@ impl ColorParams {
             temperature: param(color.temperature, -1.0, 1.0)?,
         };
         (params != neutral).then_some(params)
+    }
+}
+
+impl DuotoneParams {
+    fn live(duotone: &Duotone) -> Option<Self> {
+        let params = Self {
+            shadow: hex(&duotone.shadow_color)?,
+            highlight: hex(&duotone.highlight_color)?,
+            amount: param(duotone.amount, 0.0, 1.0)?,
+        };
+        (params.amount > 0.0).then_some(params)
     }
 }
 
