@@ -649,7 +649,7 @@ fn telling(kind: &str) -> Value {
         "mask" => json!({ "sourceId": IMAGE_SOURCE, "mode": "alpha", "inverted": false }),
         "shadow" => json!({ "color": "#000000", "offsetX": 4, "offsetY": 4, "blur": 8, "opacity": 0.5 }),
         "outline" => json!({ "color": "#ffffff", "width": 2, "opacity": 1 }),
-        "luma-key" | "pixelate" | "vignette" | "feather" | "glow" | "duotone" => json!({}),
+        "luma-key" | "pixelate" | "vignette" | "feather" | "glow" | "duotone" | "backdrop-blur" => json!({}),
         other => panic!("no parameters for {other}"),
     }
 }

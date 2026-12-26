@@ -37,6 +37,7 @@ pub const DRAWN_EFFECTS: &[&str] = &[
     "shadow",
     "glow",
     "outline",
+    "backdrop-blur",
 ];
 
 /// Passes per axis (Pixi's `quality`).
@@ -77,12 +78,24 @@ pub struct LiveEffects<'a> {
     pub glow: Option<GlowParams>,
     /// `outline`.
     pub outline: Option<OutlineParams>,
+    /// Standard deviation of `backdrop-blur` in output pixels, above zero. It changes the frame
+    /// under the element, not the element.
+    pub backdrop_blur: Option<f32>,
 }
 
 impl LiveEffects<'_> {
-    /// Whether the element needs a layer of its own.
+    /// Whether any effect changes the picture.
     pub fn any(&self) -> bool {
         *self != LiveEffects::default()
+    }
+
+    /// Whether the element needs a layer of its own.
+    pub(crate) fn needs_layer(&self) -> bool {
+        LiveEffects {
+            backdrop_blur: None,
+            ..*self
+        }
+        .any()
     }
 
     /// Whether an effect is drawn from the alpha of the finished layer, under it.
@@ -302,7 +315,10 @@ fn apply<'a>(live: &mut LiveEffects<'a>, project: &'a Project, kind: &'a EffectK
         EffectKind::Shadow(shadow) => live.shadow = ShadowParams::live(shadow),
         EffectKind::Glow(glow) => live.glow = GlowParams::live(glow),
         EffectKind::Outline(outline) => live.outline = OutlineParams::live(outline),
-        EffectKind::BackdropBlur(_) | EffectKind::Unknown { .. } => {}
+        EffectKind::BackdropBlur(backdrop) => {
+            live.backdrop_blur = param(backdrop.radius, 0.0, 200.0).filter(|radius| *radius > 0.0);
+        }
+        EffectKind::Unknown { .. } => {}
     }
 }
 
@@ -505,6 +521,15 @@ impl BlurKernel {
         Self { passes, padding }
     }
 
+    /// How far the passes of one axis read, in pixels: the two outer taps of each, and a
+    /// neighbor for the linear filtering.
+    pub(crate) fn reach(&self) -> u32 {
+        let taps: f64 = self.passes.iter().map(|step| (2.0 * step).ceil() + 1.0).sum();
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped")]
+        let reach = taps.min(1_000_000.0) as u32;
+        reach
+    }
+
     /// A blur close to a Gaussian of standard deviation `sigma`.
     pub(crate) fn gaussian(sigma: f64) -> Self {
         Self::pixi(sigma / SIGMA_PER_STRENGTH)
@@ -561,6 +586,7 @@ pub(crate) fn layer_rect(corners: [(f64, f64); 4], reach: u32, pad: u32, frame: 
 /// A texture to draw into and to read from.
 #[derive(Debug)]
 pub(crate) struct Surface {
+    pub(crate) texture: wgpu::Texture,
     pub(crate) view: wgpu::TextureView,
     pub(crate) bind_group: wgpu::BindGroup,
 }
@@ -578,12 +604,18 @@ impl Surface {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = textures.bind(device, &view, "layer");
-        Self { view, bind_group }
+        Self {
+            texture,
+            view,
+            bind_group,
+        }
     }
 }
 

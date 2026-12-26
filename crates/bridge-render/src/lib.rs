@@ -7,6 +7,7 @@
 //! [`Compositor`] draws a [`DrawList`] with `wgpu` into an off-screen target and reads the
 //! frame back. [`ProgramRenderer`] runs it on the Program clock and feeds the [`FrameBus`].
 
+mod backdrop;
 pub mod bench;
 pub mod color;
 pub mod effects;

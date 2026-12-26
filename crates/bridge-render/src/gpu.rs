@@ -15,6 +15,7 @@ use bridge_project::{
 };
 use bytemuck::{Pod, Zeroable};
 
+use crate::backdrop::{Backdrops, Glass};
 use crate::color::{self, Rgba};
 use crate::effects::{self, IRect};
 use crate::geometry::{Affine, Rect, Size};
@@ -597,6 +598,10 @@ enum Draw<'a> {
         index: usize,
         source: &'a SourceId,
     },
+    /// The frame so far, blurred under the box of the element drawn next.
+    Backdrop {
+        index: usize,
+    },
     /// The layer of an element with effects.
     Layer {
         blend: usize,
@@ -679,6 +684,7 @@ pub struct Compositor {
     drawn_ns: u64,
     text: TextLayer,
     effects: Box<EffectLayers>,
+    backdrops: Box<Backdrops>,
     scale: Box<ScalePipeline>,
     /// The picture a fade starts from.
     fade: Box<FadeLayer>,
@@ -736,6 +742,7 @@ impl Compositor {
         let textures = Textures::new(max_side);
         let text = TextLayer::new(device, &gpu.queue, &texture_layout, max_side);
         let effects = Box::new(EffectLayers::new(device, &gpu.queue, &texture_layout, BLENDS, max_side));
+        let backdrops = Box::new(Backdrops::new(device, &texture_layout));
         let scale = Box::new(ScalePipeline::new(device));
         let fade = Box::new(FadeLayer::new(device));
 
@@ -755,6 +762,7 @@ impl Compositor {
             drawn_ns: 0,
             text,
             effects,
+            backdrops,
             scale,
             fade,
             preview: None,
@@ -852,12 +860,7 @@ impl Compositor {
             (width, height),
         );
 
-        self.effects.clear();
-        let plan = self.plan(list);
-        self.shapes.write(&self.gpu.device, &self.gpu.queue, &plan.shapes);
-        self.pictures.write(&self.gpu.device, &self.gpu.queue, &plan.pictures);
-        self.effects.upload(&self.gpu.device, &self.gpu.queue, &plan.composites);
-        let mut encoder = self.encode(list, &plan, &scene.view);
+        let mut encoder = self.draw_into(list, &scene.texture, &scene.view);
         if let Some(copy) = &scene.copy {
             copy.record(&self.scale, &mut encoder);
         }
@@ -916,6 +919,7 @@ impl Compositor {
             .update(&self.gpu.device, &self.gpu.queue, &self.texture_layout, revision);
         self.text.begin_frame(revision);
         self.effects.begin_frame(revision);
+        self.backdrops.begin_frame(revision);
     }
 
     /// What capture needs to keep frames on the GPU. `None` when this renderer is not on
@@ -1203,13 +1207,26 @@ impl Compositor {
 
     /// Records the draw of `list` into the target.
     fn draw(&mut self, list: &DrawList<'_>) -> wgpu::CommandEncoder {
+        let (texture, view) = (self.target.texture.clone(), self.target.view.clone());
+        self.draw_into(list, &texture, &view)
+    }
+
+    /// Records the draw of `list` into `target`, a frame of the size of the target, and `view`,
+    /// its view.
+    fn draw_into(
+        &mut self,
+        list: &DrawList<'_>,
+        target: &wgpu::Texture,
+        view: &wgpu::TextureView,
+    ) -> wgpu::CommandEncoder {
         self.effects.clear();
+        self.backdrops.clear();
         let plan = self.plan(list);
         self.shapes.write(&self.gpu.device, &self.gpu.queue, &plan.shapes);
         self.pictures.write(&self.gpu.device, &self.gpu.queue, &plan.pictures);
         self.effects.upload(&self.gpu.device, &self.gpu.queue, &plan.composites);
-        let view = self.target.view.clone();
-        self.encode(list, &plan, &view)
+        self.backdrops.upload(&self.gpu.device, &self.gpu.queue);
+        self.encode(list, &plan, target, view)
     }
 
     /// The draws of `list` in order, with their uniform blocks. Pictures not ready are skipped.
@@ -1280,12 +1297,29 @@ impl Compositor {
         } else {
             None
         };
+        let frame = Mapping::frame(logical);
+        let blend = blend_index(item.blend);
+        // The frame under the box, whether the element has something to draw on it or not.
+        if let Some(radius) = effects.backdrop_blur {
+            let glass = Glass {
+                transform: item.transform,
+                size: item.size,
+                corner_radius: item.corner_radius,
+                opacity: item.opacity,
+                radius,
+            };
+            let size = (self.target.width, self.target.height);
+            if let Some(index) = self
+                .backdrops
+                .prepare(&self.gpu.device, &self.texture_layout, &glass, logical, size)
+            {
+                plan.draws.push(Draw::Backdrop { index });
+            }
+        }
         let Some((content, bounds)) = self.content(item) else {
             return;
         };
-        let frame = Mapping::frame(logical);
-        let blend = blend_index(item.blend);
-        if !effects.any() {
+        if !effects.needs_layer() {
             if let Some(draw) = Self::emit(item, &content, blend, frame, plan) {
                 plan.draws.push(draw);
             }
@@ -1502,8 +1536,14 @@ impl Compositor {
         }
     }
 
-    /// Records the passes of `plan`, the last one into `target`.
-    fn encode(&mut self, list: &DrawList<'_>, plan: &Plan<'_>, target: &wgpu::TextureView) -> wgpu::CommandEncoder {
+    /// Records the passes of `plan`, the frame's into `target`.
+    fn encode(
+        &mut self,
+        list: &DrawList<'_>,
+        plan: &Plan<'_>,
+        target: &wgpu::Texture,
+        view: &wgpu::TextureView,
+    ) -> wgpu::CommandEncoder {
         let mut encoder = self
             .gpu
             .device
@@ -1526,15 +1566,20 @@ impl Compositor {
                 lut.map(|lut| &lut.bind_group),
             );
         }
-        {
+        // One pass over the frame, unless a backdrop has to read what is there so far: it ends
+        // the pass, and the next one starts with the blurred copy.
+        let mut draws = plan.draws.iter();
+        let mut load = wgpu::LoadOp::Clear(clear_color(&list.background));
+        let mut blurred = None;
+        loop {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("program"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
+                    view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color(&list.background)),
+                        load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -1543,15 +1588,31 @@ impl Compositor {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            for draw in &plan.draws {
-                self.encode_draw(&mut pass, draw);
+            if let Some(index) = blurred {
+                self.backdrops.draw(&mut pass, index);
             }
+            let next = draws.by_ref().find_map(|draw| match draw {
+                Draw::Backdrop { index } => Some(*index),
+                draw => {
+                    self.encode_draw(&mut pass, draw);
+                    None
+                }
+            });
+            drop(pass);
+            let Some(index) = next else {
+                break;
+            };
+            self.backdrops.record_blur(&mut encoder, index, target);
+            blurred = Some(index);
+            load = wgpu::LoadOp::Load;
         }
         encoder
     }
 
     fn encode_draw(&mut self, pass: &mut wgpu::RenderPass<'_>, draw: &Draw<'_>) {
         match draw {
+            // Not a draw of its own: `encode` splits the frame pass there.
+            Draw::Backdrop { .. } => return,
             Draw::Shape { blend, index } => {
                 pass.set_pipeline(&self.shape_pipelines[*blend]);
                 pass.set_bind_group(0, &self.shapes.bind_group, &[self.shapes.offset(*index)]);
@@ -1976,7 +2037,9 @@ impl ScenePreview {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
