@@ -389,6 +389,7 @@ impl Runner {
         self.observe_program(view.scene_id.clone());
         if let Some(running) = &self.plugin {
             for id in cancelled {
+                info!(plugin = %running.id, announcement = ?id, "the operator cancelled the announced cut");
                 if running.ready.is_some() && !running.send(&HostMessage::NextCancelled { id }, None) {
                     self.fail_stuck();
                     break;
