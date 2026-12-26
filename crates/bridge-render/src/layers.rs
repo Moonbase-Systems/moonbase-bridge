@@ -128,6 +128,16 @@ fn grade_uniform(effects: &LiveEffects<'_>) -> Option<GradeUniform> {
     Some(uniform)
 }
 
+/// Uniform block of `filter.wgsl`: sharpen and pixelate.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct FilterUniform {
+    /// Sharpen strength, pixelate block side.
+    amount: [f32; 4],
+    /// The layer's top left corner in output pixels.
+    origin: [f32; 4],
+}
+
 /// A pass over a whole surface: a shader, its uniform blocks of this frame, and its pipeline.
 #[derive(Debug)]
 struct Filter<T> {
@@ -141,10 +151,10 @@ impl<T: Pod> Filter<T> {
         device: &wgpu::Device,
         textures: &TextureLayout,
         label: &'static str,
-        shader: wgpu::ShaderModuleDescriptor<'_>,
+        shader: &wgpu::ShaderModule,
+        entry: &str,
     ) -> Self {
         let uniforms = Uniforms::new(device, label, size_of::<T>());
-        let shader = device.create_shader_module(shader);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(label),
             bind_group_layouts: &[Some(uniforms.layout()), Some(&textures.bind_layout)],
@@ -154,7 +164,7 @@ impl<T: Pod> Filter<T> {
             label: Some(label),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: shader,
                 entry_point: Some("vs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 buffers: &[],
@@ -163,8 +173,8 @@ impl<T: Pod> Filter<T> {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
+                module: shader,
+                entry_point: Some(entry),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: FORMAT,
@@ -199,6 +209,16 @@ impl<T: Pod> Filter<T> {
 /// One pass, or set of passes, over the surfaces of a layer. The numbers name surfaces.
 #[derive(Debug, Clone, Copy)]
 enum Step {
+    Sharpen {
+        block: usize,
+        from: usize,
+        to: usize,
+    },
+    Pixelate {
+        block: usize,
+        from: usize,
+        to: usize,
+    },
     Grade {
         block: usize,
         from: usize,
@@ -228,6 +248,25 @@ impl Layer {
     fn surface(&self, index: usize) -> Option<&Surface> {
         self.surfaces.get(index).and_then(Option::as_ref)
     }
+
+    /// Records `filter` from one surface into another.
+    fn filter<T: Pod>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        filter: &Filter<T>,
+        block: usize,
+        from: usize,
+        to: usize,
+    ) {
+        if let (Some(source), Some(target)) = (self.surface(from), self.surface(to)) {
+            filter.record(encoder, block, source, target);
+        }
+    }
+}
+
+#[expect(clippy::cast_precision_loss, reason = "GPU math is f32")]
+fn origin(rect: IRect) -> [f32; 4] {
+    [rect.x as f32, rect.y as f32, 0.0, 0.0]
 }
 
 /// The layers of one compositor, and the pipelines that draw them.
@@ -235,6 +274,8 @@ impl Layer {
 pub(crate) struct EffectLayers {
     blur: BlurPipeline,
     grade: Filter<GradeUniform>,
+    sharpen: Filter<FilterUniform>,
+    pixelate: Filter<FilterUniform>,
     composite_pipelines: [wgpu::RenderPipeline; 4],
     composite: Uniforms,
     /// Bound where a layer has no mask.
@@ -267,9 +308,13 @@ impl EffectLayers {
             immediate_size: 0,
         });
         let composite_pipelines = blends.map(|blend| pipeline(device, &layout, &shader, blend, "composite"));
+        let grade = device.create_shader_module(wgpu::include_wgsl!("grade.wgsl"));
+        let filter = device.create_shader_module(wgpu::include_wgsl!("filter.wgsl"));
         Self {
             blur: BlurPipeline::new(device, textures),
-            grade: Filter::new(device, textures, "grade", wgpu::include_wgsl!("grade.wgsl")),
+            grade: Filter::new(device, textures, "grade", &grade, "fs_main"),
+            sharpen: Filter::new(device, textures, "sharpen", &filter, "fs_sharpen"),
+            pixelate: Filter::new(device, textures, "pixelate", &filter, "fs_pixelate"),
             composite_pipelines,
             composite,
             white: white(device, queue, textures),
@@ -297,6 +342,8 @@ impl EffectLayers {
     pub(crate) fn clear(&mut self) {
         self.blur.clear();
         self.grade.blocks.clear();
+        self.sharpen.blocks.clear();
+        self.pixelate.blocks.clear();
     }
 
     /// Says once that `element` has effects Program Output does not draw.
@@ -356,6 +403,34 @@ impl EffectLayers {
             current = 1 - current;
             used[current] = true;
         }
+        let origin = origin(rect);
+        if let Some(strength) = effects.sharpen {
+            let block = self.sharpen.push(FilterUniform {
+                amount: [strength, 0.0, 0.0, 0.0],
+                origin,
+            });
+            layer.steps.push(Step::Sharpen {
+                block,
+                from: current,
+                to: 1 - current,
+            });
+            current = 1 - current;
+            used[current] = true;
+        }
+        if let Some(side) = effects.pixelate {
+            #[expect(clippy::cast_precision_loss, reason = "2 to 256")]
+            let block = self.pixelate.push(FilterUniform {
+                amount: [0.0, side as f32, 0.0, 0.0],
+                origin,
+            });
+            layer.steps.push(Step::Pixelate {
+                block,
+                from: current,
+                to: 1 - current,
+            });
+            current = 1 - current;
+            used[current] = true;
+        }
         if let Some(radius) = effects.blur {
             let start = self.blur.prepare(&BlurKernel::pixi(radius), size);
             layer.steps.push(Step::Blur {
@@ -379,6 +454,8 @@ impl EffectLayers {
     pub(crate) fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, composites: &[CompositeUniform]) {
         self.blur.upload(device, queue);
         self.grade.uniforms.write(device, queue, &self.grade.blocks);
+        self.sharpen.uniforms.write(device, queue, &self.sharpen.blocks);
+        self.pixelate.uniforms.write(device, queue, &self.pixelate.blocks);
         self.composite.write(device, queue, composites);
     }
 
@@ -395,11 +472,9 @@ impl EffectLayers {
         };
         for step in &layer.steps {
             match *step {
-                Step::Grade { block, from, to } => {
-                    if let (Some(source), Some(target)) = (layer.surface(from), layer.surface(to)) {
-                        self.grade.record(encoder, block, source, target);
-                    }
-                }
+                Step::Grade { block, from, to } => layer.filter(encoder, &self.grade, block, from, to),
+                Step::Sharpen { block, from, to } => layer.filter(encoder, &self.sharpen, block, from, to),
+                Step::Pixelate { block, from, to } => layer.filter(encoder, &self.pixelate, block, from, to),
                 Step::Blur { start, from, spare } => {
                     if let (Some(source), Some(spare)) = (layer.surface(from), layer.surface(spare)) {
                         // Eight passes end where they began.

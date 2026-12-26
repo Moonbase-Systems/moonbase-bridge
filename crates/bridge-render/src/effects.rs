@@ -14,7 +14,6 @@ use bridge_project::{Asset, ChromaKeyMode, EffectKind, ElementEffect, MaskMode, 
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::color;
 use crate::geometry::Size;
 use crate::gpu::{FORMAT, Uniforms};
 use crate::textures::TextureLayout;
@@ -24,6 +23,8 @@ pub const DRAWN_EFFECTS: &[&str] = &[
     "chroma-key",
     "luma-key",
     "color-correction",
+    "sharpen",
+    "pixelate",
     "blur",
     "vignette",
     "feather",
@@ -46,6 +47,10 @@ pub struct LiveEffects<'a> {
     pub luma_key: Option<LumaKeyParams>,
     /// `color-correction`.
     pub color: Option<ColorParams>,
+    /// Sharpen strength, above zero.
+    pub sharpen: Option<f32>,
+    /// Side of a `pixelate` block in output pixels, at least 2.
+    pub pixelate: Option<u32>,
     /// Blur strength in output pixels, above zero.
     pub blur: Option<f64>,
     /// `vignette`.
@@ -139,11 +144,14 @@ fn param(value: f64, low: f64, high: f64) -> Option<f32> {
     value.is_finite().then(|| value.clamp(low, high) as f32)
 }
 
-/// The straight channels of a CSS color.
-fn straight(css: &str) -> Option<[f32; 3]> {
-    let color = color::parse(css)?;
-    let scale = if color.a > 0.0 { 1.0 / color.a } else { 0.0 };
-    Some([color.r * scale, color.g * scale, color.b * scale])
+/// `#rrggbb` as 0..1, as Studio's `parseHexColor` reads a key color; `None` for anything else.
+fn hex(text: &str) -> Option<[f32; 3]> {
+    let digits = text.strip_prefix('#')?;
+    if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let channel = |at: usize| Some(f32::from(u8::from_str_radix(&digits[at..at + 2], 16).ok()?) / 255.0);
+    Some([channel(0)?, channel(2)?, channel(4)?])
 }
 
 /// The effects of `element` that change its picture, as Studio's preview applies them: of each
@@ -173,7 +181,7 @@ fn apply<'a>(live: &mut LiveEffects<'a>, project: &'a Project, kind: &'a EffectK
         EffectKind::ChromaKey(key) => {
             live.chroma_key = (|| {
                 Some(ChromaKeyParams {
-                    key: straight(&key.key_color)?,
+                    key: hex(&key.key_color)?,
                     similarity: param(key.similarity, 0.0, 1.0)?,
                     smoothness: param(key.smoothness, 0.0, 1.0)?,
                     spill: param(key.spill, 0.0, 1.0)?,
@@ -215,6 +223,19 @@ fn apply<'a>(live: &mut LiveEffects<'a>, project: &'a Project, kind: &'a EffectK
             };
             live.color = params.filter(|params| *params != neutral);
         }
+        EffectKind::Sharpen(sharpen) => {
+            live.sharpen = param(sharpen.strength, 0.0, 2.0).filter(|strength| *strength > 0.0);
+        }
+        EffectKind::Pixelate(pixelate) => {
+            live.pixelate = param(pixelate.size, 1.0, 256.0)
+                .map(|size| {
+                    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "1 to 256")]
+                    let size = size.round() as u32;
+                    size
+                })
+                // A block of one pixel is the pixel.
+                .filter(|size| *size > 1);
+        }
         EffectKind::Blur(blur) => {
             live.blur = (blur.radius.is_finite() && blur.radius > 0.0).then(|| blur.radius.min(200.0));
         }
@@ -242,12 +263,7 @@ fn apply<'a>(live: &mut LiveEffects<'a>, project: &'a Project, kind: &'a EffectK
                 inverted: mask.inverted,
             });
         }
-        EffectKind::Sharpen(_)
-        | EffectKind::Pixelate(_)
-        | EffectKind::Shadow(_)
-        | EffectKind::Glow(_)
-        | EffectKind::Outline(_)
-        | EffectKind::Unknown { .. } => {}
+        EffectKind::Shadow(_) | EffectKind::Glow(_) | EffectKind::Outline(_) | EffectKind::Unknown { .. } => {}
     }
 }
 

@@ -359,6 +359,20 @@ fn effects_that_change_nothing_leave_the_element_as_it_was() {
 }
 
 #[test]
+fn a_key_color_that_is_not_six_hex_digits_turns_the_chroma_key_off() {
+    for key in ["green", "#0f0", "00ff00", "#00ff000", "#00fg00", ""] {
+        let element = square("#00ff00", vec![chroma(key, 0.4, 0.1, 0.1, "chroma")]);
+        let project = parse(document(vec![element], json!({ "kind": "none" })));
+        let list = layout(&project, &project.scenes[0], size(), &MetadataSizes);
+        assert!(!list.items[0].effects.any(), "{key}");
+    }
+    let element = square("#00ff00", vec![chroma("#00FF00", 0.4, 0.1, 0.1, "chroma")]);
+    let project = parse(document(vec![element], json!({ "kind": "none" })));
+    let list = layout(&project, &project.scenes[0], size(), &MetadataSizes);
+    assert!(list.items[0].effects.any());
+}
+
+#[test]
 fn a_parameter_that_is_no_number_turns_its_effect_off() {
     let mut project = parse(document(
         vec![square("#ffffff", vec![correction([0.5, 0.0, 0.0, 0.0, 1.0, 0.0])])],
@@ -379,9 +393,10 @@ fn telling(kind: &str) -> Value {
         "color-correction" => json!({
             "brightness": 0.1, "contrast": 0, "saturation": 0, "hue": 0, "gamma": 1, "temperature": 0
         }),
+        "sharpen" => json!({ "strength": 0.5 }),
         "blur" => json!({ "radius": 4 }),
         "mask" => json!({ "sourceId": IMAGE_SOURCE, "mode": "alpha", "inverted": false }),
-        "luma-key" | "vignette" | "feather" => json!({}),
+        "luma-key" | "pixelate" | "vignette" | "feather" => json!({}),
         other => panic!("no parameters for {other}"),
     }
 }
