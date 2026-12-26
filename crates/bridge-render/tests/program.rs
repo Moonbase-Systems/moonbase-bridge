@@ -833,17 +833,54 @@ fn a_source_still_shown_stays_while_program_sleeps() {
     let Some(asleep) = put_to_sleep(&screen_project("display-1", 1, true)) else {
         return;
     };
-    // The next scene shows the same screen.
+    // A paused stream. The next scene shows the same screen.
+    asleep.running.bus.keep_sources(true);
     asleep
         .running
         .view
         .send_replace(view(&screen_project("display-1", 1, true), BLUE));
-    std::thread::sleep(Duration::from_millis(700));
+    std::thread::sleep(Duration::from_millis(3000));
     asleep.manager.sweep(Instant::now() + Duration::from_secs(11));
     assert!(
         has_session(&asleep.manager, &display("display-1")),
         "the sleeping renderer let go of a screen the scene still shows"
     );
+
+    // The stream ends: nobody needs the screen any more.
+    asleep.running.bus.keep_sources(false);
+    assert!(
+        sweep_until(&asleep.manager, Duration::from_secs(5), |manager| !has_session(
+            manager,
+            &display("display-1")
+        )),
+        "the screen stayed open after the stream"
+    );
+}
+
+#[test]
+fn a_screen_nobody_watches_is_let_go_after_the_hold_and_comes_back() {
+    let Some(asleep) = put_to_sleep(&screen_project("display-1", 1, true)) else {
+        return;
+    };
+    let key = display("display-1");
+    // Held for a moment: a tab that was hidden opens the stream again.
+    std::thread::sleep(Duration::from_millis(1000));
+    asleep.manager.sweep(Instant::now() + Duration::from_secs(11));
+    assert!(has_session(&asleep.manager, &key), "let go at once");
+    assert!(
+        sweep_until(&asleep.manager, Duration::from_secs(5), |manager| !has_session(
+            manager, &key
+        )),
+        "a screen nobody watches stayed open"
+    );
+    assert!(asleep.running.renderer.stats().live_sources().is_empty());
+
+    let _subscription = asleep.running.bus.subscribe();
+    let until = Instant::now() + Duration::from_secs(5);
+    while !has_session(&asleep.manager, &key) {
+        assert!(Instant::now() < until, "the screen did not come back");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]

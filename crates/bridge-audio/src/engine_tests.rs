@@ -951,6 +951,7 @@ fn mixer_threads_start_and_stop() {
         monitor: None,
         loopback: bridge_platform::LoopbackState::default(),
         voices: None,
+        attended: None,
     })
     .expect("mixer");
     assert!(bus.mixer_running());
@@ -970,6 +971,7 @@ fn mixer_threads_start_and_stop() {
             monitor: None,
             loopback: bridge_platform::LoopbackState::default(),
             voices: None,
+            attended: None,
         })
         .is_err(),
         "one mixer per bus"
@@ -999,6 +1001,56 @@ fn mixer_threads_start_and_stop() {
 }
 
 #[test]
+fn an_unattended_mixer_lets_go_of_its_sources_and_takes_them_back() {
+    use crate::mixer::{Mixer, MixerConfig};
+
+    let fake = FakeAudioSessions::real_time();
+    // No linger time: a source that nobody holds closes at the next sweep.
+    let sessions = Arc::new(AudioManager::manual(
+        Box::new(fake),
+        Duration::ZERO,
+        Duration::from_secs(2),
+    ));
+    let bus = PcmBus::new();
+    let (_view_tx, view_rx) = tokio::sync::watch::channel(view(&fixture(), 1));
+    let (attended_tx, attended) = tokio::sync::watch::channel(true);
+    let mixer = Mixer::spawn(MixerConfig {
+        view: view_rx,
+        live: tokio::sync::watch::channel(bridge_session::LiveMix::default()).1,
+        sessions: Arc::clone(&sessions),
+        pcm: bus,
+        record: None,
+        events: None,
+        test_tone: None,
+        monitor: None,
+        loopback: bridge_platform::LoopbackState::default(),
+        voices: None,
+        attended: Some(attended),
+    })
+    .expect("mixer");
+    let wait_for_sources = |open: bool| {
+        let started = Instant::now();
+        while sessions.sessions().is_empty() == open {
+            assert!(started.elapsed() < Duration::from_secs(5), "sources open: {}", !open);
+            sessions.sweep(Instant::now());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait_for_sources(true);
+    attended_tx.send_replace(false);
+    wait_for_sources(false);
+    // The mix goes on as silence, so an output that starts now finds its sound.
+    let blocks = mixer.stats().blocks();
+    let started = Instant::now();
+    while mixer.stats().blocks() < blocks + 10 {
+        assert!(started.elapsed() < Duration::from_secs(5), "the mixer stopped");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    attended_tx.send_replace(true);
+    wait_for_sources(true);
+}
+
+#[test]
 fn the_monitor_thread_starts_plays_and_stops_with_the_mixer() {
     use crate::mixer::{Mixer, MixerConfig};
     use crate::monitor::MonitorConfig;
@@ -1025,6 +1077,7 @@ fn the_monitor_thread_starts_plays_and_stops_with_the_mixer() {
         }),
         loopback: bridge_platform::LoopbackState::default(),
         voices: None,
+        attended: None,
     })
     .expect("mixer");
     let stats = mixer.stats().monitor().expect("a mixer with a monitor");
@@ -1900,6 +1953,7 @@ fn a_mixer_fills_the_record_bus_and_gives_it_back() {
         monitor: None,
         loopback: bridge_platform::LoopbackState::default(),
         voices: None,
+        attended: None,
     };
     let (view_tx, view_rx) = tokio::sync::watch::channel(view(&fixture(), 1));
     let (bus, record) = (PcmBus::new(), PcmBus::new());

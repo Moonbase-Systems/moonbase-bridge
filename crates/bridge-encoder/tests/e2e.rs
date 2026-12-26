@@ -528,6 +528,7 @@ fn tone_mixer_with(
         monitor: None,
         loopback: bridge_platform::LoopbackState::default(),
         voices: None,
+        attended: None,
     })
     .expect("mixer");
     for &(from, to) in mutes {

@@ -72,6 +72,10 @@ pub struct MixerConfig {
     pub loopback: LoopbackState,
     /// The overlay voices, from the overlay desk. `None`: the overlay bus plays silence.
     pub voices: Option<VoiceBank>,
+    /// Whether anybody needs the sound: a Studio is connected, or a stream or a recording is on.
+    /// While it is `false` the mixer lets go of every source, so no microphone stays open. `None`:
+    /// always.
+    pub attended: Option<watch::Receiver<bool>>,
 }
 
 /// The sources with a session and how their rings do.
@@ -246,6 +250,7 @@ impl Mixer {
             monitor,
             loopback,
             voices,
+            attended,
         } = config;
         let monitor_view = view.clone();
         let producer = pcm
@@ -302,7 +307,7 @@ impl Mixer {
         let control = {
             let stop = Arc::clone(&stop);
             thread::Builder::new().name("audio-control".to_owned()).spawn(move || {
-                run_control(&mut control, &mut view, &mut live, &stop);
+                run_control(&mut control, &mut view, &mut live, attended.as_ref(), &stop);
             })?
         };
         let monitor = monitor
@@ -339,16 +344,24 @@ fn run_control(
     control: &mut Control,
     view: &mut watch::Receiver<ProgramView>,
     live: &mut watch::Receiver<LiveMix>,
+    attended: Option<&watch::Receiver<bool>>,
     stop: &AtomicBool,
 ) {
     let mut first = true;
+    let mut was_attended = true;
     while !stop.load(Ordering::Relaxed) {
         // The live values before the view: a document is sent before the live values it
         // replaces go, so the old document is never played without them.
         control.take_live(live.borrow_and_update().clone());
         let changed = view.has_changed().unwrap_or(false);
-        let current = view.borrow_and_update().clone();
-        control.tick(&current, changed || first);
+        let mut current = view.borrow_and_update().clone();
+        let is_attended = attended.is_none_or(|attended| *attended.borrow());
+        if !is_attended {
+            // As before the first document: no graph, and no source is held.
+            current = ProgramView::default();
+        }
+        let turned = std::mem::replace(&mut was_attended, is_attended) != is_attended;
+        control.tick(&current, changed || first || turned);
         control.send_levels(&current);
         first = false;
         let next = Instant::now() + CONTROL_INTERVAL;
