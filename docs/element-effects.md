@@ -2,14 +2,16 @@
 
 What `element.effects[]` means, for both renderers: the Pixi preview in Studio and Program Output in Bridge (`bridge-render`). Both sides implement the formulas below. Where the two could differ, this file decides.
 
-Status: wave A is being built on `feature/element-effects` in both repositories. Wave B (`lut`, `backdrop-blur`, effect presets) is described at the end and not built yet.
+Status: Bridge draws wave A (contract 1.26). Studio's Pixi filters and inspector are being built on `feature/element-effects`. Wave B (`lut`, `backdrop-blur`, effect presets) is described at the end and not built yet.
 
 ## Rules
 
 - An element has at most one effect of each type that counts: the first enabled one in `effects[]`. Later ones of the same type are ignored. Studio's inspector does not let the operator add a second one.
 - The order in `effects[]` does not matter. The pipeline order below is fixed.
 - A disabled effect (`enabled: false`) does nothing.
-- A parameter outside its range is clamped to the range. A non-finite number makes the effect do nothing.
+- A parameter outside its range is clamped to the range. A non-finite number makes the effect do nothing, and so does a color that is not exactly `#rrggbb` (any case).
+- Parameters that change nothing (neutral color correction, a strength, width or opacity of 0, a pixelate size of 1) need no layer.
+- An element partly or wholly outside the frame still casts its shadow, glow and outline into the frame.
 - Color math is done on sRGB-encoded values in 0..1 without linearization, as the rest of the compositor does. Layer texels are premultiplied. "Straight" below means unpremultiplied: `c = rgb / a` (and `c = 0` when `a = 0`). After a color step the result is premultiplied again with the alpha of that moment.
 - `luma(c) = 0.2126 r + 0.7152 g + 0.0722 b`.
 - `smoothstep(e0, e1, x)` is the GLSL one. When `e1 <= e0` it is `step(e0, x)` (0 below `e0`, 1 at and above).
@@ -127,7 +129,7 @@ rgb' = clamp(rgb', 0, p.a),  a' = p.a
 
 ### pixelate
 
-The frame is cut into `size` × `size` blocks that start at the output frame's top left corner (not at the element). Every pixel of a block takes the layer texel under the block's center, `(floor(x / size) + 0.5) * size`, nearest, clamped to the layer. `size` is rounded to a whole pixel and is at least 1.
+The frame is cut into `size` × `size` blocks that start at the output frame's top left corner (not at the element). Every pixel of a block takes the layer texel at `floor((floor(x / size) + 0.5) * size)` on each axis (for an even size the pixel just right of and below the exact middle), clamped to the layer. `size` is rounded to a whole pixel and is at least 1.
 
 ### vignette
 
@@ -152,7 +154,7 @@ Premultiplied color scales with the alpha.
 
 ### mask
 
-As today: the mask picture stretched over the element box, coverage = red × alpha of the mask texel, nothing outside the box. `inverted: true` uses `1 - coverage` inside the box and keeps everything outside the box. `luminance` is not drawn by either side.
+As today: the mask picture stretched over the element box, coverage = red × alpha of the mask texel, nothing outside the box. `inverted: true` uses `1 - coverage` inside the box and keeps everything outside the box. `luminance` is not drawn by either side: such a mask is skipped and a later alpha mask counts.
 
 ### shadow
 
@@ -195,7 +197,7 @@ Studio draws every type of this file in the Pixi preview. In the inspector an en
 
 - Studio keeps the formulas above as pure TypeScript functions (`models/effects/effect-math.ts`) with unit tests. They are the reference for the GLSL of the Pixi filters.
 - `pnpm bridge:fixtures` writes `effects.golden.json` next to the other fixtures: for each per-pixel effect a list of `{ parameters, input: [r,g,b,a], output: [r,g,b,a] }` (straight color, 0..1) computed by those functions.
-- `bridge-render` tests draw each golden input as a solid layer, read the pixel back and compare with tolerance 2/255 per channel.
+- `bridge-render` tests draw each golden input as a solid layer, read the pixel back and compare with tolerance 2/255 per channel. Blurred results (blur, shadow, glow) are checked to 3/255, because the passes round at 8 bits.
 - Neighborhood effects (sharpen, pixelate, shadow, glow, outline, vignette, feather) are tested on each side against the formula written out in the test, as the blur test does today.
 
 ## Wave B (not built yet)
