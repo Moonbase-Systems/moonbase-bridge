@@ -15,7 +15,7 @@ Paths are relative to `crates/`. Dependencies go one way: `bridge-contract` depe
 | `bridge-session` | Session, RTMP and recording state machines without I/O, and `SessionApp`, which runs their effects | `src/session.rs` (pure), `driver.rs`, `recording.rs`, `live_mix.rs` (`mixer.set`), `films.rs`, `overlay.rs` |
 | `bridge-server` | HTTP and WebSocket on `127.0.0.1`, `Origin` and `Host` checks, events to every tab | `src/server.rs` (routes), `socket.rs`, `publisher.rs`, `preview.rs`, `assets.rs` |
 | `bridge-platform` | Everything that touches a device: cameras, screens, windows, web pages, microphones, system audio, headphones, hotkeys | `src/manager.rs` (`SourceManager`), `live.rs`, `frame.rs`, `clock.rs`, `audio_manager.rs`, `browser.rs`; Windows code in `src/windows/`, Linux code in `src/linux/` |
-| `bridge-render` | `wgpu` compositor and the Program loop, transitions, scene preview | `src/program.rs` (loop, `FrameBus`), `gpu.rs`, `layout.rs`, `transition.rs`, `scene_preview.rs`, `recovery.rs` |
+| `bridge-render` | `wgpu` compositor and the Program loop, element effects, transitions, scene preview | `src/program.rs` (loop, `FrameBus`), `gpu.rs`, `layout.rs`, `effects.rs` (parameters, blur), `layers.rs` (effect passes), `transition.rs`, `scene_preview.rs`, `recovery.rs` |
 | `bridge-audio` | Program mix, effects, meters, headphone monitor, overlay sounds | `src/plan.rs`, `graph.rs`, `engine.rs`, `mixer.rs`, `drift.rs`, `pcm.rs`, `monitor.rs`, `overlay.rs`, `effects/` |
 | `bridge-encoder` | `ffmpeg` as a child process: stream, recording, encoder probe, and decoding of films and audio files | `src/output.rs`, `process.rs` (frame writer), `args.rs`, `avsync.rs`, `recorder.rs`, `target.rs` (hides the key), `decode/` |
 | `bridge-director` | The automatic director: signals, rules, decision | `src/core.rs`, `runner.rs` (thread), `rules.rs`, `decide.rs`, `speaker.rs`, `occlusion.rs`, `face.rs`, `stage.rs` |
@@ -56,6 +56,7 @@ Outside `crates/`:
 | What does a command or event mean? | `bridge-contract/src/` | [contract.md](./contract.md) |
 | Which contract version has a feature? | `bridge-contract/src/version.rs`, `hello.rs` | [contract.md](./contract.md), first section |
 | Why was it built this way? | | [decisions.md](./decisions.md), then the stage document |
+| What does an element effect look like? | `bridge-render/src/{effects,layers}.rs`, `*.wgsl` | [element-effects.md](./element-effects.md), binding for Studio and Bridge |
 | Command line options | `moonbase-bridge/src/cli.rs` (`--help`) | [README](../README.md) |
 | Cameras, screens, windows | `bridge-platform/src/windows/{camera,capture,window_capture}.rs` | [stage-8-devices.md](./stage-8-devices.md) |
 | Frame rate of screen capture | `bridge-platform/src/capture_pace.rs` | [stage-8-devices.md](./stage-8-devices.md), last section |

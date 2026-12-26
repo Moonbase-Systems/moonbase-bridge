@@ -499,7 +499,7 @@ Zmiany względem planu:
 
 Efekty:
 
-- Bridge liczy efekty jak Studio. Działa pierwszy włączony blur i pierwsza włączona maska. Pozostałe efekty Bridge pomija i ostrzega o nich w logu.
+- Bridge liczy efekty jak Studio. Działa pierwszy włączony blur i pierwsza włączona maska. Pozostałe efekty Bridge pomija i ostrzega o nich w logu. (Tak było na etapie 8; od kontraktu `1.26` Bridge rysuje wszystkie efekty z [element-effects.md](./element-effects.md).)
 - Element z efektem jest najpierw rysowany na osobnej warstwie, przed głównym przebiegiem. Tryb mieszania działa na całą warstwę.
 - Blur to algorytm Pixi w pikselach wyjścia. Wychodzi poza ramkę elementu o dwa razy siłę blura, tak jak w Pixi.
 - Maska to obraz rozciągnięty na ramkę elementu. Jest nakładana po blurze. O przezroczystości decyduje kanał czerwony razy alfa, jak w Pixi.
