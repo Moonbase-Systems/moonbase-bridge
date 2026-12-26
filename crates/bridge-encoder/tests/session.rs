@@ -84,6 +84,7 @@ async fn start_with(compositor: Option<Compositor>) -> Running {
             features: Vec::new(),
             project_format_versions: vec![4],
             renderer: None,
+            effects: Vec::new(),
         },
     };
     let mut ffmpeg = FfmpegConfig::new(Some(PathBuf::from(env!("CARGO_BIN_EXE_fake-ffmpeg"))), encoders);

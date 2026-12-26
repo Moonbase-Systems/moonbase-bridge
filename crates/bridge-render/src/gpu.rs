@@ -15,13 +15,15 @@ use bridge_project::{
 };
 use bytemuck::{Pod, Zeroable};
 
+use crate::backdrop::{Backdrops, Glass};
 use crate::color::{self, Rgba};
-use crate::effects::{self, BlurKernel, CompositeUniform, EffectLayers, IRect};
+use crate::effects::{self, IRect};
 use crate::geometry::{Affine, Rect, Size};
+use crate::layers::{self, CompositeUniform, EffectLayers};
 use crate::layout::{Background, DrawItem, DrawList, MediaSizes, MetadataSizes, element_asset, shows_live};
 use crate::live::{self, BrowserEngineSlot, LiveReport, LiveTextures};
 use crate::text::{Placement, TextLayer};
-use crate::textures::{AssetDir, TextureLayout, TextureStatus, Textures};
+use crate::textures::{AssetDir, LutTable, TextureLayout, TextureStatus, Textures};
 use crate::transition::{FadeLayer, Mix};
 
 /// Format of the target and of every frame read back: 8-bit RGBA, sRGB values, alpha 1.
@@ -596,6 +598,10 @@ enum Draw<'a> {
         index: usize,
         source: &'a SourceId,
     },
+    /// The frame so far, blurred under the box of the element drawn next.
+    Backdrop {
+        index: usize,
+    },
     /// The layer of an element with effects.
     Layer {
         blend: usize,
@@ -609,6 +615,8 @@ enum Draw<'a> {
 struct LayerJob<'a> {
     element: &'a ElementId,
     content: Draw<'a>,
+    mask: Option<&'a Asset>,
+    lut: Option<&'a Asset>,
 }
 
 /// The draws of one frame and their uniform blocks.
@@ -676,6 +684,7 @@ pub struct Compositor {
     drawn_ns: u64,
     text: TextLayer,
     effects: Box<EffectLayers>,
+    backdrops: Box<Backdrops>,
     scale: Box<ScalePipeline>,
     /// The picture a fade starts from.
     fade: Box<FadeLayer>,
@@ -733,6 +742,7 @@ impl Compositor {
         let textures = Textures::new(max_side);
         let text = TextLayer::new(device, &gpu.queue, &texture_layout, max_side);
         let effects = Box::new(EffectLayers::new(device, &gpu.queue, &texture_layout, BLENDS, max_side));
+        let backdrops = Box::new(Backdrops::new(device, &texture_layout));
         let scale = Box::new(ScalePipeline::new(device));
         let fade = Box::new(FadeLayer::new(device));
 
@@ -752,6 +762,7 @@ impl Compositor {
             drawn_ns: 0,
             text,
             effects,
+            backdrops,
             scale,
             fade,
             preview: None,
@@ -849,12 +860,7 @@ impl Compositor {
             (width, height),
         );
 
-        self.effects.clear();
-        let plan = self.plan(list);
-        self.shapes.write(&self.gpu.device, &self.gpu.queue, &plan.shapes);
-        self.pictures.write(&self.gpu.device, &self.gpu.queue, &plan.pictures);
-        self.effects.upload(&self.gpu.device, &self.gpu.queue, &plan.composites);
-        let mut encoder = self.encode(list, &plan, &scene.view);
+        let mut encoder = self.draw_into(list, &scene.texture, &scene.view);
         if let Some(copy) = &scene.copy {
             copy.record(&self.scale, &mut encoder);
         }
@@ -913,6 +919,7 @@ impl Compositor {
             .update(&self.gpu.device, &self.gpu.queue, &self.texture_layout, revision);
         self.text.begin_frame(revision);
         self.effects.begin_frame(revision);
+        self.backdrops.begin_frame(revision);
     }
 
     /// What capture needs to keep frames on the GPU. `None` when this renderer is not on
@@ -1018,7 +1025,12 @@ impl Compositor {
         asset.is_some_and(|asset| self.textures.status(asset) == TextureStatus::Ready)
     }
 
-    /// Whether a picture is still decoding.
+    /// The state of `asset` as the `.cube` table of a `lut`. Starts reading it when it is new.
+    pub fn lut_status(&mut self, asset: &Asset) -> TextureStatus {
+        self.textures.lut_status(asset)
+    }
+
+    /// Whether a picture or a table is still loading.
     pub fn textures_loading(&self) -> bool {
         self.textures.loading()
     }
@@ -1195,13 +1207,26 @@ impl Compositor {
 
     /// Records the draw of `list` into the target.
     fn draw(&mut self, list: &DrawList<'_>) -> wgpu::CommandEncoder {
+        let (texture, view) = (self.target.texture.clone(), self.target.view.clone());
+        self.draw_into(list, &texture, &view)
+    }
+
+    /// Records the draw of `list` into `target`, a frame of the size of the target, and `view`,
+    /// its view.
+    fn draw_into(
+        &mut self,
+        list: &DrawList<'_>,
+        target: &wgpu::Texture,
+        view: &wgpu::TextureView,
+    ) -> wgpu::CommandEncoder {
         self.effects.clear();
+        self.backdrops.clear();
         let plan = self.plan(list);
         self.shapes.write(&self.gpu.device, &self.gpu.queue, &plan.shapes);
         self.pictures.write(&self.gpu.device, &self.gpu.queue, &plan.pictures);
         self.effects.upload(&self.gpu.device, &self.gpu.queue, &plan.composites);
-        let view = self.target.view.clone();
-        self.encode(list, &plan, &view)
+        self.backdrops.upload(&self.gpu.device, &self.gpu.queue);
+        self.encode(list, &plan, target, view)
     }
 
     /// The draws of `list` in order, with their uniform blocks. Pictures not ready are skipped.
@@ -1249,65 +1274,122 @@ impl Compositor {
         let mask = match item.effects.mask {
             Some(mask) => {
                 let ready = self.texture_status_ready(mask.asset);
-                let (true, Some(asset), Some(inverse)) = (ready, mask.asset, item.transform.inverse()) else {
+                let (true, Some(asset)) = (ready, mask.asset) else {
                     return;
                 };
-                Some((asset, inverse))
+                Some(asset)
             }
             None => None,
         };
-        let Some((content, bounds)) = self.content(item) else {
-            return;
+        // A table that is missing, still loading or not a table leaves the element as it is
+        // without the effect.
+        let mut effects = item.effects;
+        let lut = effects.lut.and_then(|lut| self.table(&item.element.id, lut.asset));
+        if lut.is_none() {
+            effects.lut = None;
+        }
+        // A box squeezed to nothing has no inside for a vignette, a feather or a mask.
+        let place = if effects.needs_box() {
+            let Some(inverse) = item.transform.inverse() else {
+                return;
+            };
+            Some((inverse, item.size))
+        } else {
+            None
         };
         let frame = Mapping::frame(logical);
         let blend = blend_index(item.blend);
-        if !item.effects.any() {
+        // The frame under the box, whether the element has something to draw on it or not.
+        if let Some(radius) = effects.backdrop_blur {
+            let glass = Glass {
+                transform: item.transform,
+                size: item.size,
+                corner_radius: item.corner_radius,
+                opacity: item.opacity,
+                radius,
+            };
+            let size = (self.target.width, self.target.height);
+            if let Some(index) = self
+                .backdrops
+                .prepare(&self.gpu.device, &self.texture_layout, &glass, logical, size)
+            {
+                plan.draws.push(Draw::Backdrop { index });
+            }
+        }
+        let Some((content, bounds)) = self.content(item) else {
+            return;
+        };
+        if !effects.needs_layer() {
             if let Some(draw) = Self::emit(item, &content, blend, frame, plan) {
                 plan.draws.push(draw);
             }
             return;
         }
 
-        let kernel = item.effects.blur.map(BlurKernel::pixi);
         let corners = bounds.corners().map(|point| item.transform.apply(point));
-        let pad = kernel.map_or(0, |kernel| kernel.padding);
-        let Some(rect) = effects::layer_rect(corners, pad, logical) else {
+        let Some(rect) = effects::layer_rect(corners, effects.edge_reach(), effects.padding(), logical) else {
             return;
         };
-        if !self.effects.prepare(
+        let placed = layers::Placed {
+            rect,
+            frame: logical,
+            place,
+            effects: &effects,
+            table: lut.map(|(_, table)| table),
+            opacity: item.opacity,
+        };
+        let Some(composite) = self.effects.prepare(
             &self.gpu.device,
             &self.texture_layout,
             &item.element.id,
-            rect,
-            kernel.as_ref(),
-        ) {
-            // Too large for the GPU: the blur goes, but a masked element stays hidden.
+            &placed,
+            &mut plan.composites,
+        ) else {
+            // Too large for the GPU: the effects go, but a masked element stays hidden.
             if mask.is_none()
                 && let Some(draw) = Self::emit(item, &content, blend, frame, plan)
             {
                 plan.draws.push(draw);
             }
             return;
-        }
-        // Inside the layer the element draws normally; its blend mode applies to the whole layer.
-        let Some(draw) = Self::emit(item, &content, 0, Mapping::layer(rect), plan) else {
+        };
+        // Inside the layer the element draws normally and opaque; its opacity and blend mode
+        // apply to the whole layer at the end.
+        let mut opaque = item.clone();
+        opaque.opacity = 1.0;
+        let Some(draw) = Self::emit(&opaque, &content, 0, Mapping::layer(rect), plan) else {
             return;
         };
         plan.layers.push(LayerJob {
             element: &item.element.id,
             content: draw,
+            mask,
+            lut: lut.map(|(asset, _)| asset),
         });
         plan.draws.push(Draw::Layer {
             blend,
-            index: plan.composites.len(),
+            index: composite,
             element: &item.element.id,
-            mask: mask.map(|(asset, _)| asset),
+            mask,
         });
-        plan.composites.push(effects::composite_uniform(
-            rect,
-            logical,
-            mask.map(|(_, inverse)| (inverse, item.size)),
-        ));
+    }
+
+    /// The loaded table of a `lut` effect. Starts reading it when it is new, and says once per
+    /// element why there is none, unless it is only still loading.
+    fn table<'a>(&mut self, element: &ElementId, asset: Option<&'a Asset>) -> Option<(&'a Asset, LutTable)> {
+        let Some(asset) = asset else {
+            self.effects.warn_lut(element, "the project has no such asset");
+            return None;
+        };
+        let why = match self.textures.lut_status(asset) {
+            TextureStatus::Ready => return Some((asset, self.textures.lut(asset)?.table)),
+            TextureStatus::Loading => return None,
+            TextureStatus::Missing => "the file is not in the Bridge cache".to_owned(),
+            TextureStatus::Unsupported => "the asset is not a stored file".to_owned(),
+            TextureStatus::Failed(error) => format!("not a 3D LUT: {error}"),
+        };
+        self.effects.warn_lut(element, &why);
+        None
     }
 
     /// What `item` draws and the box-local rectangle it covers. `None` when it draws nothing yet.
@@ -1454,8 +1536,14 @@ impl Compositor {
         }
     }
 
-    /// Records the passes of `plan`, the last one into `target`.
-    fn encode(&mut self, list: &DrawList<'_>, plan: &Plan<'_>, target: &wgpu::TextureView) -> wgpu::CommandEncoder {
+    /// Records the passes of `plan`, the frame's into `target`.
+    fn encode(
+        &mut self,
+        list: &DrawList<'_>,
+        plan: &Plan<'_>,
+        target: &wgpu::Texture,
+        view: &wgpu::TextureView,
+    ) -> wgpu::CommandEncoder {
         let mut encoder = self
             .gpu
             .device
@@ -1468,17 +1556,30 @@ impl Compositor {
                 let mut pass = effects::begin_pass(&mut encoder, &view, "layer");
                 self.encode_draw(&mut pass, &layer.content);
             }
-            self.effects.record_blur(&mut encoder, layer.element);
+            let mask = layer.mask.and_then(|asset| self.textures.get(asset));
+            let mask = mask.map(|texture| texture.bind_group.clone());
+            let lut = layer.lut.and_then(|asset| self.textures.lut(asset));
+            self.effects.record(
+                &mut encoder,
+                layer.element,
+                mask.as_ref(),
+                lut.map(|lut| &lut.bind_group),
+            );
         }
-        {
+        // One pass over the frame, unless a backdrop has to read what is there so far: it ends
+        // the pass, and the next one starts with the blurred copy.
+        let mut draws = plan.draws.iter();
+        let mut load = wgpu::LoadOp::Clear(clear_color(&list.background));
+        let mut blurred = None;
+        loop {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("program"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
+                    view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color(&list.background)),
+                        load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -1487,15 +1588,31 @@ impl Compositor {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            for draw in &plan.draws {
-                self.encode_draw(&mut pass, draw);
+            if let Some(index) = blurred {
+                self.backdrops.draw(&mut pass, index);
             }
+            let next = draws.by_ref().find_map(|draw| match draw {
+                Draw::Backdrop { index } => Some(*index),
+                draw => {
+                    self.encode_draw(&mut pass, draw);
+                    None
+                }
+            });
+            drop(pass);
+            let Some(index) = next else {
+                break;
+            };
+            self.backdrops.record_blur(&mut encoder, index, target);
+            blurred = Some(index);
+            load = wgpu::LoadOp::Load;
         }
         encoder
     }
 
     fn encode_draw(&mut self, pass: &mut wgpu::RenderPass<'_>, draw: &Draw<'_>) {
         match draw {
+            // Not a draw of its own: `encode` splits the frame pass there.
+            Draw::Backdrop { .. } => return,
             Draw::Shape { blend, index } => {
                 pass.set_pipeline(&self.shape_pipelines[*blend]);
                 pass.set_bind_group(0, &self.shapes.bind_group, &[self.shapes.offset(*index)]);
@@ -1920,7 +2037,9 @@ impl ScenePreview {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());

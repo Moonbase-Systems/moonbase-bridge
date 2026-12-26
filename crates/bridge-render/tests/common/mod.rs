@@ -157,7 +157,7 @@ pub(crate) fn store_gif(dir: &std::path::Path, width: u32, height: u32, frames: 
     store(dir, &gif)
 }
 
-fn store(dir: &std::path::Path, bytes: &[u8]) -> String {
+pub(crate) fn store(dir: &std::path::Path, bytes: &[u8]) -> String {
     let digest = sha2::Sha256::digest(bytes).iter().fold(String::new(), |mut out, byte| {
         let _ = write!(out, "{byte:02x}");
         out

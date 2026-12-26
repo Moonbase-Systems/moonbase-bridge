@@ -219,6 +219,16 @@ fn operator_scene(
     }
 }
 
+/// `capabilities.effects`: what Program Output draws, nothing without a renderer.
+fn drawn_effects(has_renderer: bool) -> Vec<String> {
+    let drawn: &[&str] = if has_renderer {
+        bridge_render::DRAWN_EFFECTS
+    } else {
+        &[]
+    };
+    drawn.iter().map(|&kind| kind.to_owned()).collect()
+}
+
 /// Whether Bridge advertises `recording`: Program is drawn (a renderer), `ffmpeg` is there with at
 /// least one working H.264 encoder, and the output is a real one. The simulated output pretends
 /// to publish and writes nothing, so it cannot record either.
@@ -1573,6 +1583,7 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
                 encoders: encoders.clone(),
                 features,
                 project_format_versions: bridge_project::SUPPORTED_FORMAT_VERSIONS.to_vec(),
+                effects: drawn_effects(renderer_info.is_some()),
                 renderer: renderer_info.clone(),
             },
             late_features,
@@ -1794,6 +1805,12 @@ impl PreviewWatch for LiveWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drawn_effects_are_listed_only_with_a_renderer() {
+        assert_eq!(drawn_effects(true), bridge_render::DRAWN_EFFECTS);
+        assert!(drawn_effects(false).is_empty());
+    }
 
     fn encoder(id: &str) -> EncoderInfo {
         bridge_encoder::info(bridge_encoder::spec(id).expect("known encoder"))
