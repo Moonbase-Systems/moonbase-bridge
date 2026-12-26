@@ -629,6 +629,8 @@ async function main() {
     if (bridge.exitCode === null && bridge.signalCode === null) bridge.kill('SIGKILL');
     console.log(`\nBridge log: ${log}`);
     for (const name of ['directors', 'data', 'state', 'config', 'assets', 'modules', 'logs', 'recordings']) rmSync(join(work, name), { recursive: true, force: true });
+    // Nothing of it is left to read when the report went elsewhere.
+    if (!out.startsWith(work)) rmSync(work, { recursive: true, force: true });
   }
 }
 
