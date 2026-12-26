@@ -442,12 +442,13 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 **Rules:**
 
 - **No page plays on an audio device.** Pages stay muted and the engine runs with `--disable-audio-output`. The switch `--mute-audio` is not used: with it CEF hands no sound over.
-- **The helper always sends what a page plays.** Bridge drops it when no channel lists the page, and while the page's picture is blocked: hidden, loading or reloading. Nothing has to be told to the helper when a channel is added.
+- **The helper always sends what a page plays.** Bridge drops it when no channel lists the page, and while the page's picture is blocked: hidden, loading or reloading.
+- **A page with a channel never pauses its sound.** The engine stops handing over the sound of a page 2 s after its last tone, and loses up to 0.1 s of the next one: the beginning of nearly every notification. So Bridge tells the helper which pages the mix listens to. Such a page plays a constant level of -68 dB, which the engine takes for sound and nobody can hear, and the helper takes it out again. The script that plays it runs in a world of its own, so the page does not see it and cannot stop it. It ends when the channel goes. The owner chose this on 26 December 2026; the first version left pages alone.
 - **The picture and the sound have the same key.** There is one page and not two. The mix holds the page whose sound it reads, as it does with a film, so the headphone output plays it also while nobody views Program. The copy of a scene that is only previewed is not in the mix.
 - **The helper is not trusted.** A packet has at most 100 ms; a longer or a cut one ends the helper. Samples outside -1 to 1 are limited and a value that is no number becomes silence.
 
 **Consequences:**
 
-- **The beginning after a silence is short.** The engine stops the sound of a page about 5 s after its last tone. The next one loses up to 0.1 s of its beginning (79 ms measured with a page that had made no sound before), and sounds after it are whole. Keeping the sound of every page running would need a script inside the user's pages, so Bridge does not do that.
+- **Cost.** The signal takes about 4 % of one core for each page with a channel. A page without one plays no signal.
 - **Windows stays silent.** WebView2 has no such interface. Whether the capture of a program's sound can replace it is not known yet.
 - **Still no H.264 and no AAC** in a page (ADR-022), so most MP4 files have neither picture nor sound there.

@@ -123,7 +123,7 @@ Tests in `linux/browser_rules_tests.rs`, all with the real engine and small site
 | Crash dumps | `a_crash_writes_and_sends_no_report` |
 | Logs | `the_log_holds_no_address` |
 
-Sound: `what_a_page_plays_reaches_the_mix_whole_and_with_its_picture` (level of both sides, no gap, time against the picture), `a_page_is_heard_from_the_moment_the_mix_listens`.
+Sound: `what_a_page_plays_reaches_the_mix_whole_and_with_its_picture` (level of both sides, no gap, time against the picture), `a_page_is_heard_from_the_moment_the_mix_listens`, `a_short_sound_after_a_long_silence_is_heard_from_its_beginning`, `a_page_that_reloads_keeps_the_beginning_of_its_sound`.
 
 Pictures, reloads, failures, the watchdog and an upgrade under a running Bridge: `linux/browser_tests.rs`. CI runs all of them but the one that measures 60 frames a second at 1920x1080, because its machines draw on a few slow cores. What needs no engine, such as the limits for what a helper may write and send, is in `linux/browser.rs`. A real Bridge from the outside: `just check-browser-linux` (with `--install` it downloads the engine into the running Bridge), and `av-check browser`.
 
@@ -152,7 +152,8 @@ On 25 December 2026, a PC with Arch, 32 threads, a GTX 1660 Ti and ffmpeg 9.1, r
 | What | Result |
 | --- | --- |
 | A real stream, page 640x360 | 60.0 different pictures a second at 60 fps, 30.0 at 30 fps, no gap over one frame. `av-check browser`: 47 of 47 at both |
-| Sound of a page, 26 December 2026 | 29 ms behind its picture in three runs. 921 ms of a first tone of 1000 ms heard, no gap and no change of level after its beginning |
+| Sound of a page, 26 December 2026 | 39 to 52 ms behind its picture in ten runs. A tone of 1000 ms is heard whole, and so are tones of 50 ms after 3 and 6 s of silence and a tone after 4 minutes. No gap and no change of level |
+| The signal that keeps the sound of a page coming (ADR-024), debug build | 3.7 % of one core for a page that stands still, which needs 0.1 % without it |
 | Colours and the half transparent patch | Within 2 levels of the expected value on the stream |
 | A page of 1920x1080, every pixel new with every frame | 58.8 and 59.5 pictures a second in two runs; 51 in a run with the computer busier |
 | The engine for that page | 72 to 84 % of one core, 372 to 380 MB in 11 processes. Bridge itself 39 to 44 % and 261 to 266 MB, with a viewer of `program.mjpeg` |

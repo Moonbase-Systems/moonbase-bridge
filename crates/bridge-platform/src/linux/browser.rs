@@ -866,6 +866,8 @@ struct Page {
     /// The newest document seen.
     latest_navigation: u64,
     script: ScriptPing,
+    /// The helper was told that the mix listens to this page.
+    heard: bool,
 }
 
 struct Engine {
@@ -1322,6 +1324,7 @@ impl Engine {
                 paint_retry_at: None,
                 latest_navigation: 0,
                 script: ScriptPing::new(now, self.timing.script_every, self.timing.script_limit),
+                heard: false,
             },
         );
         // Else `tick` starts it.
@@ -1367,6 +1370,7 @@ impl Engine {
         let ready = helper.ready;
         if let Some(page) = self.pages.get_mut(&id) {
             page.helper = number;
+            page.heard = false;
             if !ready {
                 page.deadline = deadline + self.timing.start_limit;
             }
@@ -1420,8 +1424,15 @@ impl Engine {
         let mut lift = Vec::new();
         let mut reloads = Vec::new();
         let mut ask = Vec::new();
+        let mut listen = Vec::new();
         let verdict = self.settings.verdict.get();
         for (&id, page) in &mut self.pages {
+            if matches!(page.phase, Phase::Loading | Phase::Live) {
+                let heard = self.settings.sounds.page_target(&page.key).is_some();
+                if std::mem::replace(&mut page.heard, heard) != heard {
+                    listen.push(Order::Listen { page: id, on: heard });
+                }
+            }
             match page.phase {
                 Phase::Waiting if now >= page.start_at => match &verdict {
                     Some(Ok(())) => start.push(id),
@@ -1469,6 +1480,9 @@ impl Engine {
         }
         for id in lift {
             self.lift(id);
+        }
+        for order in listen {
+            self.send(&order);
         }
         for (id, question) in ask {
             self.send(&Order::Ask { page: id, question });

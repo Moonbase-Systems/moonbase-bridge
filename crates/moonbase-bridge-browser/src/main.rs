@@ -8,6 +8,7 @@
 //! - [`engine`]: the start, the main thread and the orders of Bridge.
 //! - [`page`]: one page: its pictures and its documents.
 //! - [`rules`]: what a page may do and may not do (docs/stage-10-browser.md).
+//! - [`signal`]: keeps the sound of a page coming while the page is silent.
 //! - [`check`]: `--check`, whether this computer can run the engine in its sandbox.
 
 #![cfg_attr(all(target_os = "linux", target_arch = "x86_64"), no_main)]
@@ -23,6 +24,8 @@ mod engine;
 mod page;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod rules;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod signal;
 
 /// The C entry point and not Rust's: the engine writes the kind of each of its processes over the
 /// arguments the system gave (`--type=renderer`), and needs them as they are for that.

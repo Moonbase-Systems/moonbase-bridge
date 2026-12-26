@@ -779,8 +779,7 @@ fn what_a_page_plays_reaches_the_mix_whole_and_with_its_picture() {
     assert!(matches!(*heard.live.status.borrow(), LiveStatus::Live));
     let (first, last) = heard.loud().expect("the page was heard");
     let length_ms = (last - first) / 48;
-    // The engine loses the beginning of the first sound after a silence: less than 100 ms.
-    assert!((900..=1005).contains(&length_ms), "{length_ms} ms of 1000 were heard");
+    assert!((998..=1002).contains(&length_ms), "{length_ms} ms of 1000 were heard");
 
     // In the middle nothing is missing and nothing was changed.
     let middle = &heard.frames[first + 9_600..first + 33_600];
@@ -809,6 +808,78 @@ fn what_a_page_plays_reaches_the_mix_whole_and_with_its_picture() {
     let late_ms = (i128::from(ends_ns) - 1_000_000_000 - i128::from(white)) / 1_000_000;
     println!("heard {length_ms} ms; the sound is {late_ms} ms behind the picture");
     assert!(late_ms.abs() <= 80, "the sound is {late_ms} ms behind the picture");
+}
+
+/// Notifications of 50 ms, each after a longer silence than the engine waits before it stops handing
+/// over sound. The page tries to be in the way of the signal that prevents that, and sees nothing of it.
+#[test]
+#[ignore = "needs the browser engine: just test-browser"]
+fn a_short_sound_after_a_long_silence_is_heard_from_its_beginning() {
+    const PINGS: &str = "const x=new AudioContext({sampleRate:48000});await x.resume();\
+        window.AudioContext=window.ConstantSourceNode=null;window.signal=1;await b('ready');\
+        const g=x.createGain();g.gain.value=.5;g.connect(x.destination);\
+        for(const s of[3,3,6]){await sleep(s*1000);const o=x.createOscillator();o.frequency.value=1000;o.connect(g);\
+        const t=x.currentTime;o.start(t);o.stop(t+.05)}\
+        await sleep(500);if(window.signal!==1)await b('changed');";
+    let rig = Rig::new(|path, _| (path == "/pings").then(|| page(PINGS)));
+    let key = rig.key(&rig.site.url("/pings"));
+    let opened = rig.open_key(&key);
+    opened.consumers(1);
+    wait_live(&opened);
+    // The mix comes after the page opened.
+    let mut heard = Heard::new(&rig, &key);
+    heard.listen(Duration::from_secs(13));
+    let mut pings: Vec<(usize, usize)> = Vec::new();
+    for (at, frame) in heard.frames.iter().enumerate() {
+        if frame[0].abs() > 0.01 {
+            match pings.last_mut() {
+                Some((_, last)) if at - *last < 4_800 => *last = at,
+                _ => pings.push((at, at)),
+            }
+        }
+    }
+    let lengths: Vec<usize> = pings.iter().map(|(first, last)| (last - first) / 48).collect();
+    println!("heard {lengths:?} ms of three times 50");
+    assert_eq!(lengths.len(), 3, "{lengths:?}");
+    assert!(lengths.iter().all(|length| (49..=51).contains(length)), "{lengths:?}");
+    // Between them the mix gets silence and nothing of the signal.
+    let between = &heard.frames[pings[0].1 + 480..pings[1].0 - 480];
+    assert!(
+        between
+            .iter()
+            .all(|frame| frame.iter().all(|side| side.abs() < f32::EPSILON)),
+        "not silent between two sounds"
+    );
+    assert!(rig.ran("done") && !rig.ran("changed"), "the page sees the signal");
+
+    // Nobody listens any more: the signal ends, and with it the work it makes.
+    drop(heard);
+    let paused = || log().contains("pauses");
+    assert!(!paused(), "it paused while the mix listened");
+    assert!(wait(Duration::from_secs(6), paused), "the signal goes on for nobody");
+}
+
+/// A page that reloads is heard as before, from its first sound on.
+#[test]
+#[ignore = "needs the browser engine: just test-browser"]
+fn a_page_that_reloads_keeps_the_beginning_of_its_sound() {
+    let rig = Rig::new(|path, _| (path == "/beeps").then(|| page(BEEPS)));
+    let key = BrowserKey {
+        refresh_on_activate: true,
+        ..rig.key(&rig.site.url("/beeps"))
+    };
+    let mut heard = Heard::new(&rig, &key);
+    let opened = rig.open_key(&key);
+    opened.consumers(1);
+    wait_live(&opened);
+    opened.consumers(0);
+    heard.listen(Duration::from_millis(300));
+    opened.consumers(1);
+    heard.frames.clear();
+    heard.listen(Duration::from_secs(4));
+    let (first, last) = heard.loud().expect("the page was heard");
+    let length_ms = (last - first) / 48;
+    assert!((998..=1002).contains(&length_ms), "{length_ms} ms of 1000 were heard");
 }
 
 /// A page without a channel in the mix plays for nobody, and one that gets a channel is heard from then

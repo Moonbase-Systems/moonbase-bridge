@@ -61,6 +61,12 @@ pub enum Order {
     Repaint {
         page: PageId,
     },
+    /// Whether the mix listens to the page. While it does, the page hands over its sound without a
+    /// pause, so no beginning is lost.
+    Listen {
+        page: PageId,
+        on: bool,
+    },
     /// Ask the page something; [`Report::Answer`] comes back when its script ran.
     Ask {
         page: PageId,
@@ -234,6 +240,7 @@ impl std::fmt::Debug for Order {
             Self::Close { page } => write!(formatter, "Close({page})"),
             Self::Release { page, slot } => write!(formatter, "Release({page}, {slot})"),
             Self::Repaint { page } => write!(formatter, "Repaint({page})"),
+            Self::Listen { page, on } => write!(formatter, "Listen({page}, {on})"),
             Self::Ask { page, question } => write!(formatter, "Ask({page}, {question:?})"),
             Self::Ping => formatter.write_str("Ping"),
             Self::Quit => formatter.write_str("Quit"),
