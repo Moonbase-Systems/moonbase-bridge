@@ -8,7 +8,8 @@
 //!
 //! What the page plays is taken from the engine before any audio device: [`AudioHandler`] gets it also
 //! from a page that is muted, and every page is. It goes to Bridge in packets of 10 ms. The engine
-//! begins to hand it over when the page is heard and stops some seconds after it fell silent.
+//! begins to hand it over when the page is heard, up to 0.1 s late, and stops two seconds after it fell
+//! silent. [`crate::signal`] keeps it going while the mix listens.
 //!
 //! What a document does is read from the developer tools protocol, inside this process: no port is
 //! opened. The messages of one page arrive in one order, so `DOMContentLoaded` always belongs to the
@@ -30,6 +31,7 @@ use serde_json::Value;
 
 use crate::engine::{Shared, page_closed, private_profile};
 use crate::rules;
+use crate::signal::{self, Signal};
 
 /// The most pictures a second the engine draws of one page.
 const FRAME_RATE: i32 = 60;
@@ -51,6 +53,7 @@ pub(crate) struct Page {
     documents: Mutex<Documents>,
     /// Channels of the sound the engine hands over now.
     channels: AtomicUsize,
+    signal: Mutex<Signal>,
 }
 
 #[derive(Debug)]
@@ -71,6 +74,17 @@ struct Documents {
     /// The message that switches the events on; the address is opened after its answer.
     setup: Option<(i32, String)>,
     asked: HashMap<i32, Question>,
+    listening: Listening,
+}
+
+/// The script that plays the signal of [`crate::signal`] in every document of the page.
+#[derive(Debug, Default)]
+struct Listening {
+    on: bool,
+    /// The message that added the script.
+    asked: Option<i32>,
+    /// What the engine calls the script.
+    script: Option<String>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -166,6 +180,7 @@ impl OpenPage {
             }),
             documents: Mutex::default(),
             channels: AtomicUsize::new(0),
+            signal: Mutex::default(),
         });
         let window = WindowInfo {
             bounds: whole(size),
@@ -238,6 +253,42 @@ impl OpenPage {
     pub(crate) fn repaint(&self) {
         if let Some(host) = self.browser.host() {
             host.invalidate(PaintElementType::VIEW);
+        }
+    }
+
+    /// Starts or ends the signal that keeps the sound of the page coming, in this document and in
+    /// every later one.
+    pub(crate) fn listen(&self, on: bool) {
+        let old = {
+            let listening = &mut lock(&self.page.documents).listening;
+            if listening.on == on {
+                return;
+            }
+            listening.on = on;
+            listening.asked = None;
+            listening.script.take()
+        };
+        if let Some(script) = old {
+            self.forget_script(&script);
+        }
+        let message = self.add_script(if on { signal::START } else { signal::STOP });
+        lock(&self.page.documents).listening.asked = message;
+    }
+
+    /// Runs `script` now and at the beginning of every later document, in a world of its own: the page
+    /// sees nothing of it.
+    fn add_script(&self, script: &str) -> Option<i32> {
+        let mut parameters = cef::dictionary_value_create()?;
+        parameters.set_string(Some(&"source".into()), Some(&script.into()));
+        parameters.set_string(Some(&"worldName".into()), Some(&signal::WORLD.into()));
+        parameters.set_bool(Some(&"runImmediately".into()), 1);
+        self.execute("Page.addScriptToEvaluateOnNewDocument", &mut parameters)
+    }
+
+    fn forget_script(&self, script: &str) {
+        if let Some(mut parameters) = cef::dictionary_value_create() {
+            parameters.set_string(Some(&"identifier".into()), Some(&script.into()));
+            self.execute("Page.removeScriptToEvaluateOnNewDocument", &mut parameters);
         }
     }
 
@@ -423,6 +474,13 @@ wrap_audio_handler! {
             self.page
                 .channels
                 .store(usize::try_from(channels).unwrap_or(0), Ordering::Relaxed);
+            let out = &self.page.shared.out;
+            out.log(Level::Debug, format!("the sound of page {} begins", self.page.id));
+        }
+
+        fn on_audio_stream_stopped(&self, _browser: Option<&mut Browser>) {
+            let out = &self.page.shared.out;
+            out.log(Level::Debug, format!("the sound of page {} pauses", self.page.id));
         }
 
         fn on_audio_stream_packet(
@@ -450,10 +508,12 @@ wrap_audio_handler! {
             // The packet is full now, so its first frame played its own length ago.
             let now_ns = u64::try_from(std::time::Duration::try_from(now).unwrap_or_default().as_nanos()).unwrap_or(0);
             let length_ns = frames as u64 * 1_000_000_000 / u64::from(SOUND_RATE);
+            let mut samples = interleaved(&planes);
+            lock(&self.page.signal).remove(&mut samples);
             self.page.shared.out.sound(&Sound {
                 page: self.page.id,
                 played_ns: now_ns.saturating_sub(length_ns),
-                samples: interleaved(&planes),
+                samples,
             });
         }
 
@@ -586,6 +646,11 @@ wrap_dev_tools_message_observer! {
                     .take_if(|(message, _)| *message == message_id)
                     .map(|(_, address)| address);
                 documents.awaited |= address.is_some();
+                if documents.listening.asked.take_if(|asked| *asked == message_id).is_some() {
+                    documents.listening.script = result
+                        .and_then(|result| serde_json::from_slice::<Value>(result).ok())
+                        .and_then(|result| Some(result.get("identifier")?.as_str()?.to_owned()));
+                }
                 (address, documents.asked.remove(&message_id))
             };
             if let Some(address) = address {

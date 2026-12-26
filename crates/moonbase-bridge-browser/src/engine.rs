@@ -265,6 +265,7 @@ fn obey(order: Order, memory: Option<OwnedFd>, shared: &Shared) {
         Order::Close { page } => with_page(page, OpenPage::close),
         Order::Release { page, slot } => with_page(page, |page| page.release(slot)),
         Order::Repaint { page } => with_page(page, OpenPage::repaint),
+        Order::Listen { page, on } => with_page(page, |page| page.listen(on)),
         Order::Ask { page, question } => with_page(page, |page| page.ask(question)),
         Order::Ping => shared.out.tell(&Report::Pong),
         Order::Quit => {
