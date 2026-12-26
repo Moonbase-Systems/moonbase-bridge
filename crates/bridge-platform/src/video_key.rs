@@ -107,11 +107,12 @@ pub fn film_key(project: &Project, source: &Source) -> Option<VideoKey> {
     }
 }
 
-/// Whether a mixer channel can carry the source: a video, or an animation that is a video file.
+/// Whether a mixer channel can carry the sound of what the source shows: a video, an animation that is a
+/// video file, or a web page.
 /// A picture sequence (GIF, WebP, APNG) has no sound.
 pub fn is_visual_source(source: &Source) -> bool {
     match &source.kind {
-        SourceKind::Video(_) => true,
+        SourceKind::Video(_) | SourceKind::Browser(_) => true,
         SourceKind::Animation(animation) => animation.media_kind == MediaKind::Video,
         _ => false,
     }

@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bridge_pages::frames::FrameStore;
-use bridge_pages::wire::{Channel, Level, LoadFailure, Order, PageId, Report};
+use bridge_pages::wire::{Channel, Level, LoadFailure, Order, PageId, Report, Sound};
 use bridge_project::address_origin;
 use cef::rc::Rc as _;
 use cef::{
@@ -43,6 +43,11 @@ impl Outbox {
     /// Tells Bridge without waiting for it. `false` when there is no room.
     pub(crate) fn try_tell(&self, report: &Report) -> bool {
         self.0.send(report, None).is_ok()
+    }
+
+    /// Hands over what a page plays. Lost when there is no room: sound that is late is of no use.
+    pub(crate) fn sound(&self, sound: &Sound) {
+        let _ = self.0.send_sound(sound);
     }
 
     pub(crate) fn log(&self, level: Level, text: impl Into<String>) {

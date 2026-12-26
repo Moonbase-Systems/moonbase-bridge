@@ -61,7 +61,7 @@ Outside `crates/`:
 | Frame rate of screen capture | `bridge-platform/src/capture_pace.rs` | [stage-8-devices.md](./stage-8-devices.md), last section |
 | Layout must match the editor | `bridge-render/src/{layout,geometry,order}.rs` | [stage-7-render.md](./stage-7-render.md), ADR-011 |
 | Sound and picture apart | `bridge-encoder/src/avsync.rs`, `bridge-audio/src/pcm.rs` | [stage-9-audio.md](./stage-9-audio.md), step K |
-| Sound of a film, pause, restart | `bridge-platform/src/{film,video_sound,video_key}.rs` | [stage-10-visual-audio.md](./stage-10-visual-audio.md) |
+| Sound of a film, pause, restart | `bridge-platform/src/{film,visual_sound,video_key}.rs` | [stage-10-visual-audio.md](./stage-10-visual-audio.md) |
 | A page on Program | `bridge-platform/src/windows/browser*.rs`, on Linux `src/linux/browser.rs` and `moonbase-bridge-browser/` | [stage-10-browser.md](./stage-10-browser.md), ADR-014, ADR-022 |
 | Stream address, key, failure reasons | `bridge-encoder/src/{target,classify,output}.rs` | [stage-6-encoder.md](./stage-6-encoder.md) |
 | Recording folder, disk space | `bridge-encoder/src/{recorder,recording_file,disk}.rs` | [stage-10-recording.md](./stage-10-recording.md), ADR-013 |

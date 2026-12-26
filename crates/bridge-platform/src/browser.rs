@@ -4,11 +4,14 @@
 //! than scheme and host: not `Debug`, not an error, not a log line.
 
 use std::fmt;
+use std::sync::{Arc, OnceLock};
 
+use bridge_contract::SourceId;
 use bridge_pages::is_page_address;
-use bridge_project::BrowserSource;
+use bridge_project::{BrowserSource, Project, Scene, SourceKind};
 
 use crate::live::LiveError;
+use crate::visual_sound::VisualSounds;
 
 pub use bridge_contract::source_error_code::{BROWSER_CRASHED, PAGE_FAILED};
 pub use bridge_pages::{AddressError, MAX_ADDRESS_LEN, PageAddress, check_address, check_frame_address};
@@ -69,6 +72,27 @@ pub struct BrowserSettings {
     pub data_folder: std::path::PathBuf,
     /// The port Bridge listens on. The page rules (S4) keep pages away from it.
     pub bridge_port: u16,
+    /// Where the sound of the pages goes. On Windows nothing writes there: `WebView2` hands no sound
+    /// over.
+    pub sounds: VisualSounds,
+}
+
+/// Whether pages have sound, for the mix: filled with the port Bridge listens on, which
+/// [`BrowserKey::new`] needs, when the engine that hands the sound over is there. Never emptied.
+/// Clones share it.
+#[derive(Debug, Clone, Default)]
+pub struct PageSound(Arc<OnceLock<u16>>);
+
+impl PageSound {
+    /// Pages have sound from now on.
+    pub fn turn_on(&self, bridge_port: u16) {
+        let _ = self.0.set(bridge_port);
+    }
+
+    /// The port of Bridge, or `None` while pages have no sound.
+    pub fn port(&self) -> Option<u16> {
+        self.0.get().copied()
+    }
 }
 
 /// The size of the page in pixels. Studio's `browserPageViewport`: an address with the default
@@ -152,6 +176,52 @@ impl BrowserKey {
         }
         Ok(())
     }
+}
+
+/// The page a browser source of `project` shows, or why it cannot be opened. `None` when it has no
+/// address. The renderer and the mix both take the key from here: with a key that differed, the sound
+/// would be that of another page.
+pub fn page_key(project: &Project, source: &BrowserSource, bridge_port: u16) -> Option<Result<BrowserKey, LiveError>> {
+    let output = &project.settings.output_profile;
+    let output = (whole_pixels(output.width), whole_pixels(output.height));
+    let key = BrowserKey::new(source, output, bridge_port)?;
+    Some(
+        key.map_err(|error| LiveError {
+            code: PAGE_FAILED,
+            message: error.to_string(),
+        })
+        // A page too large is refused here, so that no session is opened and retried every 2 s.
+        .and_then(|key| key.check_size().map(|()| key)),
+    )
+}
+
+/// The page of the browser source `source_id` while a visible element of `scene` shows it.
+pub fn scene_page_key(
+    project: &Project,
+    scene: &Scene,
+    source_id: &SourceId,
+    bridge_port: u16,
+) -> Option<Result<BrowserKey, LiveError>> {
+    let SourceKind::Browser(source) = &project.source(source_id)?.kind else {
+        return None;
+    };
+    let shown = scene
+        .elements
+        .iter()
+        .any(|element| element.visibility && element.source_id() == Some(source_id));
+    shown.then(|| page_key(project, source, bridge_port)).flatten()
+}
+
+/// A size of the output frame in whole pixels.
+fn whole_pixels(value: f64) -> u32 {
+    // The clamp keeps the cast exact.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let whole = if value.is_finite() {
+        value.round().clamp(0.0, f64::from(u32::MAX)) as u32
+    } else {
+        0
+    };
+    whole
 }
 
 /// What a `ProcessFailed` event of the browser engine means for the page. `kind` is the value of

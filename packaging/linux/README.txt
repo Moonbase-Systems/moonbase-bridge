@@ -90,8 +90,8 @@ Install
 Web pages (the "Browser" source, x64 processors only)
 
 The engine of web pages is not in the package. Bridge downloads it when you ask for it in Studio:
-340 MB to download, 330 MB on disk (~/.local/share/moonbase/bridge/modules). A page has no sound and
-plays no H.264 or AAC. install.sh says which system libraries the engine lacks.
+340 MB to download, 330 MB on disk (~/.local/share/moonbase/bridge/modules). The sound of a page
+goes to the mixer of Studio. A page plays no H.264 or AAC. install.sh says which system libraries the engine lacks.
 
 A downloaded engine updates by itself, never during a stream or a recording. Once a day Bridge asks
 GitHub for a new version, and GitHub sees your IP address and the Bridge version. In Studio (Packages

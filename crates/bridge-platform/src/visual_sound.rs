@@ -1,19 +1,20 @@
-//! Where the sound of a video decoder goes.
+//! Where the sound of a film or a web page goes.
 //!
-//! A video that plays with sound is one `ffmpeg` that decodes picture and sound together, so the
-//! decoder lives in the video session of `bridge-encoder`, and the mixer reads the sound as an
-//! audio session. [`VideoSounds`] joins the two. Opening the audio session of an
-//! [`AudioKey::Video`] only registers its sink under the [`VideoKey`] ([`VideoSoundSessions`]).
-//! The decoder looks the sink up and writes the sound into it. Dropping the audio session removes
-//! the sink. With no sink the decoder still plays the picture and drops the sound.
+//! The picture and the sound of a film come out of one `ffmpeg`, so its decoder lives in the video
+//! session of `bridge-encoder`; a page lives in the browser engine. The mixer reads the sound of both
+//! as an audio session, and [`VisualSounds`] joins the two. Opening the audio session of an
+//! [`AudioKey::Video`] or an [`AudioKey::Page`] only registers its sink under the key of the picture
+//! ([`VisualSoundSessions`]). Whoever makes the picture looks the sink up and writes the sound into
+//! it. Dropping the audio session removes the sink. With no sink the picture still plays, and its
+//! sound is dropped.
 //!
-//! The mix also holds the picture of its film: while the mix reads the sound, the audio session
-//! subscribes to the same video session as the renderer (`SessionKey::Video` with the same
-//! [`VideoKey`]), so the decoder runs when the renderer sleeps. It is one session: the renderer
-//! joins and leaves it without a restart. The share ends as soon as the mix lets go of the key
-//! (not after the linger time), so a film nobody shows still pauses.
+//! The mix also holds the picture whose sound it reads: the audio session subscribes to the same
+//! picture session as the renderer (the same [`SessionKey`]), so the film decodes and the page stays
+//! on air when the renderer sleeps. It is one session: the renderer joins and leaves it without a
+//! restart. The share ends as soon as the mix lets go of the key (not after the linger time), so a
+//! film nobody shows still pauses.
 //!
-//! The registry never blocks the decoder or the mixer on each other.
+//! The registry never blocks the decoder, the engine or the mixer on each other.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use crate::audio_live::{AudioKey, AudioSink};
 use crate::audio_manager::{AudioSession, AudioSessionFactory};
+use crate::browser::BrowserKey;
 use crate::live::{LiveError, LiveStatus};
 use crate::manager::{SessionKey, SourceManager, Subscription};
 use crate::video::VideoKey;
@@ -33,7 +35,7 @@ struct Attached {
 
 #[derive(Debug, Default)]
 struct Inner {
-    sinks: Mutex<HashMap<VideoKey, Attached>>,
+    sinks: Mutex<HashMap<SessionKey, Attached>>,
     /// The last number handed out. A sink that is registered again gets a larger one.
     generation: AtomicU64,
     /// The source manager that opens the pictures. Weak: its sessions hold this registry.
@@ -41,21 +43,21 @@ struct Inner {
 }
 
 impl Inner {
-    fn lock(&self) -> MutexGuard<'_, HashMap<VideoKey, Attached>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<SessionKey, Attached>> {
         self.sinks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-/// The audio sinks that video decoders write their sound into, by key. Clones share the registry.
+/// The audio sinks that films and pages play into, by the key of their picture. Clones share the registry.
 #[derive(Clone, Default)]
-pub struct VideoSounds {
+pub struct VisualSounds {
     inner: Arc<Inner>,
 }
 
-impl std::fmt::Debug for VideoSounds {
+impl std::fmt::Debug for VisualSounds {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("VideoSounds")
+            .debug_struct("VisualSounds")
             .field("keys", &self.inner.lock().len())
             .finish()
     }
@@ -64,23 +66,23 @@ impl std::fmt::Debug for VideoSounds {
 /// The sink registered for a key, and which registration it is.
 #[derive(Debug, Clone)]
 pub struct SoundTarget {
-    /// Where the decoder writes: [`AudioSink::start`] opens its ring.
+    /// Where the sound is written: [`AudioSink::start`] opens its ring.
     pub sink: AudioSink,
-    /// Changes whenever a sink is registered for the key, so a decoder that wrote into the
+    /// Changes whenever a sink is registered for the key, so whoever wrote into the
     /// previous one knows to open the new one.
     pub generation: u64,
 }
 
-impl VideoSounds {
-    /// Says which source manager opens the pictures of videos. The mix subscribes there to the
-    /// film whose sound it reads, so the decoder runs without a consumer of the renderer.
+impl VisualSounds {
+    /// Says which source manager opens the pictures. The mix subscribes there to the
+    /// picture whose sound it reads, so it runs without a consumer of the renderer.
     pub fn set_pictures(&self, manager: &Arc<SourceManager>) {
         *self.inner.pictures.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(manager);
     }
 
-    /// Registers `sink` for `key`. A sink that was there before is replaced. The registration ends
+    /// Registers `sink` for the picture `key`. A sink that was there before is replaced. The registration ends
     /// when the returned guard is dropped.
-    pub fn attach(&self, key: VideoKey, sink: AudioSink) -> Attachment {
+    pub fn attach(&self, key: SessionKey, sink: AudioSink) -> Attachment {
         let generation = self.inner.generation.fetch_add(1, Ordering::Relaxed) + 1;
         self.inner.lock().insert(key.clone(), Attached { sink, generation });
         Attachment {
@@ -91,12 +93,21 @@ impl VideoSounds {
         }
     }
 
-    /// The sink registered for `key` now, if any. The scene preview's copy of a film never has
+    /// The sink registered for the film `key` now, if any. The scene preview's copy of a film never has
     /// one: its sound must not reach the mix.
     pub fn target(&self, key: &VideoKey) -> Option<SoundTarget> {
         if key.preview {
             return None;
         }
+        self.sink_of(&SessionKey::Video(key.clone()))
+    }
+
+    /// The sink registered for the page `key` now, if any.
+    pub fn page_target(&self, key: &BrowserKey) -> Option<SoundTarget> {
+        self.sink_of(&SessionKey::Browser(key.clone()))
+    }
+
+    fn sink_of(&self, key: &SessionKey) -> Option<SoundTarget> {
         self.inner.lock().get(key).map(|attached| SoundTarget {
             sink: attached.sink.clone(),
             generation: attached.generation,
@@ -118,9 +129,9 @@ impl VideoSounds {
 #[derive(Debug)]
 pub struct Attachment {
     inner: Arc<Inner>,
-    key: VideoKey,
+    key: SessionKey,
     generation: u64,
-    /// The picture of the film, held while the mix reads the sound.
+    /// The picture, held while the mix reads the sound.
     share: Mutex<Option<Subscription>>,
 }
 
@@ -149,40 +160,40 @@ impl AudioSession for Attachment {
                 .unwrap_or_else(PoisonError::into_inner)
                 .upgrade();
             // Never blocks: the manager thread opens the session.
-            *share = manager.map(|manager| manager.acquire(SessionKey::Video(self.key.clone())));
+            *share = manager.map(|manager| manager.acquire(self.key.clone()));
         }
     }
 }
 
-/// Opens the audio sessions of video decoders, and every other key with `inner`.
-pub struct VideoSoundSessions {
-    sounds: VideoSounds,
+/// Opens the audio sessions of films and pages, and every other key with `inner`.
+pub struct VisualSoundSessions {
+    sounds: VisualSounds,
     inner: Box<dyn AudioSessionFactory>,
 }
 
-impl std::fmt::Debug for VideoSoundSessions {
+impl std::fmt::Debug for VisualSoundSessions {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("VideoSoundSessions").finish_non_exhaustive()
+        formatter.debug_struct("VisualSoundSessions").finish_non_exhaustive()
     }
 }
 
-impl VideoSoundSessions {
-    /// Registers the sinks of [`AudioKey::Video`] sessions in `sounds`.
-    pub fn new(sounds: VideoSounds, inner: Box<dyn AudioSessionFactory>) -> Self {
+impl VisualSoundSessions {
+    /// Registers the sinks of [`AudioKey::Video`] and [`AudioKey::Page`] sessions in `sounds`.
+    pub fn new(sounds: VisualSounds, inner: Box<dyn AudioSessionFactory>) -> Self {
         Self { sounds, inner }
     }
 }
 
-impl AudioSessionFactory for VideoSoundSessions {
+impl AudioSessionFactory for VisualSoundSessions {
     fn open(&self, key: &AudioKey, sink: AudioSink) -> Result<Box<dyn AudioSession>, LiveError> {
-        match key {
-            AudioKey::Video(video) => {
-                // The decoder starts the ring and says `Live` with its first packet.
-                sink.set_status(LiveStatus::Starting);
-                Ok(Box::new(self.sounds.attach(video.clone(), sink)))
-            }
-            other => self.inner.open(other, sink),
-        }
+        let picture = match key {
+            AudioKey::Video(film) => SessionKey::Video(film.clone()),
+            AudioKey::Page(page) => SessionKey::Browser(page.clone()),
+            other => return self.inner.open(other, sink),
+        };
+        // The one who plays starts the ring and says `Live` with the first packet.
+        sink.set_status(LiveStatus::Starting);
+        Ok(Box::new(self.sounds.attach(picture, sink)))
     }
 }
 
@@ -212,10 +223,10 @@ mod tests {
 
     #[test]
     fn the_sink_is_there_while_the_attachment_lives() {
-        let sounds = VideoSounds::default();
+        let sounds = VisualSounds::default();
         assert!(sounds.target(&key("a")).is_none());
         let (sink, live) = AudioSink::new();
-        let attachment = sounds.attach(key("a"), sink);
+        let attachment = sounds.attach(SessionKey::Video(key("a")), sink);
         let target = sounds.target(&key("a")).expect("a sink");
         // The decoder writes into the sink and the mixer reads what it wrote.
         let mut writer = target.sink.start(AudioFormat::new(48_000, 2).expect("format"));
@@ -231,9 +242,9 @@ mod tests {
     /// has a sink.
     #[test]
     fn the_preview_copy_of_a_film_never_has_a_sink() {
-        let sounds = VideoSounds::default();
+        let sounds = VisualSounds::default();
         let (sink, _live) = AudioSink::new();
-        let _attachment = sounds.attach(key("a"), sink);
+        let _attachment = sounds.attach(SessionKey::Video(key("a")), sink);
         assert!(sounds.target(&key("a")).is_some());
         assert!(sounds.target(&key("a").for_preview()).is_none());
         let (sink, _live) = AudioSink::new();
@@ -241,19 +252,19 @@ mod tests {
             preview: true,
             ..key("a")
         };
-        let _attachment = sounds.attach(preview.clone(), sink);
+        let _attachment = sounds.attach(SessionKey::Video(preview.clone()), sink);
         assert!(sounds.target(&preview).is_none());
     }
 
     #[test]
     fn a_new_attachment_gets_a_new_number_and_the_old_sink_is_gone() {
-        let sounds = VideoSounds::default();
+        let sounds = VisualSounds::default();
         let (first_sink, _first) = AudioSink::new();
-        let first = sounds.attach(key("a"), first_sink);
+        let first = sounds.attach(SessionKey::Video(key("a")), first_sink);
         let before = sounds.target(&key("a")).expect("a sink").generation;
         drop(first);
         let (second_sink, second_live) = AudioSink::new();
-        let second = sounds.attach(key("a"), second_sink);
+        let second = sounds.attach(SessionKey::Video(key("a")), second_sink);
         let after = sounds.target(&key("a")).expect("a sink");
         assert_ne!(before, after.generation);
         // It is the new sink: what the decoder writes reaches the new session.
@@ -268,11 +279,11 @@ mod tests {
 
     #[test]
     fn an_old_attachment_that_is_dropped_late_leaves_the_new_sink_alone() {
-        let sounds = VideoSounds::default();
+        let sounds = VisualSounds::default();
         let (old_sink, _old) = AudioSink::new();
-        let old = sounds.attach(key("a"), old_sink);
+        let old = sounds.attach(SessionKey::Video(key("a")), old_sink);
         let (new_sink, _new) = AudioSink::new();
-        let new = sounds.attach(key("a"), new_sink);
+        let new = sounds.attach(SessionKey::Video(key("a")), new_sink);
         let generation = sounds.target(&key("a")).expect("a sink").generation;
         drop(old);
         assert_eq!(sounds.target(&key("a")).expect("the new sink").generation, generation);
@@ -282,9 +293,9 @@ mod tests {
 
     #[test]
     fn closing_and_reopening_an_audio_session_registers_a_new_sink() {
-        let sounds = VideoSounds::default();
+        let sounds = VisualSounds::default();
         let manager = AudioManager::manual(
-            Box::new(VideoSoundSessions::new(sounds.clone(), Box::new(NoAudioSessions))),
+            Box::new(VisualSoundSessions::new(sounds.clone(), Box::new(NoAudioSessions))),
             std::time::Duration::from_secs(10),
             std::time::Duration::from_secs(2),
         );
@@ -336,6 +347,7 @@ mod tests {
         pictures: Arc<SourceManager>,
         counted: Arc<Counted>,
         audio: AudioManager,
+        sounds: VisualSounds,
     }
 
     fn rig() -> Rig {
@@ -345,10 +357,10 @@ mod tests {
             std::time::Duration::from_secs(10),
             std::time::Duration::from_secs(2),
         ));
-        let sounds = VideoSounds::default();
+        let sounds = VisualSounds::default();
         sounds.set_pictures(&pictures);
         let audio = AudioManager::manual(
-            Box::new(VideoSoundSessions::new(sounds, Box::new(NoAudioSessions))),
+            Box::new(VisualSoundSessions::new(sounds.clone(), Box::new(NoAudioSessions))),
             std::time::Duration::from_secs(10),
             std::time::Duration::from_secs(2),
         );
@@ -356,6 +368,7 @@ mod tests {
             pictures,
             counted,
             audio,
+            sounds,
         }
     }
 
@@ -392,10 +405,33 @@ mod tests {
     }
 
     #[test]
+    fn a_page_has_its_own_sink_and_is_held_like_a_film() {
+        let page = BrowserKey {
+            url: crate::check_address("http://127.0.0.1:2/", 1).expect("address"),
+            width: 4,
+            height: 2,
+            refresh_on_activate: false,
+            interval_ms: None,
+            bypass_cache: false,
+        };
+        let rig = rig();
+        let sound = rig.audio.acquire(AudioKey::Page(page.clone()));
+        rig.audio.sweep(std::time::Instant::now());
+        rig.pictures.sweep(std::time::Instant::now());
+        assert_eq!(consumers(&rig), 1, "the mix alone keeps the page on air");
+        assert!(rig.sounds.page_target(&page).is_some());
+        assert!(rig.sounds.target(&key("a")).is_none());
+        let other = BrowserKey { width: 5, ..page };
+        assert!(rig.sounds.page_target(&other).is_none());
+        drop(sound);
+        assert_eq!(consumers(&rig), 0);
+    }
+
+    #[test]
     fn a_film_with_no_pictures_to_hold_still_registers_its_sound() {
-        let sounds = VideoSounds::default();
+        let sounds = VisualSounds::default();
         let audio = AudioManager::manual(
-            Box::new(VideoSoundSessions::new(sounds.clone(), Box::new(NoAudioSessions))),
+            Box::new(VisualSoundSessions::new(sounds.clone(), Box::new(NoAudioSessions))),
             std::time::Duration::from_secs(10),
             std::time::Duration::from_secs(2),
         );
@@ -407,7 +443,7 @@ mod tests {
 
     #[test]
     fn other_keys_go_to_the_factory_behind() {
-        let sessions = VideoSoundSessions::new(VideoSounds::default(), Box::new(NoAudioSessions));
+        let sessions = VisualSoundSessions::new(VisualSounds::default(), Box::new(NoAudioSessions));
         let (sink, _live) = AudioSink::new();
         assert!(sessions.open(&AudioKey::System, sink).is_err());
     }

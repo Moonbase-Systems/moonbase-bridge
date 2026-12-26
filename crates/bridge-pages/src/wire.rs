@@ -1,7 +1,8 @@
 //! What Bridge and `moonbase-bridge-browser` say to each other.
 //!
 //! One socket of the kind `SOCK_SEQPACKET`: a message is one packet of JSON, and an [`Order::Open`]
-//! carries the shared memory of its page beside it. The helper gets its end as standard input, so
+//! carries the shared memory of its page beside it. The only message that is not JSON is [`Sound`]:
+//! a hundred a second for a page that plays. The helper gets its end as standard input, so
 //! its command line and its environment hold nothing about the pages. The end of either process
 //! closes the socket, and the other side sees it.
 //!
@@ -142,6 +143,76 @@ pub enum Report {
     },
 }
 
+/// Frames of [`Sound`] a second.
+pub const SOUND_RATE: u32 = 48_000;
+/// Samples of one frame: left and right.
+pub const SOUND_CHANNELS: usize = 2;
+/// The most frames in one [`Sound`]: 100 ms.
+pub const MAX_SOUND_FRAMES: usize = 4800;
+
+/// What a page plays, from the helper to Bridge.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sound {
+    pub page: PageId,
+    /// When the first frame played, on the monotonic clock of the system in nanoseconds.
+    pub played_ns: u64,
+    /// Left and right by turns.
+    pub samples: Vec<f32>,
+}
+
+/// Begins a [`Sound`]. No JSON begins with it.
+const SOUND_MARK: u8 = 0;
+/// The mark, the page and the time.
+const SOUND_HEAD: usize = 1 + 8 + 8;
+
+impl Sound {
+    fn to_bytes(&self) -> io::Result<Vec<u8>> {
+        if self.samples.len() > MAX_SOUND_FRAMES * SOUND_CHANNELS {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the sound is too long"));
+        }
+        let mut bytes = Vec::with_capacity(SOUND_HEAD + self.samples.len() * 4);
+        bytes.push(SOUND_MARK);
+        bytes.extend(self.page.to_le_bytes());
+        bytes.extend(self.played_ns.to_le_bytes());
+        bytes.extend(self.samples.iter().flat_map(|sample| sample.to_le_bytes()));
+        Ok(bytes)
+    }
+
+    /// `None` when it is cut or too long.
+    fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (head, samples) = bytes.split_at_checked(SOUND_HEAD)?;
+        let number = |at: usize| Some(u64::from_le_bytes(head.get(at..at + 8)?.try_into().ok()?));
+        let (samples, rest) = samples.as_chunks::<4>();
+        let whole = rest.is_empty()
+            && samples.len().is_multiple_of(SOUND_CHANNELS)
+            && samples.len() <= MAX_SOUND_FRAMES * SOUND_CHANNELS;
+        whole.then_some(Self {
+            page: number(1)?,
+            played_ns: number(9)?,
+            samples: samples.iter().map(|sample| f32::from_le_bytes(*sample)).collect(),
+        })
+    }
+}
+
+/// Left and right by turns, from one plane for each channel. A single channel is both sides, and of
+/// more than two the first two count.
+pub fn interleaved(planes: &[&[f32]]) -> Vec<f32> {
+    let (Some(left), Some(right)) = (planes.first(), planes.get(1).or(planes.first())) else {
+        return Vec::new();
+    };
+    left.iter()
+        .zip(*right)
+        .flat_map(|(left, right)| [*left, *right])
+        .collect()
+}
+
+/// What Bridge hears from the helper.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FromHelper {
+    Report(Report),
+    Sound(Sound),
+}
+
 /// How loud a [`Report::Log`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -194,7 +265,15 @@ impl Channel {
     }
 
     fn send_with<M: Serialize>(&self, message: &M, file: Option<BorrowedFd<'_>>, flags: SendFlags) -> io::Result<()> {
-        let bytes = serde_json::to_vec(message)?;
+        self.send_bytes(&serde_json::to_vec(message)?, file, flags)
+    }
+
+    /// Sends what a page plays. Never waits: with no room in the socket it is lost.
+    pub fn send_sound(&self, sound: &Sound) -> io::Result<()> {
+        self.send_bytes(&sound.to_bytes()?, None, SendFlags::DONTWAIT)
+    }
+
+    fn send_bytes(&self, bytes: &[u8], file: Option<BorrowedFd<'_>>, flags: SendFlags) -> io::Result<()> {
         if bytes.len() > MAX_MESSAGE {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "the message is too long"));
         }
@@ -207,7 +286,7 @@ impl Channel {
         rustix::io::retry_on_intr(|| {
             rustix::net::sendmsg(
                 &self.0,
-                &[IoSlice::new(&bytes)],
+                &[IoSlice::new(bytes)],
                 &mut beside,
                 flags | SendFlags::NOSIGNAL,
             )
@@ -217,6 +296,27 @@ impl Channel {
 
     /// The next message and the file that came with it. `None` when the other side is gone.
     pub fn receive<M: for<'de> Deserialize<'de>>(&self) -> io::Result<Option<(M, Option<OwnedFd>)>> {
+        self.receive_bytes()?
+            .map(|(bytes, file)| Ok((serde_json::from_slice(&bytes)?, file)))
+            .transpose()
+    }
+
+    /// The next message of the helper. `None` when it is gone.
+    pub fn receive_from_helper(&self) -> io::Result<Option<FromHelper>> {
+        let Some((bytes, _)) = self.receive_bytes()? else {
+            return Ok(None);
+        };
+        if bytes.first() == Some(&SOUND_MARK) {
+            let sound = Sound::from_bytes(&bytes);
+            return sound
+                .map(|sound| Some(FromHelper::Sound(sound)))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "a sound was cut"));
+        }
+        Ok(Some(FromHelper::Report(serde_json::from_slice(&bytes)?)))
+    }
+
+    /// The bytes of the next message, never none of them.
+    fn receive_bytes(&self) -> io::Result<Option<(Vec<u8>, Option<OwnedFd>)>> {
         let mut bytes = vec![0_u8; MAX_MESSAGE];
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
         let mut beside = RecvAncillaryBuffer::new(&mut space);
@@ -243,8 +343,8 @@ impl Channel {
         if received.flags.contains(ReturnFlags::TRUNC) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "a message was cut"));
         }
-        let message = serde_json::from_slice(&bytes[..received.bytes])?;
-        Ok(Some((message, file)))
+        bytes.truncate(received.bytes);
+        Ok(Some((bytes, file)))
     }
 
     /// Stops both directions: a thread that waits in [`Self::receive`] gets `None`.
@@ -340,6 +440,51 @@ mod tests {
             .find_map(|_| bridge.send(&Order::Ping, None).err())
             .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn sound_and_reports_arrive_in_their_order() {
+        let (bridge, helper) = Channel::pair().unwrap();
+        let sound = Sound {
+            page: u64::MAX,
+            played_ns: 1 << 60,
+            samples: vec![0.25; MAX_SOUND_FRAMES * SOUND_CHANNELS],
+        };
+        helper.send_waiting(&Report::Ready).unwrap();
+        helper.send_sound(&sound).unwrap();
+        helper.send_waiting(&Report::Pong).unwrap();
+        let next = || bridge.receive_from_helper().unwrap().unwrap();
+        assert_eq!(next(), FromHelper::Report(Report::Ready));
+        assert_eq!(next(), FromHelper::Sound(sound.clone()));
+        assert_eq!(next(), FromHelper::Report(Report::Pong));
+        let longer = Sound {
+            samples: vec![0.0; (MAX_SOUND_FRAMES + 1) * SOUND_CHANNELS],
+            ..sound
+        };
+        assert!(helper.send_sound(&longer).is_err());
+        drop(helper);
+        assert_eq!(bridge.receive_from_helper().unwrap(), None);
+    }
+
+    #[test]
+    fn one_channel_is_both_sides_and_two_go_by_turns() {
+        assert_eq!(interleaved(&[&[0.1, 0.2]]), [0.1, 0.1, 0.2, 0.2]);
+        assert_eq!(interleaved(&[&[0.1, 0.2], &[0.3, 0.4]]), [0.1, 0.3, 0.2, 0.4]);
+        assert!(interleaved(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_sound_that_is_cut_is_refused() {
+        let sound = Sound {
+            page: 3,
+            played_ns: 5,
+            samples: vec![1.0, -1.0],
+        };
+        let bytes = sound.to_bytes().unwrap();
+        assert_eq!(Sound::from_bytes(&bytes), Some(sound));
+        for length in [0, 1, SOUND_HEAD - 1, SOUND_HEAD + 3, SOUND_HEAD + 4] {
+            assert_eq!(Sound::from_bytes(&bytes[..length]), None, "{length}");
+        }
     }
 
     #[test]

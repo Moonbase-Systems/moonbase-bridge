@@ -8,9 +8,12 @@ use std::time::{Duration, Instant};
 use rustix::process::Signal;
 
 use super::browser::Timing;
-use super::browser_rig::{Opened, Ports, Reply, Rig, bgra, descendants, log, renderers, runs, signal, wait};
+use super::browser_rig::{Opened, Ports, Reply, Rig, bgra, descendants, log, page, renderers, runs, signal, wait};
+use crate::audio_live::{AudioLive, AudioReader, AudioSink};
 use crate::browser::{BROWSER_CRASHED, BrowserKey, PAGE_FAILED};
 use crate::live::{CapturePath, CpuReason, LiveSink, LiveStatus};
+use crate::manager::SessionKey;
+use crate::visual_sound::Attachment;
 
 // ---- pages
 
@@ -145,6 +148,23 @@ fn a_page_delivers_its_colours_and_its_transparency() {
         assert!(near(got, expected, 1), "at {x}: {got:?}, expected {expected:?}");
     }
     assert_eq!(*page.source.path.borrow(), CapturePath::Cpu(CpuReason::GpuPathDisabled));
+}
+
+/// The engine begins with a white picture. On Program that would be a flash over the whole scene.
+#[test]
+#[ignore = "needs the browser engine: just test-browser"]
+fn a_page_that_opens_shows_no_white_first() {
+    let rig = Rig::new(|path, _| (path == "/clear").then(|| Reply::html("<!doctype html><body>")));
+    for _ in 0..5 {
+        let page = rig.open("/clear");
+        page.consumers(1);
+        wait_live(&page);
+        let end = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < end {
+            assert_eq!(page.pixel(100, 50), Some(NOTHING));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 #[test]
@@ -668,4 +688,165 @@ fn an_animated_page_delivers_sixty_frames_a_second() {
     let rate = f64::from(frames) / start.elapsed().as_secs_f64();
     println!("MEASURED {rate:.1} different frames a second at 1920x1080, longest gap {longest:?}");
     assert!(rate >= 57.0, "{rate:.1} frames a second");
+}
+
+// ---- sound
+
+/// What the mix would hear of one page, with the time each frame played.
+struct Heard {
+    _attachment: Attachment,
+    live: AudioLive,
+    reader: Option<AudioReader>,
+    frames: Vec<[f32; 2]>,
+    /// When the first of `frames` played, on the media clock.
+    begins_ns: Option<u64>,
+}
+
+impl Heard {
+    fn new(rig: &Rig, key: &BrowserKey) -> Self {
+        let (sink, live) = AudioSink::new();
+        Self {
+            _attachment: rig.sounds.attach(SessionKey::Browser(key.clone()), sink),
+            live,
+            reader: None,
+            frames: Vec::new(),
+            begins_ns: None,
+        }
+    }
+
+    fn listen(&mut self, time: Duration) {
+        let end = Instant::now() + time;
+        while Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(2));
+            if let Some(reader) = self.live.take_reader() {
+                self.reader = Some(reader);
+            }
+            let Some(reader) = &mut self.reader else {
+                continue;
+            };
+            let mut samples = vec![0.0; reader.available_frames() * 2];
+            let read = reader.read(&mut samples);
+            assert_eq!(read * 2, samples.len());
+            if read > 0 && self.begins_ns.is_none() {
+                let length = read as u64 * 1_000_000_000 / 48_000;
+                self.begins_ns = reader.last_packet_end_ns().map(|end| end - length);
+            }
+            self.frames.extend(samples.as_chunks::<2>().0.iter().copied());
+        }
+    }
+
+    /// Where the page is heard: the first and the last frame.
+    fn loud(&self) -> Option<(usize, usize)> {
+        let loud = |frame: &[f32; 2]| frame[0].abs() > 0.01;
+        Some((self.frames.iter().position(loud)?, self.frames.iter().rposition(loud)?))
+    }
+}
+
+/// A page that plays 1 kHz for a second, half as loud on the right, and turns white when it begins.
+/// The tests open no audio device, so nobody hears it.
+const BEEPS: &str = "document.body.style.background='rgb(0,0,0)';\
+    const x=new AudioContext({sampleRate:48000});await x.resume();await sleep(1000);\
+    const o=x.createOscillator();o.frequency.value=1000;const m=x.createChannelMerger(2);\
+    for(const[i,v]of[[0,.5],[1,.25]]){const g=x.createGain();g.gain.value=v;o.connect(g);g.connect(m,0,i)}\
+    m.connect(x.destination);const t=x.currentTime;o.start(t);o.stop(t+1);\
+    document.body.style.background='rgb(255,255,255)';await sleep(1500);";
+
+#[test]
+#[ignore = "needs the browser engine: just test-browser"]
+fn what_a_page_plays_reaches_the_mix_whole_and_with_its_picture() {
+    let rig = Rig::new(|path, _| (path == "/beeps").then(|| page(BEEPS)));
+    let key = rig.key(&rig.site.url("/beeps"));
+    let mut heard = Heard::new(&rig, &key);
+    let opened = rig.open_key(&key);
+    opened.consumers(1);
+    let white = std::thread::scope(|scope| {
+        let frames = opened.source.frames.clone();
+        let watcher = scope.spawn(move || {
+            let mut white = None;
+            wait(Duration::from_secs(8), || {
+                white = frames
+                    .borrow()
+                    .as_ref()
+                    .filter(|frame| bgra(frame, 100, 50)[0] > 200)
+                    .map(|frame| frame.captured_ns);
+                white.is_some()
+            });
+            white.expect("the page turned white")
+        });
+        heard.listen(Duration::from_secs(5));
+        watcher.join().expect("the watcher")
+    });
+    assert!(matches!(*heard.live.status.borrow(), LiveStatus::Live));
+    let (first, last) = heard.loud().expect("the page was heard");
+    let length_ms = (last - first) / 48;
+    // The engine loses the beginning of the first sound after a silence: less than 100 ms.
+    assert!((900..=1005).contains(&length_ms), "{length_ms} ms of 1000 were heard");
+
+    // In the middle nothing is missing and nothing was changed.
+    let middle = &heard.frames[first + 9_600..first + 33_600];
+    let level = |side: usize| {
+        let sum: f64 = middle.iter().map(|frame| f64::from(frame[side]).powi(2)).sum();
+        (sum / 24_000.0).sqrt() * std::f64::consts::SQRT_2
+    };
+    assert!((level(0) - 0.5).abs() < 0.01, "left {}", level(0));
+    assert!((level(1) - 0.25).abs() < 0.01, "right {}", level(1));
+    let rising = middle
+        .windows(2)
+        .filter(|pair| pair[0][0] < 0.0 && pair[1][0] >= 0.0)
+        .count();
+    assert!(
+        (499..=501).contains(&rising),
+        "{rising} periods in half a second of 1 kHz"
+    );
+    let step = middle
+        .windows(2)
+        .map(|pair| (pair[1][0] - pair[0][0]).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(step < 0.07, "a jump of {step} inside the tone");
+
+    // The end is not cut, so the beginning is counted back from it.
+    let ends_ns = heard.begins_ns.expect("a time") + last as u64 * 1_000_000_000 / 48_000;
+    let late_ms = (i128::from(ends_ns) - 1_000_000_000 - i128::from(white)) / 1_000_000;
+    println!("heard {length_ms} ms; the sound is {late_ms} ms behind the picture");
+    assert!(late_ms.abs() <= 80, "the sound is {late_ms} ms behind the picture");
+}
+
+/// A page without a channel in the mix plays for nobody, and one that gets a channel is heard from then
+/// on.
+#[test]
+#[ignore = "needs the browser engine: just test-browser"]
+fn a_page_is_heard_from_the_moment_the_mix_listens() {
+    const HUMS: &str = "const x=new AudioContext();await x.resume();const o=x.createOscillator();\
+        const g=x.createGain();g.gain.value=.5;o.connect(g);g.connect(x.destination);o.start();await sleep(30000);";
+    let rig = Rig::new(|path, _| (path == "/hums").then(|| page(HUMS)));
+    let key = rig.key(&rig.site.url("/hums"));
+    let opened = rig.open_key(&key);
+    opened.consumers(1);
+    wait_live(&opened);
+    std::thread::sleep(Duration::from_secs(1));
+    for _ in 0..2 {
+        let mut heard = Heard::new(&rig, &key);
+        heard.listen(Duration::from_secs(1));
+        let (first, last) = heard.loud().expect("the page is heard");
+        assert!(first < 480, "it plays already: nothing is lost");
+        assert!(
+            (900..=1010).contains(&((last - first) / 48)),
+            "{} ms",
+            (last - first) / 48
+        );
+    }
+    // The page fails: no sound of it any more.
+    let mut heard = Heard::new(&rig, &key);
+    heard.listen(Duration::from_millis(300));
+    signal(rig.host().helper().expect("helper"), Signal::KILL);
+    assert!(wait(Duration::from_secs(5), || opened.failure_code().is_some()));
+    let before = heard.frames.len();
+    heard.listen(Duration::from_millis(300));
+    let after = heard.frames.len();
+    heard.listen(Duration::from_millis(500));
+    assert_eq!(
+        heard.frames.len(),
+        after,
+        "sound of a page that failed (before: {before})"
+    );
 }

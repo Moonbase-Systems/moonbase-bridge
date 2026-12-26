@@ -67,7 +67,7 @@ Bez nowego kodu realizatora. Warunek `cfg!(windows)` w `AudioSetup::new` (`main.
 - Ograniczenia: standardowe buildy CEF nie odtwarzają H.264 ani AAC. Ktoś musi śledzić wydania Chromium i podnosić przypiętą wersję.
 - Wymaga nowego ADR, bo ADR-014 na razie odrzuca CEF.
 
-**Zrobione 25 grudnia 2026** ([ADR-022](./decisions.md), [stage-10-browser.md](./stage-10-browser.md#on-linux)). Pakiet `browser` to 340 MB do pobrania i 330 MB na dysku, tylko x64. Strona nie ma dźwięku ani WebGL. Zostaje: przycisk w Studio, który pobiera pakiet `browser`, i próba na Ubuntu, które domyślnie nie pozwala na piaskownicę silnika.
+**Zrobione 25 grudnia 2026** ([ADR-022](./decisions.md), [stage-10-browser.md](./stage-10-browser.md#on-linux)). Pakiet `browser` to 340 MB do pobrania i 330 MB na dysku, tylko x64. Strona nie ma WebGL. Jej dźwięk jest w miksie od 26 grudnia ([ADR-024](./decisions.md)). Zostaje: przycisk w Studio, który pobiera pakiet `browser`, i próba na Ubuntu, które domyślnie nie pozwala na piaskownicę silnika.
 
 ## Zanim zaczniesz
 

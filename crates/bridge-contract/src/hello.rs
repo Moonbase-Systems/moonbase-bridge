@@ -81,8 +81,14 @@ pub const FEATURE_MEDIA_CONTROL: &str = "media_control";
 
 /// `capabilities.features` value: a `browser` source shows its page on Program. Bridge advertises it
 /// with a renderer and the `WebView2` runtime of Windows. Without it a browser source is reported as
-/// `unsupported`. The page has no sound yet (a later `browser_audio`). Added in 1.14.
+/// `unsupported`. Its sound is [`FEATURE_BROWSER_AUDIO`]. Added in 1.14.
 pub const FEATURE_BROWSER_SOURCE: &str = "browser_source";
+
+/// `capabilities.features` value: a mixer channel may list a `browser` source, and Bridge plays the sound
+/// of its page. It plays while a visible element of the Program scene shows the source, as with
+/// [`FEATURE_VISUAL_AUDIO`]. Sent only with `browser_source` and `audio_mix`, and only on Linux: the
+/// engine of Windows hands no sound over, and its pages are silent. Added in 1.25.
+pub const FEATURE_BROWSER_AUDIO: &str = "browser_audio";
 
 /// `capabilities.features` value: `director.setMode` works and `director.state` is sent. The
 /// director picks the Program scene from the microphone levels. Sent only with `audio_mix`.

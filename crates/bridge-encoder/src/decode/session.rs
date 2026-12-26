@@ -17,7 +17,7 @@ use bridge_contract::source_error_code;
 use bridge_platform::{
     AudioFormat, AudioWriter, CapturePath, CpuReason, FilmAction, FilmHold, FilmRun, FilmShared, FramePixels,
     LiveError, LiveSink, LiveStatus, MediaClock, PixelFormat, Plane, Session, SessionFactory, SessionKey, TickHint,
-    VideoFrame, VideoKey, VideoSounds,
+    VideoFrame, VideoKey, VisualSounds,
 };
 
 use super::args::{decode_args_for, streams_loop};
@@ -75,7 +75,7 @@ pub struct VideoSessions {
     ffmpeg: Option<PathBuf>,
     inner: Box<dyn SessionFactory>,
     library: Arc<Library>,
-    sounds: Option<VideoSounds>,
+    sounds: Option<VisualSounds>,
 }
 
 impl std::fmt::Debug for VideoSessions {
@@ -112,7 +112,7 @@ impl VideoSessions {
     /// Decodes the sound of videos whose key asks for it (`VideoKey::sound`) and writes it to the
     /// sinks registered in `sounds`. Without this, every video plays without sound.
     #[must_use]
-    pub fn with_sounds(mut self, sounds: VideoSounds) -> Self {
+    pub fn with_sounds(mut self, sounds: VisualSounds) -> Self {
         self.sounds = Some(sounds);
         self
     }
@@ -176,7 +176,7 @@ impl SessionFactory for VideoSessions {
 
 /// The mix reads the sound of this film and reports a failed decoder to Studio, also when the
 /// renderer sleeps: it hears of the failure on the sink of its sound.
-fn tell_the_mix(sounds: Option<&VideoSounds>, key: &VideoKey, error: &LiveError) {
+fn tell_the_mix(sounds: Option<&VisualSounds>, key: &VideoKey, error: &LiveError) {
     if let Some(target) = sounds.and_then(|sounds| sounds.target(key)) {
         target.sink.set_status(LiveStatus::Failed(error.clone()));
     }
@@ -399,7 +399,7 @@ struct Player {
     library: Arc<Library>,
     control: Arc<Control>,
     /// Where the sound of this key goes, when the session plays sound at all.
-    sounds: Option<VideoSounds>,
+    sounds: Option<VisualSounds>,
     /// The ring the sound goes into. It stays over runs, like the one of an audio file.
     sound_out: Mutex<Option<SoundOut>>,
     /// The measurement of the loop period that this session runs, if it does. Dropping it ends

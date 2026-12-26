@@ -280,6 +280,7 @@ impl Rig {
             BrowserSettings {
                 data_folder: folder.clone(),
                 bridge_port,
+                sounds: crate::VisualSounds::default(),
             },
             timing,
         )
@@ -303,6 +304,7 @@ impl Rig {
                 BrowserSettings {
                     data_folder: self.folder.clone(),
                     bridge_port: self.bridge.port,
+                    sounds: crate::VisualSounds::default(),
                 },
                 Timing::default(),
             )

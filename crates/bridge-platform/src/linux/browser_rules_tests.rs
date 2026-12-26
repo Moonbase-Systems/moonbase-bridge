@@ -303,13 +303,15 @@ fn autoplay_is_allowed_and_silent() {
     let _opened = rig.run("/autoplay");
     assert!(rig.ran("autoplay-played"), "{:?}", rig.beacons());
     assert!(rig.ran("sound-running"), "{:?}", rig.beacons());
-    // The page plays a tone at full level. The engine was told to open no audio device, and it does
+    // The page plays a tone at full level. The engine was told to have no audio device, and it does
     // not know where the audio server is: nothing of it is connected to one, and none holds a device.
     let helper = rig.host().helper().expect("helper");
     let mut processes = descendants(helper);
     assert!(
-        processes.iter().any(|(_, line)| line.contains("--mute-audio")),
-        "no process was told to be silent: {processes:?}"
+        processes
+            .iter()
+            .any(|(_, line)| line.contains("--disable-audio-output")),
+        "no process was told to have no audio device: {processes:?}"
     );
     processes.push((helper, "the helper".to_owned()));
     let mut looked = 0;

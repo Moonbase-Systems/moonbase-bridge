@@ -690,6 +690,7 @@ async fn mixer(stream: &PcmBus, record: &PcmBus) -> Mixer {
         monitor: None,
         loopback: bridge_platform::LoopbackState::default(),
         voices: None,
+        pages: bridge_platform::PageSound::default(),
         attended: None,
     })
     .expect("mixer");

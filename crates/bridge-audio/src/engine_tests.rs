@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use bridge_contract::{AudioLevels, SourceId, source_error_code};
 use bridge_platform::{
     AudioFormat, AudioKey, AudioManager, AudioReader, AudioSink, AudioWriter, FakeAudioSessions, FakeScript,
-    FakeSignal, LiveError, LoopbackState, VideoKey, scene_video_key, test_tone_key, test_tone_script,
+    FakeSignal, LiveError, LoopbackState, PageSound, VideoKey, scene_page_key, scene_video_key, test_tone_key,
+    test_tone_script,
 };
 use bridge_project::Rate;
 use bridge_session::ProgramView;
@@ -25,8 +26,8 @@ use crate::pcm::{IDLE_KEEP_FRAMES, PROGRAM_RESERVE_FRAMES, PcmBus, PcmSubscripti
 use crate::plan::Chain;
 use crate::test_alloc::assert_no_alloc;
 use crate::testing::{
-    HOST_SOURCE, VIDEO_ELEMENT, VIDEO_ELEMENT_2, VIDEO_SOURCE, empty, fixture, fixture_with_effects, mixer,
-    set_visible, show_video_again, view, with_many_videos, with_video,
+    HOST_SOURCE, PAGE_ELEMENT, PAGE_SOURCE, VIDEO_ELEMENT, VIDEO_ELEMENT_2, VIDEO_SOURCE, empty, fixture,
+    fixture_with_effects, mixer, set_visible, show_video_again, view, with_many_videos, with_page, with_video,
 };
 use crate::voices::{AudioClip, Voice, VoiceCommand, VoiceLink, VoiceSettings, voice_bank};
 
@@ -91,6 +92,8 @@ struct Harness {
     jitter: Option<u64>,
     /// What system audio reports, as the session does.
     loopback: LoopbackState,
+    /// Whether web pages have sound.
+    pages: PageSound,
     /// The desk's ends of the voice queues, and the slot and generation of the next voice.
     voices: VoiceLink,
     next_voice: (usize, u64),
@@ -156,6 +159,7 @@ impl Harness {
         core.tap = Some(Vec::new());
         let (events_tx, events) = mpsc::unbounded_channel();
         let loopback = LoopbackState::default();
+        let pages = PageSound::default();
         let control = Control::new(
             Arc::clone(&manager),
             command_tx,
@@ -167,6 +171,7 @@ impl Harness {
         )
         .with_test_tone(test_tone)
         .with_loopback(loopback.clone())
+        .with_pages(pages.clone())
         .with_record(Some(record.clone()));
         core.run_due(START_NS);
         Self {
@@ -195,6 +200,7 @@ impl Harness {
             base,
             jitter: None,
             loopback,
+            pages,
             voices,
             next_voice: (0, 0),
         }
@@ -951,6 +957,7 @@ fn mixer_threads_start_and_stop() {
         monitor: None,
         loopback: bridge_platform::LoopbackState::default(),
         voices: None,
+        pages: bridge_platform::PageSound::default(),
         attended: None,
     })
     .expect("mixer");
@@ -971,6 +978,7 @@ fn mixer_threads_start_and_stop() {
             monitor: None,
             loopback: bridge_platform::LoopbackState::default(),
             voices: None,
+            pages: bridge_platform::PageSound::default(),
             attended: None,
         })
         .is_err(),
@@ -1025,6 +1033,7 @@ fn an_unattended_mixer_lets_go_of_its_sources_and_takes_them_back() {
         monitor: None,
         loopback: bridge_platform::LoopbackState::default(),
         voices: None,
+        pages: bridge_platform::PageSound::default(),
         attended: Some(attended),
     })
     .expect("mixer");
@@ -1077,6 +1086,7 @@ fn the_monitor_thread_starts_plays_and_stops_with_the_mixer() {
         }),
         loopback: bridge_platform::LoopbackState::default(),
         voices: None,
+        pages: bridge_platform::PageSound::default(),
         attended: None,
     })
     .expect("mixer");
@@ -1953,6 +1963,7 @@ fn a_mixer_fills_the_record_bus_and_gives_it_back() {
         monitor: None,
         loopback: bridge_platform::LoopbackState::default(),
         voices: None,
+        pages: bridge_platform::PageSound::default(),
         attended: None,
     };
     let (view_tx, view_rx) = tokio::sync::watch::channel(view(&fixture(), 1));
@@ -2402,6 +2413,36 @@ fn a_film_whose_decoder_fails_is_reported_by_the_mix_once_and_its_recovery_too()
         matches!(events.as_slice(), [AudioSourceEvent::Recovered(recovered)] if recovered.source_id == SourceId::from(VIDEO_SOURCE)),
         "{events:?}"
     );
+}
+
+#[test]
+fn a_web_page_is_heard_while_the_program_scene_shows_it_and_pages_have_sound() {
+    let open = |harness: &Harness| -> Vec<AudioKey> {
+        let keys = harness.manager.sessions().into_iter().map(|(key, _)| key);
+        keys.filter(|key| matches!(key, AudioKey::Page(_))).collect()
+    };
+    let mut doc = fixture();
+    with_page(&mut doc, 0);
+    let mut harness = Harness::with_doc(doc);
+    harness.run(1.0);
+    assert_eq!(open(&harness), [], "no engine that hands sound over");
+
+    // The engine arrives while Bridge runs, and the document does not change.
+    harness.pages.turn_on(9473);
+    harness.run(1.0);
+    let loaded = harness.view.project.as_ref().expect("a project");
+    let scene = harness.view.scene().expect("a scene");
+    let picture = scene_page_key(&loaded.project, scene, &SourceId::from(PAGE_SOURCE), 9473)
+        .expect("shown")
+        .expect("a key");
+    assert_eq!(open(&harness), [AudioKey::Page(picture)], "the page the renderer draws");
+    assert_eq!(harness.events(), vec![]);
+
+    harness.edit(|doc| set_visible(doc, PAGE_ELEMENT, false));
+    // The session lingers 10 s, then closes.
+    harness.run(13.0);
+    assert_eq!(open(&harness), []);
+    assert_eq!(harness.events(), vec![], "nothing to report");
 }
 
 #[test]

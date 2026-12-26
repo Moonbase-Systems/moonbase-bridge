@@ -19,6 +19,7 @@ mod camera;
 mod cameras;
 mod helper_program;
 pub(crate) mod hotkeys;
+mod page_sound;
 mod pipewire_video;
 mod portal;
 mod portal_dbus;
@@ -203,8 +204,10 @@ impl AudioSessionFactory for LinuxAudioSessions {
         match key {
             AudioKey::Input { endpoint } => audio_capture::open_input(endpoint, sink),
             AudioKey::System => audio_capture::open_system(sink, &self.state),
-            // Files and the sound of videos have their own factories in front of this one.
-            AudioKey::File { .. } | AudioKey::Video(_) => Err(unsupported("this Bridge cannot capture audio yet")),
+            // Files, films and pages have their own factories in front of this one.
+            AudioKey::File { .. } | AudioKey::Video(_) | AudioKey::Page(_) => {
+                Err(unsupported("this Bridge cannot capture audio yet"))
+            }
         }
     }
 }

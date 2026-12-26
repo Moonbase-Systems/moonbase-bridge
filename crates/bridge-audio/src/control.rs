@@ -10,7 +10,8 @@ use std::sync::atomic::Ordering;
 
 use bridge_contract::{SourceError, SourceId, SourceRecovered, source_error_code};
 use bridge_platform::{
-    AudioKey, AudioManager, AudioSubscription, FilmClock, LiveStatus, LoopbackState, scene_video_key,
+    AudioKey, AudioManager, AudioSubscription, FilmClock, LiveStatus, LoopbackState, PageSound, scene_page_key,
+    scene_video_key,
 };
 use bridge_project::{AssetId, ChannelId, Project, Scene};
 use bridge_session::{LiveMix, ProgramView};
@@ -32,16 +33,28 @@ pub(crate) enum KeyProblem {
     Unsupported(&'static str),
     /// The file of the asset is not in the document or not in the cache.
     AssetMissing(AssetId),
-    /// A video source that nothing plays now: no visible element shows it in the Program scene, or
-    /// its picture has no file. Not reported here, because the renderer reports the picture.
+    /// A video or a web page that nothing plays now: no visible element shows it in the Program scene,
+    /// its picture cannot be opened, or pages have no sound here. Not reported here, because the renderer reports the picture.
     NoPicture,
 }
 
 /// The session key of a source.
 ///
-/// `scene` is the Program scene. The key of a video source is the key its picture plays there.
-pub(crate) fn audio_key(input: &SourceInput, project: &Project, scene: Option<&Scene>) -> Result<AudioKey, KeyProblem> {
+/// `scene` is the Program scene. The key of a video or a web page is the key its picture has there.
+/// `bridge_port` is there while pages have sound.
+pub(crate) fn audio_key(
+    input: &SourceInput,
+    project: &Project,
+    scene: Option<&Scene>,
+    bridge_port: Option<u16>,
+) -> Result<AudioKey, KeyProblem> {
     match input {
+        SourceInput::Page(source_id) => scene
+            .zip(bridge_port)
+            .and_then(|(scene, port)| scene_page_key(project, scene, source_id, port))
+            .and_then(Result::ok)
+            .map(AudioKey::Page)
+            .ok_or(KeyProblem::NoPicture),
         SourceInput::Video(source_id) => scene
             .and_then(|scene| scene_video_key(project, scene, source_id))
             .and_then(Result::ok)
@@ -125,7 +138,7 @@ struct SourceRef {
     /// session of its key may fail too.
     asset_id: Option<String>,
     key: Option<AudioKey>,
-    /// A video source: the renderer reports its picture, and the mix reports a failed decoder too,
+    /// A video or a web page: the renderer reports its picture, and the mix reports a failed decoder too,
     /// for a renderer that sleeps.
     visual: bool,
 }
@@ -159,6 +172,10 @@ pub(crate) struct Control {
     loopback: LoopbackState,
     /// Whether `loopback` named an endpoint at the last pass.
     on_fallback: bool,
+    /// Whether pages have sound. The engine may arrive while Bridge runs.
+    pages: PageSound,
+    /// Whether they had at the last pass.
+    pages_heard: bool,
 }
 
 impl std::fmt::Debug for Control {
@@ -204,6 +221,8 @@ impl Control {
             seen_panics: 0,
             loopback: LoopbackState::default(),
             on_fallback: false,
+            pages: PageSound::default(),
+            pages_heard: false,
         }
     }
 
@@ -211,6 +230,12 @@ impl Control {
     /// Bridge's own sound too, so channels with system audio leave the monitor (stage 9, I).
     pub(crate) fn with_loopback(mut self, loopback: LoopbackState) -> Self {
         self.loopback = loopback;
+        self
+    }
+
+    /// Plays the sound of web pages once `pages` is turned on.
+    pub(crate) fn with_pages(mut self, pages: PageSound) -> Self {
+        self.pages = pages;
         self
     }
 
@@ -261,7 +286,9 @@ impl Control {
                 );
             }
         }
-        if view_changed || forced || fallback_changed {
+        let pages_heard = self.pages.port().is_some();
+        let pages_changed = std::mem::replace(&mut self.pages_heard, pages_heard) != pages_heard;
+        if view_changed || forced || fallback_changed || pages_changed {
             self.rebuild(view);
         }
         self.attach_readers();
@@ -424,15 +451,15 @@ impl Control {
         let (Some(plan), Some(loaded)) = (plan, view.project.as_ref()) else {
             return wanted;
         };
-        // Ordinary sources take their slots first: a microphone never loses its slot to a video.
+        // Ordinary sources take their slots first: a microphone never loses its slot to a video or a page.
         let (visual, ordinary): (Vec<_>, Vec<_>) = plan
             .channels
             .iter()
             .flat_map(|channel| &channel.sources)
-            .partition(|source| matches!(source.input, SourceInput::Video(_)));
+            .partition(|source| is_visual(&source.input));
         for source in ordinary.into_iter().chain(visual) {
-            let is_visual = matches!(source.input, SourceInput::Video(_));
-            match audio_key(&source.input, &loaded.project, view.scene()) {
+            let port = self.pages.port();
+            match audio_key(&source.input, &loaded.project, view.scene(), port) {
                 Ok(key) => {
                     if !wanted.contains(&key) {
                         wanted.push(key.clone());
@@ -446,7 +473,7 @@ impl Control {
                         source_id: source.source_id.clone(),
                         asset_id,
                         key: Some(key),
-                        visual: is_visual,
+                        visual: is_visual(&source.input),
                     });
                 }
                 // Silent: nothing plays this source now, or the renderer reports its picture.
@@ -596,6 +623,11 @@ impl Control {
     }
 }
 
+/// Whether the sound belongs to a picture that the renderer draws.
+const fn is_visual(input: &SourceInput) -> bool {
+    matches!(input, SourceInput::Video(_) | SourceInput::Page(_))
+}
+
 /// The codes with which a video decoder fails: the file is not there, or it does not decode.
 fn is_picture_failure(code: &str) -> bool {
     code == source_error_code::ASSET_MISSING || code == source_error_code::DECODE_FAILED
@@ -646,7 +678,7 @@ mod tests {
         };
         let project = parse(&ProjectBlob(map)).expect("parse").project;
         let input = SourceInput::Video(SourceId::from(VIDEO_SOURCE));
-        let key = |scene: usize| audio_key(&input, &project, project.scenes.get(scene));
+        let key = |scene: usize| audio_key(&input, &project, project.scenes.get(scene), None);
         assert!(matches!(key(0), Ok(AudioKey::Video(video)) if !video.preview));
         assert!(matches!(key(1), Err(KeyProblem::NoPicture)));
     }
