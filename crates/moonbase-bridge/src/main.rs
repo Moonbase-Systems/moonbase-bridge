@@ -23,6 +23,7 @@ mod recording_folder;
 mod shutdown;
 mod source_events;
 mod stats;
+mod usage;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -661,7 +662,6 @@ impl Session {
         }
     }
 
-    #[cfg_attr(not(windows), allow(dead_code, reason = "only the Windows tray reads it"))]
     fn recording(&self) -> watch::Receiver<RecordingState> {
         match self {
             Self::Simulated(app) => app.recording_state(),
@@ -760,6 +760,13 @@ impl App {
             .clone()
             .and_then(|clips| spawn_overlay(&publisher, program.clone(), clips))
             .unzip();
+        let counter = publisher.clone();
+        let attended = usage::spawn(usage::Inputs {
+            session: session.state(),
+            recording: session.recording(),
+            clients: Arc::new(move || counter.subscribers()),
+            bus: render.as_ref().map(|render| render.bus.clone()),
+        });
         let mixer = start_mixer(
             program.clone(),
             session.live_mix(),
@@ -767,6 +774,7 @@ impl App {
             audio_events,
             monitor,
             voices,
+            attended.clone(),
         );
         let director = start_levels(announce, director_on, mixer.as_ref(), &session, &program, &publisher);
         // Without cameras there are no pictures, so the model would only load for nothing.
@@ -774,7 +782,7 @@ impl App {
         let faces = sources
             .as_ref()
             .and_then(|_| director_faces(director.as_ref(), modules.as_ref()));
-        director_frames::start(director.as_ref(), sources, &program, faces);
+        director_frames::start(director.as_ref(), sources, &program, &attended, faces);
         set_overlay(&session, mixer.is_some(), desk);
         set_films(&session, render.as_ref());
         let hotkeys = hotkeys.map(|setup| start_hotkeys(setup, &publisher, &session, director.as_ref(), &program));
@@ -994,6 +1002,7 @@ fn start_mixer(
     events: mpsc::UnboundedSender<AudioSourceEvent>,
     monitor: Option<MonitorConfig>,
     voices: Option<VoiceBank>,
+    attended: watch::Receiver<bool>,
 ) -> Option<Mixer> {
     Mixer::spawn(MixerConfig {
         view,
@@ -1006,6 +1015,7 @@ fn start_mixer(
         monitor,
         loopback: audio.loopback.clone(),
         voices,
+        attended: Some(attended),
     })
     .inspect_err(|error| tracing::error!(%error, "cannot start the mixer; the program mix stays silent"))
     .ok()

@@ -182,10 +182,11 @@ pub(crate) fn start(
     director: Option<&bridge_director::Handle>,
     manager: Option<Arc<SourceManager>>,
     program: &watch::Receiver<ProgramView>,
+    attended: &watch::Receiver<bool>,
     faces: Option<Faces>,
 ) {
     if let (Some(director), Some(manager)) = (director, manager) {
-        spawn(manager, program.clone(), director.clone(), faces)
+        spawn(manager, program.clone(), director.clone(), attended.clone(), faces)
             .inspect_err(|error| error!(%error, "cannot start the director's frames; the lens check is off"))
             .ok();
     }
@@ -196,12 +197,15 @@ pub(crate) fn spawn(
     manager: Arc<SourceManager>,
     program: watch::Receiver<ProgramView>,
     director: bridge_director::Handle,
+    attended: watch::Receiver<bool>,
     faces: Option<Faces>,
 ) -> std::io::Result<()> {
     thread::Builder::new()
         .name("director-frames".to_owned())
         .spawn(move || {
-            let outcome = catch_unwind(AssertUnwindSafe(|| run(manager, &program, &director, faces.as_ref())));
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                run(manager, &program, &director, &attended, faces.as_ref());
+            }));
             if let Err(panic) = outcome {
                 let reason = panic
                     .downcast_ref::<&str>()
@@ -218,6 +222,7 @@ fn run(
     manager: Arc<SourceManager>,
     program: &watch::Receiver<ProgramView>,
     director: &bridge_director::Handle,
+    attended: &watch::Receiver<bool>,
     faces: Option<&Faces>,
 ) {
     let mut tap = Tap::new(manager);
@@ -227,7 +232,8 @@ fn run(
         // Three separate statements, in this order. `watches_cameras` takes the director's lock,
         // which the director holds while it switches Program, and a switch waits for the write
         // lock of `program`: holding the borrow of `program` here would wait in a circle.
-        let active = director.watches_cameras();
+        // With no Studio and nothing on air there is nobody to choose a scene for.
+        let active = director.watches_cameras() && *attended.borrow();
         let faces_run = faces.is_some_and(Faces::wanted);
         let view = program.borrow().clone();
         let started = Instant::now();

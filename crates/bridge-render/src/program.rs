@@ -86,6 +86,8 @@ struct Demand {
 #[derive(Debug, Default)]
 struct DemandState {
     consumers: usize,
+    /// A stream or a recording is on, also a paused one: the sources stay open without consumers.
+    keep_sources: bool,
     shutdown: bool,
     /// Open preview clients, `(id, width)`.
     previews: Vec<(u64, u32)>,
@@ -134,6 +136,12 @@ impl FrameBus {
             taken: lock_recent(&self.recent).first(),
             demand: Arc::clone(&self.demand),
         }
+    }
+
+    /// Whether the sources of Program stay open while nobody consumes frames: a paused stream goes
+    /// on where it was. Otherwise the sleeping renderer lets them go after a moment.
+    pub fn keep_sources(&self, keep: bool) {
+        self.demand.update(|state| state.keep_sources = keep);
     }
 
     /// Live subscriptions.
@@ -536,6 +544,7 @@ impl ProgramRenderer {
             },
             preview: ScenePreviewLoop::new(hooks.preview_scene, hooks.preview_fault),
             preview_held: false,
+            idle: false,
         };
         let thread = std::thread::Builder::new()
             .name("program-output".to_owned())
@@ -607,6 +616,8 @@ struct Loop {
     preview: ScenePreviewLoop,
     /// Asleep, and the sources of the scene preview are still held.
     preview_held: bool,
+    /// Asleep for longer than [`HOLD`] with nothing on air: Program's sources are let go.
+    idle: bool,
 }
 
 /// When the tick due at `deadline` was due on the media clock, given that it is `now` (`media_now` on
@@ -949,6 +960,8 @@ impl Loop {
             state = demand.lock();
         }
         let slept = state.consumers == 0;
+        self.idle = false;
+        let mut idle_since = Instant::now();
         if slept && !state.shutdown {
             // Let go of what the scene shown now no longer needs, so its sessions can close.
             drop(state);
@@ -962,9 +975,18 @@ impl Loop {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
             // A document or scene sent while asleep: its old sources close without a draw. So do
-            // the sources of the scene preview once its hold is over.
+            // the sources of the scene preview once its hold is over, and those of Program when
+            // nothing is on air: nobody looks at the screen or the camera any more.
             let hold_over = self.preview_held && state.scene_left.is_none_or(|left| left.elapsed() >= HOLD);
-            if state.consumers == 0 && !state.shutdown && (hold_over || self.view.has_changed().unwrap_or(false)) {
+            if state.keep_sources {
+                idle_since = Instant::now();
+            }
+            let was_idle = std::mem::replace(&mut self.idle, idle_since.elapsed() >= HOLD);
+            let went_idle = self.idle && !was_idle;
+            if state.consumers == 0
+                && !state.shutdown
+                && (hold_over || went_idle || self.view.has_changed().unwrap_or(false))
+            {
                 drop(state);
                 self.prune_live();
                 state = demand.lock();
@@ -973,17 +995,23 @@ impl Loop {
         (!state.shutdown).then_some(slept)
     }
 
-    /// While asleep: releases the live sources the current scene does not show. It never subscribes
-    /// to anything, and leaves a lost device and its recovery alone.
+    /// While asleep: releases the live sources the current scene does not show, and once `idle` all
+    /// but those of the scene preview. It never subscribes to anything, and leaves a lost device and
+    /// its recovery alone.
     fn prune_live(&mut self) {
         // Marks the view seen: the loop only reads it with `borrow`.
         let view = self.view.borrow_and_update().clone();
         let Some(project) = view.project.clone() else {
             return;
         };
+        if self.idle {
+            // The subscriptions of a lost compositor: the next one opens the sources again.
+            self.held.clear();
+        }
         if self.recovery.is_some() {
             return;
         }
+        let scene = view.scene().filter(|_| !self.idle);
         let preview: Option<&Scene> = self.preview.pick(&self.bus, &view, &project.project);
         self.preview_held = preview.is_some();
         let Some(compositor) = self.compositor.as_deref_mut() else {
@@ -993,7 +1021,7 @@ impl Loop {
             if compositor.device_problem().is_some() {
                 return None;
             }
-            compositor.prune_live_with_preview(&project.project, view.scene(), preview);
+            compositor.prune_live_with_preview(&project.project, scene, preview);
             Some(compositor.live_sources())
         })) {
             Ok(Some(live)) => *self.stats.live.lock().unwrap_or_else(PoisonError::into_inner) = live,

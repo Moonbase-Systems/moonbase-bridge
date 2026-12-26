@@ -56,7 +56,7 @@ const fn recording_active(state: RecordingState) -> bool {
 
 /// Whether a sample goes out: the stream runs, or a recording does. `None` is a Bridge that
 /// cannot record.
-const fn wanted(session: SessionState, recording: Option<RecordingState>) -> bool {
+pub(crate) const fn wanted(session: SessionState, recording: Option<RecordingState>) -> bool {
     if matches!(session, SessionState::Running | SessionState::Stopping) {
         return true;
     }

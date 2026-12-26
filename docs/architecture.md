@@ -109,6 +109,17 @@ ProgramRenderer ──► FrameBus (last 4 frames) ─┬──► frame writer 
 
 `ProgramRenderer` reads the loaded project and the Program scene, draws on its own thread, and publishes every frame in the order it was drawn. The bus remembers the last 4 for the frame writer, which needs each of them; the other consumers take the newest. The frame writer inside `FfmpegOutput` owns the stream clock (ADR-011).
 
+Bridge runs in the background for days, so sources close when nobody needs them (`usage.rs`):
+
+| Who is there | Screens, cameras, pages on Program | Microphones, system audio, sound of films |
+| --- | --- | --- |
+| A stream, also a paused one, or a recording | open | open |
+| A Studio with a preview of Program | open | open |
+| A Studio without a preview | closed | open, for the meters and the monitor |
+| Nobody | closed | closed |
+
+Each waits 2 s before it lets go, for a page that reloads, and a session then stays 10 s more for whoever comes back. The automatic director holds its cameras while a Studio is connected or something is on air. A source opens again when somebody needs it, so a recording that a global hotkey starts without a Studio may begin with a moment without a picture or sound of a device. On Linux a screen comes back without a question when the system remembered the choice (ADR-019).
+
 ## Recording
 
 `recording.start` writes Program, with the program mix, to a Matroska file in Bridge's recording folder (ADR-013). It is a third machine in `bridge-session`: `idle`, `starting`, `recording`, `stopping`, `error`. It does not move the session (with only a recording it stays `ready`) and the stream does not move it. `SessionApp::set_recorder` plugs `FfmpegRecorder` in, like `set_overlay`; without a recorder Bridge answers `recording.*` with `not_supported` and sends no `recording.state`.

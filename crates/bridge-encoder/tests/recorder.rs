@@ -690,6 +690,7 @@ async fn mixer(stream: &PcmBus, record: &PcmBus) -> Mixer {
         monitor: None,
         loopback: bridge_platform::LoopbackState::default(),
         voices: None,
+        attended: None,
     })
     .expect("mixer");
     tokio::time::sleep(Duration::from_millis(300)).await;
