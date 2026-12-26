@@ -258,10 +258,13 @@ fn check_place(element: &Value, want: impl Fn([f64; 2]) -> (f64, f64), at: impl 
     assert!(checked > 100, "only {checked} pixels were checked");
 }
 
-/// The place in the 20x20 box at (22, 22) of the middle of a pixel inside it.
+/// The place in the 20x20 box at (22, 22) of the middle of a pixel inside it. Not at the
+/// corners, where the antialiasing of a shape takes a part of the pixel on some drivers.
 fn in_square(x: u32, y: u32) -> Option<[f64; 2]> {
     let q = [f64::from(x) + 0.5 - 22.0, f64::from(y) + 0.5 - 22.0];
-    q.iter().all(|v| (0.0..20.0).contains(v)).then_some(q)
+    let inside = q.iter().all(|v| (0.0..20.0).contains(v));
+    let corner = q.iter().all(|v| !(2.0..18.0).contains(v));
+    (inside && !corner).then_some(q)
 }
 
 #[test]
