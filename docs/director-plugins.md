@@ -151,7 +151,7 @@ Bridge starts `program` with `args`, with the plugin folder as the working direc
 - **stderr** is the plugin's log. Bridge copies it to its own log, at most 100 lines a second.
 - Bridge ends a plugin by closing its stdin. The plugin MUST exit within 3 seconds; after that Bridge kills it. On Windows the process is in a job object and dies with Bridge.
 - The plugin MUST ignore a message `type` it does not know, and unknown keys. Bridge does the same. A later minor change of the API only adds.
-- Environment: `MOONBASE_DIRECTOR_API=1`, `MOONBASE_DIRECTOR_PLUGIN_DIR` (the plugin folder), and a data folder the plugin may write to, `MOONBASE_DIRECTOR_DATA_DIR` (Bridge creates it; it survives an update of the plugin).
+- Environment: `MOONBASE_DIRECTOR_API=1`, `MOONBASE_DIRECTOR_PLUGIN_DIR` (the plugin folder), and a data folder the plugin may write to, `MOONBASE_DIRECTOR_DATA_DIR`: `director-data/<id>` beside the modules folder of Bridge (`%LOCALAPPDATA%\MoonBase\Bridge\director-data\<id>`, `~/.local/share/moonbase/bridge/director-data/<id>`), also with `--directors-dir`. Bridge creates it; it survives an update of the plugin.
 
 ### Failures
 
@@ -164,7 +164,9 @@ Bridge starts `program` with `args`, with the plugin folder as the working direc
 | No line on stdout for 5 s while a document is loaded | `silent` | kills it, `failed` |
 | 20 lines in a row that are not valid messages, or a line over 1 MiB | `protocol` | kills it, `failed` |
 
-`failed` means: `director.state.failed` is `true`, the mode is `manual`, `next` is cleared, and nothing else changes: Program, the stream and the recording go on. Bridge does not restart a plugin by itself. The operator restarts it from Studio (`director.plugins.restart`), or it starts again when the document names it anew.
+`failed` means: `director.state.failed` is `true`, the mode is `manual`, `next` is cleared, and nothing else changes: Program, the stream and the recording go on. Bridge does not restart a plugin by itself. The operator restarts it from Studio (`director.plugins.restart`), or it starts again when the document names it anew: another plugin id or another project clears the failure. `director.plugins.rescan` does not.
+
+When the document names no plugin, or one that cannot run (not installed, `invalid`, `unsupported`), the mode is `manual` as well, without a failure.
 
 To stay alive a plugin SHOULD send `status` at least once a second.
 
@@ -221,7 +223,7 @@ The complete cleaned values. Sent after `stage` and whenever the operator change
   "programSceneId": "scene-wide", "session": "running", "cause": "operator" }
 ```
 
-Sent after `settings` and on every change of one of its values.
+Sent after `settings` and on every change of one of its values. Bridge also sends `state` after every operator pick, also when no value changed. A `cut` the plugin wrote before it was sent that state is refused with `operator`.
 
 - `mode`: `auto` or `manual`. `paused`: the operator paused the automatic (only in `auto`).
 - `canCut`: `mode` is `auto`, not paused, and the session is `ready` or `running`. A `cut` while it is `false` is refused.
@@ -342,7 +344,7 @@ The feature `director_plugins` says all of this works. `director` stays: `direct
 | `director.plugins.state` (event) | `{ dir, canOpenFolder, selected, plugins }` | Sent after the handshake and on every change |
 | `director.plugins.rescan` (command) | `{}` | Read the folder again |
 | `director.plugins.restart` (command) | `{}` | Start the plugin of the loaded document again. `invalid_state` when the document names none or it is not installed |
-| `director.plugins.openFolder` (command) | `{}` | Open the directors folder in the file manager, where Bridge can (as `recording.openFolder`) |
+| `director.plugins.openFolder` (command) | `{}` | Open the directors folder in the file manager, where Bridge can (as `recording.openFolder`). `internal` with `details.reason` `folder_unavailable` when the folder cannot be opened |
 | `director.cancelNext` (command) | `{ id }` | Cancel the announcement `id`. `ack` also when it is already gone |
 
 `director.plugins.state`:
