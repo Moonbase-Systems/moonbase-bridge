@@ -87,7 +87,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-      issues: write
+      pull-requests: write
     env:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ needs.test.outputs.version }}
@@ -112,8 +112,12 @@ jobs:
             -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
             commit -m "chore: browser engine $VERSION for Linux" crates/bridge-modules/engines
           git push origin "$branch"
-      # A pull request of a workflow starts no checks, so a person opens it.
+      # A pull request of a workflow starts no checks, so a person opens it. Issues are off in this public
+      # repository, so the news is a comment in the pull request that brought the workflow: its author gets
+      # a message from GitHub. One comment for each version and outcome.
       - name: Tell the project, once
+        env:
+          NEWS: '29'
         run: |
           run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           if [ "$TESTED" = success ]; then
@@ -129,5 +133,11 @@ jobs:
 
           Bridges on Linux keep the engine they have. The next run tries again."
           fi
-          open=$(gh issue list --state all --limit 200 --json title --jq '.[].title')
-          grep -qxF "$title" <<< "$open" || gh issue create --title "$title" --body "$body"
+          comments="repos/$GITHUB_REPOSITORY/issues/$NEWS/comments"
+          told=$(gh api --paginate "$comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]") | .body | split("\n")[0] | rtrimstr("\r")')
+          if grep -qxF "**$title**" <<< "$told"; then
+            echo "Already told: $title"
+          else
+            printf '**%s**\n\n%s\n' "$title" "$body" | gh api "$comments" -F body=@- --jq .html_url
+          fi

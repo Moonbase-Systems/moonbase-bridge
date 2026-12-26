@@ -429,7 +429,7 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 
 **Consequences:**
 
-- **Somebody has to publish.** The workflow `browser-engine.yaml` finds and tests a new version every day and opens an issue. A person merges the change, and the owner of the key runs one command that shows what is new before it signs. Without the owner nothing is published.
+- **Somebody has to publish.** The workflow `browser-engine.yaml` finds and tests a new version every day and writes a comment in the pull request that brought it. A person merges the change, and the owner of the key runs one command that shows what is new before it signs. Without the owner nothing is published.
 - **Whoever holds back the list holds back the updates,** and Bridge cannot tell. It only cannot be given a wrong or an older one.
 - **A lost key needs a new version of Bridge** with another public key. Until then Bridges keep the engine they have, or take the one built into a new Bridge.
 - **The disk holds two engines,** about 660 MB. Bridge removes the others at its next start.

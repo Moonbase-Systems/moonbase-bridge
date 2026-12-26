@@ -30,8 +30,9 @@ Instalacja
 Strony internetowe (źródło „Przeglądarka”, tylko procesory x64)
 
 Silnika stron nie ma w paczce. Bridge pobiera go, gdy poprosisz o to w Studio: 340 MB do pobrania,
-330 MB na dysku (~/.local/share/moonbase/bridge/modules). Strona nie ma dźwięku i nie odtwarza H.264
-ani AAC. install.sh mówi, których bibliotek systemu brakuje silnikowi.
+330 MB na dysku (~/.local/share/moonbase/bridge/modules). Dźwięk strony włącza się w Studio, a gra tylko
+w programie. Strona nie odtwarza H.264 ani AAC. install.sh mówi, których bibliotek systemu brakuje
+silnikowi.
 
 Pobrany silnik aktualizuje się sam, nigdy podczas transmisji ani nagrania. Raz na dobę Bridge pyta
 o nową wersję GitHub, który widzi wtedy adres IP i wersję Bridge. W Studio (zakładka Pakiety) możesz

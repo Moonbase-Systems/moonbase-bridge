@@ -129,9 +129,9 @@ Pictures, reloads, failures, the watchdog and an upgrade under a running Bridge:
 
 ### Changing the engine
 
-The versions are in `crates/bridge-modules/engines/linux-x86_64.json` (ADR-023). Every day the workflow `browser-engine.yaml` looks for a newer stable version, runs the page tests with it, pushes the branch `chore/browser-engine-<version>` and opens an issue with the steps:
+The versions are in `crates/bridge-modules/engines/linux-x86_64.json` (ADR-023). Every day the workflow `browser-engine.yaml` looks for a newer stable version, runs the page tests with it, pushes the branch `chore/browser-engine-<version>` and writes a comment with the steps in [PR 29](https://github.com/Moonbase-Systems/moonbase-bridge/pull/29), once for each version and outcome. GitHub sends it to the author of that pull request. The repository has no issues:
 
-1. Open the pull request from the link in the issue, and merge it.
+1. Open the pull request from the link in the comment, and merge it.
 2. The owner of the key runs `just publish-browser-engines`. It shows what is new in the list on `dev`, asks, signs the list and pushes it to the branch `browser-engines`. Bridges take it within a day.
 
 By hand, for example when the workflow does not run yet: `just browser-engine add`, then `just test-browser`, then a pull request. A version with a bad fault: `just browser-engine withdraw <version>`, a pull request, and publish.
