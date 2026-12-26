@@ -91,7 +91,7 @@ Studio to Bridge. Each row is one `type`. The payload is the object inside `payl
 | `type` | Payload | Notes |
 | --- | --- | --- |
 | `hello` | `{ contract, client: { name, version } }` | First command. Studio sends `name: "studio"`. |
-| `session.load` | `{ revision, project }` | Whole project file (`ProjectFile`, `formatVersion` 4 or 5). Answered after Bridge has parsed it. |
+| `session.load` | `{ revision, project }` | Whole project file (`ProjectFile`, `formatVersion` 4, 5 or 6). Answered after Bridge has parsed it. |
 | `project.update` | `{ revision, baseRevision, project }` | Whole document after a committed edit. Undo does not travel. `baseRevision` must be the revision Bridge has loaded, or the answer is `revision_conflict` and Studio sends `session.load`. |
 | `program.setScene` | `{ sceneId, keepAuto? }` | Switch Program. A cut, or a fade with `scene_transitions` (see Program scene). Does not drop RTMP or restart `ffmpeg`. An id that is not in the loaded project is `invalid_payload`. With `director`, an accepted command turns the director to `manual`, unless `keepAuto` is `true` and the director is in `auto`: then it stays in `auto` (see `director.state`). Added in 1.17: `keepAuto`. |
 | `stream.start` | `{}` | Start the program and the publication. The sound of a stream, and of a recording, begins with about 0.1 s of silence. Stream settings come from the loaded document (`settings.output`, `settings.outputProfile`, `settings.audio`) and are frozen until `stream.stop`. A document without a usable RTMP address is `stream_not_configured`. A Bridge without an output answers `not_supported`. A Bridge without a renderer answers `not_supported` with `details.reason = "render_unavailable"`. |
