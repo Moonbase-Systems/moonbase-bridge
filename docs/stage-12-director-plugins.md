@@ -73,3 +73,10 @@ Lista rośnie w trakcie prac; każdy wpis ma przyjęte założenie, na którym p
 | Wybrana wtyczka | Zapisana w dokumencie projektu, nie w Bridge |
 | Stare projekty (format 5) | Migracja do formatu 6 przenosi ustawienia do `moonbase.podcast` |
 | Praca dyplomowa | Opis realizatora w `moonbase-pks` wymaga zmiany po scaleniu; nie ruszone |
+| Rozmowa z wtyczką | Linie JSON na standardowym wejściu i wyjściu, bez portu i tokenu |
+| Limit kamer z obrazem dla wtyczki | 6, jak dotąd. Paczka symulacji ma 7 kamer, więc jedna nie jest sprawdzana |
+| Automat po zmianie realizatora albo projektu | Zostaje włączony, więc nowy realizator może ciąć od razu |
+| Fixtury dokumentu w Bridge | Plik formatu 6 jest napisany ręcznie. `pnpm bridge:fixtures` w Studio trzeba uruchomić przed scaleniem |
+| Komunikaty błędów wtyczki i manifestu | Po angielsku, także w polskim interfejsie Studio |
+| Windows | Kod się kompiluje i przechodzi lint. Nic nie było uruchomione: start wtyczki, obiekt zadania, `run.cmd`, symulacja |
+| Domyślne ustawienia paczki podcastowej | Strojone na jednym nagraniu spotkania z mikrofonami nagłownymi (AMI IS1009a) |
