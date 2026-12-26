@@ -22,6 +22,9 @@ use crate::geometry::{Affine, Size};
 use crate::gpu::{FORMAT, Uniforms, pipeline};
 use crate::textures::{KEEP_REVISIONS, TextureLayout};
 
+/// The effect types Program Output draws, as `capabilities.effects` lists them.
+pub const DRAWN_EFFECTS: &[&str] = &["blur", "mask"];
+
 /// Passes per axis (Pixi's `quality`).
 const PASSES: usize = 4;
 /// Standard deviation of the whole blur per unit of strength: the square root of the kernel's
@@ -100,16 +103,26 @@ fn skipped(element: &SceneElement) -> impl Iterator<Item = &str> {
         .iter()
         .enumerate()
         .filter(move |(index, effect)| effect.enabled && Some(*index) != blur && Some(*index) != mask)
-        .map(|(_, effect)| match &effect.kind {
-            EffectKind::ChromaKey(_) => "chroma-key",
-            EffectKind::ColorCorrection(_) => "color-correction",
-            EffectKind::Blur(_) => "blur",
-            EffectKind::Sharpen(_) => "sharpen",
-            EffectKind::Mask(_) => "mask",
-            EffectKind::Shadow(_) => "shadow",
-            EffectKind::Outline(_) => "outline",
-            EffectKind::Unknown { kind } => kind,
-        })
+        .map(|(_, effect)| type_name(&effect.kind))
+}
+
+/// The `type` string of an effect.
+fn type_name(kind: &EffectKind) -> &str {
+    match kind {
+        EffectKind::ChromaKey(_) => "chroma-key",
+        EffectKind::LumaKey(_) => "luma-key",
+        EffectKind::ColorCorrection(_) => "color-correction",
+        EffectKind::Sharpen(_) => "sharpen",
+        EffectKind::Pixelate(_) => "pixelate",
+        EffectKind::Blur(_) => "blur",
+        EffectKind::Vignette(_) => "vignette",
+        EffectKind::Feather(_) => "feather",
+        EffectKind::Mask(_) => "mask",
+        EffectKind::Shadow(_) => "shadow",
+        EffectKind::Glow(_) => "glow",
+        EffectKind::Outline(_) => "outline",
+        EffectKind::Unknown { kind } => kind,
+    }
 }
 
 /// The steps of a blur along one axis.

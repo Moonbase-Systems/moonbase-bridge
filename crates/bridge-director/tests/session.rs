@@ -58,6 +58,7 @@ fn config() -> Config {
             features: Vec::new(),
             project_format_versions: bridge_project::SUPPORTED_FORMAT_VERSIONS.to_vec(),
             renderer: None,
+            effects: Vec::new(),
         },
     }
 }

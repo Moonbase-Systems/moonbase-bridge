@@ -57,6 +57,16 @@ pub enum EffectKind {
     Shadow(Shadow),
     /// `outline`.
     Outline(Outline),
+    /// `luma-key`.
+    LumaKey(LumaKey),
+    /// `pixelate`.
+    Pixelate(Pixelate),
+    /// `vignette`.
+    Vignette(Vignette),
+    /// `feather`.
+    Feather(Feather),
+    /// `glow`.
+    Glow(Glow),
     /// A type this Bridge does not know. It is not applied.
     Unknown {
         /// The `type` string.
@@ -72,6 +82,11 @@ tagged_union!(EffectKind, "type", {
     "mask" => Mask(Mask) in parameters,
     "shadow" => Shadow(Shadow) in parameters,
     "outline" => Outline(Outline) in parameters,
+    "luma-key" => LumaKey(LumaKey) in parameters,
+    "pixelate" => Pixelate(Pixelate) in parameters,
+    "vignette" => Vignette(Vignette) in parameters,
+    "feather" => Feather(Feather) in parameters,
+    "glow" => Glow(Glow) in parameters,
 });
 
 /// `chroma-key` parameters.
@@ -86,6 +101,23 @@ pub struct ChromaKey {
     pub smoothness: f64,
     /// 0 to 1.
     pub spill: f64,
+    /// How the distance from the key is measured.
+    #[serde(default)]
+    pub mode: ChromaKeyMode,
+}
+
+/// `chroma-key.mode`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChromaKeyMode {
+    /// By the color difference, without the brightness.
+    #[default]
+    Chroma,
+    /// By all three channels.
+    Color,
+    /// Unknown value.
+    #[serde(other)]
+    Unknown,
 }
 
 /// `color-correction` parameters.
@@ -169,4 +201,101 @@ pub struct Outline {
     pub width: f64,
     /// 0 to 1.
     pub opacity: f64,
+}
+
+/// `luma-key` parameters.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct LumaKey {
+    /// 0 to 1. Pixels darker than this become transparent.
+    pub threshold: f64,
+    /// 0 to 1.
+    pub smoothness: f64,
+    /// Remove the bright pixels instead.
+    pub inverted: bool,
+}
+
+impl Default for LumaKey {
+    fn default() -> Self {
+        Self {
+            threshold: 0.1,
+            smoothness: 0.1,
+            inverted: false,
+        }
+    }
+}
+
+/// `pixelate` parameters.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Pixelate {
+    /// Side of a block in output pixels, 1 to 256.
+    pub size: f64,
+}
+
+impl Default for Pixelate {
+    fn default() -> Self {
+        Self { size: 12.0 }
+    }
+}
+
+/// `vignette` parameters.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Vignette {
+    /// 0 to 1.
+    pub strength: f64,
+    /// 0 to 1.
+    pub size: f64,
+    /// 0 to 1.
+    pub softness: f64,
+}
+
+impl Default for Vignette {
+    fn default() -> Self {
+        Self {
+            strength: 0.5,
+            size: 0.5,
+            softness: 0.5,
+        }
+    }
+}
+
+/// `feather` parameters.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Feather {
+    /// Width of the soft edge in box pixels, 0 to 500.
+    pub amount: f64,
+}
+
+impl Default for Feather {
+    fn default() -> Self {
+        Self { amount: 24.0 }
+    }
+}
+
+/// `glow` parameters.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Glow {
+    /// CSS color.
+    pub color: String,
+    /// Blur radius in pixels, 0 to 200.
+    pub blur: f64,
+    /// 0 to 4.
+    pub strength: f64,
+    /// 0 to 1.
+    pub opacity: f64,
+}
+
+impl Default for Glow {
+    fn default() -> Self {
+        Self {
+            color: "#ffffff".to_owned(),
+            blur: 12.0,
+            strength: 1.5,
+            opacity: 1.0,
+        }
+    }
 }

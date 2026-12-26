@@ -39,7 +39,8 @@ pub use audio::{
     Monitoring, NoiseGate, OverlayBus, OverlaySound,
 };
 pub use effect::{
-    Blur, ChromaKey, ColorCorrection, EffectKind, ElementEffect, Mask, MaskMode, Outline, Shadow, Sharpen,
+    Blur, ChromaKey, ChromaKeyMode, ColorCorrection, EffectKind, ElementEffect, Feather, Glow, LumaKey, Mask, MaskMode,
+    Outline, Pixelate, Shadow, Sharpen, Vignette,
 };
 pub use element::{
     Appearance, BlendMode, ChannelRef, Crop, ElementKind, OverlayElement, SceneElement, SourceBacked, SourceRef,
