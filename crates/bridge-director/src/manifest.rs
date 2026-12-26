@@ -201,7 +201,7 @@ pub fn parse_manifest(bytes: &[u8]) -> Checked<PluginManifest> {
         inputs: root.get("inputs").map(inputs).transpose()?.unwrap_or_default(),
         fields: root
             .get("fields")
-            .map(|value| fields(value, "fields", Some(MAX_FIELDS)))
+            .map(|value| fields(value, "fields"))
             .transpose()?
             .unwrap_or_default(),
         tools: root.get("tools").map(tools).transpose()?.unwrap_or_default(),
@@ -324,7 +324,7 @@ fn tools(value: &Value) -> Checked<Vec<PluginTool>> {
             id,
             name: text(required(map, "name", &name_path)?, &name_path, Some((1, usize::MAX)))?,
             description: description(map, &path)?,
-            fields: fields(required(map, "fields", &fields_path)?, &fields_path, None)?,
+            fields: fields(required(map, "fields", &fields_path)?, &fields_path)?,
         });
     }
     Ok(tools)
@@ -350,10 +350,10 @@ fn description(map: &Map<String, Value>, path: &str) -> Checked<Option<PluginTex
         .transpose()
 }
 
-fn fields(value: &Value, path: &str, most: Option<usize>) -> Checked<Vec<PluginField>> {
+fn fields(value: &Value, path: &str) -> Checked<Vec<PluginField>> {
     let mut seen = HashSet::new();
     let mut fields = Vec::new();
-    for (index, entry) in array(value, path, most)?.iter().enumerate() {
+    for (index, entry) in array(value, path, Some(MAX_FIELDS))?.iter().enumerate() {
         fields.push(field(entry, &format!("{path}[{index}]"), &mut seen)?);
     }
     Ok(fields)

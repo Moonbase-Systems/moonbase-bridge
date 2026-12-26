@@ -33,7 +33,7 @@ Bridge reads plugins from one folder, the directors folder:
 
 The option `--directors-dir` (or `MOONBASE_BRIDGE_DIRECTORS_DIR`) names another one. Bridge creates the folder when it is missing. Bridge downloads nothing: the operator unpacks a plugin there.
 
-Each plugin is one sub-folder with a `manifest.json` in it. The name of the sub-folder does not matter. Bridge reads the folder at start and on `director.plugins.rescan`. It never follows a link out of the folder.
+Each plugin is one sub-folder with a `manifest.json` in it. The name of the sub-folder does not matter. Bridge reads the folder at start and on `director.plugins.rescan`. It never follows a link out of the folder. It reads at most 256 plugin folders, the first by name; the rest are not listed.
 
 ```
 directors/
@@ -45,7 +45,7 @@ directors/
 
 ## The manifest
 
-`manifest.json`, UTF-8, at most 256 KiB.
+`manifest.json`, UTF-8 (a byte order mark at the start is accepted), at most 256 KiB.
 
 ```json
 {
@@ -99,13 +99,13 @@ A **text** is a string, or an object of language code to string (`pl`, `en`). St
 | `description` | Text, at most 400 characters. Optional |
 | `version` | String, at most 32 characters. MUST be present. Bridge does not compare versions |
 | `author`, `homepage` | Optional strings (at most 120 and 300). `homepage` MUST start with `https://`, otherwise it is dropped |
-| `run` | Object keyed by `{os}-{arch}`, the strings of `bridge.hello`: `windows-x86_64`, `linux-x86_64`, `linux-aarch64`. No entry for this machine: state `unsupported` |
-| `run.*.program` | Path relative to the plugin folder, with `/`. No `..`, no absolute path, no drive letter. The file MUST exist |
+| `run` | MUST be present. Object keyed by `{os}-{arch}`, the strings of `bridge.hello`: `windows-x86_64`, `linux-x86_64`, `linux-aarch64`. No entry for this machine: state `unsupported` |
+| `run.*.program` | Path relative to the plugin folder, with `/`. No `..`, no absolute path, no drive letter. These path rules hold for every entry of `run`; that the file MUST exist is checked for the entry of this machine only |
 | `run.*.args` | Array of strings, at most 32. Optional |
 | `inputs.levels` | `true`: Bridge sends `levels`. Default `false` |
 | `inputs.frames` | `false` (default) or `{ "width": n }`, 64 to 640: Bridge keeps cameras open and serves their pictures, `width` is the default width |
 | `fields` | General settings: array of fields, at most 32. Optional |
-| `tools` | Array of at most 32 tools: `{ id, name, description?, fields }`. A tool is a group in the form. A tool with no fields is not drawn. Optional |
+| `tools` | Array of at most 32 tools: `{ id, name, description?, fields }`, each with at most 32 fields. A tool is a group in the form. A tool with no fields is not drawn. Optional |
 | `reasons` | Text for each `reason.code` the plugin sends. Optional; a code without a text is shown as written |
 | `signals` | For each `signal.kind`: `{ name, on?, off? }`. `on` is shown when `value >= 0.5`, `off` below. Without them Studio shows the number. Optional |
 
@@ -162,7 +162,9 @@ Bridge starts `program` with `args`, with the plugin folder as the working direc
 | `ready` with another `api` | `api_unsupported` | ends it, `failed` |
 | The process exits by itself | `exited` | `failed` |
 | No line on stdout for 5 s while a document is loaded | `silent` | kills it, `failed` |
-| 20 lines in a row that are not valid messages, or a line over 1 MiB | `protocol` | kills it, `failed` |
+| 20 lines in a row that are not valid messages, a line over 1 MiB, or the plugin does not read its stdin | `protocol` | kills it, `failed` |
+
+An empty line is not a valid message. A message of a `type` Bridge does not know is not invalid.
 
 `failed` means: `director.state.failed` is `true`, the mode is `manual`, `next` is cleared, and nothing else changes: Program, the stream and the recording go on. Bridge does not restart a plugin by itself. The operator restarts it from Studio (`director.plugins.restart`), or it starts again when the document names it anew: another plugin id or another project clears the failure. `director.plugins.rescan` does not.
 
@@ -268,7 +270,7 @@ The operator cancelled the announcement `id`. Bridge already took it off the boa
 
 ### `ready`
 
-`{ "type": "ready", "api": 1 }`, once, after `hello`.
+`{ "type": "ready", "api": 1 }`, once, after `hello`. Messages before `ready` are ignored.
 
 ### `status`
 
@@ -297,7 +299,8 @@ Announces the scene the plugin means to cut to. Display only: Bridge does not cu
 
 - `id` is the plugin's own string (at most 64 characters), new for each announcement. `inMs` is the time to the cut from now, 0 to 600000; without it Studio shows no countdown.
 - A new `next` replaces the one before. `{ "type": "next", "id": null }` withdraws it. An accepted `cut` clears it.
-- A `next` for a scene that is not available is dropped.
+- A `next` for a scene that is not available is dropped, and the one before stays.
+- A `next` is kept in `manual` mode too: the board shows what the plugin would do.
 
 ### `cut`
 
@@ -317,8 +320,8 @@ GET {frameUrl}?width=320
 ```
 
 - `200`: the newest picture. Body: tight RGBA rows, top to bottom, `width × height × 4` bytes. Headers: `X-Moonbase-Width`, `X-Moonbase-Height`, `X-Moonbase-Seq` (grows with each new picture of the camera; the same number means the same picture), `X-Moonbase-Age-Ms`.
-- `204`: no picture now (not `auto`, the camera is closed or has not delivered yet).
-- `404`: no such camera, or no plugin that asked for frames.
+- `204`: no picture now: the camera is not one of the watched ones, the mode is not `auto`, or the camera has not delivered a picture yet.
+- `404`: no such camera in the loaded document, or no running plugin that asked for frames.
 - `width` is 64 to 640; the height follows the camera. Without it the width of the manifest is used.
 - The same address with `.jpg` instead of `.rgba` answers with a JPEG.
 

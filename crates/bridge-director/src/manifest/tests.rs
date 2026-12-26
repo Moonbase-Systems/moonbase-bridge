@@ -164,6 +164,7 @@ fn limits_of_lists_hold() {
     let field = |index: usize| json!({ "id": format!("f{index}"), "type": "toggle", "name": "F", "default": true });
     let many: Vec<Value> = (0..33).map(field).collect();
     assert!(fault(|v| v["fields"] = json!(many)).starts_with("fields: at most 32"));
+    assert!(fault(|v| v["tools"][0]["fields"] = json!(many)).starts_with("tools[0].fields: at most 32"));
     let tools: Vec<Value> = (0..33)
         .map(|index| json!({ "id": format!("t{index}"), "name": "T", "fields": [] }))
         .collect();
