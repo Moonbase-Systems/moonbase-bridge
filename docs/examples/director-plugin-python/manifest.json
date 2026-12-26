@@ -1,0 +1,35 @@
+{
+  "api": 1,
+  "id": "example.loudest",
+  "name": { "en": "Loudest microphone", "pl": "Najgłośniejszy mikrofon" },
+  "description": {
+    "en": "An example plugin: shows the person whose microphone is the loudest.",
+    "pl": "Przykładowa wtyczka: pokazuje osobę z najgłośniejszym mikrofonem."
+  },
+  "version": "1.0.0",
+  "run": {
+    "linux-x86_64": { "program": "run.sh" },
+    "linux-aarch64": { "program": "run.sh" },
+    "windows-x86_64": { "program": "run.cmd" }
+  },
+  "inputs": { "levels": true },
+  "fields": [
+    {
+      "id": "holdMs",
+      "type": "slider",
+      "name": { "en": "Shortest shot", "pl": "Najkrótsze ujęcie" },
+      "min": 500,
+      "max": 10000,
+      "step": 500,
+      "unit": "ms",
+      "default": 2000
+    },
+    {
+      "id": "announce",
+      "type": "toggle",
+      "name": { "en": "Announce the next scene", "pl": "Zapowiadaj następną scenę" },
+      "default": true
+    }
+  ],
+  "reasons": { "loudest": { "en": "speaks loudest", "pl": "mówi najgłośniej" } }
+}
