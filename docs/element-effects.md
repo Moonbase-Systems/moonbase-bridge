@@ -2,7 +2,7 @@
 
 What `element.effects[]` means, for both renderers: the Pixi preview in Studio and Program Output in Bridge (`bridge-render`). Both sides implement the formulas below. Where the two could differ, this file decides.
 
-Status: wave A is drawn by both sides on `feature/element-effects` (contract 1.26). Wave B is at the end of this file. Wave B (`lut`, `backdrop-blur`, effect presets) is described at the end and not built yet.
+Status: wave A is drawn by both sides on `feature/element-effects` (contract 1.26). Wave B is at the end of this file. Of wave B, Program Output draws `lut`, `duotone` and `backdrop-blur`.
 
 ## Rules
 
@@ -202,7 +202,7 @@ Studio draws every type of this file in the Pixi preview. In the inspector an en
 
 ## Wave B
 
-Status: being built. Until a side draws a type it does not list it (Bridge in `capabilities.effects`, Studio in what the preview draws).
+Status: Bridge draws all three types. Until a side draws a type it does not list it (Bridge in `capabilities.effects`, Studio in what the preview draws).
 
 ### New types
 
