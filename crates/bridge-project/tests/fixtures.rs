@@ -10,10 +10,10 @@ use std::time::Instant;
 
 use bridge_contract::{DeviceId, ErrorCode, ErrorPayload, ProjectBlob, SourceId};
 use bridge_project::{
-    AUTO_ENCODER, AudioEffectKind, CameraShot, CaptureTarget, ChromaKeyMode, DEFAULT_AUDIO_BITRATE_KBPS,
-    DirectorSettings, EffectKind, ElementKind, Feather, FitMode, Glow, IdKind, LumaKey, MediaKind, MissingRef,
-    Monitoring, OverlayBus, ParseError, PersonId, Pixelate, SceneBackground, SourceKind, StreamService,
-    StreamVideoSettings, TargetMode, TransitionKind, Vignette, parse,
+    AUTO_ENCODER, AssetId, AudioEffectKind, BackdropBlur, CameraShot, CaptureTarget, ChromaKeyMode,
+    DEFAULT_AUDIO_BITRATE_KBPS, DirectorSettings, Duotone, EffectKind, ElementKind, Feather, FitMode, Glow, IdKind,
+    LumaKey, Lut, MediaKind, MissingRef, Monitoring, OverlayBus, ParseError, PersonId, Pixelate, SceneBackground,
+    SourceKind, StreamService, StreamVideoSettings, TargetMode, TransitionKind, Vignette, parse,
 };
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
@@ -319,6 +319,54 @@ fn reads_the_effects_of_wave_a_and_fills_their_defaults() {
     );
     assert_eq!(kinds[5], EffectKind::Feather(Feather { amount: 24.0 }));
     assert_eq!(kinds[6], EffectKind::Glow(Glow::default()));
+}
+
+#[test]
+fn reads_the_effects_of_wave_b_and_fills_their_defaults() {
+    let mut document = load("effects.json");
+    let effect = |kind: &str, parameters: serde_json::Value| {
+        json!({
+            "id": "00000000-0000-4000-9000-000000000001",
+            "name": kind, "enabled": true, "type": kind, "parameters": parameters
+        })
+    };
+    let asset = "00000000-0000-4000-8000-000000000003";
+    document["project"]["scenes"][0]["elements"][0]["effects"] = json!([
+        effect("lut", json!({})),
+        effect("lut", json!({ "assetId": asset, "intensity": 0.5 })),
+        effect("duotone", json!({})),
+        effect(
+            "duotone",
+            json!({ "shadowColor": "#000000", "highlightColor": "#ffffff", "amount": 0.25 })
+        ),
+        effect("backdrop-blur", json!({})),
+        effect("backdrop-blur", json!({ "radius": 8 })),
+    ]);
+    let parsed = parse(&blob(document)).expect("parse");
+    let kinds: Vec<_> = parsed.project.scenes[0].elements[0]
+        .effects
+        .iter()
+        .map(|effect| effect.kind.clone())
+        .collect();
+    assert_eq!(kinds[0], EffectKind::Lut(Lut::default()));
+    assert_eq!(
+        kinds[1],
+        EffectKind::Lut(Lut {
+            asset_id: Some(AssetId::from(asset)),
+            intensity: 0.5
+        })
+    );
+    assert_eq!(kinds[2], EffectKind::Duotone(Duotone::default()));
+    assert_eq!(
+        kinds[3],
+        EffectKind::Duotone(Duotone {
+            shadow_color: "#000000".to_owned(),
+            highlight_color: "#ffffff".to_owned(),
+            amount: 0.25
+        })
+    );
+    assert_eq!(kinds[4], EffectKind::BackdropBlur(BackdropBlur { radius: 24.0 }));
+    assert_eq!(kinds[5], EffectKind::BackdropBlur(BackdropBlur { radius: 8.0 }));
 }
 
 #[test]

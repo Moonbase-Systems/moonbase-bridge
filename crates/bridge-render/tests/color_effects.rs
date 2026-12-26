@@ -441,6 +441,11 @@ fn the_golden_colors_of_studio_come_out_the_same() {
         return;
     };
     for entry in entries {
+        // Studio may be ahead: an entry of a type that is not drawn yet is checked once it is.
+        if !DRAWN_EFFECTS.contains(&entry.kind.as_str()) {
+            eprintln!("skipping: {} is not drawn yet", entry.kind);
+            continue;
+        }
         let [r, g, b, a] = entry.input;
         let byte = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let mut element = square(

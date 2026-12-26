@@ -4,7 +4,7 @@ use bridge_contract::SourceId;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-use crate::ids::EffectId;
+use crate::ids::{AssetId, EffectId};
 use crate::tagged::{nested, tagged_union};
 
 /// One effect on an element.
@@ -67,6 +67,12 @@ pub enum EffectKind {
     Feather(Feather),
     /// `glow`.
     Glow(Glow),
+    /// `lut`.
+    Lut(Lut),
+    /// `duotone`.
+    Duotone(Duotone),
+    /// `backdrop-blur`.
+    BackdropBlur(BackdropBlur),
     /// A type this Bridge does not know. It is not applied.
     Unknown {
         /// The `type` string.
@@ -87,6 +93,9 @@ tagged_union!(EffectKind, "type", {
     "vignette" => Vignette(Vignette) in parameters,
     "feather" => Feather(Feather) in parameters,
     "glow" => Glow(Glow) in parameters,
+    "lut" => Lut(Lut) in parameters,
+    "duotone" => Duotone(Duotone) in parameters,
+    "backdrop-blur" => BackdropBlur(BackdropBlur) in parameters,
 });
 
 /// `chroma-key` parameters.
@@ -297,5 +306,60 @@ impl Default for Glow {
             strength: 1.5,
             opacity: 1.0,
         }
+    }
+}
+
+/// `lut` parameters.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Lut {
+    /// The `.cube` file, an asset of type `other`. `None` until the operator picked one.
+    pub asset_id: Option<AssetId>,
+    /// 0 to 1.
+    pub intensity: f64,
+}
+
+impl Default for Lut {
+    fn default() -> Self {
+        Self {
+            asset_id: None,
+            intensity: 1.0,
+        }
+    }
+}
+
+/// `duotone` parameters.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Duotone {
+    /// CSS color of black.
+    pub shadow_color: String,
+    /// CSS color of white.
+    pub highlight_color: String,
+    /// 0 to 1.
+    pub amount: f64,
+}
+
+impl Default for Duotone {
+    fn default() -> Self {
+        Self {
+            shadow_color: "#1b1464".to_owned(),
+            highlight_color: "#ffd166".to_owned(),
+            amount: 1.0,
+        }
+    }
+}
+
+/// `backdrop-blur` parameters.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct BackdropBlur {
+    /// Standard deviation of the blur of the frame under the element, in pixels, 0 to 200.
+    pub radius: f64,
+}
+
+impl Default for BackdropBlur {
+    fn default() -> Self {
+        Self { radius: 24.0 }
     }
 }

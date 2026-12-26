@@ -274,7 +274,7 @@ fn apply<'a>(live: &mut LiveEffects<'a>, project: &'a Project, kind: &'a EffectK
         EffectKind::Shadow(shadow) => live.shadow = ShadowParams::live(shadow),
         EffectKind::Glow(glow) => live.glow = GlowParams::live(glow),
         EffectKind::Outline(outline) => live.outline = OutlineParams::live(outline),
-        EffectKind::Unknown { .. } => {}
+        EffectKind::Lut(_) | EffectKind::Duotone(_) | EffectKind::BackdropBlur(_) | EffectKind::Unknown { .. } => {}
     }
 }
 
@@ -423,6 +423,9 @@ fn type_name(kind: &EffectKind) -> &str {
         EffectKind::Shadow(_) => "shadow",
         EffectKind::Glow(_) => "glow",
         EffectKind::Outline(_) => "outline",
+        EffectKind::Lut(_) => "lut",
+        EffectKind::Duotone(_) => "duotone",
+        EffectKind::BackdropBlur(_) => "backdrop-blur",
         EffectKind::Unknown { kind } => kind,
     }
 }
