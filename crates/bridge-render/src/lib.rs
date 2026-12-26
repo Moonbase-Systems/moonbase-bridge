@@ -15,6 +15,7 @@ pub mod gpu;
 mod layers;
 pub mod layout;
 mod live;
+mod lut;
 pub mod order;
 pub mod program;
 mod recovery;

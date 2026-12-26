@@ -22,7 +22,7 @@ use crate::layers::{self, CompositeUniform, EffectLayers};
 use crate::layout::{Background, DrawItem, DrawList, MediaSizes, MetadataSizes, element_asset, shows_live};
 use crate::live::{self, BrowserEngineSlot, LiveReport, LiveTextures};
 use crate::text::{Placement, TextLayer};
-use crate::textures::{AssetDir, TextureLayout, TextureStatus, Textures};
+use crate::textures::{AssetDir, LutTable, TextureLayout, TextureStatus, Textures};
 use crate::transition::{FadeLayer, Mix};
 
 /// Format of the target and of every frame read back: 8-bit RGBA, sRGB values, alpha 1.
@@ -611,6 +611,7 @@ struct LayerJob<'a> {
     element: &'a ElementId,
     content: Draw<'a>,
     mask: Option<&'a Asset>,
+    lut: Option<&'a Asset>,
 }
 
 /// The draws of one frame and their uniform blocks.
@@ -1020,7 +1021,12 @@ impl Compositor {
         asset.is_some_and(|asset| self.textures.status(asset) == TextureStatus::Ready)
     }
 
-    /// Whether a picture is still decoding.
+    /// The state of `asset` as the `.cube` table of a `lut`. Starts reading it when it is new.
+    pub fn lut_status(&mut self, asset: &Asset) -> TextureStatus {
+        self.textures.lut_status(asset)
+    }
+
+    /// Whether a picture or a table is still loading.
     pub fn textures_loading(&self) -> bool {
         self.textures.loading()
     }
@@ -1258,8 +1264,15 @@ impl Compositor {
             }
             None => None,
         };
+        // A table that is missing, still loading or not a table leaves the element as it is
+        // without the effect.
+        let mut effects = item.effects;
+        let lut = effects.lut.and_then(|lut| self.table(&item.element.id, lut.asset));
+        if lut.is_none() {
+            effects.lut = None;
+        }
         // A box squeezed to nothing has no inside for a vignette, a feather or a mask.
-        let place = if item.effects.needs_box() {
+        let place = if effects.needs_box() {
             let Some(inverse) = item.transform.inverse() else {
                 return;
             };
@@ -1272,7 +1285,7 @@ impl Compositor {
         };
         let frame = Mapping::frame(logical);
         let blend = blend_index(item.blend);
-        if !item.effects.any() {
+        if !effects.any() {
             if let Some(draw) = Self::emit(item, &content, blend, frame, plan) {
                 plan.draws.push(draw);
             }
@@ -1280,15 +1293,15 @@ impl Compositor {
         }
 
         let corners = bounds.corners().map(|point| item.transform.apply(point));
-        let Some(rect) = effects::layer_rect(corners, item.effects.edge_reach(), item.effects.padding(), logical)
-        else {
+        let Some(rect) = effects::layer_rect(corners, effects.edge_reach(), effects.padding(), logical) else {
             return;
         };
         let placed = layers::Placed {
             rect,
             frame: logical,
             place,
-            effects: &item.effects,
+            effects: &effects,
+            table: lut.map(|(_, table)| table),
             opacity: item.opacity,
         };
         let Some(composite) = self.effects.prepare(
@@ -1317,6 +1330,7 @@ impl Compositor {
             element: &item.element.id,
             content: draw,
             mask,
+            lut: lut.map(|(asset, _)| asset),
         });
         plan.draws.push(Draw::Layer {
             blend,
@@ -1324,6 +1338,24 @@ impl Compositor {
             element: &item.element.id,
             mask,
         });
+    }
+
+    /// The loaded table of a `lut` effect. Starts reading it when it is new, and says once per
+    /// element why there is none, unless it is only still loading.
+    fn table<'a>(&mut self, element: &ElementId, asset: Option<&'a Asset>) -> Option<(&'a Asset, LutTable)> {
+        let Some(asset) = asset else {
+            self.effects.warn_lut(element, "the project has no such asset");
+            return None;
+        };
+        let why = match self.textures.lut_status(asset) {
+            TextureStatus::Ready => return Some((asset, self.textures.lut(asset)?.table)),
+            TextureStatus::Loading => return None,
+            TextureStatus::Missing => "the file is not in the Bridge cache".to_owned(),
+            TextureStatus::Unsupported => "the asset is not a stored file".to_owned(),
+            TextureStatus::Failed(error) => format!("not a 3D LUT: {error}"),
+        };
+        self.effects.warn_lut(element, &why);
+        None
     }
 
     /// What `item` draws and the box-local rectangle it covers. `None` when it draws nothing yet.
@@ -1485,8 +1517,14 @@ impl Compositor {
                 self.encode_draw(&mut pass, &layer.content);
             }
             let mask = layer.mask.and_then(|asset| self.textures.get(asset));
-            self.effects
-                .record(&mut encoder, layer.element, mask.map(|texture| &texture.bind_group));
+            let mask = mask.map(|texture| texture.bind_group.clone());
+            let lut = layer.lut.and_then(|asset| self.textures.lut(asset));
+            self.effects.record(
+                &mut encoder,
+                layer.element,
+                mask.as_ref(),
+                lut.map(|lut| &lut.bind_group),
+            );
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

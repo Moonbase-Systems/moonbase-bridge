@@ -13,7 +13,7 @@ use bytemuck::{Pod, Zeroable};
 use crate::effects::{BlurKernel, BlurPipeline, IRect, LiveEffects, MaskRef, Surface, begin_pass, skipped};
 use crate::geometry::{Affine, Size};
 use crate::gpu::{FORMAT, Uniforms, pipeline};
-use crate::textures::{KEEP_REVISIONS, TextureLayout};
+use crate::textures::{KEEP_REVISIONS, LutTable, TextureLayout, lut_bind_group};
 
 /// Which channel of the mask counts: Pixi's default, red times alpha. `true` would take alpha.
 const MASK_ALPHA_CHANNEL: bool = false;
@@ -99,13 +99,21 @@ struct GradeUniform {
     hue: [[f32; 4]; 3],
     /// The duotone's color of black and its amount, then its color of white.
     duotone: [[f32; 4]; 2],
+    /// The `lut`'s intensity (0 off) and lattice points per axis.
+    lut: [f32; 4],
+    /// Where the table starts, and one over its length, per channel.
+    domain_min: [f32; 4],
+    domain_scale: [f32; 4],
 }
 
-fn grade_uniform(effects: &LiveEffects<'_>) -> Option<GradeUniform> {
+/// `table` is that of the `lut` effect, when it is loaded.
+fn grade_uniform(effects: &LiveEffects<'_>, table: Option<LutTable>) -> Option<GradeUniform> {
+    let lut = effects.lut.zip(table);
     if effects.chroma_key.is_none()
         && effects.luma_key.is_none()
         && effects.color.is_none()
         && effects.duotone.is_none()
+        && lut.is_none()
     {
         return None;
     }
@@ -142,6 +150,15 @@ fn grade_uniform(effects: &LiveEffects<'_>) -> Option<GradeUniform> {
         let [r, g, b] = duotone.highlight;
         uniform.duotone[1] = [r, g, b, 0.0];
     }
+    if let Some((lut, table)) = lut {
+        #[expect(clippy::cast_precision_loss, reason = "2 to 65")]
+        let size = table.size as f32;
+        uniform.lut = [lut.intensity, size, 0.0, 0.0];
+        for (channel, (&min, &max)) in table.domain_min.iter().zip(&table.domain_max).enumerate() {
+            uniform.domain_min[channel] = min;
+            uniform.domain_scale[channel] = 1.0 / (max - min);
+        }
+    }
     Some(uniform)
 }
 
@@ -171,10 +188,12 @@ impl<T: Pod> Filter<T> {
         shader: &wgpu::ShaderModule,
         entry: &str,
         sources: usize,
+        extra: Option<&wgpu::BindGroupLayout>,
     ) -> Self {
         let uniforms = Uniforms::new(device, label, size_of::<T>());
         let mut groups = vec![Some(uniforms.layout())];
         groups.resize(1 + sources, Some(&textures.bind_layout));
+        groups.extend(extra.map(Some));
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(label),
             bind_group_layouts: &groups,
@@ -222,6 +241,7 @@ impl<T: Pod> Filter<T> {
         encoder: &mut wgpu::CommandEncoder,
         block: usize,
         sources: [&Surface; N],
+        extra: Option<&wgpu::BindGroup>,
         target: &Surface,
     ) {
         let mut pass = begin_pass(encoder, &target.view, "effect");
@@ -229,6 +249,10 @@ impl<T: Pod> Filter<T> {
         pass.set_bind_group(0, self.uniforms.bind_group(), &[self.uniforms.offset(block)]);
         for (group, source) in (1..).zip(sources) {
             pass.set_bind_group(group, &source.bind_group, &[]);
+        }
+        if let Some(extra) = extra {
+            #[expect(clippy::cast_possible_truncation, reason = "a few groups")]
+            pass.set_bind_group(1 + N as u32, extra, &[]);
         }
         pass.draw(0..3, 0..1);
     }
@@ -323,10 +347,18 @@ impl Passes {
         let edges = device.create_shader_module(wgpu::include_wgsl!("edges.wgsl"));
         Self {
             blur: BlurPipeline::new(device, textures),
-            grade: Filter::new(device, textures, "grade", &grade, "fs_main", 1),
-            sharpen: Filter::new(device, textures, "sharpen", &filter, "fs_sharpen", 1),
-            pixelate: Filter::new(device, textures, "pixelate", &filter, "fs_pixelate", 1),
-            edges: Filter::new(device, textures, "edges", &edges, "fs_main", 3),
+            grade: Filter::new(
+                device,
+                textures,
+                "grade",
+                &grade,
+                "fs_main",
+                1,
+                Some(&textures.lut_layout),
+            ),
+            sharpen: Filter::new(device, textures, "sharpen", &filter, "fs_sharpen", 1, None),
+            pixelate: Filter::new(device, textures, "pixelate", &filter, "fs_pixelate", 1, None),
+            edges: Filter::new(device, textures, "edges", &edges, "fs_main", 3, None),
         }
     }
 
@@ -347,8 +379,8 @@ impl Passes {
     }
 
     /// The keys, the color steps, sharpen, pixelate and blur, in this order.
-    fn picture(&mut self, chain: &mut Chain, effects: &LiveEffects<'_>, rect: IRect) {
-        if let Some(uniform) = grade_uniform(effects) {
+    fn picture(&mut self, chain: &mut Chain, effects: &LiveEffects<'_>, table: Option<LutTable>, rect: IRect) {
+        if let Some(uniform) = grade_uniform(effects, table) {
             let block = self.grade.push(uniform);
             chain.advance(|from, to| Step::Grade { block, from, to });
         }
@@ -437,11 +469,12 @@ impl Layer {
         encoder: &mut wgpu::CommandEncoder,
         filter: &Filter<T>,
         block: usize,
+        extra: Option<&wgpu::BindGroup>,
         from: usize,
         to: usize,
     ) {
         if let (Some(source), Some(target)) = (self.surface(from), self.surface(to)) {
-            filter.record(encoder, block, [source], target);
+            filter.record(encoder, block, [source], extra, target);
         }
     }
 }
@@ -490,6 +523,8 @@ pub(crate) struct Placed<'e, 'a> {
     pub(crate) place: Option<(Affine, Size)>,
     /// What runs over the layer.
     pub(crate) effects: &'e LiveEffects<'a>,
+    /// The table of its `lut`, which is loaded when `effects` has one.
+    pub(crate) table: Option<LutTable>,
     /// The element's opacity.
     pub(crate) opacity: f64,
 }
@@ -502,6 +537,8 @@ pub(crate) struct EffectLayers {
     composite: Uniforms,
     /// Bound where a layer has no mask.
     white: wgpu::BindGroup,
+    /// Bound where a layer has no table: the grade shader does not read it then.
+    no_lut: wgpu::BindGroup,
     layers: HashMap<ElementId, Layer>,
     warned: HashSet<(ElementId, String)>,
     revision: u64,
@@ -535,6 +572,7 @@ impl EffectLayers {
             composite_pipelines,
             composite,
             white: white(device, queue, textures),
+            no_lut: lut_bind_group(device, queue, textures, 1, &[0.0; 4]),
             layers: HashMap::new(),
             warned: HashSet::new(),
             revision: 0,
@@ -569,6 +607,13 @@ impl EffectLayers {
         }
     }
 
+    /// Says once that the `lut` of `element` does nothing, and why.
+    pub(crate) fn warn_lut(&mut self, element: &ElementId, why: &str) {
+        if self.warned.insert((element.clone(), "lut".to_owned())) {
+            tracing::warn!(element = %element, why, "the lut effect does nothing");
+        }
+    }
+
     /// Plans the passes of `element`'s layer for this frame and makes its textures. Returns the
     /// index in `composites` of the block that draws it into the frame, or `None` when the GPU
     /// cannot hold a texture of that size.
@@ -586,6 +631,7 @@ impl EffectLayers {
             frame,
             place,
             effects,
+            table,
             opacity,
         } = placed;
         let size = (rect.width, rect.height);
@@ -611,7 +657,7 @@ impl EffectLayers {
         layer.last_used = self.generation;
 
         let mut chain = Chain::new(std::mem::take(&mut layer.steps));
-        self.passes.picture(&mut chain, effects, rect);
+        self.passes.picture(&mut chain, effects, table, rect);
         // With edge effects the shape of the layer is final before them, and the composite has
         // only the opacity left to apply.
         let mut composed = *effects;
@@ -650,21 +696,30 @@ impl EffectLayers {
         layer.surface(0).map(|surface| &surface.view)
     }
 
-    /// Records the passes over the content of `element`'s layer. `mask` is the mask's bind group.
+    /// Records the passes over the content of `element`'s layer. `mask` is the mask's bind group,
+    /// `lut` that of the table.
     pub(crate) fn record(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         element: &ElementId,
         mask: Option<&wgpu::BindGroup>,
+        lut: Option<&wgpu::BindGroup>,
     ) {
         let Some(layer) = self.layers.get(element) else {
             return;
         };
         for step in &layer.steps {
             match *step {
-                Step::Grade { block, from, to } => layer.filter(encoder, &self.passes.grade, block, from, to),
-                Step::Sharpen { block, from, to } => layer.filter(encoder, &self.passes.sharpen, block, from, to),
-                Step::Pixelate { block, from, to } => layer.filter(encoder, &self.passes.pixelate, block, from, to),
+                Step::Grade { block, from, to } => {
+                    let lut = Some(lut.unwrap_or(&self.no_lut));
+                    layer.filter(encoder, &self.passes.grade, block, lut, from, to);
+                }
+                Step::Sharpen { block, from, to } => {
+                    layer.filter(encoder, &self.passes.sharpen, block, None, from, to);
+                }
+                Step::Pixelate { block, from, to } => {
+                    layer.filter(encoder, &self.passes.pixelate, block, None, from, to);
+                }
                 Step::Blur { start, from, via, to } => {
                     if let (Some(source), Some(via), Some(target)) =
                         (layer.surface(from), layer.surface(via), layer.surface(to))
@@ -695,7 +750,9 @@ impl EffectLayers {
                         layer.surface(glow),
                         layer.surface(to),
                     ) {
-                        self.passes.edges.record(encoder, block, [source, shadow, glow], target);
+                        self.passes
+                            .edges
+                            .record(encoder, block, [source, shadow, glow], None, target);
                     }
                 }
             }

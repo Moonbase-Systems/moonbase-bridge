@@ -1,4 +1,5 @@
-// The per-pixel color steps over a layer: chroma key, luma key, color correction, duotone. They
+// The per-pixel color steps over a layer: chroma key, luma key, color correction, 3D table (lut),
+// duotone. They
 // work on the straight color; the result is premultiplied again with the alpha they leave.
 
 struct Grade {
@@ -18,10 +19,17 @@ struct Grade {
     // The duotone's color of black and its amount, then its color of white.
     duo_shadow: vec4<f32>,
     duo_highlight: vec4<f32>,
+    // The table's intensity (0 off) and lattice points per axis.
+    lut: vec4<f32>,
+    // Where the table starts, and one over its length, per channel.
+    domain_min: vec4<f32>,
+    domain_scale: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> grade: Grade;
 @group(1) @binding(0) var texels: texture_2d<f32>;
+// The lattice of the table: red along x, green along y, blue along z.
+@group(2) @binding(0) var table: texture_3d<f32>;
 
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
@@ -47,6 +55,29 @@ fn cbcr(c: vec3<f32>) -> vec2<f32> {
         dot(c, vec3(-0.114572, -0.385428, 0.5)),
         dot(c, vec3(0.5, -0.454153, -0.045847)),
     );
+}
+
+fn lattice(at: vec3<i32>) -> vec3<f32> {
+    return textureLoad(table, at, 0).rgb;
+}
+
+// Trilinear interpolation of the table at `c`, between the eight lattice points around it.
+fn looked_up(c: vec3<f32>) -> vec3<f32> {
+    let last = grade.lut.y - 1.0;
+    let p = clamp((c - grade.domain_min.rgb) * grade.domain_scale.rgb, vec3(0.0), vec3(1.0)) * last;
+    let low = vec3<i32>(min(floor(p), vec3(last - 1.0)));
+    let f = p - vec3<f32>(low);
+    let near = mix(
+        mix(lattice(low), lattice(low + vec3(1, 0, 0)), f.x),
+        mix(lattice(low + vec3(0, 1, 0)), lattice(low + vec3(1, 1, 0)), f.x),
+        f.y,
+    );
+    let far = mix(
+        mix(lattice(low + vec3(0, 0, 1)), lattice(low + vec3(1, 0, 1)), f.x),
+        mix(lattice(low + vec3(0, 1, 1)), lattice(low + vec3(1, 1, 1)), f.x),
+        f.y,
+    );
+    return mix(near, far, f.z);
 }
 
 @fragment
@@ -87,6 +118,10 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         c = clamp(c, vec3(0.0), vec3(1.0));
         // pow(0, y) is not defined by every driver.
         c = select(pow(c, vec3(1.0 / grade.hue2.w)), vec3(0.0), c <= vec3(0.0));
+    }
+
+    if (grade.lut.x > 0.0) {
+        c = mix(c, clamp(looked_up(c), vec3(0.0), vec3(1.0)), grade.lut.x);
     }
 
     if (grade.mode.w != 0.0) {

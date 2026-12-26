@@ -11,7 +11,7 @@
 
 use bridge_contract::SourceId;
 use bridge_project::{
-    Asset, ChromaKey, ChromaKeyMode, ColorCorrection, Duotone, EffectKind, ElementEffect, Glow, LumaKey, Mask,
+    Asset, ChromaKey, ChromaKeyMode, ColorCorrection, Duotone, EffectKind, ElementEffect, Glow, LumaKey, Lut, Mask,
     MaskMode, Outline, Project, SceneElement, Shadow, SourceKind, Vignette,
 };
 
@@ -26,6 +26,7 @@ pub const DRAWN_EFFECTS: &[&str] = &[
     "chroma-key",
     "luma-key",
     "color-correction",
+    "lut",
     "duotone",
     "sharpen",
     "pixelate",
@@ -54,6 +55,8 @@ pub struct LiveEffects<'a> {
     pub luma_key: Option<LumaKeyParams>,
     /// `color-correction`.
     pub color: Option<ColorParams>,
+    /// `lut`, with a file picked.
+    pub lut: Option<LutRef<'a>>,
     /// `duotone`.
     pub duotone: Option<DuotoneParams>,
     /// Sharpen strength, above zero.
@@ -218,6 +221,15 @@ pub struct OutlineParams {
     pub opacity: f32,
 }
 
+/// The table of a `lut` effect.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LutRef<'a> {
+    /// The `.cube` file. `None` when the document has no such asset.
+    pub asset: Option<&'a Asset>,
+    /// 0 to 1, above zero.
+    pub intensity: f32,
+}
+
 /// The picture that masks an element.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MaskRef<'a> {
@@ -273,6 +285,7 @@ fn apply<'a>(live: &mut LiveEffects<'a>, project: &'a Project, kind: &'a EffectK
         EffectKind::ChromaKey(key) => live.chroma_key = ChromaKeyParams::live(key),
         EffectKind::LumaKey(key) => live.luma_key = LumaKeyParams::live(key),
         EffectKind::ColorCorrection(color) => live.color = ColorParams::live(color),
+        EffectKind::Lut(lut) => live.lut = LutRef::live(project, lut),
         EffectKind::Duotone(duotone) => live.duotone = DuotoneParams::live(duotone),
         EffectKind::Sharpen(sharpen) => {
             live.sharpen = param(sharpen.strength, 0.0, 2.0).filter(|strength| *strength > 0.0);
@@ -289,7 +302,7 @@ fn apply<'a>(live: &mut LiveEffects<'a>, project: &'a Project, kind: &'a EffectK
         EffectKind::Shadow(shadow) => live.shadow = ShadowParams::live(shadow),
         EffectKind::Glow(glow) => live.glow = GlowParams::live(glow),
         EffectKind::Outline(outline) => live.outline = OutlineParams::live(outline),
-        EffectKind::Lut(_) | EffectKind::BackdropBlur(_) | EffectKind::Unknown { .. } => {}
+        EffectKind::BackdropBlur(_) | EffectKind::Unknown { .. } => {}
     }
 }
 
@@ -369,6 +382,17 @@ impl VignetteParams {
             softness: param(vignette.softness, 0.0, 1.0)?,
         };
         (params.strength > 0.0).then_some(params)
+    }
+}
+
+impl<'a> LutRef<'a> {
+    fn live(project: &'a Project, lut: &'a Lut) -> Option<Self> {
+        let asset_id = lut.asset_id.as_ref()?;
+        let intensity = param(lut.intensity, 0.0, 1.0).filter(|intensity| *intensity > 0.0)?;
+        Some(Self {
+            asset: project.asset(asset_id),
+            intensity,
+        })
     }
 }
 

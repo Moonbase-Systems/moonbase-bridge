@@ -11,11 +11,11 @@
 use std::time::{Duration, Instant};
 
 use bridge_project::Project;
-use bridge_render::{AssetDir, Compositor, Frame, Size, layout};
+use bridge_render::{AssetDir, Compositor, Frame, Size, TextureStatus, layout};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use crate::common::{document_with, gpu, parse, scene, set_image_asset, shape, store_png};
+use crate::common::{document_with, gpu, parse, scene, set_image_asset, shape, store, store_png};
 
 pub(crate) const SIDE: u32 = 64;
 /// Where the test squares sit: 20x20 at (22, 22).
@@ -73,6 +73,18 @@ pub(crate) fn render_loaded(compositor: &mut Compositor, project: &Project) -> F
     draw(compositor, project)
 }
 
+/// Waits until the `.cube` file of `asset` is read, or known to be missing or not a LUT.
+pub(crate) fn load_lut(compositor: &mut Compositor, asset: &bridge_project::Asset) -> TextureStatus {
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut status = compositor.lut_status(asset);
+    while status == TextureStatus::Loading && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+        compositor.update_textures(0);
+        status = compositor.lut_status(asset);
+    }
+    status
+}
+
 /// A compositor reading pictures from a new directory, and a document whose image asset is
 /// `pixels`, `width` x `height`.
 pub(crate) fn with_picture(
@@ -92,6 +104,19 @@ pub(crate) fn with_picture(
         arrivals: receiver,
     });
     Some((compositor, parse(document), dir))
+}
+
+/// The asset [`add_lut_asset`] puts into a document.
+pub(crate) const LUT_ASSET: &str = "00000000-0000-4000-8000-000000000777";
+
+/// Gives `document` the asset [`LUT_ASSET`], a file of type `other` with this digest.
+pub(crate) fn add_lut_asset(document: &mut Value, sha256: &str) {
+    let assets = document["project"]["assets"].as_array_mut().expect("assets");
+    assets.push(json!({
+        "id": LUT_ASSET, "name": "look.cube", "type": "other",
+        "location": { "kind": "storageKey", "key": "look" }, "availability": "available",
+        "metadata": { "mimeType": "text/plain", "sha256": sha256 }
+    }));
 }
 
 /// The blur of one axis on the CPU, as `blur.wgsl` computes it: linear taps at fractional
@@ -121,6 +146,10 @@ pub(crate) fn reference_axis(mut row: Vec<f64>, strength: f64) -> Vec<f64> {
 /// A compositor that draws one element over black and over white.
 pub(crate) struct Over {
     compositor: Compositor,
+    /// Holds the `.cube` files.
+    dir: tempfile::TempDir,
+    /// The digest of the file behind [`LUT_ASSET`], when the documents have it.
+    lut: Option<String>,
 }
 
 /// A pixel as its premultiplied color and alpha, from the two frames.
@@ -168,15 +197,36 @@ impl Sample {
 
 impl Over {
     pub(crate) fn new() -> Option<Self> {
+        let mut compositor = Compositor::new(gpu()?, size());
+        let dir = tempfile::tempdir().expect("dir");
+        let (_arrivals, receiver) = watch::channel(0_u64);
+        compositor.set_assets(AssetDir {
+            dir: dir.path().to_owned(),
+            arrivals: receiver,
+        });
         Some(Self {
-            compositor: Compositor::new(gpu()?, size()),
+            compositor,
+            dir,
+            lut: None,
         })
+    }
+
+    /// Makes `cube` the file of [`LUT_ASSET`] in the documents drawn from here on.
+    pub(crate) fn set_cube(&mut self, cube: &str) {
+        self.lut = Some(store(self.dir.path(), cube.as_bytes()));
     }
 
     pub(crate) fn frames(&mut self, element: &Value) -> (Frame, Frame) {
         let mut over = |color: &str| {
             let background = json!({ "kind": "color", "color": color });
-            let project = parse(document(vec![element.clone()], background));
+            let mut document = document(vec![element.clone()], background);
+            if let Some(sha256) = &self.lut {
+                add_lut_asset(&mut document, sha256);
+            }
+            let project = parse(document);
+            if let Some(asset) = project.assets.iter().find(|asset| asset.id.as_ref() == LUT_ASSET) {
+                load_lut(&mut self.compositor, asset);
+            }
             draw(&mut self.compositor, &project)
         };
         (over("#000000"), over("#ffffff"))
