@@ -11,6 +11,7 @@ mod analyzer;
 mod core;
 mod decide;
 mod face;
+mod manifest;
 mod occlusion;
 mod rules;
 mod runner;
@@ -19,11 +20,15 @@ mod speaker;
 mod stage;
 #[cfg(test)]
 mod testing;
+mod values;
 
 pub use analyzer::{Analyzer, AnalyzerInput, CameraFrame, FaceReading};
 pub use core::{Decision, Director};
 pub use decide::{Timing, decide};
 pub use face::{FACE, FACE_FPS, FACE_TTL_MS, FaceAnalyzer};
+pub use manifest::{
+    MANIFEST_FILE, MAX_MANIFEST_BYTES, ManifestError, PluginFolder, load_folder, parse_manifest, platform,
+};
 pub use occlusion::{
     FRAME_FPS, FRAME_WIDTH, FrameStats, OCCLUDED_TTL_MS, OCCLUSION, OcclusionAnalyzer, looks_covered, measure,
 };
@@ -39,3 +44,4 @@ pub use speaker::{CROSSTALK_DB, SIGNAL_TTL_MS, SPEAKER, SpeakerAnalyzer};
 pub use stage::{
     CandidateScene, Limits, MAX_WATCHED_CAMERAS, Microphone, SceneKeys, Shot, Stage, StageCamera, WatchedCamera,
 };
+pub use values::clean_values;

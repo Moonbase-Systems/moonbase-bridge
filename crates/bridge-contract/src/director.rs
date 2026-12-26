@@ -90,14 +90,34 @@ pub struct DirectorDecision {
     pub reason: DecisionReason,
 }
 
+/// Body of `director.cancelNext`. Added in 1.26.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DirectorCancelNext {
+    /// The `id` of the announcement (`director.state.next.id`).
+    pub id: String,
+}
+
+/// The scene the plugin announced it will cut to. Added in 1.26.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectorNext {
+    /// The plugin's id of the announcement, for `director.cancelNext`.
+    pub id: String,
+    /// The scene.
+    pub scene_id: SceneId,
+    /// RFC 3339: the announced time of the cut, `null` without one.
+    pub at: Option<String>,
+    /// Why.
+    pub reason: DecisionReason,
+}
+
 /// Share of one rule in a score.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RuleContribution {
-    /// `speaker`, `shot`, `priority`, `occlusion`, `face`.
+    /// The `tool` of the plugin (1.26). Before that a rule of Bridge.
     pub rule: String,
-    /// Weighted share of the score. The contributions of a scene add up to its score. Negative
-    /// for `occlusion` and `face`, which are listed only when they lower the score.
+    /// Weighted share of the score, as the plugin reports it. May be negative.
     pub value: f64,
 }
 
@@ -132,8 +152,14 @@ pub struct DirectorStatePayload {
     pub decision: Option<DirectorDecision>,
     /// Signals that have not expired.
     pub signals: Vec<Signal>,
-    /// Scenes the director evaluates, in document order, in both modes.
+    /// Scores of the available scenes, in document order, in both modes.
     pub scores: Vec<SceneScore>,
+    /// Id of the running plugin. Added in 1.26.
+    #[serde(default)]
+    pub plugin: Option<String>,
+    /// The announced next scene. Added in 1.26.
+    #[serde(default)]
+    pub next: Option<DirectorNext>,
 }
 
 /// Body of `director.modules.install`. Added in 1.16.
@@ -392,6 +418,8 @@ mod tests {
                 decision: None,
                 signals: Vec::new(),
                 scores: Vec::new(),
+                plugin: None,
+                next: None,
             },
         };
         let value = serde_json::to_value(&frame).expect("serializes");

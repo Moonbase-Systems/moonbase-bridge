@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use bridge_contract::DeviceId;
 use serde::Deserialize;
 use serde::Deserializer;
+use serde_json::{Map, Value};
 
 /// `project.settings`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -26,7 +27,8 @@ pub struct ProjectSettings {
     /// Editor preview preference. The MJPEG request carries the rate; Program Output ignores this.
     #[serde(default)]
     pub preview: PreviewPreference,
-    /// Automatic director thresholds (format 5). Absent reads as Studio's defaults.
+    /// The director of the project (format 6). The thresholds of format 5 are read until the
+    /// built-in director is gone.
     #[serde(default)]
     pub director: DirectorSettings,
 }
@@ -44,6 +46,11 @@ pub const DEFAULT_SPEECH_THRESHOLD_DB: f64 = -40.0;
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DirectorSettings {
+    /// Id of the director plugin of this project, `None` for none. Format 6 only.
+    pub plugin: Option<String>,
+    /// Stored settings by plugin id, also of plugins that are not chosen now. Format 6 only.
+    /// Bridge cleans them against the plugin's manifest before the plugin sees them.
+    pub values: BTreeMap<String, Map<String, Value>>,
     /// Shortest time a scene stays on Program, in milliseconds.
     pub min_shot_ms: f64,
     /// Lead a scene needs over the current one to take Program, 0 to 1.
@@ -60,6 +67,8 @@ impl Default for DirectorSettings {
     /// Studio's `DEFAULT_DIRECTOR_SETTINGS`.
     fn default() -> Self {
         Self {
+            plugin: None,
+            values: BTreeMap::new(),
             min_shot_ms: DEFAULT_MIN_SHOT_MS,
             switch_margin: DEFAULT_SWITCH_MARGIN,
             speaker_hold_ms: DEFAULT_SPEAKER_HOLD_MS,

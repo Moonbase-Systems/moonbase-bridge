@@ -507,6 +507,8 @@ dependencies = [
  "bridge-session",
  "pretty_assertions",
  "serde_json",
+ "tempfile",
+ "thiserror",
  "time",
  "tokio",
  "tracing",

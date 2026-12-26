@@ -229,7 +229,10 @@ Sent after `settings` and on every change of one of its values.
 - `session`: the session state of the contract with Studio (`idle`, `ready`, `running`, …).
 - `cause`: why this state was sent: `start`, `operator` (the operator changed the mode, paused, resumed or picked a scene), `director` (a cut of the plugin), `project` (the document), `session`.
 
-A Program change with `cause: "operator"` in `auto` is the operator's pick. The plugin decides how long it stays; Bridge does not hold it.
+A Program change with `cause: "operator"` in `auto` is the operator's pick:
+
+- **An available scene:** the mode stays `auto` and `canCut` stays `true`. The plugin decides how long the pick stays; Bridge does not hold it.
+- **A scene that is not available** (a break card): Bridge pauses the director by itself. The same `state` carries `paused: true` and `canCut: false`, and every cut is refused until the operator resumes, picks an available scene, or turns the automatic off.
 
 ### `levels`
 

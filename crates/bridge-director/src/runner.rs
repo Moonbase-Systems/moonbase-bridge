@@ -125,6 +125,8 @@ fn idle_state(mode: DirectorMode, failed: bool) -> DirectorStatePayload {
         decision: None,
         signals: Vec::new(),
         scores: Vec::new(),
+        plugin: None,
+        next: None,
     }
 }
 

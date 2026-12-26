@@ -65,6 +65,10 @@ impl Command {
             | ClientFrame::MediaControl { .. }
             | ClientFrame::DirectorSetMode { .. }
             | ClientFrame::DirectorPause { .. }
+            | ClientFrame::DirectorPluginsRescan { .. }
+            | ClientFrame::DirectorPluginsRestart { .. }
+            | ClientFrame::DirectorPluginsOpenFolder { .. }
+            | ClientFrame::DirectorCancelNext { .. }
             | ClientFrame::DirectorModulesInstall { .. }
             | ClientFrame::DirectorModulesChoose { .. }
             | ClientFrame::HotkeysSet { .. }

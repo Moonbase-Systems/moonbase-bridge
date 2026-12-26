@@ -1,0 +1,39 @@
+{
+  "api": 1,
+  "id": "moonbase.podcast",
+  "name": { "pl": "Realizator podcastowy", "en": "Podcast director" },
+  "description": { "pl": "Pokazuje osobę, która mówi.", "en": "Shows who speaks." },
+  "version": "1.0.0",
+  "author": "MoonBase",
+  "homepage": "https://github.com/moonbase/moonbase-director-podcast",
+  "run": {
+    "windows-x86_64": { "program": "moonbase-director-podcast.exe", "args": [] },
+    "linux-x86_64": { "program": "moonbase-director-podcast", "args": [] }
+  },
+  "inputs": { "levels": true, "frames": { "width": 320 } },
+  "fields": [
+    { "id": "minShotMs", "type": "slider", "name": { "pl": "Najkrótsze ujęcie", "en": "Shortest shot" },
+      "min": 500, "max": 20000, "step": 100, "unit": "ms", "default": 3000 }
+  ],
+  "tools": [
+    {
+      "id": "face",
+      "name": { "pl": "Twarz w kadrze", "en": "Face in the picture" },
+      "description": { "pl": "Schodzi ze zbliżenia, na którym nie widać twarzy.", "en": "Leaves a close-up without a face." },
+      "fields": [
+        { "id": "enabled", "type": "toggle", "name": { "pl": "Włączone", "en": "On" }, "default": true },
+        { "id": "weight", "type": "slider", "name": { "pl": "Waga", "en": "Weight" }, "min": 0, "max": 5, "step": 1, "default": 3 }
+      ]
+    }
+  ],
+  "reasons": {
+    "face_missing": { "pl": "brak twarzy", "en": "no face" }
+  },
+  "signals": {
+    "face_visible": {
+      "name": { "pl": "Twarz", "en": "Face" },
+      "on": { "pl": "Twarz widoczna", "en": "Face visible" },
+      "off": { "pl": "Brak twarzy", "en": "No face" }
+    }
+  }
+}

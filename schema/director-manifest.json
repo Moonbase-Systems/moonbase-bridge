@@ -1,0 +1,493 @@
+{
+  "$defs": {
+    "PluginField": {
+      "description": "One setting of a plugin. Studio draws the form from these.",
+      "oneOf": [
+        {
+          "description": "A switch.",
+          "properties": {
+            "default": {
+              "description": "Value without a stored one.",
+              "type": "boolean"
+            },
+            "description": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PluginText"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Longer text."
+            },
+            "id": {
+              "description": "Key of the value.",
+              "type": "string"
+            },
+            "name": {
+              "$ref": "#/$defs/PluginText",
+              "description": "Label."
+            },
+            "type": {
+              "const": "toggle",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "name",
+            "default"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A number on the grid `min + k * step`.",
+          "properties": {
+            "default": {
+              "description": "Value without a stored one.",
+              "format": "double",
+              "type": "number"
+            },
+            "description": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PluginText"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Longer text."
+            },
+            "id": {
+              "description": "Key of the value.",
+              "type": "string"
+            },
+            "max": {
+              "description": "Largest value.",
+              "format": "double",
+              "type": "number"
+            },
+            "min": {
+              "description": "Smallest value.",
+              "format": "double",
+              "type": "number"
+            },
+            "name": {
+              "$ref": "#/$defs/PluginText",
+              "description": "Label."
+            },
+            "step": {
+              "description": "Distance between two values.",
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "const": "slider",
+              "type": "string"
+            },
+            "unit": {
+              "description": "Shown after the number.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "name",
+            "min",
+            "max",
+            "step",
+            "default"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A number inside `min..max`.",
+          "properties": {
+            "default": {
+              "description": "Value without a stored one.",
+              "format": "double",
+              "type": "number"
+            },
+            "description": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PluginText"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Longer text."
+            },
+            "id": {
+              "description": "Key of the value.",
+              "type": "string"
+            },
+            "max": {
+              "description": "Largest value.",
+              "format": "double",
+              "type": "number"
+            },
+            "min": {
+              "description": "Smallest value.",
+              "format": "double",
+              "type": "number"
+            },
+            "name": {
+              "$ref": "#/$defs/PluginText",
+              "description": "Label."
+            },
+            "step": {
+              "description": "A hint for the input, not enforced.",
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "number",
+              "type": "string"
+            },
+            "unit": {
+              "description": "Shown after the number.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "name",
+            "min",
+            "max",
+            "default"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "One of a few choices.",
+          "properties": {
+            "default": {
+              "description": "One of the `value`s.",
+              "type": "string"
+            },
+            "description": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PluginText"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Longer text."
+            },
+            "id": {
+              "description": "Key of the value.",
+              "type": "string"
+            },
+            "name": {
+              "$ref": "#/$defs/PluginText",
+              "description": "Label."
+            },
+            "options": {
+              "description": "2 to 32 choices.",
+              "items": {
+                "$ref": "#/$defs/PluginSelectOption"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "select",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "name",
+            "options",
+            "default"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PluginFrames": {
+      "anyOf": [
+        {
+          "description": "Only `false`: no pictures.",
+          "type": "boolean"
+        },
+        {
+          "description": "Bridge keeps cameras open and serves their pictures.",
+          "properties": {
+            "width": {
+              "description": "Default width, 64 to 640.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "width"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "`inputs.frames` of a manifest: `false`, or the default width of the camera pictures."
+    },
+    "PluginInputs": {
+      "description": "What Bridge gives the plugin beside the studio and the settings.",
+      "properties": {
+        "frames": {
+          "$ref": "#/$defs/PluginFrames",
+          "default": false,
+          "description": "Bridge serves camera pictures."
+        },
+        "levels": {
+          "default": false,
+          "description": "Bridge sends `levels`.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "PluginRun": {
+      "description": "The program of one platform.",
+      "properties": {
+        "args": {
+          "description": "At most 32.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "program": {
+          "description": "Path relative to the plugin folder, with `/`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "program"
+      ],
+      "type": "object"
+    },
+    "PluginSelectOption": {
+      "description": "One choice of a `select` field.",
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/PluginText",
+          "description": "What Studio shows."
+        },
+        "value": {
+          "description": "What the plugin gets.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "value",
+        "name"
+      ],
+      "type": "object"
+    },
+    "PluginSignalText": {
+      "description": "How Studio names the value of a signal kind.",
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/PluginText",
+          "description": "Name of the kind."
+        },
+        "off": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PluginText"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Shown below 0.5."
+        },
+        "on": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PluginText"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Shown when `value >= 0.5`."
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "PluginText": {
+      "anyOf": [
+        {
+          "description": "The same in every language.",
+          "type": "string"
+        },
+        {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Language code to string.",
+          "type": "object"
+        }
+      ],
+      "description": "A text of a manifest: one string, or one per language (`pl`, `en`). Studio shows the\noperator's language, then `en`, then any."
+    },
+    "PluginTool": {
+      "description": "A group of settings in the form.",
+      "properties": {
+        "description": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PluginText"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Longer text."
+        },
+        "fields": {
+          "description": "The settings of the group. A tool with none is not drawn.",
+          "items": {
+            "$ref": "#/$defs/PluginField"
+          },
+          "type": "array"
+        },
+        "id": {
+          "description": "Also the `tool` of a score contribution.",
+          "type": "string"
+        },
+        "name": {
+          "$ref": "#/$defs/PluginText",
+          "description": "Title of the group."
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "fields"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "bridge-contract://director-manifest/1.26",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "manifest.json of a director plugin, API 1. Contract 1.26.",
+  "properties": {
+    "api": {
+      "description": "Must be 1.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "author": {
+      "description": "At most 120 characters.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "description": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PluginText"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "At most 400 characters."
+    },
+    "fields": {
+      "description": "General settings, at most 32.",
+      "items": {
+        "$ref": "#/$defs/PluginField"
+      },
+      "type": "array"
+    },
+    "homepage": {
+      "description": "`https://` address, at most 300 characters.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "id": {
+      "description": "Matches `^[a-z0-9]+([._-][a-z0-9]+)*$`, at most 64 characters.",
+      "type": "string"
+    },
+    "inputs": {
+      "$ref": "#/$defs/PluginInputs",
+      "default": {
+        "frames": false,
+        "levels": false
+      },
+      "description": "What the plugin reads."
+    },
+    "name": {
+      "$ref": "#/$defs/PluginText",
+      "description": "1 to 80 characters."
+    },
+    "reasons": {
+      "additionalProperties": {
+        "$ref": "#/$defs/PluginText"
+      },
+      "description": "Text of each `reason.code` the plugin sends.",
+      "type": "object"
+    },
+    "run": {
+      "additionalProperties": {
+        "$ref": "#/$defs/PluginRun"
+      },
+      "description": "Program per `{os}-{arch}`, for example `windows-x86_64`.",
+      "type": "object"
+    },
+    "signals": {
+      "additionalProperties": {
+        "$ref": "#/$defs/PluginSignalText"
+      },
+      "description": "Text of each `signal.kind`.",
+      "type": "object"
+    },
+    "tools": {
+      "description": "Groups of settings, at most 32.",
+      "items": {
+        "$ref": "#/$defs/PluginTool"
+      },
+      "type": "array"
+    },
+    "version": {
+      "description": "At most 32 characters. Bridge does not compare versions.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "api",
+    "id",
+    "name",
+    "version",
+    "run"
+  ],
+  "title": "PluginManifest",
+  "type": "object"
+}

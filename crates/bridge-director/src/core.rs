@@ -414,6 +414,8 @@ impl Director {
                         .collect(),
                 })
                 .collect(),
+            plugin: None,
+            next: None,
         }
     }
 

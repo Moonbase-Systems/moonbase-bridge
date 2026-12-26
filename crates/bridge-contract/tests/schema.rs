@@ -3,8 +3,11 @@
 use std::fs;
 use std::path::PathBuf;
 
-use bridge_contract::{AssetList, CLIENT_COMMANDS, CONTRACT_VERSION, ClientFrame, HealthResponse, ServerFrame};
-use schemars::schema_for;
+use bridge_contract::{
+    AssetList, CLIENT_COMMANDS, CONTRACT_VERSION, ClientFrame, HealthResponse, HostMessage, PluginManifest,
+    PluginMessage, ServerFrame,
+};
+use schemars::{JsonSchema, schema_for};
 use serde_json::{Value, json};
 
 fn schema_dir() -> PathBuf {
@@ -109,6 +112,41 @@ fn asset_list_schema() {
             schema_for!(AssetList),
             "asset-list",
             &format!("Body of POST /assets/missing, request and response. Contract {CONTRACT_VERSION}."),
+        ),
+    );
+}
+
+/// One line on the pipe of a director plugin, in either direction. Only for the schema.
+#[derive(JsonSchema)]
+#[serde(untagged)]
+#[expect(dead_code, reason = "only its schema is used")]
+enum PluginLine {
+    /// Bridge to the plugin.
+    FromBridge(HostMessage),
+    /// The plugin to Bridge.
+    FromPlugin(PluginMessage),
+}
+
+#[test]
+fn director_manifest_schema() {
+    check(
+        "director-manifest.json",
+        &generated(
+            schema_for!(PluginManifest),
+            "director-manifest",
+            &format!("manifest.json of a director plugin, API 1. Contract {CONTRACT_VERSION}."),
+        ),
+    );
+}
+
+#[test]
+fn director_plugin_messages_schema() {
+    check(
+        "director-plugin-messages.json",
+        &generated(
+            schema_for!(PluginLine),
+            "director-plugin-messages",
+            &format!("Lines between Bridge and a director plugin, API 1. Contract {CONTRACT_VERSION}."),
         ),
     );
 }
