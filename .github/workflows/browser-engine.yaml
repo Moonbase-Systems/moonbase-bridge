@@ -1,0 +1,133 @@
+# Looks for a new stable browser engine for Linux (ADR-023), tests Bridge with it, and prepares the
+# change of the list. A person opens and merges the pull request, then signs the list:
+# docs/stage-10-browser.md, "Changing the engine". GitHub runs the schedule from the default branch.
+name: Browser engine
+
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: browser-engine
+
+permissions:
+  contents: read
+
+# With pipefail: a look that fails must not pass for "nothing new".
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  test:
+    name: Test a new engine
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.look.outputs.version }}
+    steps:
+      # This job runs a downloaded engine, so it holds no right to write.
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: dev
+          persist-credentials: false
+      - name: Look for a newer stable version
+        id: look
+        run: |
+          version=$(node tools/browser-engine.mjs newest | jq -r '.version // empty')
+          if [ -n "$version" ] && git ls-remote --exit-code --heads \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "chore/browser-engine-$version" > /dev/null; then
+            echo "$version waits on its branch already"
+            version=
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Install Rust toolchain from rust-toolchain.toml
+        if: steps.look.outputs.version
+        run: rustup toolchain install --no-self-update
+      - name: Install nextest and just
+        if: steps.look.outputs.version
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,just
+      # As in ci.yaml, "Web pages".
+      - name: Install PipeWire headers, libclang and the libraries of the engine
+        if: steps.look.outputs.version
+        run: >-
+          sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev libclang-dev pkg-config libnss3
+          libatk-bridge2.0-0t64 libcups2t64 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libxkbcommon0
+          libpango-1.0-0 libcairo2 libasound2t64
+      - name: Let programs make user namespaces, as most systems do
+        if: steps.look.outputs.version
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Measure the files of the new engine
+        if: steps.look.outputs.version
+        env:
+          VERSION: ${{ steps.look.outputs.version }}
+        run: node tools/browser-engine.mjs add "$VERSION"
+      - name: Rules for a page, reloads and failures
+        if: steps.look.outputs.version
+        run: just test-browser --profile ci -- --skip an_animated_page_delivers_sixty_frames_a_second
+      - name: Keep the new list
+        if: steps.look.outputs.version
+        uses: actions/upload-artifact@v7
+        with:
+          name: browser-engine-list
+          path: crates/bridge-modules/engines/linux-x86_64.json
+          retention-days: 1
+
+  prepare:
+    name: Prepare the change
+    needs: test
+    if: ${{ !cancelled() && needs.test.outputs.version }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.test.outputs.version }}
+      TESTED: ${{ needs.test.result }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: dev
+      - name: Get the new list
+        if: needs.test.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: browser-engine-list
+          path: crates/bridge-modules/engines
+      - name: Push the branch
+        if: needs.test.result == 'success'
+        run: |
+          branch="chore/browser-engine-$VERSION"
+          git switch -c "$branch"
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "chore: browser engine $VERSION for Linux" crates/bridge-modules/engines
+          git push origin "$branch"
+      # A pull request of a workflow starts no checks, so a person opens it.
+      - name: Tell the project, once
+        run: |
+          run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          if [ "$TESTED" = success ]; then
+            title="Browser engine $VERSION is ready to merge"
+            body="All tests of web pages pass with it: $run
+
+          1. Open the pull request: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/dev...chore/browser-engine-$VERSION?expand=1
+          2. Merge it.
+          3. The owner of the key runs \`just publish-browser-engines\`. Bridges on Linux get the engine within a day."
+          else
+            title="Browser engine $VERSION does not pass the tests"
+            body="$run
+
+          Bridges on Linux keep the engine they have. The next run tries again."
+          fi
+          open=$(gh issue list --state all --limit 200 --json title --jq '.[].title')
+          grep -qxF "$title" <<< "$open" || gh issue create --title "$title" --body "$body"
