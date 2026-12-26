@@ -247,7 +247,7 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 - **SmartScreen stays on.** Only the owner turns it off.
 - **Rules for the page** (new window, download, permission, screen capture, dialog, login, Bridge's own port, other programs) are listed in [stage-10-browser.md](./stage-10-browser.md#rules-for-the-page) and tested one by one. User data is `{local data}/Moonbase/Bridge/browser/{port}`, private, and emptied at start. Crash reports are not sent.
 - **No runtime, no engine.** Bridge asks the loader for the installed runtime at start. Without one a browser source costs one `unsupported`.
-- **No sound yet.** The page is always muted. `browser_audio` is a later feature.
+- **No sound.** The page is always muted. `browser_audio` exists on Linux only (ADR-024).
 - **Life cycle and failures.** A page that reloads (back on screen with `refreshOnActivate`, or `intervalMs`) blocks its frames, reloads, and lets them through when the new document has drawn two frames; a page that must not show its old picture is cleared directly in `consumers_changed(0)` and again on the browser thread after the copier's lock. A failed page waits 2 to 60 s per key before it opens again. A lost browser process fails every page of its environment and the next page makes one new environment (an event of an older one is ignored). A panic on the browser thread fails all pages and not Bridge. A watch thread pings the browser thread and, after 10 s of silence, fails all pages and ends the browser process. A page whose script never returns is failed by a script check. Limits: 8 shown pages, 33 177 600 pixels together, 8 idle pages.
 - **Two known gaps in the page rules.** (1) A WebSocket opened by a page does reach Bridge's port: the request filter may not see it. It is refused there by the exact `Origin` list (an `Origin` of a web page is never one of Bridge's). (2) A redirect of the main page to Bridge's port can arrive as one `GET` before the page is failed; the `GET` requests of Bridge change nothing.
 
@@ -392,7 +392,7 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 - **Somebody has to follow Chromium.** A new version comes about every four weeks, with security fixes in between. Bridge gets a new engine without a new version of itself (ADR-023). Between a release of Chromium and the signed list pages run in an old browser. The sandbox, the private profile and the rules limit what a bad page can do, but only known overlays should be sources.
 - **x86-64 only.** CEF has builds for arm64, but they are not tried, so on arm64 pages stay `unsupported` and its package has no helper.
 - **No H.264, no AAC and no WebGL.** The stock builds of CEF have no such codecs. A page with WebGL needs the graphics card, or a software renderer that is not installed.
-- **No sound yet,** as on Windows. CEF can hand the sound of a page over, which keeps `browser_audio` possible.
+- **The sound of a page goes to the mix** and never to an audio device (ADR-024).
 - **The engine never delays the start.** When the files of the package are there with their sizes, the first `bridge.hello` has `browser_source`. Bridge reads the 330 MB and tries the engine beside its start, and pages say `Starting` until that has an answer, one to a few seconds. An engine that does not run makes each page `unsupported` with the reason.
 - **The first start of an engine is slow, so no page waits for it if Bridge can help it.** The font library inside CEF keeps a cache of its own format, and without one it reads every font of the system before the engine is ready: 11 s and once more than 20 s on Ubuntu 26.04. Bridge starts a new engine once before a page asks. A start may take 90 s, because fonts that are installed later make it slow again, and that time does not count as the time of a page.
 - **`browser_source` may come late.** A Bridge that installs the engine while it runs shows pages at once and announces the feature to later connections.
@@ -434,3 +434,20 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 - **A lost key needs a new version of Bridge** with another public key. Until then Bridges keep the engine they have, or take the one built into a new Bridge.
 - **The disk holds two engines,** about 660 MB. Bridge removes the others at its next start.
 - **Bridge asks `raw.githubusercontent.com` once a day,** with its version and nothing else about the user, and only where the engine is installed.
+
+## ADR-024: The sound of a web page goes from the engine to the mix, on Linux
+
+**Decision:** On Linux a `browser` source is an input of the Program mix (feature `browser_audio`, contract 1.25). CEF hands the sound of every page to the helper as stereo at 48 kHz in packets of 10 ms. The helper sends each packet with the time it plays through the socket that also carries commands and events. Bridge writes it into the ring of the page's audio session, the same way the sound of a film arrives, so channels, faders, effects and meters work as for a film.
+
+**Rules:**
+
+- **No page plays on an audio device.** Pages stay muted and the engine runs with `--disable-audio-output`. The switch `--mute-audio` is not used: with it CEF hands no sound over.
+- **The helper always sends what a page plays.** Bridge drops it when no channel lists the page, and while the page's picture is blocked: hidden, loading or reloading. Nothing has to be told to the helper when a channel is added.
+- **The picture and the sound have the same key.** There is one page and not two. The mix holds the page whose sound it reads, as it does with a film, so the headphone output plays it also while nobody views Program. The copy of a scene that is only previewed is not in the mix.
+- **The helper is not trusted.** A packet has at most 100 ms; a longer or a cut one ends the helper. Samples outside -1 to 1 are limited and a value that is no number becomes silence.
+
+**Consequences:**
+
+- **The beginning after a silence is short.** The engine stops the sound of a page about 5 s after its last tone. The next one loses up to 0.1 s of its beginning (79 ms measured with a page that had made no sound before), and sounds after it are whole. Keeping the sound of every page running would need a script inside the user's pages, so Bridge does not do that.
+- **Windows stays silent.** WebView2 has no such interface. Whether the capture of a program's sound can replace it is not known yet.
+- **Still no H.264 and no AAC** in a page (ADR-022), so most MP4 files have neither picture nor sound there.

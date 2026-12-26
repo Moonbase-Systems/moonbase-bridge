@@ -7,9 +7,10 @@
 //      with the packages of --modules (`just fetch-browser-engine`) is started.
 //   3. The page on Program: colours, transparency, a counter that moves. The codecs a page has. CPU and
 //      memory of a page of 1920x1080 that changes with every frame.
-//   4. The helper is killed: Bridge runs on, reports `browser_crashed`, and the page comes back.
-//   5. Bridge ends (SIGTERM), and in a second run is killed (SIGKILL): no process is left.
-//   6. The secret part of the page's address is in no log.
+//   4. The sound of a page: its level in the meters, mute, no audio device held, silence off the air.
+//   5. The helper is killed: Bridge runs on, reports `browser_crashed`, and the page comes back.
+//   6. Bridge ends (SIGTERM), and in a second run is killed (SIGKILL): no process is left.
+//   7. The secret part of the page's address is in no log.
 // The page and the judging are those of browser-check.mjs. The stream itself is checked by
 // `av-check.mjs browser`. Every folder is a temporary one and the port is a free one, so a Bridge that
 // runs on this computer is not touched. No window opens.
@@ -18,6 +19,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -109,6 +111,13 @@ async function pageServer(token) {
         draw();</script>`;
       return void response.end(second === 'large.html' ? html.replace('</body>', `${paint}</body>`) : html);
     }
+    if (second === 'sound.html') {
+      response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      // Half of full level on the left and on the right.
+      return void response.end(`<script>
+        const x = new AudioContext(), o = x.createOscillator(), g = x.createGain();
+        g.gain.value = 0.5; o.connect(g); g.connect(x.destination); o.start();</script>`);
+    }
     if (second === 'facts.html') {
       response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return void response.end(`<script>
@@ -140,6 +149,8 @@ const freePort = () =>
 // Bridge and a client of it
 
 const started = [];
+// Not below `target`: the path of a socket has at most 107 characters.
+const RUNTIME = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-run-'));
 async function startBridge(dir, modules) {
   const port = await freePort();
   const env = {
@@ -149,7 +160,7 @@ async function startBridge(dir, modules) {
     XDG_STATE_HOME: path.join(dir, 'state'),
     XDG_CONFIG_HOME: path.join(dir, 'config'),
     XDG_CACHE_HOME: path.join(dir, 'cache'),
-    XDG_RUNTIME_DIR: path.join(dir, 'runtime'),
+    XDG_RUNTIME_DIR: RUNTIME,
     DBUS_SESSION_BUS_ADDRESS: `unix:path=${dir}/no-bus`,
   };
   for (const folder of Object.values(env).slice(1, 7)) fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
@@ -163,6 +174,15 @@ async function startBridge(dir, modules) {
   for (const stream of [child.stdout, child.stderr]) stream.on('data', (data) => (bridge.output += data));
   started.push(child);
   return bridge;
+}
+
+// A PipeWire of our own without a device: Bridge offers the mix only where one runs, and nothing sounds
+// on this computer.
+async function startSound(dir) {
+  const child = spawn('pipewire', [], { env: { PATH: process.env.PATH, HOME: dir, XDG_RUNTIME_DIR: RUNTIME }, stdio: 'ignore' });
+  child.on('error', (error) => check(false, `the program pipewire: ${error.message}`));
+  started.push(child);
+  check(await until(() => fs.existsSync(path.join(RUNTIME, 'pipewire-0')), 5000), 'a PipeWire of its own runs');
 }
 
 async function connect(bridge) {
@@ -208,7 +228,7 @@ async function connect(bridge) {
 
 const hasFeature = (client) => client.hello.capabilities.features.includes('browser_source');
 
-function project(address, size) {
+function project(address, size, { sound = false, visible = true } = {}) {
   const doc = JSON.parse(read(path.join(root, 'crates/bridge-project/tests/fixtures/studio/elements-all.json')));
   Object.assign(doc.project.settings.outputProfile, size, { frameRate: FPS });
   doc.project.sources = [
@@ -222,7 +242,7 @@ function project(address, size) {
     crop: { left: 0, right: 0, top: 0, bottom: 0 },
     appearance: { opacity: 1 },
     effects: [],
-    visibility: true,
+    visibility: visible,
     locked: false,
     type: 'browser',
     sourceId: uuid(300),
@@ -232,14 +252,15 @@ function project(address, size) {
   doc.project.scenes = [scene];
   doc.project.assets = [];
   doc.project.transitions = [];
-  doc.project.audioMixer = { ...doc.project.audioMixer, channels: [], presets: [], overlay: { ...doc.project.audioMixer.overlay, sounds: [] } };
+  const channel = { ...doc.project.audioMixer.channels[0], id: uuid(303), sourceIds: [uuid(300)], faderDb: 0, trimDb: 0, pan: 0, muted: false, solo: false, global: false, effects: [] };
+  doc.project.audioMixer = { ...doc.project.audioMixer, channels: sound ? [channel] : [], presets: [], overlay: { ...doc.project.audioMixer.overlay, sounds: [] } };
   return doc;
 }
 
 let revision = Date.now() * 1000;
-async function show(client, address, size) {
+async function show(client, address, size, sound) {
   const from = client.events.length;
-  await client.request('session.load', { revision: ++revision, project: project(address, size) });
+  await client.request('session.load', { revision: ++revision, project: project(address, size, sound) });
   await client.wait('session ready', 15_000, () => client.events.slice(from).find((e) => e.type === 'session.state' && e.payload.state === 'ready'));
   await client.request('program.setScene', { sceneId: uuid(301) });
 }
@@ -309,6 +330,7 @@ async function main() {
   const page = await pageServer(token);
   const address = (name) => `http://127.0.0.1:${page.port}/${token}/${name}.html`;
   try {
+    await startSound(dir);
     console.log('--- without the engine');
     let bridge = await startBridge(dir, path.join(dir, 'modules'));
     let client = await connect(bridge);
@@ -332,7 +354,7 @@ async function main() {
       check(client.engine().state === 'ready', `the package is ${client.engine().state} ${client.engine().error?.message ?? ''}`);
       check(await until(() => client.of('source.recovered').length > 0, 10_000), 'the source recovers without a restart');
       const later = await connect(bridge);
-      check(hasFeature(later), 'the next connection sees browser_source');
+      check(hasFeature(later) && later.hello.capabilities.features.includes('browser_audio'), 'the next connection sees browser_source and browser_audio');
       later.ws.close();
     } else {
       bridge.child.kill('SIGTERM');
@@ -358,6 +380,41 @@ async function main() {
     report(judgePatches('program.mjpeg', seen));
     const counts = seen.map((f) => f.count).filter((n) => n !== null);
     check(new Set(counts).size > seen.length * 0.9, `${new Set(counts).size} different pictures of the page in ${seen.length} frames`);
+
+    console.log('--- the sound of a page');
+    check((await connect(bridge)).hello.capabilities.features.includes('browser_audio'), 'browser_audio is there');
+    const level = async (ms = 1500) => {
+      const mark = client.events.length;
+      await sleep(ms);
+      const read = client.events.slice(mark + 5).filter((e) => e.type === 'audio.levels').map((e) => e.payload.channels[0]);
+      return { live: read.length > 0 && read.every((c) => c.live), db: Math.max(-99, ...read.map((c) => c.rmsDb)) };
+    };
+    await show(client, address('sound'), SIZE, { sound: true });
+    await sleep(2000);
+    let heard = await level();
+    check(heard.live && Math.abs(heard.db + 9) < 1, `the channel reads ${heard.db.toFixed(1)} dB RMS (-9 for a sine at half of full level)`);
+    const devices = engineProcesses(bridge.child.pid).flatMap((row) => {
+      try {
+        return fs.readdirSync(`/proc/${row.pid}/fd`).map((fd) => fs.readlinkSync(`/proc/${row.pid}/fd/${fd}`)).filter((file) => /\/dev\/snd|pipewire|pulse/.test(file));
+      } catch {
+        return []; // Ended, or closed to us by its sandbox.
+      }
+    });
+    check(devices.length === 0, `audio devices the engine holds: ${devices.join(', ') || 'none'}`);
+    const dump = spawnSync('pw-dump', [], { env: { PATH: process.env.PATH, XDG_RUNTIME_DIR: RUNTIME }, encoding: 'utf8' });
+    const graph = JSON.parse(dump.stdout || '[]');
+    const streams = graph.filter((o) => o.info?.props?.['media.class']?.startsWith('Stream/')).length;
+    check(graph.length > 0 && streams === 0, `streams in PipeWire: ${streams} of ${graph.length} objects (0)`);
+    await client.request('mixer.set', { target: 'channel', channelId: uuid(303), muted: true });
+    await sleep(500);
+    heard = await level();
+    check(heard.db <= -59, `muted: ${heard.db.toFixed(1)} dB`);
+    await show(client, address('sound'), SIZE, { sound: true, visible: false });
+    await sleep(1000);
+    heard = await level();
+    check(!heard.live && heard.db <= -59, `the page hidden: ${heard.db.toFixed(1)} dB, live ${heard.live}`);
+    await show(client, address('page'), SIZE);
+    await sleep(1500);
 
     console.log('--- the helper is killed');
     const helper = engineProcesses(bridge.child.pid).find((row) => kind(row) === 'helper');
@@ -421,7 +478,7 @@ async function main() {
   } finally {
     for (const child of started) if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     page.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+    for (const folder of [dir, RUNTIME]) fs.rmSync(folder, { recursive: true, force: true });
   }
   console.log(failed ? `${failed} check(s) failed` : 'all checks passed');
   process.exit(failed ? 1 : 0);

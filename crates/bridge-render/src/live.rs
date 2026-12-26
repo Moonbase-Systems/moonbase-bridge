@@ -10,8 +10,8 @@ use std::sync::atomic::Ordering;
 
 use bridge_contract::{SourceId, source_error_code};
 use bridge_platform::{
-    BrowserKey, CameraRequest, FramePixels, GpuShare, LiveError, LiveSource, LiveStatus, PAGE_FAILED, PixelFormat,
-    Plane, SessionKey, SlotGuard, SourceManager, Subscription, element_video_key, pages_fit,
+    BrowserKey, CameraRequest, FramePixels, GpuShare, LiveError, LiveSource, LiveStatus, PixelFormat, Plane,
+    SessionKey, SlotGuard, SourceManager, Subscription, element_video_key, page_key, pages_fit,
 };
 use bridge_project::{BrowserSource, CameraSource, CaptureTarget, ElementKind, Project, Scene, SourceKind};
 
@@ -217,30 +217,10 @@ fn browser_wanted(project: &Project, browser: &BrowserSource, engine: Option<Bro
             "there is no browser engine, so Bridge cannot show web pages".to_owned(),
         );
     };
-    let output = (
-        whole_pixels(project.settings.output_profile.width),
-        whole_pixels(project.settings.output_profile.height),
-    );
-    match BrowserKey::new(browser, output, engine.bridge_port)? {
-        // A page too large is refused here, so that no session is opened and retried every 2 s.
-        Ok(key) => match key.check_size() {
-            Ok(()) => Some(Wanted::Session(SessionKey::Browser(key))),
-            Err(error) => Some(Wanted::Unavailable(error)),
-        },
-        Err(error) => unavailable(PAGE_FAILED, error.to_string()),
+    match page_key(project, browser, engine.bridge_port)? {
+        Ok(key) => Some(Wanted::Session(SessionKey::Browser(key))),
+        Err(error) => Some(Wanted::Unavailable(error)),
     }
-}
-
-/// A size of the output frame in whole pixels.
-fn whole_pixels(value: f64) -> u32 {
-    // The clamp keeps the cast exact.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let whole = if value.is_finite() {
-        value.round().clamp(0.0, f64::from(u32::MAX)) as u32
-    } else {
-        0
-    };
-    whole
 }
 
 /// What a live source is doing, for `source.error` and `source.recovered`.

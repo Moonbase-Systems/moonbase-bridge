@@ -37,8 +37,8 @@ use bridge_audio::{
 };
 use bridge_contract::{
     CONTRACT_VERSION, Capabilities, Device, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_AUDIO_MIX,
-    FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_BROWSER_SOURCE, FEATURE_CAMERA_CAPTURE, FEATURE_DIRECTOR,
-    FEATURE_DIRECTOR_MODULES, FEATURE_GLOBAL_HOTKEYS, FEATURE_MEDIA_CONTROL, FEATURE_MIXER_CONTROL,
+    FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_BROWSER_AUDIO, FEATURE_BROWSER_SOURCE, FEATURE_CAMERA_CAPTURE,
+    FEATURE_DIRECTOR, FEATURE_DIRECTOR_MODULES, FEATURE_GLOBAL_HOTKEYS, FEATURE_MEDIA_CONTROL, FEATURE_MIXER_CONTROL,
     FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING, FEATURE_RECORDING_OPEN_FOLDER,
     FEATURE_SCENE_PREVIEW, FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE, FEATURE_SCREEN_PICK,
     FEATURE_SOURCE_PREVIEW, FEATURE_SOURCE_STILL, FEATURE_SYSTEM_AUDIO, FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE,
@@ -49,8 +49,8 @@ use bridge_encoder::{
     Telemetry, VideoSessions, shutdown_pair,
 };
 use bridge_platform::{
-    AudioManager, CaptureSupport, DeviceWatcher, GpuShareSlot, SourceManager, SyncTestAudio, SyncTestSessions,
-    TestToneSessions, TickHint, VideoSoundSessions, VideoSounds, capture_support, test_tone_key,
+    AudioManager, CaptureSupport, DeviceWatcher, GpuShareSlot, PageSound, SourceManager, SyncTestAudio,
+    SyncTestSessions, TestToneSessions, TickHint, VisualSoundSessions, VisualSounds, capture_support, test_tone_key,
 };
 use bridge_render::{
     AssetDir, BrowserEngineSlot, Compositor, FrameBus, PreviewSubscription, ProgramHooks, ProgramRenderer,
@@ -416,6 +416,8 @@ struct AudioSetup {
     monitor: bool,
     /// What system audio reports: the endpoint it captures when process loopback is not available.
     loopback: bridge_platform::LoopbackState,
+    /// Whether web pages have sound.
+    pages: PageSound,
     /// Decodes the clips of the overlay sounds. Set only when Bridge advertises `overlay_sounds`.
     clips: Option<Arc<AudioClips>>,
 }
@@ -426,9 +428,9 @@ struct AudioFiles {
     ffmpeg: Option<PathBuf>,
     /// `None` when the asset directory did not open.
     assets: Option<PathBuf>,
-    /// Where the sound of video layers goes: the mix registers its sinks here and the video
-    /// decoders of the renderer write to them.
-    sounds: VideoSounds,
+    /// Where the sound of films and web pages goes: the mix registers its sinks here, and the video
+    /// decoders of the renderer and the browser engine write to them.
+    sounds: VisualSounds,
 }
 
 impl AudioFiles {
@@ -437,7 +439,7 @@ impl AudioFiles {
         Self {
             ffmpeg,
             assets: store.map(|store| store.dir().to_owned()),
-            sounds: VideoSounds::default(),
+            sounds: VisualSounds::default(),
         }
     }
 }
@@ -479,7 +481,7 @@ impl AudioSetup {
         }
         // The sound of a video layer has no device: its decoder writes into the sink that the mix
         // registers here. Nothing asks for it until the mix has a video source (V4).
-        factory = Box::new(VideoSoundSessions::new(files.sounds.clone(), factory));
+        factory = Box::new(VisualSoundSessions::new(files.sounds.clone(), factory));
         if cli.av_sync_test {
             factory = Box::new(SyncTestAudio::new(factory));
             tracing::warn!("the camera and microphone moonbase:sync-test flash and beep together (--av-sync-test)");
@@ -532,6 +534,7 @@ impl AudioSetup {
             announce,
             monitor,
             loopback,
+            pages: PageSound::default(),
             clips,
         }
     }
@@ -1023,6 +1026,7 @@ fn start_mixer(
         monitor,
         loopback: audio.loopback.clone(),
         voices,
+        pages: audio.pages.clone(),
         attended: Some(attended),
     })
     .inspect_err(|error| tracing::error!(%error, "cannot start the mixer; the program mix stays silent"))
@@ -1106,14 +1110,20 @@ fn open_renderer(
     cli: &Cli,
     assets: Option<AssetDir>,
     ffmpeg: Option<PathBuf>,
-    sounds: &VideoSounds,
+    sounds: &VisualSounds,
     browser: Option<(&bridge_platform::BrowserSettings, &BrowserEngineSlot)>,
 ) -> Option<(Render, RendererInfo)> {
     let (assets_open, decoder_found) = (assets.is_some(), ffmpeg.is_some());
     let slot = GpuShareSlot::resetting();
     let tick_hint = Arc::new(TickHint::new());
     let mut sessions = match browser {
-        Some((settings, _)) => bridge_platform::system_sessions_with_browser(slot.clone(), settings.clone()),
+        Some((settings, _)) => {
+            let settings = bridge_platform::BrowserSettings {
+                sounds: sounds.clone(),
+                ..settings.clone()
+            };
+            bridge_platform::system_sessions_with_browser(slot.clone(), settings)
+        }
         None => bridge_platform::system_sessions_with(slot.clone()),
     };
     if cli.av_sync_test {
@@ -1135,7 +1145,7 @@ fn open_renderer(
         }
     };
     if let Some(sources) = &sources {
-        // The mix subscribes to the film it plays, so it decodes while the renderer sleeps.
+        // The mix subscribes to the film or the page it plays, so it runs while the renderer sleeps.
         sounds.set_pictures(sources);
     }
     let mut setup = RendererSetup::new(cli.gpu.clone(), cli.capture_path == CapturePathChoice::Auto);
@@ -1274,10 +1284,15 @@ fn modules_setup(cli: &Cli) -> Result<ModulesSetup> {
         .iter()
         .find(|installer| installer.package().id == bridge_contract::director_module::BROWSER)
         .map(Installer::target);
-    let browser = browser_engine::settings(cli, engine).map(|settings| browser_engine::Waiting {
-        slot: browser_engine::slot(&settings, &installers),
-        settings,
-        late: LateFeatures::default(),
+    let browser = browser_engine::settings(cli, engine).map(|settings| {
+        let (slot, sound) = browser_engine::slots(&settings, &installers);
+        browser_engine::Waiting {
+            settings,
+            slot,
+            sound,
+            mixed: false,
+            late: LateFeatures::default(),
+        }
     });
     Ok(ModulesSetup {
         dir,
@@ -1295,6 +1310,19 @@ impl ModulesSetup {
     fn announce(&self, features: &mut Vec<String>) {
         if !self.installers.is_empty() {
             features.push(FEATURE_DIRECTOR_MODULES.to_owned());
+        }
+    }
+
+    /// Gives the sound of web pages to the mix, and adds `browser_audio` when Bridge advertises the mix
+    /// and the engine is there. An engine that comes later adds it then.
+    fn mix_pages(&mut self, audio: &mut AudioSetup, features: &mut Vec<String>) {
+        let Some(browser) = &mut self.browser else {
+            return;
+        };
+        audio.pages = browser.sound.clone();
+        browser.mixed = audio.announce;
+        if browser.mixed && browser.sound.port().is_some() {
+            features.push(FEATURE_BROWSER_AUDIO.to_owned());
         }
     }
 }
@@ -1507,7 +1535,8 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
     let meter = Arc::default();
     let hub = source_preview_hub(render.as_ref(), cli.max_previews, &mut features);
     let source_previews = hub.as_ref().map(|hub| Hub::source(hub, &meter));
-    let audio = AudioSetup::new(&cli, render.is_some(), &mut features, audio_files);
+    let mut audio = AudioSetup::new(&cli, render.is_some(), &mut features, audio_files);
+    modules.mix_pages(&mut audio, &mut features);
     let Chosen {
         output: choice,
         encoders,
@@ -1978,7 +2007,7 @@ mod tests {
         AudioFiles {
             ffmpeg: ffmpeg.then(|| PathBuf::from("ffmpeg")),
             assets: assets.then(|| PathBuf::from("assets")),
-            sounds: VideoSounds::default(),
+            sounds: VisualSounds::default(),
         }
     }
 

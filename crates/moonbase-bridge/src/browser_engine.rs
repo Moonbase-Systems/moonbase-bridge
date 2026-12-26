@@ -11,11 +11,11 @@ use std::sync::Arc;
 
 use bridge_contract::director_module;
 #[cfg(target_os = "linux")]
-use bridge_contract::{FEATURE_BROWSER_SOURCE, module_error};
+use bridge_contract::{FEATURE_BROWSER_AUDIO, FEATURE_BROWSER_SOURCE, module_error};
 #[cfg(target_os = "linux")]
 use bridge_modules::Runtime;
 use bridge_modules::{EngineTrial, Installer, ModulesHandle};
-use bridge_platform::{BrowserSettings, check_browser_engine};
+use bridge_platform::{BrowserSettings, PageSound, VisualSounds, check_browser_engine};
 #[cfg(target_os = "linux")]
 use bridge_platform::{EngineFolder, EngineVerdict, HelperProgram, try_browser_engine};
 use bridge_render::{BrowserEngine, BrowserEngineSlot};
@@ -54,6 +54,7 @@ pub(crate) fn settings(cli: &Cli, engine: Option<PathBuf>) -> Option<BrowserSett
             verdict: EngineVerdict::default(),
             data_folder,
             bridge_port: cli.port,
+            sounds: VisualSounds::default(),
         })
     }
     #[cfg(not(target_os = "linux"))]
@@ -62,6 +63,7 @@ pub(crate) fn settings(cli: &Cli, engine: Option<PathBuf>) -> Option<BrowserSett
         let settings = BrowserSettings {
             data_folder,
             bridge_port: cli.port,
+            sounds: VisualSounds::default(),
         };
         check_browser_engine(&settings)
             .inspect_err(|error| unsupported(&error.message))
@@ -90,24 +92,28 @@ pub(crate) fn trial(settings: BrowserSettings) -> Option<EngineTrial> {
 #[cfg(target_os = "linux")]
 const HELPER: &str = "moonbase-bridge-browser";
 
-/// Where the renderer learns that the engine is there. Filled when it is, so that the first
+/// Where the renderer and the mix learn that the engine is there. Filled when it is, so that the first
 /// `bridge.hello` says so.
 ///
 /// On Linux this looks at the names and sizes of the files only. Reading the 330 MB and trying the
 /// engine takes a second or more and may hang, so [`follow`] does it beside the start of Bridge.
-pub(crate) fn slot(settings: &BrowserSettings, installers: &[Installer]) -> BrowserEngineSlot {
-    let slot = BrowserEngineSlot::default();
+pub(crate) fn slots(settings: &BrowserSettings, installers: &[Installer]) -> (BrowserEngineSlot, PageSound) {
+    let (slot, sound) = (BrowserEngineSlot::default(), PageSound::default());
     let there = !cfg!(target_os = "linux")
         || installers
             .iter()
             .any(|installer| installer.package().id == director_module::BROWSER && installer.looks_complete());
     if there {
-        fill(&slot, settings);
+        fill(&slot, &sound, settings);
     }
-    slot
+    (slot, sound)
 }
 
-fn fill(slot: &BrowserEngineSlot, settings: &BrowserSettings) {
+fn fill(slot: &BrowserEngineSlot, sound: &PageSound, settings: &BrowserSettings) {
+    // `WebView2` of Windows hands no sound over.
+    if cfg!(target_os = "linux") {
+        sound.turn_on(settings.bridge_port);
+    }
     let _ = slot.set(BrowserEngine {
         bridge_port: settings.bridge_port,
     });
@@ -117,6 +123,10 @@ fn fill(slot: &BrowserEngineSlot, settings: &BrowserSettings) {
 pub(crate) struct Waiting {
     pub settings: BrowserSettings,
     pub slot: BrowserEngineSlot,
+    /// Whether pages have sound, for the mix.
+    pub sound: PageSound,
+    /// Whether Bridge advertises the mix that plays it.
+    pub mixed: bool,
     pub late: LateFeatures,
 }
 
@@ -165,7 +175,10 @@ async fn turn_on(waiting: &Waiting) -> Runtime {
             verdict.runs();
             // The feature first: a source that recovers belongs to a Bridge that can show pages.
             waiting.late.add(FEATURE_BROWSER_SOURCE);
-            fill(&waiting.slot, &waiting.settings);
+            if waiting.mixed {
+                waiting.late.add(FEATURE_BROWSER_AUDIO);
+            }
+            fill(&waiting.slot, &waiting.sound, &waiting.settings);
             tracing::info!("the browser engine runs; browser sources are on");
             return Runtime::Running;
         }

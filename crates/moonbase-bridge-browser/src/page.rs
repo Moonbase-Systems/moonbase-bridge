@@ -6,16 +6,23 @@
 //! and the page is drawn again when Bridge gives one back, so the last picture of a page that stands
 //! still is never lost.
 //!
+//! What the page plays is taken from the engine before any audio device: [`AudioHandler`] gets it also
+//! from a page that is muted, and every page is. It goes to Bridge in packets of 10 ms. The engine
+//! begins to hand it over when the page is heard and stops some seconds after it fell silent.
+//!
 //! What a document does is read from the developer tools protocol, inside this process: no port is
 //! opened. The messages of one page arrive in one order, so `DOMContentLoaded` always belongs to the
 //! document announced last.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bridge_pages::frames::{FrameStore, SLOTS};
-use bridge_pages::wire::{Level, LoadFailure, PageId, Question, Report};
-use cef::sys::cef_errorcode_t;
+use bridge_pages::wire::{
+    Level, LoadFailure, MAX_SOUND_FRAMES, PageId, Question, Report, SOUND_CHANNELS, SOUND_RATE, Sound, interleaved,
+};
+use cef::sys::{cef_channel_layout_t, cef_errorcode_t};
 // The macros of `cef` need its traits, and every handler most of its types.
 #[allow(clippy::wildcard_imports, reason = "the crate is made to be used like this")]
 use cef::*;
@@ -26,6 +33,9 @@ use crate::rules;
 
 /// The most pictures a second the engine draws of one page.
 const FRAME_RATE: i32 = 60;
+
+/// Frames of one packet of sound: 10 ms.
+const SOUND_FRAMES: i32 = 480;
 
 /// Resolves when the page has drawn two frames.
 const PAINTED: &str = "new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))";
@@ -39,6 +49,8 @@ pub(crate) struct Page {
     store: FrameStore,
     slots: Mutex<Slots>,
     documents: Mutex<Documents>,
+    /// Channels of the sound the engine hands over now.
+    channels: AtomicUsize,
 }
 
 #[derive(Debug)]
@@ -153,6 +165,7 @@ impl OpenPage {
                 dropped: false,
             }),
             documents: Mutex::default(),
+            channels: AtomicUsize::new(0),
         });
         let window = WindowInfo {
             bounds: whole(size),
@@ -178,6 +191,7 @@ impl OpenPage {
             Some(&mut profile),
         )?;
         let host = browser.host()?;
+        // Its sound reaches Bridge all the same ([`Ear`]).
         host.set_audio_muted(1);
         let observer = host.add_dev_tools_message_observer(Some(&mut Observer::new(Arc::clone(&page))));
         let message = host.execute_dev_tools_method(0, Some(&CefString::from("Page.enable")), None);
@@ -281,6 +295,10 @@ wrap_client! {
             Some(Painter::new(Arc::clone(&self.page)))
         }
 
+        fn audio_handler(&self) -> Option<AudioHandler> {
+            Some(Ear::new(Arc::clone(&self.page)))
+        }
+
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
             Some(Life::new(Arc::clone(&self.page)))
         }
@@ -376,6 +394,76 @@ wrap_render_handler! {
             // the size was compared with the page's just now.
             let picture = unsafe { std::slice::from_raw_parts(buffer, bytes) };
             self.page.paint(picture);
+        }
+    }
+}
+
+wrap_audio_handler! {
+    struct Ear {
+        page: Arc<Page>,
+    }
+
+    impl AudioHandler {
+        fn audio_parameters(&self, _browser: Option<&mut Browser>, params: Option<&mut AudioParameters>) -> i32 {
+            let Some(params) = params else {
+                return 0;
+            };
+            params.channel_layout = cef_channel_layout_t::CEF_CHANNEL_LAYOUT_STEREO.into();
+            params.sample_rate = SOUND_RATE.cast_signed();
+            params.frames_per_buffer = SOUND_FRAMES;
+            1
+        }
+
+        fn on_audio_stream_started(
+            &self,
+            _browser: Option<&mut Browser>,
+            _params: Option<&AudioParameters>,
+            channels: i32,
+        ) {
+            self.page
+                .channels
+                .store(usize::try_from(channels).unwrap_or(0), Ordering::Relaxed);
+        }
+
+        fn on_audio_stream_packet(
+            &self,
+            _browser: Option<&mut Browser>,
+            data: *mut *const f32,
+            frames: i32,
+            _pts: i64,
+        ) {
+            let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+            let channels = self.page.channels.load(Ordering::Relaxed).min(SOUND_CHANNELS);
+            let frames = usize::try_from(frames).unwrap_or(0);
+            if data.is_null() || channels == 0 || frames == 0 || frames > MAX_SOUND_FRAMES {
+                return;
+            }
+            // SAFETY: the engine gives one pointer for each channel it announced, `channels` or more of
+            // them, each to `frames` samples, all valid until this call returns.
+            let planes: Vec<&[f32]> = unsafe {
+                std::slice::from_raw_parts(data, channels)
+                    .iter()
+                    .filter(|plane| !plane.is_null())
+                    .map(|plane| std::slice::from_raw_parts(*plane, frames))
+                    .collect()
+            };
+            // The packet is full now, so its first frame played its own length ago.
+            let now_ns = u64::try_from(std::time::Duration::try_from(now).unwrap_or_default().as_nanos()).unwrap_or(0);
+            let length_ns = frames as u64 * 1_000_000_000 / u64::from(SOUND_RATE);
+            self.page.shared.out.sound(&Sound {
+                page: self.page.id,
+                played_ns: now_ns.saturating_sub(length_ns),
+                samples: interleaved(&planes),
+            });
+        }
+
+        fn on_audio_stream_error(&self, _browser: Option<&mut Browser>, message: Option<&CefString>) {
+            // Also the ordinary end, when the page closes.
+            let why = message.map(ToString::to_string).unwrap_or_default();
+            self.page
+                .shared
+                .out
+                .log(Level::Debug, format!("the sound of a page ended: {why}"));
         }
     }
 }

@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use bridge_contract::{AudioLevels, EffectReduction, SourceError, SourceId, SourceRecovered};
-use bridge_platform::{AudioKey, AudioManager, LoopbackState, MediaClock, pro_audio_thread};
+use bridge_platform::{AudioKey, AudioManager, LoopbackState, MediaClock, PageSound, pro_audio_thread};
 use bridge_project::EffectId;
 use bridge_session::{LiveMix, ProgramView};
 use tokio::sync::{mpsc, watch};
@@ -72,6 +72,8 @@ pub struct MixerConfig {
     pub loopback: LoopbackState,
     /// The overlay voices, from the overlay desk. `None`: the overlay bus plays silence.
     pub voices: Option<VoiceBank>,
+    /// Whether web pages have sound.
+    pub pages: PageSound,
     /// Whether anybody needs the sound: a Studio is connected, or a stream or a recording is on.
     /// While it is `false` the mixer lets go of every source, so no microphone stays open. `None`:
     /// always.
@@ -250,6 +252,7 @@ impl Mixer {
             monitor,
             loopback,
             voices,
+            pages,
             attended,
         } = config;
         let monitor_view = view.clone();
@@ -291,6 +294,7 @@ impl Mixer {
         )
         .with_test_tone(test_tone)
         .with_loopback(loopback)
+        .with_pages(pages)
         .with_record(record);
         let stop = Arc::new(AtomicBool::new(false));
         let mix = {

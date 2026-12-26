@@ -299,6 +299,7 @@ fn check_monitor(seconds: u64) -> Result<Outcome, String> {
         }),
         loopback: bridge_platform::LoopbackState::default(),
         voices: None,
+        pages: bridge_platform::PageSound::default(),
         attended: None,
     })
     .map_err(|error| format!("mixer: {error}"))?;

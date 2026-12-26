@@ -12,8 +12,14 @@
 //! command. A thread `browser-frames` for each helper reads its reports: it publishes pictures
 //! itself and hands the rest on. Only the end of the host waits, about two seconds at most.
 //!
+//! **Sound** comes through the socket, and the thread `browser-frames` hands it to the mix
+//! ([`PageSounds`]) while the page is on air. It passes the same gate as the pictures.
+//!
 //! **A page that fails** leaves the air under the lock of its gate, which publishing takes too: no
 //! new frames, no picture, then `Failed`, once. No late frame can bring it back.
+//!
+//! **A page that opens** is on air when its document has drawn two frames: before that the engine shows
+//! white.
 //!
 //! **A page that reloads** (back on screen with `refreshOnActivate`, or `intervalMs`) blocks frames
 //! first, reloads, and lets them through when the new document has drawn two frames. A page that must
@@ -47,9 +53,10 @@ use std::time::{Duration, Instant};
 
 use bridge_contract::source_error_code::UNSUPPORTED;
 use bridge_pages::frames::FrameStore;
-use bridge_pages::wire::{Channel, Level, LoadFailure, Order, PageId, Question, Report};
+use bridge_pages::wire::{Channel, FromHelper, Level, LoadFailure, Order, PageId, Question, Report};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 
+use super::page_sound::{PageSounds, monotonic_ns};
 use crate::browser::{BROWSER_CRASHED, BrowserKey, BrowserSettings, PAGE_FAILED};
 use crate::browser_data::prepare_data_folder;
 use crate::browser_life::{PageLife, Ping, Reload, ScriptPing, Waits};
@@ -58,6 +65,7 @@ use crate::frame::VideoFrame;
 use crate::live::{CapturePath, CpuReason, LiveError, LiveSink, LiveStatus};
 use crate::manager::Session;
 use crate::preview::CpuPreview;
+use crate::visual_sound::VisualSounds;
 
 /// The library of the engine, in its folder.
 const ENGINE_LIBRARY: &str = "libcef.so";
@@ -78,8 +86,7 @@ const SILENCE_LIMIT: Duration = Duration::from_secs(10);
 /// How often a page with consumers is asked to run a script, and how long it may not answer.
 const SCRIPT_EVERY: Duration = Duration::from_secs(3);
 const SCRIPT_LIMIT: Duration = Duration::from_secs(10);
-/// How long the block stays after `DOMContentLoaded` of a reload, when the page does not say that it
-/// painted.
+/// How long the block stays after `DOMContentLoaded`, when the page does not say that it painted.
 const PAINT_WAIT: Duration = Duration::from_secs(5);
 /// A question that failed (the document was replaced) is asked again after this.
 const PAINT_RETRY: Duration = Duration::from_millis(50);
@@ -196,7 +203,7 @@ impl EngineVerdict {
 /// What every thread that touches a page shares with it.
 struct PageHandle {
     sink: LiveSink,
-    size: (u32, u32),
+    key: BrowserKey,
     gate: Mutex<Gate>,
     /// Taken before `gate`, never after it.
     preview: Mutex<CpuPreview>,
@@ -216,10 +223,10 @@ struct Gate {
 
 impl PageHandle {
     /// Held until the first document is there.
-    fn new(sink: LiveSink, size: (u32, u32)) -> Arc<Self> {
+    fn new(sink: LiveSink, key: BrowserKey) -> Arc<Self> {
         Arc::new(Self {
             sink,
-            size,
+            key,
             gate: Mutex::new(Gate {
                 gone: false,
                 held: true,
@@ -245,7 +252,7 @@ impl PageHandle {
     }
 
     fn publish(&self, blocks: u64, captured_ns: u64, picture: Vec<u8>) {
-        let (width, height) = self.size;
+        let (width, height) = (self.key.width, self.key.height);
         self.if_open(blocks, |sink| {
             let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
             let stride = width as usize * 4;
@@ -389,7 +396,7 @@ impl BrowserHost {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         sink.set_path(CapturePath::Cpu(CpuReason::GpuPathDisabled));
         sink.set_status(LiveStatus::Starting);
-        let handle = PageHandle::new(sink, (key.width, key.height));
+        let handle = PageHandle::new(sink, key.clone());
         let session = Box::new(PageSession {
             id,
             commands: self.commands.clone(),
@@ -673,10 +680,11 @@ impl Helper {
         };
         // From here on a failure drops `helper`, which ends the process.
         let (stores, commands) = (Arc::clone(&helper.stores), commands.clone());
+        let sounds = settings.sounds.clone();
         helper.reader = Some(
             std::thread::Builder::new()
                 .name("browser-frames".to_owned())
-                .spawn(move || read_reports(number, &channel, &stores, &commands))?,
+                .spawn(move || read_reports(number, &channel, &stores, sounds, &commands))?,
         );
         helper.channel.send(
             &Order::Start {
@@ -740,12 +748,19 @@ impl Drop for Helper {
 ///
 /// The helper is trusted with pictures and words, not with Bridge's time or its log: a slot whose
 /// release did not reach it stays taken, and it can write only so many lines.
-fn read_reports(helper: u64, channel: &Channel, stores: &Stores, commands: &mpsc::Sender<Command>) {
+fn read_reports(
+    helper: u64,
+    channel: &Channel,
+    stores: &Stores,
+    sounds: VisualSounds,
+    commands: &mpsc::Sender<Command>,
+) {
+    let mut sounds = PageSounds::new(sounds);
     let mut taken: HashSet<(PageId, u8)> = HashSet::new();
     let mut lines = 0_usize;
     loop {
-        match channel.receive::<Report>() {
-            Ok(Some((Report::Frame { page, slot }, _))) => {
+        match channel.receive_from_helper() {
+            Ok(Some(FromHelper::Report(Report::Frame { page, slot }))) => {
                 let captured_ns = MediaClock::now_ns();
                 let entry = lock(stores).get(&page).cloned();
                 let Some((handle, store)) = entry else {
@@ -763,7 +778,19 @@ fn read_reports(helper: u64, channel: &Channel, stores: &Stores, commands: &mpsc
                     taken.insert((page, slot));
                 }
             }
-            Ok(Some((Report::Log { level, text }, _))) => {
+            Ok(Some(FromHelper::Sound(sound))) => {
+                let handle = {
+                    let stores = lock(stores);
+                    sounds.keep(|page| stores.contains_key(&page));
+                    stores.get(&sound.page).map(|(handle, _)| Arc::clone(handle))
+                };
+                if let Some(handle) = handle
+                    && handle.open_for().is_some()
+                {
+                    sounds.play(&handle.key, sound, monotonic_ns());
+                }
+            }
+            Ok(Some(FromHelper::Report(Report::Log { level, text }))) => {
                 lines += 1;
                 if lines <= MOST_LOG_LINES {
                     let text = log_text(&text);
@@ -776,7 +803,7 @@ fn read_reports(helper: u64, channel: &Channel, stores: &Stores, commands: &mpsc
                     tracing::warn!("the browser helper writes too much; the rest is left out");
                 }
             }
-            Ok(Some((report, _))) => {
+            Ok(Some(FromHelper::Report(report))) => {
                 if commands.send(Command::Report { helper, report }).is_err() {
                     return;
                 }
@@ -832,7 +859,7 @@ struct Page {
     consumers: usize,
     life: PageLife,
     reload: Option<ReloadWait>,
-    /// The document of a reload is ready and the block stays until it painted, or until this time.
+    /// The document is ready and the block stays until it painted, or until this time.
     painting: Option<Instant>,
     /// When `painting` is asked again, after a question that failed.
     paint_retry_at: Option<Instant>,
@@ -1243,23 +1270,31 @@ impl Engine {
                 page.script = ScriptPing::new(now, self.timing.script_every, self.timing.script_limit);
                 self.waits.live(page.key.clone(), now);
                 tracing::info!(page = ?page.key, "a browser page is captured");
-                self.lift(id);
+                // The first picture of the engine is white, also of a page that is transparent.
+                self.lift_when_painted(id, now);
             }
             Phase::Live => {
                 // Only the document of the reload ends it: the old one is older than the floor.
                 if page.reload.as_ref().is_some_and(|wait| navigation > wait.floor) {
                     page.reload = None;
                     page.life.document_ready(now);
-                    // The engine hands over the old document until the new one painted.
-                    page.painting = Some(now + PAINT_WAIT);
                     tracing::debug!(page = ?page.key, "a reloaded page is ready");
-                    self.send(&Order::Ask {
-                        page: id,
-                        question: Question::Painted,
-                    });
+                    // The engine hands over the old document until the new one painted.
+                    self.lift_when_painted(id, now);
                 }
             }
             Phase::Waiting | Phase::Failed => {}
+        }
+    }
+
+    /// Lets frames through when the page says that it drew its document, or after [`PAINT_WAIT`].
+    fn lift_when_painted(&mut self, id: PageId, now: Instant) {
+        if let Some(page) = self.pages.get_mut(&id) {
+            page.painting = Some(now + PAINT_WAIT);
+            self.send(&Order::Ask {
+                page: id,
+                question: Question::Painted,
+            });
         }
     }
 
@@ -1308,7 +1343,7 @@ impl Engine {
         };
         page.phase = Phase::Loading;
         page.deadline = deadline;
-        let (handle, (width, height)) = (Arc::clone(&page.handle), page.handle.size);
+        let (handle, (width, height)) = (Arc::clone(&page.handle), (page.key.width, page.key.height));
         let url = page.key.url.as_str().to_owned();
         let no_memory = |error: io::Error| {
             tracing::warn!(%error, "no shared memory for a page");
@@ -1458,9 +1493,10 @@ mod tests {
     use super::*;
     use crate::live::LiveSource;
 
-    fn page(size: (u32, u32)) -> (Arc<PageHandle>, LiveSource) {
+    /// A page of 4 by 2 pixels.
+    fn page() -> (Arc<PageHandle>, LiveSource) {
         let (sink, source) = LiveSink::new();
-        let handle = PageHandle::new(sink, size);
+        let handle = PageHandle::new(sink, any_key());
         handle.lift();
         (handle, source)
     }
@@ -1469,7 +1505,7 @@ mod tests {
     /// out after the page was hidden.
     #[test]
     fn hiding_a_page_does_not_wait_for_a_preview() {
-        let (handle, source) = page((4, 2));
+        let (handle, source) = page();
         let _watcher = source.lease_preview(4, 30);
         let blocks = handle.open_for().unwrap();
         // As if the scaling took long.
@@ -1496,11 +1532,11 @@ mod tests {
     fn a_helper_cannot_fill_the_log_or_send_a_slot_it_does_not_have() {
         collect_log();
         let (ours, theirs) = Channel::pair().unwrap();
-        let (handle, source) = page((4, 2));
+        let (handle, source) = page();
         let store = Arc::new(FrameStore::create(4, 2).unwrap());
         let stores: Stores = Arc::new(Mutex::new(HashMap::from([(1, (handle, store))])));
         let (commands, received) = mpsc::channel();
-        let reader = std::thread::spawn(move || read_reports(1, &ours, &stores, &commands));
+        let reader = std::thread::spawn(move || read_reports(1, &ours, &stores, VisualSounds::default(), &commands));
 
         for number in 0..1000 {
             let text = format!("line {number}\nsecond {}", "x".repeat(2000));
@@ -1540,6 +1576,48 @@ mod tests {
         );
     }
 
+    /// Sound passes the gate of the pictures: none of a page that is hidden, reloads or has failed.
+    #[test]
+    fn a_page_off_the_air_is_not_heard() {
+        let (ours, theirs) = Channel::pair().unwrap();
+        let (handle, _source) = page();
+        let store = Arc::new(FrameStore::create(4, 2).unwrap());
+        let stores: Stores = Arc::new(Mutex::new(HashMap::from([(1, (Arc::clone(&handle), store))])));
+        let sounds = VisualSounds::default();
+        let (sink, live) = crate::AudioSink::new();
+        let _attachment = sounds.attach(crate::SessionKey::Browser(any_key()), sink);
+        let (commands, received) = mpsc::channel();
+        let reader = std::thread::spawn(move || read_reports(1, &ours, &stores, sounds, &commands));
+        let play = || {
+            let sound = bridge_pages::wire::Sound {
+                page: 1,
+                played_ns: monotonic_ns(),
+                samples: vec![0.5; 960],
+            };
+            theirs.send_sound(&sound).unwrap();
+            // Of a page nobody opened.
+            theirs
+                .send_sound(&bridge_pages::wire::Sound { page: 9, ..sound })
+                .unwrap();
+            theirs.send_waiting(&Report::Pong).unwrap();
+            received.recv_timeout(Duration::from_secs(20)).unwrap();
+        };
+        play();
+        let heard = live.take_reader().unwrap();
+        assert_eq!(heard.available_frames(), 480);
+        handle.block(false);
+        play();
+        assert_eq!(heard.available_frames(), 480, "a page that reloads");
+        handle.lift();
+        play();
+        assert_eq!(heard.available_frames(), 960);
+        handle.fail(&failure(PAGE_FAILED, "gone"));
+        play();
+        assert_eq!(heard.available_frames(), 960, "a page that failed");
+        drop(theirs);
+        reader.join().unwrap();
+    }
+
     fn any_key() -> BrowserKey {
         BrowserKey {
             url: crate::check_address("http://127.0.0.1:2/", 1).unwrap(),
@@ -1563,6 +1641,7 @@ mod tests {
             verdict: verdict.clone(),
             data_folder: folder.path().join("data"),
             bridge_port: 1,
+            sounds: VisualSounds::default(),
         };
         let host = BrowserHost::start(settings, Timing::default()).unwrap();
         let key = any_key();
@@ -1602,6 +1681,7 @@ mod tests {
             verdict,
             data_folder: folder.path().join("data"),
             bridge_port: 1,
+            sounds: VisualSounds::default(),
         };
         let host = BrowserHost::start(settings, timing).unwrap();
         (folder, host)

@@ -45,7 +45,7 @@ mod sync_test;
 pub mod tone_check;
 mod video;
 mod video_key;
-mod video_sound;
+mod visual_sound;
 mod window;
 #[cfg(windows)]
 mod windows;
@@ -65,7 +65,8 @@ pub use audio_output_fake::{FAKE_DEFAULT_ENDPOINT, FakeOutputScript, FakeOutputs
 pub use audio_thread::{AudioThreadPriority, pro_audio_thread};
 pub use browser::{
     AddressError, BROWSER_CRASHED, BrowserKey, BrowserSettings, MAX_ADDRESS_LEN, MAX_PAGE_SIDE, PAGE_FAILED,
-    PageAddress, check_address, check_frame_address, page_size, pages_fit, process_failure,
+    PageAddress, PageSound, check_address, check_frame_address, page_key, page_size, pages_fit, process_failure,
+    scene_page_key,
 };
 pub use browser_runtime::check_browser_engine;
 #[cfg(target_os = "linux")]
@@ -97,7 +98,7 @@ pub use sync_test::{
 };
 pub use video::VideoKey;
 pub use video_key::{animation_key, element_video_key, film_key, has_sound_channel, is_visual_source, scene_video_key};
-pub use video_sound::{Attachment, SoundTarget, VideoSoundSessions, VideoSounds};
+pub use visual_sound::{Attachment, SoundTarget, VisualSoundSessions, VisualSounds};
 pub use window::{SystemWindow, WINDOW_ID_PREFIX, WindowId, WindowMatch, match_window, picker_list};
 
 /// The backend of this operating system.

@@ -17,7 +17,8 @@ use crate::routing::{ChannelRouteInput, OverlayRouteInput, route_channel, route_
 
 /// `AudioSource.deviceId` for system audio (D6).
 pub const SYSTEM_DEVICE_ID: &str = "system";
-/// `AudioSource.deviceId` for a browser tab. Bridge does not render `browser` sources (D6).
+/// `AudioSource.deviceId` for a browser tab of the operator (D6). A page Bridge renders is a `browser`
+/// source and plays as [`SourceInput::Page`].
 pub const BROWSER_TAB_DEVICE_ID: &str = "moonbase:browser-tab";
 
 /// What the mixer plays.
@@ -57,7 +58,7 @@ pub struct ChannelPlan {
     /// As in the document. Positive values delay the program only; a negative one plays as 0.
     pub sync_offset_ms: f64,
     /// `global`, or a visible `audioVisual` of the channel is in the Program scene, or a visible
-    /// element of the Program scene shows a video source of the channel.
+    /// element of the Program scene shows a video or a web page of the channel.
     pub enabled_in_scene: bool,
 }
 
@@ -84,6 +85,8 @@ pub enum SourceInput {
     /// The sound of a video, or of an animation that is a video file. It plays while a visible
     /// element of the Program scene shows the source: the sound of the picture on the screen.
     Video(SourceId),
+    /// The sound of a web page, under the same condition.
+    Page(SourceId),
 }
 
 /// One enabled effect of a chain.
@@ -168,7 +171,7 @@ pub enum PlanIssue {
         /// The effect.
         effect_id: EffectId,
     },
-    /// A channel lists a source that is not an `audio` source.
+    /// A channel lists a source that has no sound: a picture, a camera, a screen.
     NotAudio {
         /// The channel.
         channel_id: ChannelId,
@@ -255,7 +258,7 @@ impl MixPlan {
             })
             .collect();
 
-        // The video sources a visible element of the scene shows. Their sound plays with them.
+        // The videos and web pages a visible element of the scene shows. Their sound plays with them.
         let shown_sources: HashSet<&SourceId> = program
             .into_iter()
             .flat_map(|scene| &scene.elements)
@@ -363,9 +366,13 @@ fn channel_sources(
             // One input for the source, whatever number of elements show it: the key is taken from
             // the first visible element when the mixer opens it.
             if claimed.insert(source_id.clone()) {
+                let input = match &source.kind {
+                    SourceKind::Browser(_) => SourceInput::Page(source_id.clone()),
+                    _ => SourceInput::Video(source_id.clone()),
+                };
                 sources.push(SourcePlan {
                     source_id: source_id.clone(),
-                    input: SourceInput::Video(source_id.clone()),
+                    input,
                 });
             } else {
                 issues.push(PlanIssue::SourceInTwoChannels {

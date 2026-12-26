@@ -19,6 +19,7 @@ use crate::browser::{BrowserKey, BrowserSettings, check_address};
 use crate::frame::{FramePixels, VideoFrame};
 use crate::live::{LiveSink, LiveSource, LiveStatus};
 use crate::manager::Session;
+use crate::visual_sound::VisualSounds;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -201,7 +202,7 @@ pub(super) fn log() -> String {
 
 // ---- the rig
 
-pub(super) fn settings(data_folder: &Path, bridge_port: u16) -> BrowserSettings {
+pub(super) fn settings(data_folder: &Path, bridge_port: u16, sounds: &VisualSounds) -> BrowserSettings {
     let engine = std::env::var_os("MOONBASE_BROWSER_ENGINE").expect("MOONBASE_BROWSER_ENGINE: run `just test-browser`");
     // Cargo puts test programs somewhere below the folder of the programs.
     let program = std::env::current_exe()
@@ -218,6 +219,7 @@ pub(super) fn settings(data_folder: &Path, bridge_port: u16) -> BrowserSettings 
         verdict,
         data_folder: data_folder.to_owned(),
         bridge_port,
+        sounds: sounds.clone(),
     }
 }
 
@@ -228,6 +230,8 @@ pub(super) struct Rig {
     /// What the pages must not reach.
     pub(super) bridge: Server,
     timing: Timing,
+    /// Where the pages play.
+    pub(super) sounds: VisualSounds,
     pub(super) folder: PathBuf,
     base: tempfile::TempDir,
 }
@@ -268,12 +272,15 @@ impl Rig {
         });
         let base = tempfile::tempdir().expect("folder");
         let folder = base.path().join("browser");
-        let host = BrowserHost::start(settings(&folder, bridge_port), timing).expect("the browser thread starts");
+        let sounds = VisualSounds::default();
+        let host =
+            BrowserHost::start(settings(&folder, bridge_port, &sounds), timing).expect("the browser thread starts");
         Self {
             host: Some(host),
             site,
             bridge,
             timing,
+            sounds,
             folder,
             base,
         }
@@ -292,7 +299,7 @@ impl Rig {
         self.end();
         between(&self.folder);
         self.host = Some(
-            BrowserHost::start(settings(&self.folder, self.bridge.port), self.timing)
+            BrowserHost::start(settings(&self.folder, self.bridge.port, &self.sounds), self.timing)
                 .expect("the browser thread starts"),
         );
     }
@@ -300,7 +307,7 @@ impl Rig {
     /// A new browser with its own copy of the helper, which a test may replace.
     pub(super) fn own_helper(&mut self) -> PathBuf {
         self.end();
-        let mut settings = settings(&self.folder, self.bridge.port);
+        let mut settings = settings(&self.folder, self.bridge.port, &self.sounds);
         let copy = self.base.path().join("moonbase-bridge-browser");
         std::fs::copy(settings.program.path(), &copy).expect("copy");
         settings.program = HelperProgram::open(&copy).expect("the helper");

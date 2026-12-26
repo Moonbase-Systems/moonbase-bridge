@@ -28,5 +28,5 @@ bridge-project.workspace = true
 # against it. `build.rs` links against a stub instead, and Bridge fetches the engine on demand.
 # The version is one with the engine pinned in `bridge-modules`: change both together.
 cef = { version = "=158.1.1", default-features = false, features = ["dox"] }
-rustix = { version = "1.1", features = ["fs", "process", "stdio", "thread"] }
+rustix = { version = "1.1", features = ["fs", "process", "stdio", "thread", "time"] }
 serde_json.workspace = true

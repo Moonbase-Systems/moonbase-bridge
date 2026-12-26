@@ -461,6 +461,21 @@ fn a_video_in_a_channel_is_an_input_and_a_visible_layer_turns_the_channel_on() {
 }
 
 #[test]
+fn a_web_page_in_a_channel_is_an_input_and_a_visible_layer_turns_the_channel_on() {
+    const PAGE_SOURCE: &str = "00000000-0000-4000-8000-000000000017";
+    const PAGE_ELEMENT: &str = "00000000-0000-4000-8000-000000000018";
+    let mut doc = layers(&[PAGE_SOURCE]);
+    let shown = plan(&doc, Some(&first_scene(&doc)));
+    let inputs: Vec<_> = shown.inputs().map(|source| &source.input).collect();
+    assert_eq!(inputs, [&SourceInput::Page(SourceId::from(PAGE_SOURCE))]);
+    assert!(first_channel(&shown).enabled_in_scene);
+    assert_eq!(shown.issues, []);
+    set_visibility(&mut doc, PAGE_ELEMENT, false);
+    let hidden = plan(&doc, Some(&first_scene(&doc)));
+    assert!(!first_channel(&hidden).enabled_in_scene);
+}
+
+#[test]
 fn a_hidden_video_layer_does_not_turn_its_channel_on() {
     let mut doc = layers(&[VIDEO_SOURCE]);
     set_visibility(&mut doc, VIDEO_ELEMENT, false);

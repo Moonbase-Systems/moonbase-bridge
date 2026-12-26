@@ -47,8 +47,9 @@ const FEATURES_OFF: [&str; 9] = [
 /// What the engine is started with.
 pub(crate) fn switches(bridge_port: u16) -> Vec<(&'static str, Option<String>)> {
     let mut switches: Vec<(&'static str, Option<String>)> = [
-        // Pages are silent: no audio device is opened. A film on a page still starts by itself.
-        "mute-audio",
+        // No audio device is opened. The engine plays into nothing, and Bridge gets the sound before
+        // that (`Ear` in `page.rs`). `mute-audio` would silence that too.
+        "disable-audio-output",
         // The CPU draws the pages. The graphics card belongs to the renderer of Bridge.
         "disable-gpu",
         "disable-gpu-compositing",
