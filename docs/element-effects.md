@@ -2,7 +2,7 @@
 
 What `element.effects[]` means, for both renderers: the Pixi preview in Studio and Program Output in Bridge (`bridge-render`). Both sides implement the formulas below. Where the two could differ, this file decides.
 
-Status: Bridge draws wave A (contract 1.26). Studio's Pixi filters and inspector are being built on `feature/element-effects`. Wave B (`lut`, `backdrop-blur`, effect presets) is described at the end and not built yet.
+Status: wave A is drawn by both sides on `feature/element-effects` (contract 1.26). Wave B is at the end of this file. Wave B (`lut`, `backdrop-blur`, effect presets) is described at the end and not built yet.
 
 ## Rules
 
@@ -200,8 +200,57 @@ Studio draws every type of this file in the Pixi preview. In the inspector an en
 - `bridge-render` tests draw each golden input as a solid layer, read the pixel back and compare with tolerance 2/255 per channel. Blurred results (blur, shadow, glow) are checked to 3/255, because the passes round at 8 bits.
 - Neighborhood effects (sharpen, pixelate, shadow, glow, outline, vignette, feather) are tested on each side against the formula written out in the test, as the blur test does today.
 
-## Wave B (not built yet)
+## Wave B
 
-- `lut`: a `.cube` file as an asset, applied after `color-correction`. Needs the asset upload path and a parser on both sides.
-- `backdrop-blur`: blurs what is already drawn under the element box. Needs the compositor to read the frame it is drawing into.
-- Effect presets in the inspector (`Zestawy`), and color presets (black and white, sepia, duotone) as preset values of `color-correction`.
+Status: being built. Until a side draws a type it does not list it (Bridge in `capabilities.effects`, Studio in what the preview draws).
+
+### New types
+
+| Type | Parameters (range, default) |
+| --- | --- |
+| `lut` | `assetId` (an asset of type `other` whose file is a `.cube` 3D LUT), `intensity` (0..1, 1) |
+| `duotone` | `shadowColor` (`#rrggbb`, `#1b1464`), `highlightColor` (`#rrggbb`, `#ffd166`), `amount` (0..1, 1) |
+| `backdrop-blur` | `radius` (0..200, 24) |
+
+Every visual element type takes `backdrop-blur` and `duotone` (text and shape too). `lut` is for the types that take `color-correction`, so text and shape take it as well.
+
+### Pipeline
+
+The order of the per-pixel steps becomes: `chroma-key`, `luma-key`, `color-correction`, `lut`, `duotone`, `sharpen`, then as before. `backdrop-blur` is not a step of the element's layer: it changes the frame under the element before the element is composited (see below).
+
+### lut
+
+The file is an Adobe/Resolve `.cube` text file with `LUT_3D_SIZE N` (2 ≤ N ≤ 65), optional `TITLE`, `DOMAIN_MIN` and `DOMAIN_MAX` (defaults 0 0 0 and 1 1 1), comment lines starting with `#`, then N³ lines of three numbers, red changing fastest, then green, then blue. A file with `LUT_1D_SIZE`, a wrong number of rows, a non-finite number, or N outside the range is not a LUT: the effect does nothing (Studio refuses such a file when the operator picks it). A missing or not yet loaded file also makes the effect do nothing, and nothing else of the element is held back.
+
+```
+p = clamp((c - DOMAIN_MIN) / (DOMAIN_MAX - DOMAIN_MIN), 0, 1) * (N - 1)      // per channel
+L = trilinear interpolation of the table at p (lattice point (i, j, k) is row i + N * j + N * N * k)
+c' = mix(c, clamp(L, 0, 1), intensity),  a' = a
+```
+
+Both sides may keep the table in 8 bits per channel; the check tolerance stays 2/255.
+
+### duotone
+
+```
+t = luma(c)
+c' = mix(c, mix(shadowColor, highlightColor, t), amount),  a' = a
+```
+
+An unreadable color makes the effect do nothing.
+
+### backdrop-blur
+
+Just before the element is composited, the part of the frame under the element's box (the box with its corner radius, rotation, scale and flip; not the element's alpha) is replaced by a blurred copy of the frame as drawn so far:
+
+```
+B = gaussian_blur(frame so far, sigma = radius)       // BlurKernel::gaussian; samples outside the frame repeat the edge pixel
+k = coverage of the box at this pixel (antialiased as the box of a shape) * element opacity * group opacity
+frame' = mix(frame, B, k)
+```
+
+Then the element (its layer with all other effects, or drawn directly) is composited as usual. `feather` and `mask` do not shape the blurred region. During a scene transition "the frame so far" is that scene's own picture. An element wholly outside the frame needs no work. A radius of 0 changes nothing.
+
+### Presets (Studio only)
+
+The inspector's `Zestawy` menu saves the effects of the selected element (every effect with its parameters and enabled state, without ids; `mask` and `lut` are left out because they point at a source or a file of one project) under a name, and applies a saved or built-in preset to another element: the element's effects are replaced by the preset's, without the types that element may not take, keeping the element's own `mask` and `lut`. Built-in presets: black and white (`color-correction` with saturation −1), sepia (`duotone` `#2b1a0e` → `#f5e6c8`), duotone (the defaults), glass (`backdrop-blur` 24). User presets are stored the way audio presets are. Nothing of this reaches Bridge.
