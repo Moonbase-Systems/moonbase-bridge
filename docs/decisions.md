@@ -268,7 +268,7 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 
 **Consequences:**
 
-- **Unsigned.** SmartScreen warns on a downloaded `setup.exe`, and Smart App Control may block it. Signing is an owner decision.
+- **Unsigned.** SmartScreen warns on a downloaded `setup.exe`, and Smart App Control may block it. The owner decided on 26 December 2026 that a paid certificate is out of scope.
 - **Antivirus risk.** An unsigned installer that stops a running program can be flagged. The stop logic is limited to the Bridge of the same folder, and the check on Windows includes a Defender scan.
 - **Two ways to install.** The zip is kept for people who want a portable copy, so both must be checked in every release.
 - **Updates stop Bridge.** A new installer closes the Bridge of its folder, so a running stream is cut. It never touches a Bridge in another folder.
@@ -307,7 +307,7 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 **Consequences:**
 
 - **Unsigned.** The installer Bridge downloads is not signed. The `.sha256` file comes from the same release, so it catches a damaged download and not a changed release. TLS protects the path. A stolen GitHub account could ship code to every user who clicks "Install update".
-- **No Mark-of-the-Web.** A file that Bridge downloads has no zone mark, so SmartScreen does not check it. Authenticode with `WinVerifyTrust` and a pinned publisher, or an ed25519 signature with the public key inside Bridge, would close both gaps. This is an owner decision, together with code signing.
+- **No Mark-of-the-Web.** A file that Bridge downloads has no zone mark, so SmartScreen does not check it. Authenticode with `WinVerifyTrust` and a pinned publisher, or an ed25519 signature with the public key inside Bridge, would close both gaps. A paid certificate is out of scope (owner, 26 December 2026), so Authenticode is not planned. The ed25519 signature needs no certificate and stays possible.
 - **Privacy.** Once a day GitHub sees the IP address and the Bridge version (`User-Agent: Moonbase-Bridge/{version}`). No token, cookie or identifier is sent. `--no-update-check` turns it off, `--no-tray` turns off the tray and every check.
 - **A panic stays in the tray.** Every window procedure runs inside `catch_unwind`; on a panic the icon is removed, the tray thread ends and Bridge keeps serving.
 - **A second start** finds the running Bridge by its hidden window and exits after showing a balloon there. A fatal start error (for example a busy port) leaves an error icon with "Restart" and "Quit" instead of a silent exit.
