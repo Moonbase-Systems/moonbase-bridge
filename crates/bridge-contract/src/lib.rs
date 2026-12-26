@@ -37,7 +37,7 @@ pub use director::{
     DirectorModulesInstall, DirectorModulesStatePayload, DirectorNext, DirectorSetMode, DirectorStatePayload,
     ModuleError, ModuleNextVersion, ModuleNotice, ModuleState, ModuleVersion, ModuleVersions, NextVersionState,
     RuleContribution, SceneScore, Signal, SignalSubject, SignalSubjectType, director_module, director_reason,
-    module_error, module_notice, signal_kind,
+    module_error, module_notice,
 };
 pub use error::{ErrorCode, ErrorPayload};
 pub use event::{

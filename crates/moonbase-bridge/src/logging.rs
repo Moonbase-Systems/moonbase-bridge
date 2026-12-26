@@ -73,6 +73,20 @@ pub(crate) fn default_modules_dir() -> Result<PathBuf> {
     })
 }
 
+/// Per-user directory of the director plugins the operator unpacks.
+///
+/// - Windows: `%LOCALAPPDATA%\Moonbase\Bridge\directors`
+/// - Elsewhere: `$XDG_DATA_HOME/moonbase/bridge/directors` (`~/.local/share/...`)
+pub(crate) fn default_directors_dir() -> Result<PathBuf> {
+    Ok(default_modules_dir()?.with_file_name("directors"))
+}
+
+/// Per-user directory in which each director plugin gets a data folder: beside `directors`, so an
+/// update of a plugin keeps it.
+pub(crate) fn default_director_data_dir() -> Result<PathBuf> {
+    Ok(default_modules_dir()?.with_file_name("director-data"))
+}
+
 /// The file of the global hotkeys.
 ///
 /// - Windows: `%LOCALAPPDATA%\Moonbase\Bridge\hotkeys.json`

@@ -343,7 +343,7 @@ test-win:
 # Clippy for the Windows crates, as CI would run it
 [linux]
 lint-win:
-    cargo xwin clippy --target {{ win_target }} -p bridge-platform -p bridge-audio -p bridge-encoder -p bridge-tray -p moonbase-bridge --all-targets -- -D warnings
+    cargo xwin clippy --target {{ win_target }} -p bridge-platform -p bridge-audio -p bridge-encoder -p bridge-tray -p bridge-director -p moonbase-bridge --all-targets -- -D warnings
 
 # Show the real tray icon in each state for a few seconds (ignored test, needs a desktop)
 [linux]

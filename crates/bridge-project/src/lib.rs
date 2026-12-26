@@ -61,11 +61,9 @@ pub use project::Project;
 pub use rate::Rate;
 pub use scene::{ColorBackground, ImageBackground, Scene, SceneBackground, SceneDirector, SceneGroup, SceneSettings};
 pub use settings::{
-    AUTO_ENCODER, AnalysisSetting, AudioSettings, CaptureSettings, DEFAULT_AUDIO_BITRATE_KBPS,
-    DEFAULT_KEYFRAME_INTERVAL_SEC, DEFAULT_MIN_SHOT_MS, DEFAULT_SPEAKER_HOLD_MS, DEFAULT_SPEECH_THRESHOLD_DB,
-    DEFAULT_SWITCH_MARGIN, DEFAULT_VIDEO_BITRATE_KBPS, DirectorSettings, OutputProfile, OutputSettings,
-    ProjectSettings, StreamAudioSettings, StreamDestination, StreamService, StreamVideoSettings,
-    VideoSettings as ProjectVideo,
+    AUTO_ENCODER, AudioSettings, CaptureSettings, DEFAULT_AUDIO_BITRATE_KBPS, DEFAULT_KEYFRAME_INTERVAL_SEC,
+    DEFAULT_VIDEO_BITRATE_KBPS, DirectorSettings, OutputProfile, OutputSettings, ProjectSettings, StreamAudioSettings,
+    StreamDestination, StreamService, StreamVideoSettings, VideoSettings as ProjectVideo,
 };
 pub use source::{
     AnimationFormat, AnimationSource, AnimationTrigger, AssetSource, AudioSource, BrowserRefresh, BrowserSource,

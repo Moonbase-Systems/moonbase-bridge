@@ -26,6 +26,7 @@ use tower_http::cors::{AllowHeaders, AllowOrigin, AllowPrivateNetwork, CorsLayer
 
 use crate::app::Application;
 use crate::assets::{AssetStore, StoreError};
+use crate::cameras::{DirectorCameraSource, director_camera};
 use crate::linger::LingeringListener;
 use crate::preview::{PreviewSource, SourcePreviewSource, program_mjpeg, scene_mjpeg, source_mjpeg};
 use crate::publisher::Publisher;
@@ -77,6 +78,8 @@ pub struct Config {
     pub scene_preview: Option<PreviewSource>,
     /// Sources for `GET /sources/{sourceId}.mjpeg`. `None` answers `404`.
     pub source_previews: Option<SourcePreviewSource>,
+    /// Camera pictures for `GET /director/cameras/{file}`. `None` answers `404`.
+    pub director_cameras: Option<DirectorCameraSource>,
 }
 
 /// Failure to start the listener.
@@ -177,6 +180,7 @@ impl Server {
             preview: config.preview,
             scene_preview: config.scene_preview,
             source_previews: config.source_previews,
+            director_cameras: config.director_cameras,
         };
         let router = router(state);
 
@@ -234,6 +238,7 @@ pub(crate) struct AppState<A> {
     pub(crate) preview: Option<PreviewSource>,
     pub(crate) scene_preview: Option<PreviewSource>,
     pub(crate) source_previews: Option<SourcePreviewSource>,
+    pub(crate) director_cameras: Option<DirectorCameraSource>,
 }
 
 impl<A> Clone for AppState<A> {
@@ -251,6 +256,7 @@ impl<A> Clone for AppState<A> {
             preview: self.preview.clone(),
             scene_preview: self.scene_preview.clone(),
             source_previews: self.source_previews.clone(),
+            director_cameras: self.director_cameras.clone(),
         }
     }
 }
@@ -268,6 +274,7 @@ fn router<A: Application>(state: AppState<A>) -> Router {
         .route("/program.mjpeg", get(program_mjpeg::<A>))
         .route("/preview.mjpeg", get(scene_mjpeg::<A>))
         .route("/sources/{file}", get(source_mjpeg::<A>))
+        .route("/director/cameras/{file}", get(director_camera::<A>))
         .layer(cors)
         // Added after the CORS layer, so it runs first: also for preflights, before any body is read.
         .layer(middleware::from_fn(check_host))

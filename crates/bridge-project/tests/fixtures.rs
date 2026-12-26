@@ -205,7 +205,7 @@ fn the_video_sound_fixture_has_video_clips_and_a_channel_that_lists_one() {
 }
 
 /// Fields Bridge keeps as raw JSON, and maps keyed by id. Whatever is inside them stays, new fields included.
-const RAW: [&str; 5] = ["content", "typography", "animations", "analyses", "values"];
+const RAW: [&str; 4] = ["content", "typography", "animations", "values"];
 
 /// Adds a field Bridge does not know to every object in `value`.
 fn add_future_fields(value: &mut Value) {
@@ -773,37 +773,6 @@ fn reads_the_virtual_studio() {
 }
 
 #[test]
-fn reads_the_director_settings() {
-    let mut doc = load("empty.json");
-    doc["formatVersion"] = json!(5);
-    doc["project"]["settings"]["director"] = json!({
-        "minShotMs": 4000, "switchMargin": 0.2, "speakerHoldMs": 500, "speechThresholdDb": -35,
-        "analyses": { "speaker": { "enabled": true, "weight": 1.5 } }
-    });
-    let settings = parse(&blob(doc)).expect("parses").project.settings.director;
-    assert!((settings.min_shot_ms - 4000.0).abs() < 1e-9);
-    assert!((settings.switch_margin - 0.2).abs() < 1e-9);
-    assert!((settings.speaker_hold_ms - 500.0).abs() < 1e-9);
-    assert!((settings.speech_threshold_db + 35.0).abs() < 1e-9);
-    assert!(settings.analyses["speaker"].enabled);
-    assert!((settings.analyses["speaker"].weight - 1.5).abs() < 1e-9);
-
-    let mut doc = load("empty.json");
-    doc["formatVersion"] = json!(5);
-    doc["project"]["settings"]["director"] = json!({ "minShotMs": 4000 });
-    let settings = parse(&blob(doc)).expect("parses").project.settings.director;
-    let defaults = DirectorSettings::default();
-    assert!((settings.min_shot_ms - 4000.0).abs() < 1e-9);
-    assert_eq!(
-        DirectorSettings {
-            min_shot_ms: defaults.min_shot_ms,
-            ..settings
-        },
-        defaults
-    );
-}
-
-#[test]
 fn an_unknown_shot_and_target_mode_are_kept() {
     let mut doc = with_studio();
     doc["project"]["studio"]["cameras"][0]["shot"] = json!("dolly");
@@ -941,9 +910,8 @@ fn scene_people_match_the_studio_fixture() {
     assert!(!enabled("Board"));
 
     let director = &project.settings.director;
-    assert!((director.min_shot_ms - 4000.0).abs() < 1e-9);
-    assert!(!director.analyses["occlusion"].enabled);
-    assert!(director.analyses["speaker"].enabled);
+    // What the built-in director of format 5 stored is not read any more.
+    assert_eq!(director, &DirectorSettings::default());
 
     let studio = project.studio.as_ref().expect("studio");
     assert_eq!(studio.cameras.len(), 3);

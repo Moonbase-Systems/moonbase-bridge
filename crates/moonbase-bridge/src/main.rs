@@ -11,7 +11,6 @@ mod benchmark;
 mod browser_engine;
 mod cli;
 mod desktop;
-mod director_faces;
 mod director_frames;
 mod films;
 mod hotkeys;
@@ -38,11 +37,12 @@ use bridge_audio::{
 use bridge_contract::{
     CONTRACT_VERSION, Capabilities, Device, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_AUDIO_MIX,
     FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_BROWSER_AUDIO, FEATURE_BROWSER_SOURCE, FEATURE_CAMERA_CAPTURE,
-    FEATURE_DIRECTOR, FEATURE_DIRECTOR_MODULES, FEATURE_GLOBAL_HOTKEYS, FEATURE_MEDIA_CONTROL, FEATURE_MIXER_CONTROL,
-    FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING, FEATURE_RECORDING_OPEN_FOLDER,
-    FEATURE_SCENE_PREVIEW, FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE, FEATURE_SCREEN_PICK,
-    FEATURE_SOURCE_PREVIEW, FEATURE_SOURCE_STILL, FEATURE_SYSTEM_AUDIO, FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE,
-    MonitorStatePayload, OverlayVoiceEnded, RecordingState, RendererInfo, SceneId, ServerFrame, SessionState, SourceId,
+    FEATURE_DIRECTOR, FEATURE_DIRECTOR_MODULES, FEATURE_DIRECTOR_PLUGINS, FEATURE_GLOBAL_HOTKEYS,
+    FEATURE_MEDIA_CONTROL, FEATURE_MIXER_CONTROL, FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING,
+    FEATURE_RECORDING_OPEN_FOLDER, FEATURE_SCENE_PREVIEW, FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE,
+    FEATURE_SCREEN_PICK, FEATURE_SOURCE_PREVIEW, FEATURE_SOURCE_STILL, FEATURE_SYSTEM_AUDIO, FEATURE_VISUAL_AUDIO,
+    FEATURE_WINDOW_CAPTURE, MonitorStatePayload, OverlayVoiceEnded, RecordingState, RendererInfo, SceneId, ServerFrame,
+    SessionState, SourceId,
 };
 use bridge_encoder::{
     AudioClips, AudioFileSessions, FfmpegConfig, FfmpegOutput, FfmpegRecorder, Input, RecorderConfig, ShutdownTrigger,
@@ -57,8 +57,8 @@ use bridge_render::{
     RendererSetup, Size, SoftwareAdapter, SourceEvent,
 };
 use bridge_server::{
-    Application as _, AssetStore, Config, ConnectionId, LateFeatures, PreviewMeter, PreviewPixels, PreviewSource,
-    PreviewWatch, ProgramPreview, Publisher, SceneChoice, Server,
+    Application as _, AssetStore, Config, ConnectionId, DirectorCameraSource, LateFeatures, PreviewMeter,
+    PreviewPixels, PreviewSource, PreviewWatch, ProgramPreview, Publisher, SceneChoice, Server,
 };
 use bridge_session::{Clock, LiveMix, Output, ProgramView, SessionApp, SimulatedOutput};
 use bridge_tray::api::Exit;
@@ -93,6 +93,8 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(6);
 /// How long the recorder gets to finish its file when Bridge exits: its own grace period (15 s)
 /// and a second for the checks around it.
 const RECORDER_SHUTDOWN_WAIT: Duration = Duration::from_secs(16);
+/// How long the exit waits for the director plugin, which has 3 s to leave.
+const DIRECTOR_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
 fn rfc3339_now() -> String {
     OffsetDateTime::now_utc()
@@ -518,6 +520,7 @@ impl AudioSetup {
         }
         if director_announced(announce) {
             features.push(FEATURE_DIRECTOR.to_owned());
+            features.push(FEATURE_DIRECTOR_PLUGINS.to_owned());
         }
         // Not tied to the monitor or to an output: without process loopback the capture falls back
         // on the loopback of the default output, and with no output it reports `source.error`.
@@ -565,6 +568,8 @@ struct App {
     encoder_use: Option<EncoderUse>,
     /// `recording.openFolder`. `None` when Bridge does not advertise it.
     recording_folder: Option<RecordingFolder>,
+    /// `director.plugins.openFolder`. `None` without a director or where folders cannot be opened.
+    directors_folder: Option<RecordingFolder>,
     /// Dropping it stops the render thread.
     _renderer: Option<ProgramRenderer>,
     /// Dropping it stops the mixer threads.
@@ -711,6 +716,7 @@ impl App {
         meter: Option<Arc<PreviewMeter>>,
         audio: AudioSetup,
         hotkeys: Option<HotkeysSetup>,
+        plugins: DirectorSetup,
     ) -> Self {
         let clock: Clock = Arc::new(rfc3339_now);
         let on_air = Arc::clone(&modules.on_air);
@@ -792,13 +798,11 @@ impl App {
             voices,
             attended.clone(),
         );
-        let director = start_levels(announce, director_on, mixer.as_ref(), &session, &program, &publisher);
-        // Without cameras there are no pictures, so the model would only load for nothing.
+        let pictures = Arc::clone(&plugins.pictures);
+        let plugins = director_on.then_some(plugins);
+        let director = start_levels(announce, plugins, mixer.as_ref(), &session, &program, &publisher);
         let sources = render.as_ref().and_then(|r| r.sources.clone());
-        let faces = sources
-            .as_ref()
-            .and_then(|_| director_faces(director.as_ref(), modules.as_ref()));
-        director_frames::start(director.as_ref(), sources, &program, &attended, faces);
+        director_frames::start(&pictures, director.as_ref(), sources, &program, &attended);
         set_overlay(&session, mixer.is_some(), desk);
         set_films(&session, render.as_ref());
         let hotkeys = hotkeys.map(|setup| start_hotkeys(setup, &publisher, &session, director.as_ref(), &program));
@@ -835,6 +839,15 @@ impl App {
             benchmark,
             encoder_use,
             recording_folder: folder.map(|dir| RecordingFolder::new(dir, Arc::new(bridge_platform::open_folder))),
+            directors_folder: director
+                .as_ref()
+                .filter(|_| bridge_platform::can_open_folders())
+                .map(|director| {
+                    RecordingFolder::directors(
+                        director.plugins_dir().to_owned(),
+                        Arc::new(bridge_platform::open_folder),
+                    )
+                }),
             _renderer: renderer,
             _mixer: mixer,
             modules,
@@ -946,6 +959,25 @@ impl bridge_server::Application for App {
         {
             return operator_scene(&self.session, Some(director), &payload.scene_id, payload.keep_auto);
         }
+        if let Some(director) = &self.director {
+            match &command {
+                bridge_contract::ClientFrame::DirectorCancelNext { payload, .. } => {
+                    director.cancel_next(&payload.id);
+                    return Ok(());
+                }
+                bridge_contract::ClientFrame::DirectorPluginsRescan { .. } => {
+                    director.rescan();
+                    return Ok(());
+                }
+                bridge_contract::ClientFrame::DirectorPluginsRestart { .. } => return director.restart(),
+                _ => {}
+            }
+        }
+        if let bridge_contract::ClientFrame::DirectorPluginsOpenFolder { .. } = command
+            && let Some(folder) = &self.directors_folder
+        {
+            return folder.open().await;
+        }
         // Bridge's own folder, nothing from the command. Without the feature the session answers
         // `not_supported`.
         if let bridge_contract::ClientFrame::RecordingOpenFolder { .. } = command
@@ -964,35 +996,58 @@ impl bridge_server::Application for App {
     }
 }
 
+/// What the director host needs beyond the session.
+struct DirectorSetup {
+    plugins_dir: PathBuf,
+    data_dir: PathBuf,
+    /// `http://127.0.0.1:{port}`, set once the server listens.
+    media_url: Arc<OnceLock<String>>,
+    pictures: Arc<director_frames::Pictures>,
+}
+
+impl DirectorSetup {
+    fn new(cli: &Cli) -> Result<Self> {
+        let plugins_dir = match &cli.directors_dir {
+            Some(dir) => std::path::absolute(dir).context("cannot use --directors-dir")?,
+            None => logging::default_directors_dir()?,
+        };
+        Ok(Self {
+            plugins_dir,
+            data_dir: logging::default_director_data_dir()?,
+            media_url: Arc::default(),
+            pictures: Arc::default(),
+        })
+    }
+}
+
 /// The `audio.levels` task, which also feeds the director. The director runs whenever it is
-/// advertised, also if the mixer did not start: it then gets no readings, and `director.setMode`
-/// still answers.
+/// advertised, also if the mixer did not start: its plugin then gets no readings.
 fn start_levels(
     announce: bool,
-    director_on: bool,
+    plugins: Option<DirectorSetup>,
     mixer: Option<&Mixer>,
     session: &Session,
     program: &watch::Receiver<ProgramView>,
     publisher: &Publisher,
 ) -> Option<bridge_director::Handle> {
-    let director = director_on
-        .then(|| start_director(session, program, publisher))
-        .flatten();
+    let director = plugins.and_then(|plugins| start_director(plugins, session, program, publisher));
     if announce && let Some(mixer) = mixer {
         levels::spawn(publisher.clone(), mixer.stats().clone(), director.clone());
     }
     director
 }
 
-/// Starts the director thread. A failure leaves Bridge without automatic choice.
+/// Starts the director host. A failure leaves Bridge without automatic choice.
 fn start_director(
+    setup: DirectorSetup,
     session: &Session,
     program: &watch::Receiver<ProgramView>,
     publisher: &Publisher,
 ) -> Option<bridge_director::Handle> {
     let switch_session = session.clone();
-    let publisher = publisher.clone();
-    bridge_director::spawn(bridge_director::Ports {
+    let states = publisher.clone();
+    let plugins = publisher.clone();
+    let ports = bridge_director::Ports {
         program: program.clone(),
         session: session.state(),
         switch: Box::new(move |scene| {
@@ -1004,13 +1059,27 @@ fn start_director(
                 payload: payload.clone(),
             };
             match delivery {
-                bridge_director::Delivery::Reliable => publisher.publish(&frame),
-                bridge_director::Delivery::Lossy => publisher.publish_lossy(&frame),
+                bridge_director::Delivery::Reliable => states.publish(&frame),
+                bridge_director::Delivery::Lossy => states.publish_lossy(&frame),
             }
         }),
-    })
-    .inspect_err(|error| tracing::error!(%error, "cannot start the director; the automatic choice is off"))
-    .ok()
+        publish_plugins: Arc::new(move |payload| {
+            plugins.publish(&ServerFrame::DirectorPluginsState {
+                payload: payload.clone(),
+            });
+        }),
+    };
+    let config = bridge_director::HostConfig {
+        plugins_dir: setup.plugins_dir,
+        data_dir: setup.data_dir,
+        bridge_version: env!("CARGO_PKG_VERSION").to_owned(),
+        media_url: setup.media_url,
+        can_open_folder: bridge_platform::can_open_folders(),
+        timeouts: bridge_director::Timeouts::default(),
+    };
+    bridge_director::spawn(ports, config)
+        .inspect_err(|error| tracing::error!(%error, "cannot start the director; the automatic choice is off"))
+        .ok()
 }
 
 /// The program mix (stage 9). It runs with or without audio sources; the frame writer of each
@@ -1337,17 +1406,6 @@ impl ModulesSetup {
     }
 }
 
-/// The face model thread, when Bridge has the director and the packages.
-fn director_faces(
-    director: Option<&bridge_director::Handle>,
-    modules: Option<&bridge_modules::ModulesHandle>,
-) -> Option<director_faces::Faces> {
-    let (director, modules) = (director?, modules?);
-    director_faces::spawn(modules.clone(), director.clone())
-        .inspect_err(|error| tracing::error!(%error, "cannot start the face model thread; the face analysis is off"))
-        .ok()
-}
-
 /// Starts the modules thread. A failure turns the packages off: the command then lands in the
 /// session, which answers `not_supported`. The feature was announced by then (a thread that cannot
 /// start is rare, and it is logged).
@@ -1568,6 +1626,10 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
         .inspect_err(|error| tracing::error!(%error, "cannot start the device list; Studio sees no devices"))
         .ok();
 
+    let plugins = DirectorSetup::new(&cli)?;
+    let directors_dir = plugins.plugins_dir.clone();
+    let media_url = Arc::clone(&plugins.media_url);
+    let pictures = Arc::clone(&plugins.pictures);
     let session_slot = Arc::clone(slot);
     let (server, _publisher) = Server::bind(
         Config {
@@ -1578,6 +1640,7 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
             preview,
             scene_preview,
             source_previews,
+            director_cameras: Some(DirectorCameraSource(Arc::clone(&pictures) as _)),
             capabilities: Capabilities {
                 device_platform: bridge_platform::device_platform(),
                 encoders: encoders.clone(),
@@ -1599,6 +1662,7 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
                 Some(meter),
                 audio,
                 hotkeys,
+                plugins,
             );
             *session_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(app.session.clone());
             app
@@ -1609,6 +1673,7 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
         desktop.server_started(server.local_addr().port(), server.connections(), slot);
     }
     let addr = server.local_addr();
+    let _ = media_url.set(format!("http://127.0.0.1:{}", addr.port()));
 
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -1625,6 +1690,7 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
         asset_dir = %asset_dir.display(),
         recording_dir = %recording_dir.display(),
         modules_dir = %modules_dir.display(),
+        directors_dir = %directors_dir.display(),
         "bridge started",
     );
 
@@ -1644,6 +1710,7 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
     }
     slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     wind_down(
+        pictures.director().cloned(),
         benchmark.as_ref().and_then(|slot| slot.get()),
         trigger,
         recorder_trigger,
@@ -1669,6 +1736,7 @@ async fn wait_for_stop(tray_exit: Option<watch::Receiver<Option<Exit>>>, why: Ar
 
 /// Stops what runs outside the server, at exit.
 async fn wind_down(
+    director: Option<bridge_director::Handle>,
     benchmark: Option<&Benchmark>,
     trigger: Option<ShutdownTrigger>,
     recorder_trigger: Option<ShutdownTrigger>,
@@ -1688,6 +1756,15 @@ async fn wind_down(
         async {
             if let Some(trigger) = recorder_trigger {
                 trigger.shutdown(RECORDER_SHUTDOWN_WAIT).await;
+            }
+        },
+        async {
+            // The plugin gets its closed stdin and its time to exit.
+            if let Some(director) = director {
+                let stopped = tokio::task::spawn_blocking(move || director.shutdown(DIRECTOR_SHUTDOWN_WAIT)).await;
+                if let Err(error) = stopped {
+                    tracing::warn!(%error, "cannot stop the director");
+                }
             }
         }
     );

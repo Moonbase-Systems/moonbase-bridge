@@ -1,34 +1,49 @@
-//! The director's thread and the handle the rest of Bridge uses.
+//! The director's thread: it keeps the plugin of the loaded document running, tells it what
+//! changes and executes its cuts, when the three guards allow them.
 //!
-//! Locks: `Shared` (here) comes before the session's `core`, which comes before the publisher's
-//! `hub`. The session never calls the director and the publisher calls nobody, so there is one
-//! order. A panic is caught: automatic choice stops, the program goes on.
+//! A panic is caught: automatic choice stops, the program goes on.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, channel, sync_channel};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use bridge_contract::{
-    AudioLevels, DirectorMode, DirectorStatePayload, ErrorCode, ErrorPayload, SceneId, SessionState,
+    AudioLevels, CutCode, DIRECTOR_PLUGIN_API, DecisionReason, DirectorDecision, DirectorMode, DirectorNext,
+    DirectorPluginsStatePayload, DirectorStatePayload, ErrorPayload, HostBridge, HostMedia, HostMessage, HostPlugin,
+    PluginError, PluginMessage, PluginStage, PluginState, SceneId, SceneScore, SelectedPlugin, SessionState, Signal,
+    StateCause, director_reason, plugin_error,
 };
 use bridge_session::{LoadedProject, ProgramView};
+use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
-use crate::analyzer::{CameraFrame, FaceReading};
-use crate::core::Director;
-use crate::stage::Stage;
+use crate::board;
+use crate::handle::{AskedFrames, Handle, Input, Operator, Parts, Shared, idle_state, lock};
+use crate::manifest::{PluginFolder, platform};
+use crate::process::{FromPlugin, Process, Start};
+use crate::registry::Registry;
+use crate::stage::{Stage, plugin_stage};
+use crate::values::clean_values;
 
-/// How often the loop wakes without input.
-pub const TICK: Duration = Duration::from_millis(100);
 /// How often a lossy `director.state` goes out while a document is loaded.
-pub const STATE_PERIOD_MS: u64 = 200;
-/// Readings waiting for the director. A full queue drops the new reading.
-pub const LEVELS_QUEUE: usize = 8;
+const STATE_PERIOD: Duration = Duration::from_millis(200);
+/// Inputs waiting for the thread. A full queue drops levels and holds back the plugin.
+const QUEUE: usize = 256;
+/// Inputs taken in one turn, so a plugin that writes without end cannot stop the turns.
+const BURST: usize = 64;
+/// How long after an exit the rest of stdout may still arrive.
+const DRAIN: Duration = Duration::from_millis(200);
+/// Longest time to a cut a `next` may announce, in milliseconds.
+const MAX_IN_MS: u64 = 600_000;
+/// Longest id of a `next`.
+const MAX_NEXT_ID: usize = 64;
 
 /// How a `director.state` goes out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,17 +58,21 @@ pub enum Delivery {
 pub type SwitchScene = Box<dyn Fn(&SceneId) -> Result<(), ErrorPayload> + Send>;
 /// Sends a `director.state`.
 pub type PublishState = Arc<dyn Fn(&DirectorStatePayload, Delivery) + Send + Sync>;
+/// Sends a `director.plugins.state`, never dropped.
+pub type PublishPlugins = Arc<dyn Fn(&DirectorPluginsStatePayload) + Send + Sync>;
 
 /// What the director needs from Bridge.
 pub struct Ports {
     /// The document and the Program scene.
     pub program: watch::Receiver<ProgramView>,
-    /// The session state. The director switches only in `ready` and `running`.
+    /// The session state. A cut is executed only in `ready` and `running`.
     pub session: watch::Receiver<SessionState>,
     /// Switches Program.
     pub switch: SwitchScene,
     /// Sends `director.state`.
     pub publish: PublishState,
+    /// Sends `director.plugins.state`.
+    pub publish_plugins: PublishPlugins,
 }
 
 impl std::fmt::Debug for Ports {
@@ -62,101 +81,77 @@ impl std::fmt::Debug for Ports {
     }
 }
 
-/// A scene the operator picked in `auto` (`keepAuto`), for the thread to take over.
-struct OperatorPick {
-    scene_id: SceneId,
-    /// The scene is not one the director evaluates: it pauses.
-    paused: bool,
+/// How long the host waits. Only tests change them.
+#[derive(Debug, Clone, Copy)]
+pub struct Timeouts {
+    /// How often the thread wakes without input.
+    pub tick: Duration,
+    /// From `hello` to `ready`.
+    pub handshake: Duration,
+    /// Without a line from a running plugin.
+    pub silence: Duration,
+    /// From the closed stdin to the kill.
+    pub stop: Duration,
 }
 
-#[expect(clippy::struct_excessive_bools, reason = "independent flags under one lock")]
-struct Shared {
-    mode: DirectorMode,
-    failed: bool,
-    /// `auto` without switching, after an operator pick outside the director's scenes.
-    paused: bool,
-    /// Set under this lock by `operator_scene`, together with the Program change. The thread takes
-    /// it before it reads the Program, so a switch cannot overwrite it.
-    pick: Option<OperatorPick>,
-    /// director.pause on its way to the thread.
-    pause: bool,
-    /// `director.setMode { auto }` while paused: evaluate at once.
-    resume: bool,
-    last: Option<DirectorStatePayload>,
-}
-
-enum Input {
-    Levels(AudioLevels),
-    Frame(CameraFrame),
-    Faces(FaceReading),
-    Wake,
-}
-
-/// The rest of Bridge talks to the director through this.
-#[derive(Clone)]
-pub struct Handle {
-    shared: Arc<Mutex<Shared>>,
-    input: SyncSender<Input>,
-    publish: PublishState,
-    /// To tell whether a scene is one the director evaluates.
-    program: watch::Receiver<ProgramView>,
-}
-
-impl std::fmt::Debug for Handle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let shared = lock(&self.shared);
-        f.debug_struct("Handle")
-            .field("mode", &shared.mode)
-            .field("failed", &shared.failed)
-            .field("paused", &shared.paused)
-            .finish_non_exhaustive()
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            tick: Duration::from_millis(100),
+            handshake: Duration::from_secs(10),
+            silence: Duration::from_secs(5),
+            stop: Duration::from_secs(3),
+        }
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+/// Where the plugins are and what they are told about Bridge.
+#[derive(Debug, Clone)]
+pub struct HostConfig {
+    /// The directors folder. Created when it is missing.
+    pub plugins_dir: PathBuf,
+    /// The data folders of the plugins are made in here.
+    pub data_dir: PathBuf,
+    /// `hello.bridge.version`.
+    pub bridge_version: String,
+    /// `http://127.0.0.1:{port}`, set once the server listens.
+    pub media_url: Arc<OnceLock<String>>,
+    /// `director.plugins.openFolder` works on this machine.
+    pub can_open_folder: bool,
+    /// How long the host waits.
+    pub timeouts: Timeouts,
 }
 
-fn idle_state(mode: DirectorMode, failed: bool) -> DirectorStatePayload {
-    DirectorStatePayload {
-        mode,
-        failed,
-        paused: false,
-        decision: None,
-        signals: Vec::new(),
-        scores: Vec::new(),
-        plugin: None,
-        next: None,
+/// Starts the director host. Fails only when its thread cannot start.
+pub fn spawn(ports: Ports, config: HostConfig) -> std::io::Result<Handle> {
+    if let Err(error) = std::fs::create_dir_all(&config.plugins_dir) {
+        warn!(%error, dir = %config.plugins_dir.display(), "cannot create the directors folder");
     }
-}
-
-/// Start the director with the standard analyses and rules.
-pub fn spawn(ports: Ports) -> std::io::Result<Handle> {
-    spawn_with(ports, Director::standard())
-}
-
-/// Start a director you built (for tests).
-pub fn spawn_with(ports: Ports, director: Director) -> std::io::Result<Handle> {
-    let shared = Arc::new(Mutex::new(Shared {
-        mode: DirectorMode::Manual,
-        failed: false,
-        paused: false,
-        pick: None,
-        pause: false,
-        resume: false,
-        // Before anything happens Studio still learns the mode after a handshake.
-        last: Some(idle_state(DirectorMode::Manual, false)),
-    }));
-    let (input, rx) = sync_channel(LEVELS_QUEUE);
-    let handle = Handle {
+    let shared = Arc::new(Mutex::new(Shared::new()));
+    let (input, inbox) = sync_channel(QUEUE);
+    let (done, finished) = channel::<()>();
+    let levels = Arc::new(AtomicBool::new(false));
+    let handle = Handle::new(Parts {
         shared: Arc::clone(&shared),
-        input,
+        input: input.clone(),
         publish: Arc::clone(&ports.publish),
+        publish_plugins: Arc::clone(&ports.publish_plugins),
         program: ports.program.clone(),
-    };
+        plugins_dir: config.plugins_dir.clone(),
+        levels: Arc::clone(&levels),
+        done: finished,
+    });
+    let publish = Arc::clone(&ports.publish);
+    let mut runner = Runner::new(ports, config, Arc::clone(&shared), input, levels);
+    // Before the thread: the first handshake already finds the list.
+    runner.scan();
+    runner.publish_plugins();
     // The thread is detached: it ends when every `Handle` is gone, or with the process.
     thread::Builder::new().name("director".to_owned()).spawn(move || {
-        let outcome = catch_unwind(AssertUnwindSafe(|| run(&ports, &shared, director, &rx)));
+        let _done = done;
+        let outcome = catch_unwind(AssertUnwindSafe(|| runner.run(&inbox)));
+        // Dropping the runner kills a plugin that is still there.
+        drop(runner);
         if let Err(panic) = outcome {
             let reason = panic
                 .downcast_ref::<&str>()
@@ -167,793 +162,840 @@ pub fn spawn_with(ports: Ports, director: Director) -> std::io::Result<Handle> {
             let payload = idle_state(DirectorMode::Manual, true);
             // Send and store under one lock, so a repeat after a handshake never sends an older state later.
             let mut guard = lock(&shared);
-            guard.failed = true;
+            guard.broken = true;
             guard.mode = DirectorMode::Manual;
             guard.paused = false;
-            guard.pick = None;
-            guard.pause = false;
-            guard.resume = false;
-            (ports.publish)(&payload, Delivery::Reliable);
+            guard.running = false;
+            guard.frames = None;
+            guard.next = None;
+            publish(&payload, Delivery::Reliable);
             guard.last = Some(payload);
         }
     })?;
     Ok(handle)
 }
 
-impl Handle {
-    /// From the levels task. Never blocks: a full queue drops the reading.
-    pub fn push_levels(&self, levels: AudioLevels) {
-        let _ = self.input.try_send(Input::Levels(levels));
-    }
+/// What a running plugin was told last, to send only changes.
+#[derive(Default)]
+struct Told {
+    stage: Option<PluginStage>,
+    values: Option<Map<String, Value>>,
+    state: Option<StateKey>,
+    epoch: u64,
+}
 
-    /// From the frames thread. Never blocks: a full queue drops the frame, the next one comes in
-    /// a quarter of a second.
-    pub fn push_frame(&self, frame: CameraFrame) {
-        let _ = self.input.try_send(Input::Frame(frame));
-    }
+#[derive(Debug, Clone, PartialEq)]
+struct StateKey {
+    mode: DirectorMode,
+    paused: bool,
+    can_cut: bool,
+    program: Option<SceneId>,
+    session: SessionState,
+}
 
-    /// From the face thread. Never blocks: a full queue drops the reading.
-    pub fn push_faces(&self, reading: FaceReading) {
-        let _ = self.input.try_send(Input::Faces(reading));
-    }
+struct Running {
+    id: String,
+    folder: PluginFolder,
+    process: Process,
+    generation: u64,
+    started: Instant,
+    /// When `ready` arrived.
+    ready: Option<Instant>,
+    exited: Option<Instant>,
+    told: Told,
+}
 
-    /// Whether the director wants camera frames now: it is in `auto` and did not fail. The lock
-    /// is released before this returns, so call it before anything else that waits.
-    pub fn watches_cameras(&self) -> bool {
-        let shared = lock(&self.shared);
-        shared.mode == DirectorMode::Auto && !shared.failed
-    }
+/// The decision of `director.state`.
+struct Decided {
+    scene_id: SceneId,
+    at: String,
+    reason: DecisionReason,
+    /// The reason of the cut a pause replaced, for the resume.
+    paused_reason: Option<DecisionReason>,
+}
 
-    /// `director.setMode`.
-    pub fn set_mode(&self, mode: DirectorMode) -> Result<(), ErrorPayload> {
-        {
-            let mut shared = lock(&self.shared);
-            if shared.failed && mode == DirectorMode::Auto {
-                return Err(ErrorPayload {
-                    code: ErrorCode::Internal,
-                    message: "the director failed and is off".to_owned(),
-                    details: Some(serde_json::Map::from_iter([(
-                        "reason".to_owned(),
-                        serde_json::Value::from("director_failed"),
-                    )])),
-                });
-            }
-            match mode {
-                // Resumes a paused director: the thread evaluates at once. Always asked, so a
-                // `manual` and `auto` between two ticks cannot leave the pause behind; the
-                // director ignores it when it is not paused.
-                DirectorMode::Auto => {
-                    shared.paused = false;
-                    shared.resume = true;
-                }
-                DirectorMode::Manual => {
-                    shared.paused = false;
-                    shared.pick = None;
-                    shared.resume = false;
-                }
-            }
-            shared.pause = false;
-            shared.mode = mode;
-        }
-        let _ = self.input.try_send(Input::Wake);
-        Ok(())
-    }
+/// Why a `state` message is due, gathered over one turn.
+#[derive(Default, Clone, Copy)]
+struct Causes {
+    operator: bool,
+    director: bool,
+    project: bool,
+}
 
-    /// `director.pause`: in `auto` the director stops switching and Program stays.
-    pub fn pause(&self) -> Result<(), ErrorPayload> {
-        {
-            let mut shared = lock(&self.shared);
-            if shared.failed || shared.mode != DirectorMode::Auto {
-                return Err(ErrorPayload {
-                    code: ErrorCode::InvalidState,
-                    message: "director.pause requires mode auto".to_owned(),
-                    details: None,
-                });
-            }
-            // At once: the thread checks it under this lock right before a switch.
-            shared.paused = true;
-            shared.pause = true;
-            shared.resume = false;
-        }
-        let _ = self.input.try_send(Input::Wake);
-        Ok(())
-    }
+struct Runner {
+    ports: Ports,
+    config: HostConfig,
+    shared: Arc<Mutex<Shared>>,
+    input: SyncSender<Input>,
+    wants_levels: Arc<AtomicBool>,
+    registry: Registry,
+    project: Option<Arc<LoadedProject>>,
+    stage: Stage,
+    /// The plugin the document names.
+    wanted: Option<String>,
+    plugin: Option<Running>,
+    /// Why the wanted plugin failed. It is not started again until it is asked for anew.
+    failure: Option<PluginError>,
+    generations: u64,
+    stopping: Vec<JoinHandle<()>>,
+    mode: DirectorMode,
+    /// The Program scene the decision was last checked against, once one was seen.
+    program: Option<SceneId>,
+    seen_program: bool,
+    decision: Option<Decided>,
+    scores: Vec<SceneScore>,
+    signals: Vec<Signal>,
+    causes: Causes,
+    published: Option<DirectorStatePayload>,
+    published_at: Instant,
+}
 
-    /// `program.setScene` from Studio. `apply` runs the session command under the director's
-    /// lock: the thread switches under it too, so its late switch cannot overwrite the
-    /// operator's choice.
-    ///
-    /// Without `keep_auto` an accepted command turns the director to `manual`. With it, in `auto`,
-    /// a scene the director evaluates becomes its new shot and any other scene pauses it.
-    pub fn operator_scene(
-        &self,
-        scene: &SceneId,
-        keep_auto: bool,
-        apply: impl FnOnce() -> Result<(), ErrorPayload>,
-    ) -> Result<(), ErrorPayload> {
-        // Before the lock: the lock order is `Shared`, then the session's `core`, then the `watch`.
-        // The read of the watch is released at once.
-        let evaluated = keep_auto && self.evaluates(scene);
-        let result = {
-            let mut shared = lock(&self.shared);
-            let result = apply();
-            if result.is_ok() {
-                if keep_auto && shared.mode == DirectorMode::Auto && !shared.failed {
-                    shared.paused = !evaluated;
-                    shared.pick = Some(OperatorPick {
-                        scene_id: scene.clone(),
-                        paused: !evaluated,
-                    });
-                } else {
-                    shared.mode = DirectorMode::Manual;
-                    shared.paused = false;
-                    shared.pick = None;
-                }
-                shared.pause = false;
-                shared.resume = false;
-            }
-            result
-        };
-        let _ = self.input.try_send(Input::Wake);
-        result
-    }
+fn timestamp(offset: Duration) -> String {
+    (OffsetDateTime::now_utc() + offset)
+        .format(&Rfc3339)
+        .unwrap_or_default()
+}
 
-    /// Whether the director evaluates `scene` in the loaded project.
-    fn evaluates(&self, scene: &SceneId) -> bool {
-        let project = self.program.borrow().project.clone();
-        project.is_some_and(|loaded| {
-            Stage::from_project(&loaded.project)
-                .scenes
-                .iter()
-                .any(|evaluated| &evaluated.scene_id == scene)
-        })
-    }
-
-    /// After a handshake: send the newest state again, reliably.
-    pub fn repeat(&self) {
-        // Under the lock: the thread sends and stores under it too.
-        let shared = lock(&self.shared);
-        if let Some(payload) = &shared.last {
-            (self.publish)(payload, Delivery::Reliable);
-        }
-    }
-
-    /// The director stopped after an internal failure.
-    pub fn failed(&self) -> bool {
-        lock(&self.shared).failed
+fn operator_reason() -> DecisionReason {
+    DecisionReason {
+        code: director_reason::OPERATOR.to_owned(),
+        person_id: None,
+        camera_id: None,
     }
 }
 
-/// Write the decision that the last switch made, so the log can be counted by reason.
-fn log_decision(director: &Director) {
-    if let (_, _, Some(decision)) = director.summary() {
-        info!(
-            scene = %decision.scene_id,
-            reason = %decision.reason.code,
-            person = ?decision.reason.person_id,
-            camera = ?decision.reason.camera_id,
-            "the director decided"
-        );
+fn operator_decision(scene: &SceneId) -> Decided {
+    Decided {
+        scene_id: scene.clone(),
+        at: timestamp(Duration::ZERO),
+        reason: operator_reason(),
+        paused_reason: None,
     }
 }
 
-/// Takes the document the session shows. An edit of the same project keeps the timing, the
-/// speakers and a pause; another project starts over (and ends a pause).
-fn sync_stage(director: &mut Director, project: &mut Option<Arc<LoadedProject>>, view: &ProgramView) {
-    let changed = match (&*project, &view.project) {
-        (None, None) => false,
-        (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
-        _ => true,
-    };
-    if !changed {
-        return;
-    }
-    let same_project = match (&*project, &view.project) {
-        (Some(old), Some(new)) => old.project.id == new.project.id,
-        _ => false,
-    };
-    let stage = view
-        .project
-        .as_ref()
-        .map_or_else(Stage::default, |loaded| Stage::from_project(&loaded.project));
-    director.set_stage(stage, !same_project);
-    project.clone_from(&view.project);
+fn line(message: &HostMessage) -> String {
+    let mut line = serde_json::to_string(message).unwrap_or_default();
+    line.push('\n');
+    line
 }
 
-/// What the operator did since the last tick: a pick in `auto`, then a pause, then a resume.
-fn apply_operator(director: &mut Director, pick: Option<OperatorPick>, pause: bool, resume: bool, now_ms: u64) {
-    if let Some(pick) = pick {
-        info!(scene = %pick.scene_id, paused = pick.paused, "the operator picked a scene in auto");
-        director.operator_pick(pick.scene_id, pick.paused, now_ms);
+impl Running {
+    /// `false` when the plugin does not read.
+    fn send(&self, message: &HostMessage, epoch: Option<u64>) -> bool {
+        self.process.send(line(message), epoch)
     }
-    if pause && director.pause(now_ms) {
-        info!("the operator paused the director");
-    }
-    if resume && director.resume(now_ms) {
-        info!("the director resumes");
+
+    fn frames(&self) -> Option<AskedFrames> {
+        self.folder
+            .manifest
+            .inputs
+            .frames
+            .width()
+            .map(|width| AskedFrames { width })
     }
 }
 
-fn run(ports: &Ports, shared: &Mutex<Shared>, mut director: Director, input: &Receiver<Input>) {
-    let start = Instant::now();
-    let wall = OffsetDateTime::now_utc();
-    let now = || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let at = |ms: u64| {
-        let ms = i64::try_from(ms).unwrap_or(i64::MAX);
-        (wall + time::Duration::milliseconds(ms))
-            .format(&Rfc3339)
-            .unwrap_or_default()
-    };
-    let mut project: Option<Arc<LoadedProject>> = None;
-    let mut published = director.summary();
-    let mut last_state_ms: Option<u64> = None;
-    let mut switch_error_logged = false;
-    loop {
-        match input.recv_timeout(TICK) {
-            Ok(Input::Levels(levels)) => director.on_levels(&levels, now()),
-            Ok(Input::Frame(frame)) => director.on_frame(&frame, now()),
-            Ok(Input::Faces(reading)) => director.on_faces(&reading, now()),
-            Ok(Input::Wake) | Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+impl Runner {
+    fn new(
+        ports: Ports,
+        config: HostConfig,
+        shared: Arc<Mutex<Shared>>,
+        input: SyncSender<Input>,
+        wants_levels: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            ports,
+            config,
+            shared,
+            input,
+            wants_levels,
+            registry: Registry::default(),
+            project: None,
+            stage: Stage::default(),
+            wanted: None,
+            plugin: None,
+            failure: None,
+            generations: 0,
+            stopping: Vec::new(),
+            mode: DirectorMode::Manual,
+            program: None,
+            seen_program: false,
+            decision: None,
+            scores: Vec::new(),
+            signals: Vec::new(),
+            causes: Causes::default(),
+            published: None,
+            published_at: Instant::now(),
         }
-        // Take what else is waiting.
+    }
+
+    fn scan(&mut self) {
+        self.registry = Registry::scan(&self.config.plugins_dir, &platform());
+        let installed = self
+            .registry
+            .list(None)
+            .into_iter()
+            .filter_map(|plugin| plugin.id)
+            .collect();
+        lock(&self.shared).installed = installed;
+    }
+
+    fn run(&mut self, inbox: &Receiver<Input>) {
         loop {
-            match input.try_recv() {
-                Ok(Input::Levels(levels)) => director.on_levels(&levels, now()),
-                Ok(Input::Frame(frame)) => director.on_frame(&frame, now()),
-                Ok(Input::Faces(reading)) => director.on_faces(&reading, now()),
-                Ok(Input::Wake) => {}
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return,
+            let mut inputs = Vec::new();
+            match inbox.recv_timeout(self.config.timeouts.tick) {
+                Ok(input) => inputs.push(input),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            inputs.extend(inbox.try_iter().take(BURST));
+            if !self.turn(inputs) {
+                break;
             }
         }
-        let t = now();
-        // Before the Program is read: the session sends the new Program inside `operator_scene`,
-        // under this lock, so a pick seen here has its scene in the watch already. Reading the
-        // Program first would show the old scene as a change of its own.
-        let (mode, pick, pause, resume) = {
-            let mut guard = lock(shared);
+        self.stop(self.config.timeouts.stop);
+        for stopping in self.stopping.drain(..) {
+            let _ = stopping.join();
+        }
+    }
+
+    /// One turn of the loop. `false` ends the thread.
+    fn turn(&mut self, inputs: Vec<Input>) -> bool {
+        // Taken with the Program under one lock: `operator_scene` changes both under it.
+        let (operator, restart, rescan, cancelled, view) = {
+            let mut shared = lock(&self.shared);
+            if shared.shutdown {
+                return false;
+            }
             (
-                guard.mode,
-                guard.pick.take(),
-                std::mem::take(&mut guard.pause),
-                std::mem::take(&mut guard.resume),
+                std::mem::take(&mut shared.operator),
+                std::mem::take(&mut shared.restart),
+                std::mem::take(&mut shared.rescan),
+                std::mem::take(&mut shared.tell_cancelled),
+                self.ports.program.borrow().clone(),
             )
         };
-        // The borrow ends with this statement: a switch takes the write lock of the watch.
-        let view = ports.program.borrow().clone();
-        let session = *ports.session.borrow();
-        sync_stage(&mut director, &mut project, &view);
-        if director.set_mode(mode, t) {
-            info!(mode = ?mode, "director mode");
-            switch_error_logged = false;
+        self.stopping.retain(|stopping| !stopping.is_finished());
+        self.sync_document(&view);
+        if rescan || restart {
+            self.scan();
         }
-        apply_operator(&mut director, pick, pause, resume, t);
-        director.observe_program(view.scene_id.clone(), t);
-        if let Some(target) = director.evaluate(t)
-            && matches!(session, SessionState::Ready | SessionState::Running)
-        {
-            let guard = lock(shared);
-            if guard.mode == DirectorMode::Auto && !guard.failed && !guard.paused && guard.pick.is_none() {
-                match (ports.switch)(&target) {
-                    Ok(()) => {
-                        switch_error_logged = false;
-                        director.switched(target, now());
-                        log_decision(&director);
-                    }
-                    Err(failure) => {
-                        if !switch_error_logged {
-                            warn!(code = ?failure.code, message = %failure.message, "the director could not switch Program");
-                            switch_error_logged = true;
-                        }
-                        director.switch_failed(now());
-                    }
+        if restart {
+            self.stop(self.config.timeouts.stop);
+            self.failure = None;
+        }
+        self.reconcile();
+        self.apply_operator(operator, &view);
+        self.observe_program(view.scene_id.clone());
+        if let Some(running) = &self.plugin {
+            for id in cancelled {
+                if running.ready.is_some() && !running.send(&HostMessage::NextCancelled { id }, None) {
+                    self.fail_stuck();
+                    break;
                 }
             }
         }
-        let t = now();
-        {
-            // `Shared.paused` follows the director, which ends a pause by itself on another project.
-            // A pick, a pause or a resume on its way is the operator's and stays as it is.
-            let mut guard = lock(shared);
-            if guard.pick.is_none() && !guard.resume && !guard.pause {
-                guard.paused = director.paused();
+        for input in inputs {
+            match input {
+                Input::Levels(levels) => self.levels(levels),
+                Input::Plugin(generation, from) => self.plugin_input(generation, from),
+                Input::Wake => {}
             }
         }
-        let summary = director.summary();
-        let delivery = if summary != published {
-            Some(Delivery::Reliable)
-        } else if project.is_some() && last_state_ms.is_none_or(|last| t.saturating_sub(last) >= STATE_PERIOD_MS) {
-            Some(Delivery::Lossy)
+        self.watch_plugin();
+        self.tell_plugin();
+        self.publish_state();
+        self.publish_plugins();
+        true
+    }
+
+    fn sync_document(&mut self, view: &ProgramView) {
+        let changed = match (&self.project, &view.project) {
+            (None, None) => false,
+            (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+            _ => true,
+        };
+        if !changed {
+            return;
+        }
+        let other_project = match (&self.project, &view.project) {
+            (Some(old), Some(new)) => old.project.id != new.project.id,
+            _ => true,
+        };
+        self.causes.project = true;
+        self.project.clone_from(&view.project);
+        self.stage = self
+            .project
+            .as_ref()
+            .map_or_else(Stage::default, |loaded| Stage::from_project(&loaded.project));
+        let wanted = self
+            .project
+            .as_ref()
+            .and_then(|loaded| loaded.project.settings.director.plugin.clone());
+        // Another project ends a pause and names its plugin anew.
+        if other_project {
+            self.decision = None;
+            self.seen_program = false;
+            let mut shared = lock(&self.shared);
+            shared.paused = false;
+            shared.next = None;
+        }
+        if wanted != self.wanted {
+            self.stop(self.config.timeouts.stop);
+            self.wanted = wanted;
+            self.clear_failure();
+        } else if other_project {
+            self.clear_failure();
+        }
+        let scenes = &self.stage;
+        self.scores.retain(|score| scenes.is_available(&score.scene_id));
+    }
+
+    fn clear_failure(&mut self) {
+        if self.failure.take().is_some() {
+            lock(&self.shared).failed = false;
+        }
+    }
+
+    /// Starts and stops so that the plugin of the document runs, when it can.
+    fn reconcile(&mut self) {
+        let folder = self
+            .wanted
+            .as_deref()
+            .and_then(|id| self.registry.find(id))
+            .filter(|folder| folder.program.is_some())
+            .cloned();
+        if self
+            .plugin
+            .as_ref()
+            .is_some_and(|running| Some(&running.folder) != folder.as_ref())
+        {
+            self.stop(self.config.timeouts.stop);
+        }
+        let Some(folder) = folder else {
+            // Nothing can run, so nothing can be in `auto`.
+            let mut shared = lock(&self.shared);
+            shared.mode = DirectorMode::Manual;
+            shared.paused = false;
+            return;
+        };
+        if self.plugin.is_none() && self.failure.is_none() {
+            self.start(folder);
+        }
+    }
+
+    fn start(&mut self, folder: PluginFolder) {
+        let Some((program, args)) = folder.program.clone() else {
+            return;
+        };
+        // A plugin runs only with the address of the pictures, which the server has soon.
+        let Some(media_url) = self.config.media_url.get().cloned() else {
+            return;
+        };
+        let id = folder.manifest.id.clone();
+        self.generations += 1;
+        let generation = self.generations;
+        let epoch = lock(&self.shared).pick_epoch;
+        let start = Start {
+            id: &id,
+            program: &program,
+            args: &args,
+            dir: &folder.dir,
+            data_dir: self.config.data_dir.join(&id),
+            epoch,
+        };
+        let spawned = Process::spawn(&start, self.input.clone(), move |from| Input::Plugin(generation, from));
+        match spawned {
+            Ok(process) => {
+                info!(plugin = %id, version = %folder.manifest.version, "director plugin started");
+                let running = Running {
+                    id: id.clone(),
+                    folder,
+                    process,
+                    generation,
+                    started: Instant::now(),
+                    ready: None,
+                    exited: None,
+                    told: Told {
+                        epoch,
+                        ..Told::default()
+                    },
+                };
+                let hello = HostMessage::Hello {
+                    api: DIRECTOR_PLUGIN_API,
+                    bridge: HostBridge {
+                        version: self.config.bridge_version.clone(),
+                    },
+                    plugin: HostPlugin { id },
+                    media: HostMedia { base_url: media_url },
+                };
+                running.send(&hello, None);
+                self.plugin = Some(running);
+            }
+            Err(failure) => self.fail(plugin_error::SPAWN_FAILED, format!("{}: {failure}", program.display())),
+        }
+    }
+
+    /// Ends the running plugin and forgets what it reported.
+    fn stop(&mut self, grace: Duration) {
+        if let Some(running) = self.plugin.take() {
+            info!(plugin = %running.id, "director plugin stops");
+            self.stopping.extend(running.process.stop(grace));
+        }
+        self.wants_levels.store(false, Ordering::Relaxed);
+        self.scores.clear();
+        self.signals.clear();
+        let mut shared = lock(&self.shared);
+        shared.running = false;
+        shared.frames = None;
+        shared.next = None;
+    }
+
+    /// The plugin failed: manual, until the operator asks for it again.
+    fn fail(&mut self, code: &str, message: String) {
+        error!(plugin = ?self.wanted, code, %message, "the director plugin failed; the automatic choice is off");
+        // A plugin that ended, or must end, gets no time; one of the wrong API is asked to leave.
+        let grace = if code == plugin_error::API_UNSUPPORTED {
+            self.config.timeouts.stop
         } else {
-            None
+            Duration::ZERO
         };
-        if let Some(delivery) = delivery {
-            let payload = director.payload(t, &at);
-            let mut guard = lock(shared);
-            (ports.publish)(&payload, delivery);
-            guard.last = Some(payload);
-            drop(guard);
-            published = summary;
-            last_state_ms = Some(t);
+        self.stop(grace);
+        self.failure = Some(PluginError {
+            code: code.to_owned(),
+            message,
+        });
+        self.decision = None;
+        let mut shared = lock(&self.shared);
+        shared.failed = true;
+        shared.mode = DirectorMode::Manual;
+        shared.paused = false;
+    }
+
+    fn fail_stuck(&mut self) {
+        self.fail(plugin_error::PROTOCOL, "the plugin does not read its input".to_owned());
+    }
+
+    fn apply_operator(&mut self, operator: Vec<Operator>, view: &ProgramView) {
+        if !operator.is_empty() {
+            self.causes.operator = true;
+        }
+        for action in operator {
+            match action {
+                Operator::Pick(scene) => {
+                    info!(scene = %scene, "the operator picked a scene");
+                    self.decision = Some(operator_decision(&scene));
+                    self.saw(Some(scene));
+                }
+                Operator::Pause => {
+                    info!("the operator paused the director");
+                    if let Some(decision) = &mut self.decision {
+                        let reason = std::mem::replace(&mut decision.reason, operator_reason());
+                        decision.paused_reason = Some(reason);
+                    } else if let Some(scene) = &view.scene_id {
+                        self.decision = Some(operator_decision(scene));
+                    }
+                }
+                Operator::Resume => {
+                    if let Some(decision) = &mut self.decision
+                        && let Some(reason) = decision.paused_reason.take()
+                    {
+                        decision.reason = reason;
+                    }
+                }
+                Operator::Manual => {}
+            }
+        }
+        let mode = lock(&self.shared).mode;
+        if mode != self.mode {
+            info!(mode = ?mode, "director mode");
+            self.mode = mode;
+            self.decision = match mode {
+                DirectorMode::Manual => view.scene_id.as_ref().map(operator_decision),
+                DirectorMode::Auto => None,
+            };
         }
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use std::fs;
-    use std::path::PathBuf;
-    use std::sync::mpsc;
+    /// Keeps the decision about the scene that is on Program.
+    fn observe_program(&mut self, scene: Option<SceneId>) {
+        if self.seen_program && self.program == scene {
+            return;
+        }
+        if self.decision.as_ref().map(|decision| &decision.scene_id) != scene.as_ref() {
+            self.decision = match self.mode {
+                DirectorMode::Manual => scene.as_ref().map(operator_decision),
+                DirectorMode::Auto => None,
+            };
+        }
+        self.saw(scene);
+    }
 
-    use bridge_contract::{ProjectBlob, signal_kind};
-    use serde_json::Value;
+    fn saw(&mut self, scene: Option<SceneId>) {
+        self.program = scene;
+        self.seen_program = true;
+    }
 
-    use super::*;
-    use crate::analyzer::{Analyzer, AnalyzerInput};
-    use crate::signal::Observation;
-    use crate::testing::levels;
+    fn levels(&mut self, levels: AudioLevels) {
+        if let Some(running) = &self.plugin
+            && running.ready.is_some()
+            && running.folder.manifest.inputs.levels
+        {
+            running.process.send_lossy(line(&HostMessage::Levels {
+                channels: levels.channels,
+            }));
+        }
+    }
 
-    const HOST_CHANNEL: &str = "00000000-0000-4000-8000-000000000018";
-    const WIDE: &str = "00000000-0000-4000-8000-000000000002";
-    const HOST_SCENE: &str = "00000000-0000-4000-8000-000000000003";
-    const BOARD_SCENE: &str = "00000000-0000-4000-8000-000000000005";
-    const HIDDEN_CAMERA_SCENE: &str = "00000000-0000-4000-8000-000000000006";
-    const WAIT: Duration = Duration::from_secs(2);
-
-    fn loaded() -> Arc<LoadedProject> {
-        let path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../bridge-project/tests/fixtures/studio/studio-room.json");
-        let Value::Object(map) = serde_json::from_str(&fs::read_to_string(path).expect("fixture")).expect("json")
-        else {
-            panic!("not an object")
+    fn plugin_input(&mut self, generation: u64, from: FromPlugin) {
+        let Some(running) = &self.plugin else {
+            return;
         };
-        let parsed = bridge_project::parse(&ProjectBlob(map)).expect("parses");
-        Arc::new(LoadedProject {
-            revision: 1,
-            project: parsed.project,
-            issues: parsed.issues,
-        })
+        // Left over from a process that is gone.
+        if running.generation != generation {
+            return;
+        }
+        let ready = running.ready.is_some();
+        match from {
+            FromPlugin::Closed => self.fail(plugin_error::EXITED, "the program ended".to_owned()),
+            FromPlugin::Broken(message) => self.fail(plugin_error::PROTOCOL, message),
+            FromPlugin::Message(PluginMessage::Ready { api }, _) => self.ready(api),
+            // Nothing else counts before `ready`.
+            FromPlugin::Message(..) if !ready => {}
+            FromPlugin::Message(PluginMessage::Status { scores, signals }, _) => {
+                self.scores = board::scores(&scores, &self.stage);
+                let source = running.id.clone();
+                self.signals = board::signals(signals, &source, &timestamp(Duration::ZERO));
+            }
+            FromPlugin::Message(
+                PluginMessage::Next {
+                    id,
+                    scene_id,
+                    in_ms,
+                    reason,
+                },
+                _,
+            ) => self.next(id, scene_id, in_ms, reason),
+            FromPlugin::Message(PluginMessage::Cut { scene_id, next, reason }, told) => {
+                self.cut(scene_id, next.as_deref(), reason, told);
+            }
+        }
     }
 
-    struct Rig {
-        program: Arc<watch::Sender<ProgramView>>,
-        session: watch::Sender<SessionState>,
-        states: Mutex<mpsc::Receiver<(DirectorStatePayload, Delivery)>>,
-        switches: Arc<Mutex<Vec<SceneId>>>,
-        handle: Handle,
+    fn ready(&mut self, api: u32) {
+        if api != DIRECTOR_PLUGIN_API {
+            self.fail(
+                plugin_error::API_UNSUPPORTED,
+                format!("the plugin speaks API {api}, this Bridge {DIRECTOR_PLUGIN_API}"),
+            );
+            return;
+        }
+        let Some(running) = &mut self.plugin else {
+            return;
+        };
+        if running.ready.is_some() {
+            return;
+        }
+        running.ready = Some(Instant::now());
+        self.wants_levels
+            .store(running.folder.manifest.inputs.levels, Ordering::Relaxed);
+        let mut shared = lock(&self.shared);
+        shared.running = true;
+        shared.frames = running.frames();
     }
 
-    type Refuse = Arc<std::sync::atomic::AtomicBool>;
+    fn next(
+        &mut self,
+        id: Option<String>,
+        scene_id: Option<SceneId>,
+        in_ms: Option<u64>,
+        reason: Option<DecisionReason>,
+    ) {
+        let Some(id) = id else {
+            lock(&self.shared).next = None;
+            return;
+        };
+        let (Some(scene_id), Some(reason)) = (scene_id, reason) else {
+            warn!("the director plugin announced a next scene without sceneId or reason");
+            return;
+        };
+        if id.chars().count() > MAX_NEXT_ID || !board::plugin_reason(&reason) || !self.stage.is_available(&scene_id) {
+            return;
+        }
+        let at = in_ms.map(|ms| timestamp(Duration::from_millis(ms.min(MAX_IN_MS))));
+        let mut shared = lock(&self.shared);
+        if !shared.cancelled.contains(&id) {
+            shared.next = Some(DirectorNext {
+                id,
+                scene_id,
+                at,
+                reason,
+            });
+        }
+    }
 
-    fn rig_with(director: Director, refuse: &Refuse) -> Rig {
-        let (program, program_rx) = watch::channel(ProgramView {
-            project: Some(loaded()),
-            scene_id: Some(SceneId::from(WIDE)),
-        });
-        let program = Arc::new(program);
-        let (session, session_rx) = watch::channel(SessionState::Running);
-        let (tx, rx) = mpsc::channel();
-        let tx = Mutex::new(tx);
-        let switches = Arc::new(Mutex::new(Vec::new()));
-        let switch = {
-            let program = Arc::clone(&program);
-            let switches = Arc::clone(&switches);
-            let refuse = Arc::clone(refuse);
-            Box::new(move |scene: &SceneId| {
-                if refuse.load(std::sync::atomic::Ordering::SeqCst) {
-                    return Err(ErrorPayload {
-                        code: ErrorCode::InvalidState,
-                        message: "refused".to_owned(),
-                        details: None,
-                    });
+    /// Executes a cut when the guards allow it and answers it.
+    fn cut(&mut self, scene: SceneId, next: Option<&str>, reason: DecisionReason, told_epoch: u64) {
+        let refusal = {
+            // The guards and the switch under one lock: the operator acts under it too.
+            let mut shared = lock(&self.shared);
+            let view = self.ports.program.borrow().clone();
+            let session = *self.ports.session.borrow();
+            let available = view.project.as_ref().is_some_and(|loaded| {
+                if self.project.as_ref().is_some_and(|known| Arc::ptr_eq(known, loaded)) {
+                    self.stage.is_available(&scene)
+                } else {
+                    Stage::from_project(&loaded.project).is_available(&scene)
                 }
-                switches.lock().expect("switches").push(scene.clone());
-                program.send_modify(|view| view.scene_id = Some(scene.clone()));
-                Ok(())
-            })
+            });
+            let refusal = if !board::plugin_reason(&reason) {
+                Some((
+                    CutCode::Refused,
+                    Some("the reason code is not one a plugin may use".to_owned()),
+                ))
+            } else if shared.mode != DirectorMode::Auto {
+                Some((CutCode::Manual, None))
+            } else if shared.paused {
+                Some((CutCode::Paused, None))
+            } else if told_epoch < shared.pick_epoch {
+                Some((CutCode::Operator, None))
+            } else if !matches!(session, SessionState::Ready | SessionState::Running) {
+                Some((CutCode::Session, None))
+            } else if next.is_some_and(|id| shared.cancelled.iter().any(|cancelled| cancelled == id)) {
+                Some((CutCode::Cancelled, None))
+            } else if !available {
+                Some((CutCode::NotAvailable, None))
+            } else if view.scene_id.as_ref() == Some(&scene) {
+                None
+            } else {
+                (self.ports.switch)(&scene)
+                    .err()
+                    .map(|failure| (CutCode::Refused, Some(failure.message)))
+            };
+            if refusal.is_none() {
+                shared.next = None;
+            }
+            refusal
         };
-        let handle = spawn_with(
-            Ports {
-                program: program_rx,
-                session: session_rx,
-                switch,
-                publish: Arc::new(move |payload, delivery| {
-                    let _ = tx.lock().expect("tx").send((payload.clone(), delivery));
-                }),
-            },
-            director,
-        )
-        .expect("spawn");
-        Rig {
+        match &refusal {
+            None => {
+                info!(
+                    scene = %scene,
+                    reason = %reason.code,
+                    person = ?reason.person_id,
+                    camera = ?reason.camera_id,
+                    "the director decided"
+                );
+                self.decision = Some(Decided {
+                    scene_id: scene.clone(),
+                    at: timestamp(Duration::ZERO),
+                    reason,
+                    paused_reason: None,
+                });
+                self.saw(Some(scene.clone()));
+                self.causes.director = true;
+            }
+            Some((code, message)) => {
+                tracing::debug!(scene = %scene, ?code, message, "a cut of the director plugin was refused");
+            }
+        }
+        let (code, message) = refusal.map_or((None, None), |(code, message)| (Some(code), message));
+        let answer = HostMessage::CutResult {
+            scene_id: scene,
+            ok: code.is_none(),
+            code,
+            message,
+        };
+        if self.plugin.as_ref().is_some_and(|running| !running.send(&answer, None)) {
+            self.fail_stuck();
+        }
+    }
+
+    /// The failures that time and the process show.
+    fn watch_plugin(&mut self) {
+        let timeouts = self.config.timeouts;
+        let loaded = self.project.is_some();
+        let Some(running) = &mut self.plugin else {
+            return;
+        };
+        if running.exited.is_none() && running.process.exited().is_some() {
+            running.exited = Some(Instant::now());
+        }
+        let failure = if running.exited.is_some_and(|at| at.elapsed() >= DRAIN) {
+            let status = running.process.exited().unwrap_or_default();
+            Some((plugin_error::EXITED, format!("the program ended: {status}")))
+        } else {
+            match running.ready {
+                None if running.started.elapsed() >= timeouts.handshake => Some((
+                    plugin_error::HANDSHAKE_TIMEOUT,
+                    format!("no ready within {} ms", timeouts.handshake.as_millis()),
+                )),
+                Some(ready) if loaded && running.process.quiet_for(ready) >= timeouts.silence => Some((
+                    plugin_error::SILENT,
+                    format!("nothing written for {} ms", timeouts.silence.as_millis()),
+                )),
+                _ => None,
+            }
+        };
+        if let Some((code, message)) = failure {
+            self.fail(code, message);
+        }
+    }
+
+    /// Sends `stage`, `settings` and `state`, in this order, when they changed.
+    fn tell_plugin(&mut self) {
+        let causes = std::mem::take(&mut self.causes);
+        let Some(loaded) = self.project.clone() else {
+            return;
+        };
+        let (mode, paused, epoch, program, session) = {
+            let shared = lock(&self.shared);
+            let view = self.ports.program.borrow().clone();
+            // Something changed since the turn began: the next one tells it with its cause.
+            if !shared.operator.is_empty() || !view.project.as_ref().is_some_and(|new| Arc::ptr_eq(new, &loaded)) {
+                self.causes = causes;
+                return;
+            }
+            (
+                shared.mode,
+                shared.paused,
+                shared.pick_epoch,
+                view.scene_id,
+                *self.ports.session.borrow(),
+            )
+        };
+        let media = self.config.media_url.get();
+        let Some(running) = &mut self.plugin else {
+            return;
+        };
+        if running.ready.is_none() {
+            return;
+        }
+        let mut sent = true;
+        let media = media.filter(|_| running.frames().is_some()).map(String::as_str);
+        let stage = plugin_stage(&loaded.project, media);
+        if running.told.stage.as_ref() != Some(&stage) {
+            sent &= running.send(&HostMessage::Stage(stage.clone()), None);
+            running.told.stage = Some(stage);
+        }
+        let values = clean_values(
+            &running.folder.manifest,
+            loaded.project.settings.director.values.get(&running.id),
+        );
+        if running.told.values.as_ref() != Some(&values) {
+            sent &= running.send(&HostMessage::Settings { values: values.clone() }, None);
+            running.told.values = Some(values);
+        }
+        let key = StateKey {
+            mode,
+            paused,
+            can_cut: mode == DirectorMode::Auto
+                && !paused
+                && matches!(session, SessionState::Ready | SessionState::Running),
             program,
             session,
-            states: Mutex::new(rx),
-            switches,
-            handle,
+        };
+        // A pick is told also when nothing else changed: the plugin's cuts count again from it.
+        if running.told.state.as_ref() != Some(&key) || running.told.epoch != epoch {
+            let cause = match &running.told.state {
+                None => StateCause::Start,
+                Some(_) if causes.operator || running.told.epoch != epoch => StateCause::Operator,
+                Some(_) if causes.director => StateCause::Director,
+                Some(_) if causes.project => StateCause::Project,
+                Some(old) if old.session != key.session => StateCause::Session,
+                Some(_) => StateCause::Project,
+            };
+            let message = HostMessage::State {
+                mode: key.mode,
+                paused: key.paused,
+                can_cut: key.can_cut,
+                program_scene_id: key.program.clone(),
+                session: key.session,
+                cause,
+            };
+            sent &= running.send(&message, Some(epoch));
+            running.told.state = Some(key);
+            running.told.epoch = epoch;
+        }
+        if !sent {
+            self.fail_stuck();
         }
     }
 
-    fn rig() -> Rig {
-        rig_with(Director::standard(), &Refuse::default())
-    }
-
-    impl Rig {
-        /// Wait for a published state that `accept` likes.
-        fn state(&self, accept: impl Fn(&DirectorStatePayload, Delivery) -> bool) -> (DirectorStatePayload, Delivery) {
-            let deadline = Instant::now() + WAIT;
-            let states = self.states.lock().expect("states");
-            loop {
-                let left = deadline.saturating_duration_since(Instant::now());
-                let (payload, delivery) = states.recv_timeout(left).expect("a matching director.state in time");
-                if accept(&payload, delivery) {
-                    return (payload, delivery);
-                }
-            }
-        }
-
-        /// Push levels of the host until `done` is true, at most two seconds.
-        fn pump_host(&self, db: f64, done: impl Fn(&Rig) -> bool) -> bool {
-            let deadline = Instant::now() + WAIT;
-            while Instant::now() < deadline {
-                self.handle.push_levels(levels(&[(HOST_CHANNEL, db)]));
-                if done(self) {
-                    return true;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            false
-        }
-
-        fn switched(&self) -> Vec<SceneId> {
-            self.switches.lock().expect("switches").clone()
-        }
-    }
-
-    #[test]
-    fn set_mode_publishes_at_once_and_reliably() {
-        let rig = rig();
-        rig.handle.set_mode(DirectorMode::Auto).expect("ok");
-        let (payload, delivery) = rig.state(|payload, _| payload.mode == DirectorMode::Auto);
-        assert_eq!(delivery, Delivery::Reliable);
-        assert!(!payload.failed);
-    }
-
-    #[test]
-    fn the_director_switches_in_auto_and_not_in_manual() {
-        let rig = rig();
-        assert!(!rig.pump_host(-20.0, |rig| !rig.switched().is_empty()));
-        rig.handle.set_mode(DirectorMode::Auto).expect("ok");
-        assert!(rig.pump_host(-20.0, |rig| !rig.switched().is_empty()));
-        assert_eq!(rig.switched(), [SceneId::from(HOST_SCENE)]);
-        let (payload, _) = rig.state(|payload, _| {
-            payload
+    fn publish_state(&mut self) {
+        let mut shared = lock(&self.shared);
+        let failed = shared.failed;
+        let payload = DirectorStatePayload {
+            mode: shared.mode,
+            failed,
+            paused: shared.paused,
+            decision: self
                 .decision
                 .as_ref()
-                .is_some_and(|d| d.scene_id == SceneId::from(HOST_SCENE) && d.reason.code == "speaker")
-        });
-        assert_eq!(payload.mode, DirectorMode::Auto);
-        assert!(payload.signals.iter().any(|s| s.kind == signal_kind::SPEAKING));
-    }
-
-    #[test]
-    fn it_does_not_switch_while_the_session_is_not_ready() {
-        let rig = rig();
-        rig.session.send_replace(SessionState::Error);
-        rig.handle.set_mode(DirectorMode::Auto).expect("ok");
-        assert!(!rig.pump_host(-20.0, |rig| !rig.switched().is_empty()));
-        rig.session.send_replace(SessionState::Running);
-        assert!(rig.pump_host(-20.0, |rig| !rig.switched().is_empty()));
-    }
-
-    #[test]
-    fn operator_scene_turns_auto_to_manual_only_when_accepted() {
-        let rig = rig();
-        rig.handle.set_mode(DirectorMode::Auto).expect("ok");
-        rig.state(|payload, _| payload.mode == DirectorMode::Auto);
-        let refused = rig.handle.operator_scene(&SceneId::from(WIDE), false, || {
-            Err(ErrorPayload {
-                code: ErrorCode::InvalidPayload,
-                message: "no such scene".to_owned(),
-                details: None,
-            })
-        });
-        assert!(refused.is_err());
-        assert_eq!(lock(&rig.handle.shared).mode, DirectorMode::Auto);
-        rig.handle
-            .operator_scene(&SceneId::from(WIDE), false, || Ok(()))
-            .expect("accepted");
-        assert_eq!(lock(&rig.handle.shared).mode, DirectorMode::Manual);
-        rig.state(|payload, _| payload.mode == DirectorMode::Manual);
-        // Manual: the levels no longer move Program.
-        assert!(!rig.pump_host(-20.0, |rig| !rig.switched().is_empty()));
-    }
-
-    impl Rig {
-        /// The operator picks `scene` with `keepAuto`; the Program changes like the session does it.
-        fn pick(&self, scene: &str) {
-            let id = SceneId::from(scene);
-            self.handle
-                .operator_scene(&id, true, || {
-                    self.program.send_modify(|view| view.scene_id = Some(id.clone()));
-                    Ok(())
-                })
-                .expect("accepted");
-        }
-    }
-
-    #[test]
-    fn a_pick_with_keep_auto_of_a_director_scene_stays_auto() {
-        let rig = rig();
-        rig.handle.set_mode(DirectorMode::Auto).expect("ok");
-        rig.state(|payload, _| payload.mode == DirectorMode::Auto);
-        rig.pick(HOST_SCENE);
-        let (payload, _) = rig.state(|payload, _| {
-            payload
-                .decision
+                .filter(|_| !failed)
+                .map(|decision| DirectorDecision {
+                    scene_id: decision.scene_id.clone(),
+                    at: decision.at.clone(),
+                    reason: decision.reason.clone(),
+                }),
+            signals: self.signals.clone(),
+            scores: self.scores.clone(),
+            plugin: self
+                .plugin
                 .as_ref()
-                .is_some_and(|d| d.scene_id == SceneId::from(HOST_SCENE) && d.reason.code == "operator")
+                .filter(|running| running.ready.is_some())
+                .map(|running| running.id.clone()),
+            next: shared.next.clone(),
+        };
+        let changed = self.published.as_ref().is_none_or(|last| {
+            last.mode != payload.mode
+                || last.failed != payload.failed
+                || last.paused != payload.paused
+                || last.decision != payload.decision
+                || last.plugin != payload.plugin
+                || last.next != payload.next
         });
-        assert_eq!(payload.mode, DirectorMode::Auto);
-        assert!(!payload.paused);
-        assert_eq!(lock(&rig.handle.shared).mode, DirectorMode::Auto);
-    }
-
-    #[test]
-    fn a_pick_outside_the_director_pauses_and_set_mode_auto_resumes() {
-        let rig = rig();
-        rig.handle.set_mode(DirectorMode::Auto).expect("ok");
-        rig.state(|payload, _| payload.mode == DirectorMode::Auto);
-        rig.pick(BOARD_SCENE);
-        let (payload, _) = rig.state(|payload, _| payload.paused);
-        assert_eq!(payload.mode, DirectorMode::Auto);
-        assert_eq!(payload.decision.expect("decision").reason.code, "operator");
-        assert!(rig.handle.watches_cameras());
-        // The host speaks, but a paused director does not switch.
-        assert!(!rig.pump_host(-20.0, |rig| !rig.switched().is_empty()));
-        // `minShotMs` of the fixture is 4000: resuming does not wait for it.
-        let start = Instant::now();
-        rig.handle.set_mode(DirectorMode::Auto).expect("resume");
-        rig.state(|payload, _| !payload.paused);
-        assert!(rig.pump_host(-20.0, |rig| rig.switched() == vec![SceneId::from(HOST_SCENE)]));
-        assert!(start.elapsed() < Duration::from_secs(4));
-    }
-
-    #[test]
-    fn the_hidden_camera_scene_counts_as_outside() {
-        let rig = rig();
-        rig.handle.set_mode(DirectorMode::Auto).expect("ok");
-        rig.state(|payload, _| payload.mode == DirectorMode::Auto);
-        rig.pick(HIDDEN_CAMERA_SCENE);
-        rig.state(|payload, _| payload.paused);
-    }
-
-    #[test]
-    fn a_pick_without_keep_auto_still_turns_manual() {
-        let rig = rig();
-        rig.handle.set_mode(DirectorMode::Auto).expect("ok");
-        rig.state(|payload, _| payload.mode == DirectorMode::Auto);
-        rig.pick(BOARD_SCENE);
-        rig.state(|payload, _| payload.paused);
-        rig.handle
-            .operator_scene(&SceneId::from(WIDE), false, || Ok(()))
-            .expect("accepted");
-        let (payload, _) = rig.state(|payload, _| payload.mode == DirectorMode::Manual);
-        assert!(!payload.paused);
-    }
-
-    #[test]
-    fn manual_and_auto_back_to_back_still_end_the_pause() {
-        let rig = rig();
-        rig.handle.set_mode(DirectorMode::Auto).expect("ok");
-        rig.state(|payload, _| payload.mode == DirectorMode::Auto);
-        rig.pick(BOARD_SCENE);
-        rig.state(|payload, _| payload.paused);
-        rig.handle.set_mode(DirectorMode::Manual).expect("ok");
-        rig.handle.set_mode(DirectorMode::Auto).expect("ok");
-        rig.state(|payload, _| payload.mode == DirectorMode::Auto && !payload.paused);
-        // The pause is over: the director switches off the board at once, to what scores best.
-        assert!(rig.pump_host(-20.0, |rig| !rig.switched().is_empty()));
-    }
-
-    #[test]
-    fn set_mode_manual_ends_the_pause() {
-        let rig = rig();
-        rig.handle.set_mode(DirectorMode::Auto).expect("ok");
-        rig.state(|payload, _| payload.mode == DirectorMode::Auto);
-        rig.pick(BOARD_SCENE);
-        rig.state(|payload, _| payload.paused);
-        rig.handle.set_mode(DirectorMode::Manual).expect("ok");
-        let (payload, _) = rig.state(|payload, _| payload.mode == DirectorMode::Manual);
-        assert!(!payload.paused);
-    }
-
-    #[test]
-    fn pause_in_manual_is_invalid_state() {
-        let rig = rig();
-        let error = rig.handle.pause().expect_err("manual");
-        assert_eq!(error.code, ErrorCode::InvalidState);
-        assert!(!lock(&rig.handle.shared).paused);
-    }
-
-    #[test]
-    fn pause_in_auto_stops_switching_and_auto_resumes() {
-        let rig = rig();
-        rig.handle.set_mode(DirectorMode::Auto).expect("ok");
-        rig.state(|payload, _| payload.mode == DirectorMode::Auto);
-        rig.handle.pause().expect("pause");
-        let (payload, _) = rig.state(|payload, _| payload.paused);
-        assert_eq!(payload.mode, DirectorMode::Auto);
-        assert_eq!(payload.decision.expect("decision").reason.code, "operator");
-        assert!(rig.handle.watches_cameras());
-        assert!(!rig.pump_host(-20.0, |rig| !rig.switched().is_empty()));
-        rig.handle.set_mode(DirectorMode::Auto).expect("resume");
-        rig.state(|payload, _| !payload.paused);
-        assert!(rig.pump_host(-20.0, |rig| rig.switched() == vec![SceneId::from(HOST_SCENE)]));
-    }
-
-    #[test]
-    fn a_second_pause_is_accepted() {
-        let rig = rig();
-        rig.handle.set_mode(DirectorMode::Auto).expect("ok");
-        rig.handle.pause().expect("first");
-        rig.handle.pause().expect("second");
-    }
-
-    /// Counts the frames it is given.
-    struct FrameCounter(Arc<std::sync::atomic::AtomicUsize>);
-
-    impl Analyzer for FrameCounter {
-        fn id(&self) -> &'static str {
-            "frame_counter"
-        }
-
-        fn inputs(&self) -> &'static [AnalyzerInput] {
-            &[AnalyzerInput::Frames { width: 64, fps: 4 }]
-        }
-
-        fn on_frame(&mut self, _: &CameraFrame, _: &Stage, _: u64, _: &mut Vec<Observation>) {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-
-    #[test]
-    fn frames_reach_an_analysis_that_reads_frames() {
-        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let rig = rig_with(
-            Director::new(vec![Box::new(FrameCounter(Arc::clone(&count)))], Vec::new()),
-            &Refuse::default(),
-        );
-        assert!(!rig.handle.watches_cameras());
-        rig.handle.set_mode(DirectorMode::Auto).expect("ok");
-        assert!(rig.handle.watches_cameras());
-        let frame = CameraFrame {
-            camera_id: "camera".to_owned(),
-            width: 2,
-            height: 2,
-            luma: vec![0; 4],
+        let delivery = if changed {
+            Delivery::Reliable
+        } else if self.project.is_some() && self.published_at.elapsed() >= STATE_PERIOD {
+            Delivery::Lossy
+        } else {
+            return;
         };
-        let deadline = Instant::now() + WAIT;
-        while count.load(std::sync::atomic::Ordering::SeqCst) == 0 && Instant::now() < deadline {
-            rig.handle.push_frame(frame.clone());
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert!(count.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        (self.ports.publish)(&payload, delivery);
+        shared.last = Some(payload.clone());
+        self.published = Some(payload);
+        self.published_at = Instant::now();
     }
 
-    /// Counts the face readings it is given.
-    struct FaceCounter(Arc<std::sync::atomic::AtomicUsize>);
-
-    impl Analyzer for FaceCounter {
-        fn id(&self) -> &'static str {
-            "face_counter"
-        }
-
-        fn inputs(&self) -> &'static [AnalyzerInput] {
-            &[AnalyzerInput::Faces]
-        }
-
-        fn on_faces(&mut self, _: &crate::analyzer::FaceReading, _: &Stage, _: u64, _: &mut Vec<Observation>) {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-
-    #[test]
-    fn face_readings_reach_an_analysis_that_reads_faces() {
-        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let rig = rig_with(
-            Director::new(vec![Box::new(FaceCounter(Arc::clone(&count)))], Vec::new()),
-            &Refuse::default(),
-        );
-        let reading = crate::analyzer::FaceReading {
-            camera_id: "camera".to_owned(),
-            faces: 1,
-            best_score: 0.9,
+    fn publish_plugins(&mut self) {
+        let running = self.wanted.as_deref().and_then(|id| {
+            if let Some(failure) = &self.failure {
+                return Some((id, PluginState::Failed, Some(failure)));
+            }
+            let plugin = self.plugin.as_ref()?;
+            let state = if plugin.ready.is_some() {
+                PluginState::Running
+            } else {
+                PluginState::Starting
+            };
+            Some((id, state, None))
+        });
+        let plugins = self.registry.list(running);
+        let selected = self.wanted.as_ref().map(|id| SelectedPlugin {
+            id: id.clone(),
+            installed: self.registry.find(id).is_some(),
+        });
+        let payload = DirectorPluginsStatePayload {
+            dir: self.config.plugins_dir.display().to_string(),
+            can_open_folder: self.config.can_open_folder,
+            selected,
+            plugins,
         };
-        let deadline = Instant::now() + WAIT;
-        while count.load(std::sync::atomic::Ordering::SeqCst) == 0 && Instant::now() < deadline {
-            rig.handle.push_faces(reading.clone());
-            thread::sleep(Duration::from_millis(20));
+        let mut shared = lock(&self.shared);
+        if shared.last_plugins.as_ref() != Some(&payload) {
+            (self.ports.publish_plugins)(&payload);
+            shared.last_plugins = Some(payload);
         }
-        assert!(count.load(std::sync::atomic::Ordering::SeqCst) > 0);
-    }
-
-    struct Panicker;
-
-    impl Analyzer for Panicker {
-        fn id(&self) -> &'static str {
-            "panicker"
-        }
-
-        fn inputs(&self) -> &'static [AnalyzerInput] {
-            &[AnalyzerInput::Levels]
-        }
-
-        fn on_levels(&mut self, _: &AudioLevels, _: &Stage, _: u64, _: &mut Vec<Observation>) {
-            panic!("a broken analysis");
-        }
-    }
-
-    #[test]
-    fn a_panicking_analyzer_turns_the_director_off() {
-        let rig = rig_with(Director::new(vec![Box::new(Panicker)], Vec::new()), &Refuse::default());
-        rig.handle.set_mode(DirectorMode::Auto).expect("ok");
-        rig.state(|payload, _| payload.mode == DirectorMode::Auto);
-        rig.handle.push_levels(levels(&[(HOST_CHANNEL, -20.0)]));
-        let (payload, delivery) = rig.state(|payload, _| payload.failed);
-        assert_eq!((payload.mode, delivery), (DirectorMode::Manual, Delivery::Reliable));
-        assert!(payload.decision.is_none());
-        assert!(rig.handle.failed());
-        let error = rig.handle.set_mode(DirectorMode::Auto).expect_err("failed");
-        assert_eq!(error.code, ErrorCode::Internal);
-        assert_eq!(
-            error.details.as_ref().and_then(|d| d.get("reason")),
-            Some(&Value::from("director_failed"))
-        );
-        rig.handle.set_mode(DirectorMode::Manual).expect("manual is fine");
-        for _ in 0..20 {
-            rig.handle.push_levels(levels(&[(HOST_CHANNEL, -20.0)]));
-        }
-        // The operator still works, and a repeat after a handshake says `failed`.
-        rig.handle
-            .operator_scene(&SceneId::from(WIDE), false, || Ok(()))
-            .expect("operator");
-        rig.handle.repeat();
-        rig.state(|payload, delivery| payload.failed && delivery == Delivery::Reliable);
-        assert!(rig.switched().is_empty());
-        drop(rig.program);
-    }
-
-    #[test]
-    fn a_refused_switch_does_not_stop_the_director() {
-        let refuse = Refuse::default();
-        refuse.store(true, std::sync::atomic::Ordering::SeqCst);
-        let rig = rig_with(Director::standard(), &refuse);
-        rig.handle.set_mode(DirectorMode::Auto).expect("ok");
-        assert!(!rig.pump_host(-20.0, |rig| !rig.switched().is_empty()));
-        assert!(!rig.handle.failed());
-        refuse.store(false, std::sync::atomic::Ordering::SeqCst);
-        // It tries again in a second.
-        assert!(rig.pump_host(-20.0, |rig| !rig.switched().is_empty()));
-    }
-
-    #[test]
-    fn the_first_state_is_ready_for_a_handshake() {
-        let rig = rig();
-        rig.handle.repeat();
-        let (payload, delivery) = rig.state(|_, _| true);
-        assert_eq!(delivery, Delivery::Reliable);
-        assert_eq!(payload.mode, DirectorMode::Manual);
-        assert!(!payload.failed);
-    }
-
-    #[test]
-    fn levels_are_dropped_when_the_queue_is_full() {
-        let rig = rig();
-        let started = Instant::now();
-        for _ in 0..100 {
-            rig.handle.push_levels(levels(&[(HOST_CHANNEL, -20.0)]));
-        }
-        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

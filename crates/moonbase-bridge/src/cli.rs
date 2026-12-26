@@ -61,6 +61,10 @@ pub(crate) struct Cli {
     #[arg(long, env = "MOONBASE_BRIDGE_MODULES_DIR")]
     pub(crate) modules_dir: Option<PathBuf>,
 
+    /// The folder of the director plugins. Defaults to `directors` in the per-user data directory.
+    #[arg(long, env = "MOONBASE_BRIDGE_DIRECTORS_DIR")]
+    pub(crate) directors_dir: Option<PathBuf>,
+
     /// The file that keeps the global hotkeys. Defaults to `hotkeys.json` in the per-user data
     /// directory.
     #[arg(long, env = "MOONBASE_BRIDGE_HOTKEYS_FILE")]

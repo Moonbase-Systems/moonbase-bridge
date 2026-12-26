@@ -209,6 +209,7 @@ fn test_config(port: u16) -> Config {
         preview: None,
         scene_preview: None,
         source_previews: None,
+        director_cameras: None,
         late_features: bridge_server::LateFeatures::default(),
         capabilities: bridge_contract::Capabilities {
             device_platform: DevicePlatform::None,

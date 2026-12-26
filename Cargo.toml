@@ -23,7 +23,6 @@ bridge-tray = { path = "crates/bridge-tray" }
 bridge-audio = { path = "crates/bridge-audio" }
 bridge-director = { path = "crates/bridge-director" }
 bridge-modules = { path = "crates/bridge-modules" }
-bridge-faces = { path = "crates/bridge-faces" }
 bridge-pages = { path = "crates/bridge-pages" }
 
 anyhow = "1.0.104"
@@ -39,7 +38,6 @@ futures-util = "0.3.31"
 glyphon = "0.12.0"
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 http = "1.5.0"
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-31"] }
 libc = "0.2.191"
 jsonschema = { version = "0.63.1", default-features = false }
 pollster = "1.0.3"

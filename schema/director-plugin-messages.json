@@ -89,7 +89,7 @@
           ]
         },
         "code": {
-          "description": "Stable string, see [`director_reason`]. Studio builds the text.",
+          "description": "The plugin's code, whose text its manifest names, or [`director_reason::OPERATOR`].",
           "type": "string"
         },
         "personId": {
