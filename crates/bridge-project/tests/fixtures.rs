@@ -910,8 +910,10 @@ fn scene_people_match_the_studio_fixture() {
     assert!(!enabled("Board"));
 
     let director = &project.settings.director;
-    // What the built-in director of format 5 stored is not read any more.
-    assert_eq!(director, &DirectorSettings::default());
+    // Studio writes format 6: the plugin it chose and that plugin's values.
+    assert_eq!(director.plugin.as_deref(), Some("moonbase.podcast"));
+    assert_eq!(director.values["moonbase.podcast"]["minShotMs"], json!(4000));
+    assert_eq!(director.values["moonbase.podcast"]["occlusion.enabled"], json!(false));
 
     let studio = project.studio.as_ref().expect("studio");
     assert_eq!(studio.cameras.len(), 3);
