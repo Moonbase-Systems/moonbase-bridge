@@ -1,6 +1,6 @@
 [package]
 name = "bridge-tray"
-description = "Tray icon, menu and one-click update of MoonBase Bridge"
+description = "Tray icon, menu and one-click update of Moonbase Bridge"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -42,6 +42,14 @@ windows = { workspace = true, features = [
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
+
+# The tray is a StatusNotifierItem and the notifications are a D-Bus call. ureq as in bridge-modules.
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = "0.4.0"
+rustls.workspace = true
+ureq.workspace = true
+# 6.9 or newer: older ones stop reading from D-Bus (RUSTSEC-2026-0724).
+zbus = { version = "6.9", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
 pretty_assertions.workspace = true

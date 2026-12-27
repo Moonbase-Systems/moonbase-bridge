@@ -1,10 +1,10 @@
 // Installs, upgrades and removes the Windows installer for real:
 //   node installer-check-win.mjs <setup.exe> --origins <list> [--identity check|release] [--purge]
 //
-// Run it with the Windows Node, from a folder under %LOCALAPPDATA%\MoonBase\Bridge\installer-check\run.
+// Run it with the Windows Node, from a folder under %LOCALAPPDATA%\Moonbase\Bridge\installer-check\run.
 // `just installer-check-win` copies this file, package-common.mjs and the setup there.
 //   --identity check    (default) installs the "installer check" variant into
-//                       %LOCALAPPDATA%\MoonBase\Bridge\installer-check\app, Bridge on port 9773.
+//                       %LOCALAPPDATA%\Moonbase\Bridge\installer-check\app, Bridge on port 9773.
 //   --identity release  installs the real per-user release (CI only: CI=true is required).
 //   --purge             pass /PURGE to the release uninstaller (the check identity always purges).
 //   --skip-defender     skip the optional Microsoft Defender scan of the setup.
@@ -27,20 +27,20 @@ export const RUN_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'
 export const APPROVED_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run';
 // The stop shortcut in English or Polish, named after the app.
 export const stopLinkNames = (appName) => [`Stop ${appName}`, `Zatrzymaj ${appName}`];
-export const STUDIO_LINK_NAME = 'MoonBase Studio.url';
+export const STUDIO_LINK_NAME = 'Moonbase Studio.url';
 export const PUBLISHER = 'Moonbase Systems';
 
 const win = path.win32;
 
 // What the installer must create for each variant (plan section 2). `base` is %LOCALAPPDATA%.
 export function identityFor(name, base) {
-  const data = win.join(base, 'MoonBase', 'Bridge');
+  const data = win.join(base, 'Moonbase', 'Bridge');
   const root = win.join(data, 'installer-check');
   if (name === 'check') {
     return {
       name,
-      appId: 'MoonBaseBridgeInstallerCheck',
-      appName: 'MoonBase Bridge installer check',
+      appId: 'MoonbaseBridgeInstallerCheck',
+      appName: 'Moonbase Bridge installer check',
       installDir: win.join(root, 'app'),
       extraArgs: ' --port 9773 --no-monitor',
       dataDir: win.join(root, 'data'),
@@ -52,8 +52,8 @@ export function identityFor(name, base) {
     return {
       name,
       appId: 'MoonBaseBridge',
-      appName: 'MoonBase Bridge',
-      installDir: win.join(base, 'Programs', 'MoonBase Bridge'),
+      appName: 'Moonbase Bridge',
+      installDir: win.join(base, 'Programs', 'Moonbase Bridge'),
       extraArgs: '',
       dataDir: data,
       port: 9473,
@@ -110,6 +110,15 @@ export function parseRegQuery(text) {
     if (m && current) keys[current][m[1]] = { type: m[2], data: m[3] ?? '' };
   }
   return keys;
+}
+
+// One value of a `regValues` set by its name. The registry compares value names without regard
+// to case, and it can hand a name back in the case an earlier program wrote it in.
+export function regValue(set, name) {
+  if (!set) return undefined;
+  const wanted = name.toLowerCase();
+  const key = Object.keys(set).find((k) => k.toLowerCase() === wanted);
+  return key === undefined ? undefined : set[key];
 }
 
 // The values of the first key in a `reg query` answer, or null when there is none.
@@ -395,7 +404,7 @@ function checkShortcuts(id, f, origin, { desktop, autostart }, label) {
       check(samePath(s.target, exe) && s.args === id.extraArgs.trim(), `${label}: desktop shortcut runs ${exe} ${id.extraArgs.trim()} (got ${s.target} ${s.args})`);
     }
   } else check(!fs.existsSync(desk), `${label}: no desktop shortcut`);
-  const run = regValueSet(RUN_KEY)?.[id.appName];
+  const run = regValue(regValueSet(RUN_KEY), id.appName);
   if (autostart) {
     if (check(run !== undefined, `${label}: Run value "${id.appName}" exists`)) {
       check(run.data === `"${exe}"${id.extraArgs}`, `${label}: Run value is ${`"${exe}"${id.extraArgs}`} (got ${run.data})`);
@@ -621,8 +630,8 @@ async function main(opts) {
     check(!bridgeProcesses().some((p) => sameFolder(p.path, id.installDir)), 'no process runs from the install folder');
     check(!fs.existsSync(win.join(f.programs, id.appName)), 'Start menu folder is gone');
     check(!fs.existsSync(win.join(f.desktop, `${id.appName}.lnk`)), 'desktop shortcut is gone');
-    check(regValueSet(RUN_KEY)?.[id.appName] === undefined, 'Run value is gone');
-    check(regValueSet(APPROVED_KEY)?.[id.appName] === undefined, 'StartupApproved value is gone');
+    check(regValue(regValueSet(RUN_KEY), id.appName) === undefined, 'Run value is gone');
+    check(regValue(regValueSet(APPROVED_KEY), id.appName) === undefined, 'StartupApproved value is gone');
     if (purge) check(!fs.existsSync(id.dataDir), `data folder ${id.dataDir} is gone (/PURGE)`);
     else check(fs.existsSync(win.join(logDir, 'marker.txt')), 'data folder is kept without /PURGE (marker still there)');
     check(decoy.exitCode === null && alive(decoy.pid) && (await answers(DECOY_PORT)), 'the decoy survived the uninstall');

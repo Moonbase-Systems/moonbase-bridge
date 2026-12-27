@@ -41,7 +41,7 @@ impl WinSystem {
         Self::default()
     }
 
-    /// Tests: the same keys under `base` (for example `Software\MoonBase\Bridge\tests\1-1`).
+    /// Tests: the same keys under `base` (for example `Software\Moonbase\Bridge\tests\1-1`).
     pub fn with_registry_base(base: &str) -> Self {
         Self {
             registry_base: Some(base.to_owned()),

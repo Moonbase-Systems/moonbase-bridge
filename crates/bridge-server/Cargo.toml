@@ -1,6 +1,6 @@
 [package]
 name = "bridge-server"
-description = "Local HTTP and WebSocket transport for MoonBase Bridge"
+description = "Local HTTP and WebSocket transport for Moonbase Bridge"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

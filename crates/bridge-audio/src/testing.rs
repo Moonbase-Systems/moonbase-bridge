@@ -113,6 +113,36 @@ pub(crate) fn with_video(doc: &mut Value, channel: usize) {
         .push(serde_json::json!(VIDEO_SOURCE));
 }
 
+/// The browser source of `elements-all.json`, and the element that shows it.
+pub(crate) const PAGE_SOURCE: &str = "00000000-0000-4000-8000-000000000017";
+pub(crate) const PAGE_ELEMENT: &str = "00000000-0000-4000-8000-000000000018";
+
+/// Adds the web page of `elements-all.json` to the first scene, with its source in a channel.
+pub(crate) fn with_page(doc: &mut Value, channel: usize) {
+    let all = read("elements-all.json");
+    let find = |list: &Value, id: &str| -> Value {
+        list.as_array()
+            .expect("list")
+            .iter()
+            .find(|item| item["id"] == id)
+            .expect("item")
+            .clone()
+    };
+    let source = find(&all["project"]["sources"], PAGE_SOURCE);
+    let element = find(&all["project"]["scenes"][0]["elements"], PAGE_ELEMENT);
+    let project = &mut doc["project"];
+    let mut push = |list: &str, item: Value| project[list].as_array_mut().expect("list").push(item);
+    push("sources", source);
+    project["scenes"][0]["elements"]
+        .as_array_mut()
+        .expect("elements")
+        .push(element);
+    project["audioMixer"]["channels"][channel]["sourceIds"]
+        .as_array_mut()
+        .expect("sourceIds")
+        .push(serde_json::json!(PAGE_SOURCE));
+}
+
 /// A second element of the first scene that shows the same video, with its own settings.
 pub(crate) fn show_video_again(doc: &mut Value) {
     let mut element = doc["project"]["scenes"][0]["elements"]

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
@@ -31,6 +31,11 @@ const FPS_MAX: u32 = 15;
 const WIDTH_DEFAULT: u32 = 640;
 const WIDTH_MIN: u32 = 160;
 const WIDTH_MAX: u32 = 1280;
+
+/// The scene preview (`GET /preview.mjpeg`): the renderer draws it at most 10 times a second, so a
+/// client gets no more, and it is half the width of the largest Program preview.
+const SCENE_FPS_MAX: u32 = 10;
+const SCENE_WIDTH_MAX: u32 = 640;
 
 const BOUNDARY: &str = "frame";
 
@@ -115,6 +120,8 @@ pub trait ProgramPreview: Send + Sync {
 pub(crate) struct PreviewQuery {
     fps: Option<u32>,
     width: Option<u32>,
+    /// Side of a still, for `/sources/{id}.jpg` only.
+    size: Option<u32>,
 }
 
 pub(crate) async fn program_mjpeg<A>(
@@ -122,15 +129,52 @@ pub(crate) async fn program_mjpeg<A>(
     headers: HeaderMap,
     Query(query): Query<PreviewQuery>,
 ) -> Response {
+    let limits = StreamLimits {
+        fps_default: FPS_DEFAULT,
+        fps_max: FPS_MAX,
+        width_max: WIDTH_MAX,
+    };
+    mjpeg(&state, &headers, &query, state.preview.as_ref(), limits)
+}
+
+pub(crate) async fn scene_mjpeg<A>(
+    State(state): State<AppState<A>>,
+    headers: HeaderMap,
+    Query(query): Query<PreviewQuery>,
+) -> Response {
+    let limits = StreamLimits {
+        fps_default: SCENE_FPS_MAX,
+        fps_max: SCENE_FPS_MAX,
+        width_max: SCENE_WIDTH_MAX,
+    };
+    mjpeg(&state, &headers, &query, state.scene_preview.as_ref(), limits)
+}
+
+/// What a JPEG stream of renderer frames lets a client ask for.
+#[derive(Clone, Copy)]
+struct StreamLimits {
+    fps_default: u32,
+    fps_max: u32,
+    width_max: u32,
+}
+
+/// The stream both endpoints send, from `source`; `404` without one.
+fn mjpeg<A>(
+    state: &AppState<A>,
+    headers: &HeaderMap,
+    query: &PreviewQuery,
+    source: Option<&PreviewSource>,
+    limits: StreamLimits,
+) -> Response {
     if let OriginDecision::Reject(origin) = decide_origin(&state.origins, headers.get(axum::http::header::ORIGIN)) {
         tracing::warn!(origin, "rejected preview origin");
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Some(preview) = state.preview.clone().map(|source| source.0) else {
+    let Some(preview) = source.map(|source| Arc::clone(&source.0)) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let fps = query.fps.unwrap_or(FPS_DEFAULT).clamp(FPS_MIN, FPS_MAX);
-    let width = query.width.unwrap_or(WIDTH_DEFAULT).clamp(WIDTH_MIN, WIDTH_MAX);
+    let fps = query.fps.unwrap_or(limits.fps_default).clamp(FPS_MIN, limits.fps_max);
+    let width = query.width.unwrap_or(WIDTH_DEFAULT).clamp(WIDTH_MIN, limits.width_max);
     let watch = preview.watch(width);
     let body = axum::body::Body::from_stream(preview_chunks(watch, fps, width, state.shutdown.clone()));
     (
@@ -219,7 +263,11 @@ fn encode_jpeg(frame: &PreviewPixels, width: u32) -> Result<Vec<u8>, String> {
         let height = preview_height(frame.width, frame.height, width);
         image::imageops::resize(&image, width, height, image::imageops::FilterType::Triangle)
     };
-    let rgb = image::DynamicImage::ImageRgba8(fitted).into_rgb8();
+    encode_rgba(fitted)
+}
+
+fn encode_rgba(image: image::RgbaImage) -> Result<Vec<u8>, String> {
+    let rgb = image::DynamicImage::ImageRgba8(image).into_rgb8();
     let mut bytes = Vec::new();
     let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, JPEG_QUALITY);
     encoder
@@ -305,6 +353,10 @@ pub trait SourcePreviews: Send + Sync {
     /// # Errors
     /// [`SourcePreviewError::NotFound`] and [`SourcePreviewError::Busy`].
     fn open(&self, source_id: &str) -> Result<Box<dyn SourceWatch>, SourcePreviewError>;
+
+    /// Starts a client that lives for one picture about `width` pixels wide. It does not count in
+    /// the limit of open previews. `None` for a source [`Self::open`] does not find.
+    fn still(&self, source_id: &str, width: u32) -> Option<Box<dyn SourceWatch>>;
 }
 
 /// What the executable gives [`Config`](crate::Config) for source previews.
@@ -525,10 +577,13 @@ pub(crate) async fn source_mjpeg<A>(
         tracing::warn!(origin, "rejected preview origin");
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Some((source_id, format)) = SourceFormat::split(&file) else {
+    let Some(previews) = state.source_previews.clone() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some(previews) = state.source_previews.clone() else {
+    if let Some(source_id) = file.strip_suffix(".jpg") {
+        return source_still(previews.source.as_ref(), source_id, query.size).await;
+    }
+    let Some((source_id, format)) = SourceFormat::split(&file) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let watch = match previews.source.open(source_id) {
@@ -558,6 +613,62 @@ pub(crate) async fn source_mjpeg<A>(
         axum::body::Body::from_stream(stream),
     )
         .into_response()
+}
+
+/// Side of a still in pixels: a key of the Commander deck by default.
+const STILL_DEFAULT: u32 = 128;
+const STILL_MIN: u32 = 64;
+const STILL_MAX: u32 = 512;
+/// How long a still waits for a frame newer than the one the capture already has. A preview that
+/// closed a while ago leaves its last picture behind, and a screen that does not change has no
+/// newer one.
+const STILL_FRESH: Duration = Duration::from_millis(200);
+/// How long a still waits for the first frame of a source that had to be opened.
+const STILL_FIRST: Duration = Duration::from_secs(2);
+
+/// `GET /sources/{sourceId}.jpg`: one picture, the middle square of the frame.
+async fn source_still(previews: &dyn SourcePreviews, source_id: &str, size: Option<u32>) -> Response {
+    let size = size.unwrap_or(STILL_DEFAULT).clamp(STILL_MIN, STILL_MAX);
+    // Twice the side: the height of a 16:9 frame then still covers the square.
+    let width = (size * 2).max(WIDTH_MIN);
+    let Some(watch) = previews.still(source_id, width) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let old = watch.newest();
+    let asked = Instant::now();
+    loop {
+        let newest = watch.newest();
+        let waited = asked.elapsed();
+        if newest.is_some() && (newest != old || waited >= STILL_FRESH) {
+            break;
+        }
+        if waited >= STILL_FIRST {
+            return (StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, "1")]).into_response();
+        }
+        tokio::time::sleep(SOURCE_POLL).await;
+    }
+    let jpeg = tokio::task::spawn_blocking(move || {
+        let (_, frame) = watch.latest(width)?;
+        encode_square(frame, size)
+            .inspect_err(|error| tracing::warn!(%error, "cannot encode a still"))
+            .ok()
+    })
+    .await;
+    match jpeg {
+        Ok(Some(jpeg)) => ([(CONTENT_TYPE, JPEG_TYPE), (CACHE_CONTROL, "no-store")], jpeg).into_response(),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, "1")]).into_response(),
+    }
+}
+
+/// JPEG of the middle square of `frame`, `size` pixels on a side.
+fn encode_square(frame: PreviewPixels, size: u32) -> Result<Vec<u8>, String> {
+    let mut image = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
+        .ok_or_else(|| "preview frame has the wrong number of bytes".to_owned())?;
+    let edge = frame.width.min(frame.height);
+    let (left, top) = ((frame.width - edge) / 2, (frame.height - edge) / 2);
+    let square = image::imageops::crop(&mut image, left, top, edge, edge).to_image();
+    let fitted = image::imageops::resize(&square, size, size, image::imageops::FilterType::Triangle);
+    encode_rgba(fitted)
 }
 
 /// Sends a JPEG (or raw RGBA) for every new frame, at most `fps` a second. Nothing is queued: a client that

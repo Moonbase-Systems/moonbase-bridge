@@ -1,4 +1,4 @@
-// Draws the MoonBase Bridge icons (Studio's favicon shapes) without any dependency.
+// Draws the Moonbase Bridge icons (Studio's favicon shapes) without any dependency.
 //   node tools/icon-win.mjs [--out packaging/icons] [--preview <folder>]
 // 32-bpp BMP entries (with AND mask) for 16..64 px, a PNG entry for 256 px, 8x8 supersampling.
 import { mkdirSync, writeFileSync } from 'node:fs';

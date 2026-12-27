@@ -2,8 +2,8 @@
 //! reloads, how long a failed page waits before it opens again, which environment an event
 //! belongs to, and whether a page still answers. The Windows engine acts on what these say.
 #![cfg_attr(
-    not(windows),
-    allow(dead_code, reason = "used by the Windows engine; tested everywhere")
+    not(any(windows, target_os = "linux")),
+    allow(dead_code, reason = "used by the browser engines; tested everywhere")
 )]
 
 use std::collections::HashMap;
@@ -97,6 +97,12 @@ impl PageLife {
         (self.refresh_on_activate && comes_back && self.document == Document::Ready).then_some(Reload::OnReturn)
     }
 
+    /// Nobody shows the page now, somebody did, and its old picture must not come back: whatever it
+    /// draws stays off the air until it returns.
+    pub(crate) fn hidden(&self) -> bool {
+        self.refresh_on_activate && self.shown && self.consumers == Some(0)
+    }
+
     /// Time passes.
     pub(crate) fn tick(&mut self, now: Instant) -> Option<Reload> {
         let idle = self.consumers.is_none_or(|count| count == 0);
@@ -182,12 +188,14 @@ impl<K: Hash + Eq> Waits<K> {
 
 /// Which browser environment an event belongs to. A late event of a lost environment must not drop
 /// the one that was made after it.
+#[cfg_attr(not(windows), allow(dead_code, reason = "the Linux engine numbers its helpers"))]
 #[derive(Debug, Default)]
 pub(crate) struct Epoch {
     current: u64,
     alive: bool,
 }
 
+#[cfg_attr(not(windows), allow(dead_code, reason = "the Linux engine numbers its helpers"))]
 impl Epoch {
     /// A new environment is being made. Its pages carry the number returned.
     pub(crate) fn created(&mut self) -> u64 {
@@ -321,6 +329,29 @@ mod tests {
         busy.reload_started();
         busy.consumers(0, t);
         assert_eq!(busy.consumers(1, t), None);
+    }
+
+    /// Also when it was hidden before its first document came: that one is old when it returns.
+    #[test]
+    fn a_page_that_reloads_on_return_is_hidden_after_somebody_saw_it() {
+        let t = Instant::now();
+        let mut life = PageLife::new(&key(true, None));
+        // A page made ahead of time shows its first document at once.
+        life.consumers(0, t);
+        assert!(!life.hidden());
+        life.consumers(1, t);
+        assert!(!life.hidden());
+        life.consumers(0, t);
+        assert!(life.hidden());
+        life.document_ready(t);
+        assert!(life.hidden());
+        assert_eq!(life.consumers(1, t), Some(Reload::OnReturn));
+        assert!(!life.hidden());
+
+        let mut plain = PageLife::new(&key(false, None));
+        plain.consumers(1, t);
+        plain.consumers(0, t);
+        assert!(!plain.hidden());
     }
 
     #[test]

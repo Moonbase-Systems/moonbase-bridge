@@ -31,7 +31,7 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::core::{GUID, HRESULT, HSTRING, Interface};
 
-use crate::camera::{CameraFormat, CameraMode, CameraRequest, pick_mode, yuy2_to_bgra};
+use crate::camera::{CameraFormat, CameraMode, CameraRequest, pick_mode, video_modes, yuy2_to_bgra};
 use crate::clock::MediaClock;
 use crate::frame::{ColorInfo, PixelFormat, VideoFrame};
 use crate::live::{CapturePath, CpuReason, LiveError, LiveSink, LiveStatus};
@@ -336,34 +336,6 @@ pub(super) fn formats_of(id: &str) -> Option<Vec<VideoMode>> {
     // SAFETY: the source is ours and not used again.
     let _ = unsafe { source.Shutdown() };
     Some(video_modes(&modes))
-}
-
-/// The modes the contract lists: one per size and rate whatever the format, largest first.
-fn video_modes(modes: &[CameraMode]) -> Vec<VideoMode> {
-    let mut list: Vec<VideoMode> = Vec::new();
-    for mode in modes {
-        let rate = (mode.frame_rate > 0.0).then(|| (mode.frame_rate * 100.0).round() / 100.0);
-        if !list
-            .iter()
-            .any(|known| known.width == mode.width && known.height == mode.height && known.frame_rate == rate)
-        {
-            list.push(VideoMode {
-                width: mode.width,
-                height: mode.height,
-                frame_rate: rate,
-            });
-        }
-    }
-    list.sort_by(|a, b| {
-        (u64::from(b.width) * u64::from(b.height))
-            .cmp(&(u64::from(a.width) * u64::from(a.height)))
-            .then(
-                b.frame_rate
-                    .partial_cmp(&a.frame_rate)
-                    .unwrap_or(std::cmp::Ordering::Equal),
-            )
-    });
-    list
 }
 
 /// What the last read of a camera's formats found, and when.
@@ -750,35 +722,5 @@ mod tests {
     fn packed_attributes_round_trip() {
         assert_eq!(unpack(pack(1920, 1080)), (1920, 1080));
         assert_eq!(unpack(pack(30_000, 1001)), (30_000, 1001));
-    }
-
-    #[test]
-    fn the_contract_lists_each_size_and_rate_once_largest_first() {
-        let mode = |width, height, frame_rate, format| CameraMode {
-            width,
-            height,
-            frame_rate,
-            format,
-        };
-        let list = video_modes(&[
-            mode(640, 480, 30.0, CameraFormat::Yuy2),
-            mode(1920, 1080, 30.0, CameraFormat::Mjpeg),
-            mode(1920, 1080, 30.0, CameraFormat::Nv12),
-            mode(1920, 1080, 60.0, CameraFormat::Mjpeg),
-            mode(1280, 720, 29.97003, CameraFormat::Nv12),
-        ]);
-        let sizes: Vec<_> = list
-            .iter()
-            .map(|mode| (mode.width, mode.height, mode.frame_rate))
-            .collect();
-        assert_eq!(
-            sizes,
-            vec![
-                (1920, 1080, Some(60.0)),
-                (1920, 1080, Some(30.0)),
-                (1280, 720, Some(29.97)),
-                (640, 480, Some(30.0)),
-            ]
-        );
     }
 }

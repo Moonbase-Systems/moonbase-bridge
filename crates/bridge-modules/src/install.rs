@@ -5,8 +5,9 @@
 //! manifest is written, so a reader never sees half a package.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,26 +15,39 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 use bridge_contract::module_error;
 
-use crate::archive::{self, ArchiveError};
-use crate::catalog::{MODEL_FILE, MODEL_LICENSE_FILE, Package, Pinned};
+use crate::archive::{self, ArchiveError, Take};
+use crate::catalog::{Package, Pinned};
 use crate::fetch::{FetchError, Fetcher};
 
 /// File name of the manifest inside an installed package.
 pub const MANIFEST_FILE: &str = "manifest.json";
+/// Every Bridge that uses the modules folder holds a shared lock on this file while it runs.
+const LOCK_FILE: &str = ".lock";
 
 /// An installed package.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Installed {
     /// `<root>/<id>/<version>`.
     pub dir: PathBuf,
-    /// The ONNX Runtime library.
-    pub runtime: PathBuf,
-    /// The model.
-    pub model: PathBuf,
+    /// The first file of [`Package::extracted`].
+    pub library: PathBuf,
+}
+
+impl Installed {
+    /// A file of the package.
+    pub fn file(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+}
+
+/// Where a package is or will be: `<root>/<id>/<version>`. The folder is there only when the package
+/// is whole.
+pub fn target(root: &Path, package: &Package) -> PathBuf {
+    root.join(package.id).join(&*package.version)
 }
 
 /// Why an install failed.
@@ -58,6 +72,9 @@ pub enum InstallError {
     /// Bridge could not write the files.
     #[error("disk: {0}")]
     Disk(#[from] io::Error),
+    /// The caller stopped the download.
+    #[error("the download was stopped")]
+    Stopped,
 }
 
 impl InstallError {
@@ -70,6 +87,7 @@ impl InstallError {
             Self::Fetch(FetchError::TooLong(_)) | Self::Checksum { .. } => module_error::CHECKSUM_MISMATCH,
             Self::Fetch(_) => module_error::NETWORK,
             Self::Archive(_) => module_error::ARCHIVE,
+            Self::Stopped => module_error::INTERNAL,
         }
     }
 }
@@ -93,6 +111,8 @@ pub struct Installer {
     root: PathBuf,
     package: Package,
     fetcher: Arc<dyn Fetcher>,
+    /// Says to other Bridges that the folder is in use.
+    used: Arc<File>,
 }
 
 impl std::fmt::Debug for Installer {
@@ -100,8 +120,7 @@ impl std::fmt::Debug for Installer {
         f.debug_struct("Installer")
             .field("root", &self.root)
             .field("package", &self.package.id)
-            .field("fetcher", &"..")
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -126,7 +145,7 @@ fn ensure_real_dir(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     bytes.iter().fold(String::with_capacity(64), |mut s, b| {
         let _ = write!(s, "{b:02x}");
@@ -134,8 +153,82 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
+/// Removes everything in `folder` but the entries named in `keep`. What cannot be removed stays and is logged.
+fn remove_others(folder: &Path, keep: &[&str], what: &str) -> io::Result<()> {
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        if keep.iter().any(|keep| entry.file_name() == *keep) {
+            continue;
+        }
+        let path = entry.path();
+        if let Err(e) = remove_any(&path) {
+            warn!(path = %path.display(), error = %e, "cannot remove {what}");
+        }
+    }
+    Ok(())
+}
+
+/// Removes what earlier runs left: halves of downloads and other versions of the packages, except those
+/// in `also`.
+fn clean(root: &Path, packages: &[Package], also: &[String]) -> io::Result<()> {
+    remove_others(&root.join("tmp"), &[], "a leftover of an earlier install")?;
+    for package in packages {
+        let folder = root.join(package.id);
+        if fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir()) {
+            let keep: Vec<&str> = also.iter().map(String::as_str).chain([&*package.version]).collect();
+            remove_others(&folder, &keep, "an old version of a package")?;
+        }
+    }
+    Ok(())
+}
+
+/// Marks the folder as used, and cleans it first when no other Bridge uses it: another one may be
+/// downloading into `tmp`, or run an older version of a package.
+fn use_folder(root: &Path, packages: &[Package], also: &[String]) -> io::Result<File> {
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(root.join(LOCK_FILE))?;
+    match lock.try_lock() {
+        Ok(()) => {
+            clean(root, packages, also)?;
+            lock.unlock()?;
+        }
+        Err(TryLockError::WouldBlock) => info!("another Bridge uses the modules folder; nothing is cleaned"),
+        Err(TryLockError::Error(e)) => warn!(error = %e, "the modules folder cannot be locked; nothing is cleaned"),
+    }
+    // Waits only while another Bridge cleans.
+    if let Err(e) = lock.lock_shared() {
+        warn!(error = %e, "the modules folder is not marked as used");
+    }
+    Ok(lock)
+}
+
+/// The paths of everything in `dir` that is no folder, with `/`. `false` when it cannot be read.
+fn collect(dir: &Path, prefix: &str, names: &mut BTreeSet<String>) -> bool {
+    let Ok(read) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in read {
+        let Ok((entry, kind)) = entry.and_then(|entry| entry.file_type().map(|kind| (entry, kind))) else {
+            return false;
+        };
+        let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+        if kind.is_dir() {
+            if !collect(&entry.path(), &format!("{name}/"), names) {
+                return false;
+            }
+        } else {
+            names.insert(name);
+        }
+    }
+    true
+}
+
 /// Size and SHA-256 of a file.
-fn measure(path: &Path) -> io::Result<(u64, String)> {
+pub fn measure(path: &Path) -> io::Result<(u64, String)> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0_u8; 64 * 1024];
@@ -151,31 +244,45 @@ fn measure(path: &Path) -> io::Result<(u64, String)> {
 }
 
 impl Installer {
-    /// `root` is the modules folder. Creates it and `tmp`, removes what `tmp` holds and the other
-    /// versions of the package.
-    pub fn open(root: PathBuf, package: Package, fetcher: Arc<dyn Fetcher>) -> io::Result<Self> {
-        let tmp = root.join("tmp");
-        fs::create_dir_all(&root)?;
-        ensure_real_dir(&tmp)?;
-        for entry in fs::read_dir(&tmp)? {
-            let path = entry?.path();
-            if let Err(e) = remove_any(&path) {
-                warn!(path = %path.display(), error = %e, "cannot remove a leftover of an earlier install");
-            }
+    /// The installers of `packages`. `root` is the modules folder. Creates it and `tmp`, and removes
+    /// what `tmp` holds and the other versions of the packages, unless another Bridge uses the folder.
+    pub fn open_all(root: &Path, packages: Vec<Package>, fetcher: &Arc<dyn Fetcher>) -> io::Result<Vec<Self>> {
+        Self::open_keeping(root, packages, &[], fetcher)
+    }
+
+    /// Like [`open_all`](Self::open_all), and the versions `also` of a package stay on the disk too.
+    pub fn open_keeping(
+        root: &Path,
+        packages: Vec<Package>,
+        also: &[String],
+        fetcher: &Arc<dyn Fetcher>,
+    ) -> io::Result<Vec<Self>> {
+        fs::create_dir_all(root)?;
+        ensure_real_dir(&root.join("tmp"))?;
+        let used = Arc::new(use_folder(root, &packages, also)?);
+        Ok(packages
+            .into_iter()
+            .map(|package| Self {
+                root: root.to_owned(),
+                package,
+                fetcher: Arc::clone(fetcher),
+                used: Arc::clone(&used),
+            })
+            .collect())
+    }
+
+    /// The same folder and downloader for another package, or another version of this one.
+    pub(crate) fn with(&self, package: Package) -> Self {
+        Self {
+            root: self.root.clone(),
+            package,
+            fetcher: Arc::clone(&self.fetcher),
+            used: Arc::clone(&self.used),
         }
-        let package_dir = root.join(package.id);
-        if fs::symlink_metadata(&package_dir).is_ok_and(|m| m.is_dir()) {
-            for entry in fs::read_dir(&package_dir)? {
-                let entry = entry?;
-                if entry.file_name() != package.version {
-                    let path = entry.path();
-                    if let Err(e) = remove_any(&path) {
-                        warn!(path = %path.display(), error = %e, "cannot remove an old version of a package");
-                    }
-                }
-            }
-        }
-        Ok(Self { root, package, fetcher })
+    }
+
+    pub(crate) fn fetcher(&self) -> &dyn Fetcher {
+        &*self.fetcher
     }
 
     /// The package this installer manages.
@@ -185,26 +292,24 @@ impl Installer {
 
     /// `root/<id>/<version>`.
     pub fn target(&self) -> PathBuf {
-        self.root.join(self.package.id).join(self.package.version)
+        target(&self.root, &self.package)
     }
 
     /// Every file a package holds, with the pinned size and SHA-256 (the manifest has none).
-    fn expected(&self) -> Vec<(&'static str, u64, &'static str)> {
-        let p = &self.package;
-        vec![
-            (p.runtime.name, p.runtime.size, p.runtime.sha256),
-            (p.notices[0].name, p.notices[0].size, p.notices[0].sha256),
-            (p.notices[1].name, p.notices[1].size, p.notices[1].sha256),
-            (MODEL_FILE, p.model.size, p.model.sha256),
-            (MODEL_LICENSE_FILE, p.model_license.size, p.model_license.sha256),
-        ]
+    fn expected(&self) -> Vec<(&str, u64, &str)> {
+        let extracted = self.package.extracted.iter().map(|e| (&*e.name, e.size, &*e.sha256));
+        let plain = self.package.plain.iter().map(|(name, p)| (&**name, p.size, &*p.sha256));
+        extracted.chain(plain).collect()
     }
 
     fn installed(&self) -> Installed {
         let dir = self.target();
         Installed {
-            runtime: dir.join(self.package.runtime.name),
-            model: dir.join(MODEL_FILE),
+            library: self
+                .package
+                .extracted
+                .first()
+                .map_or_else(|| dir.clone(), |e| dir.join(&*e.name)),
             dir,
         }
     }
@@ -214,15 +319,9 @@ impl Installer {
         if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
             return false;
         }
-        let Ok(read) = fs::read_dir(&dir) else {
-            return false;
-        };
         let mut names: BTreeSet<String> = BTreeSet::new();
-        for entry in read {
-            let Ok(entry) = entry else {
-                return false;
-            };
-            names.insert(entry.file_name().to_string_lossy().into_owned());
+        if !collect(&dir, "", &mut names) {
+            return false;
         }
         let mut wanted: BTreeSet<String> = self.expected().iter().map(|(n, ..)| (*n).to_owned()).collect();
         wanted.insert(MANIFEST_FILE.to_owned());
@@ -242,6 +341,23 @@ impl Installer {
         let manifest = dir.join(MANIFEST_FILE);
         fs::symlink_metadata(&manifest).is_ok_and(|m| m.is_file())
             && fs::read(&manifest).is_ok_and(|b| serde_json::from_slice::<serde_json::Value>(&b).is_ok())
+    }
+
+    /// Whether every file is there with its pinned size. It reads none of them, so it is quick; only
+    /// [`check`](Self::check) says that they are right.
+    pub fn looks_complete(&self) -> bool {
+        let dir = self.target();
+        let size = |name: &str| {
+            fs::symlink_metadata(dir.join(name))
+                .ok()
+                .filter(fs::Metadata::is_file)
+                .map(|m| m.len())
+        };
+        size(MANIFEST_FILE).is_some()
+            && self
+                .expected()
+                .iter()
+                .all(|(name, wanted, _)| size(name) == Some(*wanted))
     }
 
     /// The package as it is on disk now: exactly the expected files, each with its pinned size and
@@ -267,19 +383,27 @@ impl Installer {
         out: &Path,
         done: &mut u64,
         total: u64,
-        progress: &mut dyn FnMut(u64, u64),
+        progress: &mut dyn FnMut(u64, u64) -> ControlFlow<()>,
     ) -> Result<(), InstallError> {
         let mut file = File::create(out)?;
         let mut hasher = Sha256::new();
         let mut size = 0_u64;
-        self.fetcher.fetch(pinned.url, pinned.size, &mut |chunk| {
+        let mut stopped = false;
+        let fetched = self.fetcher.fetch(&pinned.url, pinned.size, &mut |chunk| {
             file.write_all(chunk)?;
             hasher.update(chunk);
             size += chunk.len() as u64;
             *done += chunk.len() as u64;
-            progress(*done, total);
+            if progress(*done, total).is_break() {
+                stopped = true;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             Ok(())
-        })?;
+        });
+        if stopped {
+            return Err(InstallError::Stopped);
+        }
+        fetched?;
         file.flush()?;
         let got = hex(&hasher.finalize());
         let name = out
@@ -296,15 +420,16 @@ impl Installer {
         if got != pinned.sha256 {
             return Err(InstallError::Checksum {
                 name,
-                expected: pinned.sha256.to_owned(),
+                expected: pinned.sha256.to_string(),
                 got,
             });
         }
         Ok(())
     }
 
-    /// Downloads, checks and moves the package in place. `progress(done, total)` after every chunk.
-    pub fn install(&self, progress: &mut dyn FnMut(u64, u64)) -> Result<Installed, InstallError> {
+    /// Downloads, checks and moves the package in place. `progress(done, total)` after every chunk;
+    /// it can stop the download.
+    pub fn install(&self, progress: &mut dyn FnMut(u64, u64) -> ControlFlow<()>) -> Result<Installed, InstallError> {
         let p = &self.package;
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let work = WorkDir {
@@ -317,30 +442,36 @@ impl Installer {
 
         let archive_path = work.path.join("archive.part");
         self.download(&p.archive, &archive_path, &mut done, total, progress)?;
-        self.download(&p.model, &work.path.join(MODEL_FILE), &mut done, total, progress)?;
-        self.download(
-            &p.model_license,
-            &work.path.join(MODEL_LICENSE_FILE),
-            &mut done,
-            total,
-            progress,
-        )?;
+        for (name, pinned) in &p.plain {
+            self.download(pinned, &work.path.join(&**name), &mut done, total, progress)?;
+        }
 
-        for extracted in std::iter::once(&p.runtime).chain(p.notices.iter()) {
-            let out = work.path.join(extracted.name);
-            archive::extract(p.archive_kind, &archive_path, extracted.entry, &out)?;
-            let (size, sha) = measure(&out)?;
+        let mut takes = Vec::new();
+        for extracted in &p.extracted {
+            let out = work.path.join(&*extracted.name);
+            if let Some(folder) = out.parent() {
+                fs::create_dir_all(folder)?;
+            }
+            takes.push(Take {
+                entry: &extracted.entry,
+                out,
+                keep: extracted.keep,
+            });
+        }
+        archive::extract(p.archive_kind, &archive_path, &takes)?;
+        for (extracted, take) in p.extracted.iter().zip(&takes) {
+            let (size, sha) = measure(&take.out)?;
             if size != extracted.size {
                 return Err(InstallError::Checksum {
-                    name: extracted.name.to_owned(),
+                    name: extracted.name.to_string(),
                     expected: format!("{} bytes", extracted.size),
                     got: format!("{size} bytes"),
                 });
             }
             if sha != extracted.sha256 {
                 return Err(InstallError::Checksum {
-                    name: extracted.name.to_owned(),
-                    expected: extracted.sha256.to_owned(),
+                    name: extracted.name.to_string(),
+                    expected: extracted.sha256.to_string(),
                     got: sha,
                 });
             }
@@ -366,14 +497,21 @@ impl Installer {
 
         let target = self.target();
         if fs::symlink_metadata(&target).is_ok() {
+            if self.matches() {
+                // Another Bridge was faster, and may use it already.
+                return Ok(self.installed());
+            }
             remove_any(&target)?;
         }
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
         let mut work = work;
-        fs::rename(&work.path, &target)?;
-        work.keep = true;
+        match fs::rename(&work.path, &target) {
+            Ok(()) => work.keep = true,
+            Err(_) if self.matches() => {}
+            Err(e) => return Err(e.into()),
+        }
         Ok(self.installed())
     }
 }
@@ -387,11 +525,10 @@ pub(crate) mod testing {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::catalog::{ArchiveKind, Extracted, Platform, RUNTIME_LICENSE_FILE, RUNTIME_NOTICES_FILE};
-
-    pub(crate) fn leak(s: String) -> &'static str {
-        Box::leak(s.into_boxed_str())
-    }
+    use crate::catalog::{
+        ArchiveKind, Extracted, Keep, MODEL_FILE, MODEL_LICENSE_FILE, Platform, RUNTIME_LICENSE_FILE,
+        RUNTIME_NOTICES_FILE,
+    };
 
     pub(crate) fn sha(bytes: &[u8]) -> String {
         hex(&Sha256::digest(bytes))
@@ -405,6 +542,14 @@ pub(crate) mod testing {
         pub(crate) chunks: AtomicUsize,
         /// The first this many calls fail with a network error.
         pub(crate) fail_first: AtomicUsize,
+        /// Every address asked for.
+        pub(crate) asked: Mutex<Vec<String>>,
+    }
+
+    impl FakeFetcher {
+        pub(crate) fn put(&self, url: &str, body: Vec<u8>) {
+            self.bodies.lock().expect("lock").insert(url.to_owned(), Some(body));
+        }
     }
 
     impl Fetcher for FakeFetcher {
@@ -415,6 +560,7 @@ pub(crate) mod testing {
             sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
         ) -> Result<(), FetchError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            self.asked.lock().expect("lock").push(url.to_owned());
             if self.fail_first.load(Ordering::SeqCst) > 0 {
                 self.fail_first.fetch_sub(1, Ordering::SeqCst);
                 return Err(FetchError::Network("connection reset".to_owned()));
@@ -440,6 +586,12 @@ pub(crate) mod testing {
         pub(crate) package: Package,
         pub(crate) fetcher: Arc<FakeFetcher>,
         pub(crate) model: Vec<u8>,
+    }
+
+    pub(crate) fn open(root: &Path, fx: &Fixture) -> Installer {
+        let fetcher: Arc<dyn Fetcher> = fx.fetcher.clone();
+        let mut installers = Installer::open_all(root, vec![fx.package.clone()], &fetcher).expect("open");
+        installers.remove(0)
     }
 
     /// A Linux-style package of a few kilobytes.
@@ -474,38 +626,47 @@ pub(crate) mod testing {
                 .expect("flush");
         }
 
-        let extracted = |entry: &str, name: &'static str, data: &[u8]| Extracted {
-            entry: leak(entry.to_owned()),
-            name,
-            sha256: leak(sha(data)),
+        let extracted = |entry: &str, name: &str, data: &[u8]| Extracted {
+            entry: entry.to_owned().into(),
+            name: name.to_owned().into(),
+            sha256: sha(data).into(),
             size: data.len() as u64,
+            keep: Keep::Whole,
         };
         let pinned = |url: &str, data: &[u8]| Pinned {
-            url: leak(url.to_owned()),
-            sha256: leak(sha(data)),
+            url: url.to_owned().into(),
+            sha256: sha(data).into(),
             size: data.len() as u64,
         };
 
         let package = Package {
             id: bridge_contract::director_module::FACE,
-            version: "1.0.0",
+            version: "1.0.0".into(),
             platform: Platform::LinuxX64,
             archive: pinned("https://github.com/test/ort.tgz", &archive),
             archive_kind: ArchiveKind::TarGz,
-            runtime: extracted("top/lib/lib.so.1", "lib.so.1", &runtime),
-            notices: [
+            extracted: vec![
+                extracted("top/lib/lib.so.1", "lib.so.1", &runtime),
                 extracted("top/LICENSE", RUNTIME_LICENSE_FILE, &license),
                 extracted("top/Notices.txt", RUNTIME_NOTICES_FILE, &notices),
             ],
-            model: pinned("https://raw.githubusercontent.com/test/model.onnx", &model),
-            model_license: pinned("https://raw.githubusercontent.com/test/LICENSE", &model_license),
+            plain: vec![
+                (
+                    MODEL_FILE.into(),
+                    pinned("https://raw.githubusercontent.com/test/model.onnx", &model),
+                ),
+                (
+                    MODEL_LICENSE_FILE.into(),
+                    pinned("https://raw.githubusercontent.com/test/LICENSE", &model_license),
+                ),
+            ],
         };
         let fetcher = Arc::new(FakeFetcher::default());
         {
             let mut bodies = fetcher.bodies.lock().expect("lock");
-            bodies.insert(package.archive.url.to_owned(), Some(archive));
-            bodies.insert(package.model.url.to_owned(), Some(model.clone()));
-            bodies.insert(package.model_license.url.to_owned(), Some(model_license));
+            bodies.insert(package.archive.url.to_string(), Some(archive));
+            bodies.insert(package.plain[0].1.url.to_string(), Some(model.clone()));
+            bodies.insert(package.plain[1].1.url.to_string(), Some(model_license));
         }
         Fixture {
             package,
@@ -523,6 +684,7 @@ mod tests {
 
     use super::testing::{fixture, sha};
     use super::*;
+    use crate::catalog::MODEL_FILE;
 
     fn names(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)
@@ -534,7 +696,7 @@ mod tests {
     }
 
     fn open(fx: &super::testing::Fixture, root: &Path) -> Installer {
-        Installer::open(root.to_path_buf(), fx.package.clone(), fx.fetcher.clone()).expect("open")
+        super::testing::open(root, fx)
     }
 
     #[test]
@@ -543,7 +705,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let installer = open(&fx, dir.path());
         let mut last = (0, 0);
-        let ready = installer.install(&mut |d, t| last = (d, t)).expect("install");
+        let ready = installer
+            .install(&mut |d, t| {
+                last = (d, t);
+                ControlFlow::Continue(())
+            })
+            .expect("install");
         assert_eq!(last.0, fx.package.size_bytes());
         assert_eq!(last.1, fx.package.size_bytes());
         assert_eq!(ready.dir, installer.target());
@@ -558,7 +725,7 @@ mod tests {
                 "version-RFB-320.onnx".to_owned(),
             ]
         );
-        assert_eq!(fs::read(&ready.model).expect("read"), fx.model);
+        assert_eq!(fs::read(ready.file(MODEL_FILE)).expect("read"), fx.model);
         assert!(names(&dir.path().join("tmp")).is_empty());
     }
 
@@ -566,14 +733,16 @@ mod tests {
     fn a_wrong_checksum_leaves_nothing() {
         let fx = fixture();
         let dir = tempfile::tempdir().expect("dir");
-        let url = fx.package.model.url;
+        let url = &*fx.package.plain[0].1.url;
         {
             let mut bodies = fx.fetcher.bodies.lock().expect("lock");
             let body = bodies.get_mut(url).expect("model").as_mut().expect("body");
             body[10] ^= 1;
         }
         let installer = open(&fx, dir.path());
-        let error = installer.install(&mut |_, _| {}).expect_err("changed byte");
+        let error = installer
+            .install(&mut |_, _| ControlFlow::Continue(()))
+            .expect_err("changed byte");
         assert!(matches!(error, InstallError::Checksum { .. }));
         assert_eq!(error.code(), "checksum_mismatch");
         assert!(!installer.target().exists());
@@ -584,7 +753,7 @@ mod tests {
     fn a_longer_body_is_refused_early() {
         let fx = fixture();
         let dir = tempfile::tempdir().expect("dir");
-        let url = fx.package.model.url;
+        let url = &*fx.package.plain[0].1.url;
         fx.fetcher
             .bodies
             .lock()
@@ -595,7 +764,9 @@ mod tests {
             .expect("body")
             .extend([0; 1]);
         let installer = open(&fx, dir.path());
-        let error = installer.install(&mut |_, _| {}).expect_err("too long");
+        let error = installer
+            .install(&mut |_, _| ControlFlow::Continue(()))
+            .expect_err("too long");
         assert!(matches!(error, InstallError::Fetch(FetchError::TooLong(_))));
         assert_eq!(error.code(), "checksum_mismatch");
         // The archive, then the 3500 B model: 3 chunks of 1000 B were accepted, the 4th (500 B +
@@ -610,19 +781,25 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         fx.fetcher.fail_first.store(1, Ordering::SeqCst);
         let installer = open(&fx, dir.path());
-        let error = installer.install(&mut |_, _| {}).expect_err("network");
+        let error = installer
+            .install(&mut |_, _| ControlFlow::Continue(()))
+            .expect_err("network");
         assert_eq!(error.code(), "network");
         assert!(names(&dir.path().join("tmp")).is_empty());
-        installer.install(&mut |_, _| {}).expect("second try");
+        installer
+            .install(&mut |_, _| ControlFlow::Continue(()))
+            .expect("second try");
     }
 
     #[test]
     fn a_missing_archive_entry_is_an_archive_error() {
         let mut fx = fixture();
-        fx.package.runtime.entry = "top/lib/not-there.so";
+        fx.package.extracted[0].entry = "top/lib/not-there.so".into();
         let dir = tempfile::tempdir().expect("dir");
         let installer = open(&fx, dir.path());
-        let error = installer.install(&mut |_, _| {}).expect_err("missing");
+        let error = installer
+            .install(&mut |_, _| ControlFlow::Continue(()))
+            .expect_err("missing");
         assert_eq!(error.code(), "archive");
         assert!(names(&dir.path().join("tmp")).is_empty());
     }
@@ -631,7 +808,9 @@ mod tests {
     fn check_after_a_restart_is_ready() {
         let fx = fixture();
         let dir = tempfile::tempdir().expect("dir");
-        open(&fx, dir.path()).install(&mut |_, _| {}).expect("install");
+        open(&fx, dir.path())
+            .install(&mut |_, _| ControlFlow::Continue(()))
+            .expect("install");
         let again = open(&fx, dir.path());
         let installed = again.check().expect("ready");
         assert_eq!(installed.dir, again.target());
@@ -643,10 +822,15 @@ mod tests {
         let fx = fixture();
         let dir = tempfile::tempdir().expect("dir");
         let installer = open(&fx, dir.path());
-        let ready = installer.install(&mut |_, _| {}).expect("install");
-        let mut bytes = fs::read(&ready.model).expect("read");
+        assert!(!installer.looks_complete());
+        let ready = installer
+            .install(&mut |_, _| ControlFlow::Continue(()))
+            .expect("install");
+        assert!(installer.looks_complete());
+        let mut bytes = fs::read(ready.file(MODEL_FILE)).expect("read");
         bytes[0] ^= 1;
-        fs::write(&ready.model, &bytes).expect("write");
+        fs::write(ready.file(MODEL_FILE), &bytes).expect("write");
+        assert!(installer.looks_complete(), "it reads no file");
         assert_eq!(installer.check(), None);
         assert!(!installer.target().exists());
     }
@@ -656,21 +840,46 @@ mod tests {
         let fx = fixture();
         let dir = tempfile::tempdir().expect("dir");
         let installer = open(&fx, dir.path());
-        let ready = installer.install(&mut |_, _| {}).expect("install");
+        let ready = installer
+            .install(&mut |_, _| ControlFlow::Continue(()))
+            .expect("install");
         fs::write(ready.dir.join("extra.dll"), b"x").expect("write");
         assert_eq!(installer.check(), None);
         assert!(!installer.target().exists());
 
-        let ready = installer.install(&mut |_, _| {}).expect("install again");
+        let ready = installer
+            .install(&mut |_, _| ControlFlow::Continue(()))
+            .expect("install again");
         fs::remove_file(ready.dir.join("manifest.json")).expect("remove");
         assert_eq!(installer.check(), None);
+    }
+
+    /// The browser engine keeps a file in a folder of its own.
+    #[test]
+    fn a_file_in_a_folder_belongs_to_the_package() {
+        let mut fx = fixture();
+        fx.package.extracted[1].name = "locales/one.pak".into();
+        let dir = tempfile::tempdir().expect("dir");
+        let installer = open(&fx, dir.path());
+        let ready = installer
+            .install(&mut |_, _| ControlFlow::Continue(()))
+            .expect("install");
+        assert!(ready.file("locales/one.pak").is_file());
+        assert_eq!(ready.library, ready.dir.join("lib.so.1"));
+        assert!(installer.check().is_some());
+        fs::write(ready.dir.join("locales").join("one.pak"), b"half").expect("write");
+        assert!(!installer.looks_complete());
+        fs::write(ready.dir.join("locales").join("two.pak"), b"x").expect("write");
+        assert_eq!(installer.check(), None, "a file more than the package has");
     }
 
     #[test]
     fn open_cleans_tmp_and_old_versions() {
         let fx = fixture();
         let dir = tempfile::tempdir().expect("dir");
-        open(&fx, dir.path()).install(&mut |_, _| {}).expect("install");
+        open(&fx, dir.path())
+            .install(&mut |_, _| ControlFlow::Continue(()))
+            .expect("install");
         fs::create_dir_all(dir.path().join("tmp/x")).expect("tmp");
         fs::write(dir.path().join("tmp/x/part"), b"half").expect("write");
         fs::create_dir_all(dir.path().join("face/0.9.0")).expect("old");
@@ -678,6 +887,67 @@ mod tests {
         assert!(names(&dir.path().join("tmp")).is_empty());
         assert_eq!(names(&dir.path().join("face")), vec!["1.0.0".to_owned()]);
         assert!(installer.check().is_some());
+    }
+
+    #[test]
+    fn a_version_that_is_kept_stays() {
+        let fx = fixture();
+        let dir = tempfile::tempdir().expect("dir");
+        for version in ["0.8.0", "0.9.0"] {
+            fs::create_dir_all(dir.path().join("face").join(version)).expect("old");
+        }
+        let fetcher: Arc<dyn Fetcher> = fx.fetcher.clone();
+        let kept = ["0.9.0".to_owned()];
+        Installer::open_keeping(dir.path(), vec![fx.package.clone()], &kept, &fetcher).expect("open");
+        assert_eq!(names(&dir.path().join("face")), vec!["0.9.0".to_owned()]);
+    }
+
+    #[test]
+    fn a_download_can_be_stopped() {
+        let fx = fixture();
+        let dir = tempfile::tempdir().expect("dir");
+        let installer = open(&fx, dir.path());
+        let error = installer
+            .install(&mut |_, _| ControlFlow::Break(()))
+            .expect_err("stopped");
+        assert!(matches!(error, InstallError::Stopped));
+        assert_eq!(fx.fetcher.chunks.load(Ordering::SeqCst), 1);
+        assert!(names(&dir.path().join("tmp")).is_empty());
+    }
+
+    /// A second Bridge on another port, or one that ends at once because the port is taken.
+    #[test]
+    fn a_folder_in_use_is_not_cleaned() {
+        let fx = fixture();
+        let dir = tempfile::tempdir().expect("dir");
+        let first = open(&fx, dir.path());
+        fs::create_dir_all(dir.path().join("tmp/x")).expect("tmp");
+        fs::write(dir.path().join("tmp/x/part"), b"half").expect("write");
+        fs::create_dir_all(dir.path().join("face/0.9.0")).expect("old");
+        let second = open(&fx, dir.path());
+        assert_eq!(names(&dir.path().join("tmp")), vec!["x".to_owned()]);
+        assert_eq!(names(&dir.path().join("face")), vec!["0.9.0".to_owned()]);
+        drop(first);
+        // The second one still uses it.
+        let third = open(&fx, dir.path());
+        assert_eq!(names(&dir.path().join("tmp")), vec!["x".to_owned()]);
+        drop((second, third));
+        let _last = open(&fx, dir.path());
+        assert!(names(&dir.path().join("tmp")).is_empty());
+        assert!(names(&dir.path().join("face")).is_empty());
+    }
+
+    #[test]
+    fn a_package_that_another_bridge_installed_meanwhile_stays() {
+        let fx = fixture();
+        let dir = tempfile::tempdir().expect("dir");
+        let (first, second) = (open(&fx, dir.path()), open(&fx, dir.path()));
+        let ready = first.install(&mut |_, _| ControlFlow::Continue(())).expect("first");
+        let manifest = fs::read(ready.file(MANIFEST_FILE)).expect("manifest");
+        let again = second.install(&mut |_, _| ControlFlow::Continue(())).expect("second");
+        assert_eq!(again, ready);
+        assert_eq!(fs::read(ready.file(MANIFEST_FILE)).expect("manifest"), manifest);
+        assert!(names(&dir.path().join("tmp")).is_empty());
     }
 
     #[test]
@@ -701,7 +971,7 @@ mod link_tests {
         let outside = tempfile::tempdir().expect("outside");
         fs::write(outside.path().join("keep.txt"), b"mine").expect("write");
         std::os::unix::fs::symlink(outside.path(), dir.path().join("tmp")).expect("link");
-        Installer::open(dir.path().to_path_buf(), fx.package, fx.fetcher).expect("open");
+        super::testing::open(dir.path(), &fx);
         assert!(outside.path().join("keep.txt").exists());
         assert!(fs::symlink_metadata(dir.path().join("tmp")).expect("tmp").is_dir());
     }
@@ -711,7 +981,7 @@ mod link_tests {
         let fx = fixture();
         let dir = tempfile::tempdir().expect("dir");
         let outside = tempfile::tempdir().expect("outside");
-        let installer = Installer::open(dir.path().to_path_buf(), fx.package, fx.fetcher).expect("open");
+        let installer = super::testing::open(dir.path(), &fx);
         fs::create_dir_all(installer.target().parent().expect("parent")).expect("parent");
         std::os::unix::fs::symlink(outside.path(), installer.target()).expect("link");
         assert_eq!(installer.check(), None);

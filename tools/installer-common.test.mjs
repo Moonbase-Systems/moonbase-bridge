@@ -38,8 +38,8 @@ test('installerName', () => {
 
 test('identities', () => {
   assert.equal(identity().APP_ID, 'MoonBaseBridge');
-  assert.equal(identity({ dev: true }).APP_ID, 'MoonBaseBridgeDev');
-  assert.equal(identity({ check: true }).APP_ID, 'MoonBaseBridgeInstallerCheck');
+  assert.equal(identity({ dev: true }).APP_ID, 'MoonbaseBridgeDev');
+  assert.equal(identity({ check: true }).APP_ID, 'MoonbaseBridgeInstallerCheck');
   assert.equal(identity({ check: true, dev: true }), IDENTITIES.check);
   assert.equal(identity({ check: true }).EXTRA_ARGS, ' --port 9773 --no-monitor');
   assert.equal(identity().DATA_DIR, identity({ dev: true }).DATA_DIR);
@@ -86,7 +86,7 @@ test('makensisDefines', () => {
   assert.ok(!d.some((x) => x.startsWith('-DCOMPRESSOR')));
   assert.ok(makensisDefines({ ...base, compressor: 'zlib' }).includes('-DCOMPRESSOR=zlib'));
   const dev = makensisDefines({ ...base, dev: true, origins: '' });
-  assert.ok(dev.includes('-DAPP_ID=MoonBaseBridgeDev') && dev.includes('-DSTUDIO_URL=http://localhost:3000'));
+  assert.ok(dev.includes('-DAPP_ID=MoonbaseBridgeDev') && dev.includes('-DSTUDIO_URL=http://localhost:3000'));
   assert.ok(makensisDefines({ ...base, check: true }).includes('-DEXTRA_ARGS= --port 9773 --no-monitor'));
   assert.ok(makensisDefines({ ...base, check: true }).includes('-DLNK_ARGS=--port 9773 --no-monitor'));
   assert.ok(d.includes('-DLNK_ARGS='));

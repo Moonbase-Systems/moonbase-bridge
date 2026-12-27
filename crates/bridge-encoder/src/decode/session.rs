@@ -17,7 +17,7 @@ use bridge_contract::source_error_code;
 use bridge_platform::{
     AudioFormat, AudioWriter, CapturePath, CpuReason, FilmAction, FilmHold, FilmRun, FilmShared, FramePixels,
     LiveError, LiveSink, LiveStatus, MediaClock, PixelFormat, Plane, Session, SessionFactory, SessionKey, TickHint,
-    VideoFrame, VideoKey, VideoSounds,
+    VideoFrame, VideoKey, VisualSounds,
 };
 
 use super::args::{decode_args_for, streams_loop};
@@ -75,7 +75,7 @@ pub struct VideoSessions {
     ffmpeg: Option<PathBuf>,
     inner: Box<dyn SessionFactory>,
     library: Arc<Library>,
-    sounds: Option<VideoSounds>,
+    sounds: Option<VisualSounds>,
 }
 
 impl std::fmt::Debug for VideoSessions {
@@ -112,7 +112,7 @@ impl VideoSessions {
     /// Decodes the sound of videos whose key asks for it (`VideoKey::sound`) and writes it to the
     /// sinks registered in `sounds`. Without this, every video plays without sound.
     #[must_use]
-    pub fn with_sounds(mut self, sounds: VideoSounds) -> Self {
+    pub fn with_sounds(mut self, sounds: VisualSounds) -> Self {
         self.sounds = Some(sounds);
         self
     }
@@ -124,13 +124,15 @@ impl VideoSessions {
                 "ffmpeg is not installed, so video files are not drawn",
             ));
         };
+        // The scene preview's copy of a film never has anything to do with the mix.
+        let sounds = if key.preview { None } else { self.sounds.clone() };
         let path = self.library.assets.join(&key.sha256);
         if !path.is_file() {
             let error = failure(
                 source_error_code::ASSET_MISSING,
                 "the video file is not in the Bridge cache",
             );
-            tell_the_mix(self.sounds.as_ref(), key, &error);
+            tell_the_mix(sounds.as_ref(), key, &error);
             return Err(error);
         }
         // A reopened source still says why it failed, which would close this session at once.
@@ -145,7 +147,7 @@ impl VideoSessions {
             sink,
             library: Arc::clone(&self.library),
             control: Arc::clone(&control),
-            sounds: self.sounds.clone(),
+            sounds,
             sound_out: Mutex::new(None),
             measurement: Mutex::new(None),
             covered: AtomicBool::new(false),
@@ -174,7 +176,7 @@ impl SessionFactory for VideoSessions {
 
 /// The mix reads the sound of this film and reports a failed decoder to Studio, also when the
 /// renderer sleeps: it hears of the failure on the sink of its sound.
-fn tell_the_mix(sounds: Option<&VideoSounds>, key: &VideoKey, error: &LiveError) {
+fn tell_the_mix(sounds: Option<&VisualSounds>, key: &VideoKey, error: &LiveError) {
     if let Some(target) = sounds.and_then(|sounds| sounds.target(key)) {
         target.sink.set_status(LiveStatus::Failed(error.clone()));
     }
@@ -225,7 +227,8 @@ impl Library {
     /// Where the film of `key` stopped. The sound of the key does not matter: turning it on or off
     /// opens another session of the same film.
     fn position(&self, key: &VideoKey) -> Option<Position> {
-        let film = key.film();
+        // The scene preview's copy starts where the film of Program would go on.
+        let film = key.program().film();
         lock(&self.positions)
             .iter()
             .find(|(other, _)| *other == film)
@@ -233,6 +236,10 @@ impl Library {
     }
 
     fn remember(&self, key: &VideoKey, position: Option<Position>) {
+        // The scene preview's copy never moves the place of a film.
+        if key.preview {
+            return;
+        }
         let key = &key.film();
         let mut positions = lock(&self.positions);
         positions.retain(|(other, _)| other != key);
@@ -392,7 +399,7 @@ struct Player {
     library: Arc<Library>,
     control: Arc<Control>,
     /// Where the sound of this key goes, when the session plays sound at all.
-    sounds: Option<VideoSounds>,
+    sounds: Option<VisualSounds>,
     /// The ring the sound goes into. It stays over runs, like the one of an audio file.
     sound_out: Mutex<Option<SoundOut>>,
     /// The measurement of the loop period that this session runs, if it does. Dropping it ends
@@ -1518,8 +1525,54 @@ fn premultiply(pixels: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use bridge_platform::ColorInfo;
+    use bridge_project::Rate;
 
     use super::*;
+
+    struct Nothing;
+
+    impl SessionFactory for Nothing {
+        fn open(&self, _: &SessionKey, _: LiveSink) -> Result<Box<dyn Session>, LiveError> {
+            Err(failure(source_error_code::UNSUPPORTED, "nothing"))
+        }
+    }
+
+    fn film_key() -> VideoKey {
+        VideoKey {
+            sha256: "ab".repeat(32),
+            start_ms: 0,
+            end_ms: None,
+            looping: false,
+            rate_milli: 1000,
+            fps: Rate::from_fps(30.0),
+            restart_on_activate: false,
+            autoplay: true,
+            sound: true,
+            preview: false,
+        }
+    }
+
+    /// A film enters Program at the same place with the scene preview as without it.
+    #[test]
+    fn the_preview_copy_reads_the_place_of_the_film_and_never_writes_it() {
+        let videos = VideoSessions::new(None, PathBuf::new(), Box::new(Nothing), Arc::default());
+        let library = &videos.library;
+        let at = |seconds| Position {
+            offset: Duration::from_secs(seconds),
+            ended: false,
+        };
+        let preview = film_key().for_preview();
+        assert!(library.position(&preview).is_none());
+        library.remember(&preview, Some(at(9)));
+        assert!(library.position(&film_key()).is_none());
+
+        library.remember(&film_key(), Some(at(3)));
+        let offset = |key: &VideoKey| library.position(key).map(|position| position.offset);
+        assert_eq!(offset(&preview), Some(Duration::from_secs(3)));
+        library.remember(&preview, Some(at(9)));
+        library.remember(&preview, None);
+        assert_eq!(offset(&film_key()), Some(Duration::from_secs(3)));
+    }
 
     #[test]
     #[expect(clippy::float_cmp, reason = "the fade must end at exactly zero")]

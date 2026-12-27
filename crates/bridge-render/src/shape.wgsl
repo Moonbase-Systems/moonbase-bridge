@@ -48,12 +48,6 @@ fn vs_main(@builtin(vertex_index) index: u32) -> Varyings {
     return out;
 }
 
-fn rounded_rect(p: vec2<f32>, size: vec2<f32>, radius: f32) -> f32 {
-    let r = min(radius, min(size.x, size.y) * 0.5);
-    let q = abs(p - size * 0.5) - size * 0.5 + vec2(r);
-    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
-}
-
 fn ellipse(p: vec2<f32>, size: vec2<f32>) -> f32 {
     // First-order distance: the implicit function over its gradient. Exact on the outline.
     let radii = max(size * 0.5, vec2(1e-3));
@@ -133,19 +127,23 @@ fn fill_color(p: vec2<f32>) -> vec4<f32> {
 fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
     let p = in.local;
     var d: f32;
+    // Distance units per pixel.
+    var aa: f32;
     switch shape.mode.x {
         case 1u: {
             d = ellipse(p, shape.size.xy);
+            // The gradient length, not fwidth: fwidth doubles on diagonals.
+            aa = max(length(vec2(dpdx(d), dpdy(d))), 1e-4);
         }
         case 2u: {
             d = triangle(p, shape.size.xy);
+            aa = max(length(vec2(dpdx(d), dpdy(d))), 1e-4);
         }
         default: {
             d = rounded_rect(p, shape.size.xy, shape.size.z);
+            aa = rounded_rect_aa(p, shape.size.xy, shape.size.z);
         }
     }
-    // Pixels per distance unit. The gradient length, not fwidth: fwidth doubles on diagonals.
-    let aa = max(length(vec2(dpdx(d), dpdy(d))), 1e-4);
     let fill_cover = clamp(0.5 - d / aa, 0.0, 1.0);
     var color = fill_color(p) * fill_cover;
     let stroke_width = shape.size.w;

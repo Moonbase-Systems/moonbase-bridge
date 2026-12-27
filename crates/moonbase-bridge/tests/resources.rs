@@ -10,7 +10,7 @@ const ICO: &[u8] = include_bytes!("../../../packaging/icons/moonbase-bridge.ico"
 fn info() -> VersionInfo<'static> {
     VersionInfo {
         version: [1, 2, 3, 0],
-        description: "MoonBase Bridge",
+        description: "Moonbase Bridge",
         company: "Moonbase Systems",
         original_filename: "moonbase-bridge.exe",
         copyright: "MIT OR Apache-2.0",
@@ -143,8 +143,8 @@ fn version_info_lengths_and_keys() {
         assert_eq!(s.value_len, words.len(), "value length in words with the terminator");
         String::from_utf16(&words[..words.len() - 1]).expect("utf16")
     };
-    assert_eq!(text("FileDescription"), "MoonBase Bridge");
-    assert_eq!(text("ProductName"), "MoonBase Bridge");
+    assert_eq!(text("FileDescription"), "Moonbase Bridge");
+    assert_eq!(text("ProductName"), "Moonbase Bridge");
     assert_eq!(text("CompanyName"), "Moonbase Systems");
     assert_eq!(text("FileVersion"), "1.2.3.0");
     assert_eq!(text("OriginalFilename"), "moonbase-bridge.exe");

@@ -1,4 +1,4 @@
-//! The automatic director of MoonBase Bridge.
+//! The automatic director of Moonbase Bridge.
 //!
 //! Analyses read what the machine knows (today the microphone levels) and make signals. Rules
 //! turn the live signals into a score for each scene the operator made available. The decision
@@ -36,4 +36,6 @@ pub use runner::{
 };
 pub use signal::{Observation, SignalBoard};
 pub use speaker::{CROSSTALK_DB, SIGNAL_TTL_MS, SPEAKER, SpeakerAnalyzer};
-pub use stage::{CandidateScene, Limits, MAX_WATCHED_CAMERAS, Microphone, Shot, Stage, StageCamera, WatchedCamera};
+pub use stage::{
+    CandidateScene, Limits, MAX_WATCHED_CAMERAS, Microphone, SceneKeys, Shot, Stage, StageCamera, WatchedCamera,
+};

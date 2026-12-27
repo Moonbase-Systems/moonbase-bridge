@@ -80,7 +80,7 @@ fn fetch(url: &str, limit: u64) -> (Result<crate::api::Head, FetchError>, Vec<u8
         stall_timeout: Duration::from_secs(10),
     };
     let headers = [
-        ("User-Agent", "MoonBase-Test/1".to_owned()),
+        ("User-Agent", "Moonbase-Test/1".to_owned()),
         ("Accept", "application/json".to_owned()),
     ];
     let result = client.get(&Request { url, headers: &headers }, &mut body, limit, &mut |n| {

@@ -10,7 +10,7 @@ use bridge_contract::ProjectBlob;
 use bridge_encoder::{Rate, VideoSessions};
 use bridge_platform::{
     AudioSink, FramePixels, LiveError, LiveSink, LiveStatus, Session, SessionFactory, SessionKey, SourceManager,
-    TickHint, VideoKey, VideoSounds,
+    TickHint, VideoKey, VisualSounds,
 };
 use bridge_project::Project;
 use bridge_render::{Compositor, Frame, Gpu, Size, layout};
@@ -283,7 +283,7 @@ fn flash_to_beep(ffmpeg: &Path, sound_seconds: f64, loops: usize) -> Option<Vec<
     let dir = tempfile::tempdir().expect("dir");
     let digest = "b".repeat(64);
     flash_and_beep(ffmpeg, dir.path(), &digest, sound_seconds)?;
-    let sounds = VideoSounds::default();
+    let sounds = VisualSounds::default();
     let sessions = VideoSessions::new(
         Some(ffmpeg.to_owned()),
         dir.path().to_owned(),
@@ -302,9 +302,10 @@ fn flash_to_beep(ffmpeg: &Path, sound_seconds: f64, loops: usize) -> Option<Vec<
         restart_on_activate: false,
         autoplay: true,
         sound: true,
+        preview: false,
     };
     let (sink, live) = AudioSink::new();
-    let _attachment = sounds.attach(key.clone(), sink);
+    let _attachment = sounds.attach(SessionKey::Video(key.clone()), sink);
     let video = manager.acquire(SessionKey::Video(key));
     manager.sweep(Instant::now());
     let source = video.source();

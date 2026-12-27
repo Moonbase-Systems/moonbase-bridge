@@ -1,6 +1,6 @@
 # Etap 11: instalator Windows
 
-Plan: `plans-stage10/installer-plan.md` (poza repozytorium). Decyzja techniczna: ADR-015 w [decisions.md](./decisions.md).
+Decyzja techniczna: ADR-015 w [decisions.md](./decisions.md).
 
 ## Decyzje
 
@@ -12,26 +12,39 @@ Plan: `plans-stage10/installer-plan.md` (poza repozytorium). Decyzja techniczna:
   - po instalacji: uruchom Bridge i otwórz Studio (włączone),
   - bez strony z licencją,
   - zip zostaje obok instalatora,
-  - domyślne ikony NSIS,
+  - domyślne ikony NSIS (od 0.3.0 ikona Bridge),
   - pierwsza wersja z instalatorem: 0.1.1,
   - wydawca: Moonbase Systems.
 
 ## Co robi instalator
 
-- Kopiuje pliki z paczki do `%LOCALAPPDATA%\Programs\MoonBase Bridge`.
+- Kopiuje pliki z paczki do `%LOCALAPPDATA%\Programs\Moonbase Bridge`.
 - Zapisuje wpis odinstalowania w `HKCU`, skróty w menu Start (Bridge, zatrzymanie Bridge, Studio), a na życzenie skrót na pulpicie i autostart.
 - Przy aktualizacji zamyka Bridge z tego samego folderu. Strumień się przerywa, dane zostają.
 - Odinstalowanie usuwa program. Dane (logi, zasoby) zostają, chyba że wybierzesz ich usunięcie lub podasz `/PURGE`. Nagrania zostają zawsze.
 - Teksty po polsku lub angielsku, zależnie od języka Windows.
 
+## Przełączniki i kody wyjścia
+
+| Przełącznik | Działanie |
+| --- | --- |
+| `/S` | Cicha instalacja |
+| `/DESKTOP=0` lub `1`, `/AUTOSTART=0` lub `1` | Skrót na pulpicie, uruchamianie z Windows |
+| `/LAUNCH=1`, `/WAITPID=<pid>` | Dla aktualizacji z zasobnika ([stage-11-tray.md](./stage-11-tray.md)) |
+| `/D=<folder>` | Folder; musi być ostatni i bez cudzysłowu |
+| `/PURGE` (odinstalowanie) | Usuwa też dane |
+
+Kody wyjścia: 3 – działający Bridge nie dał się zamknąć, 4 – Windows starszy niż 10 albo nie x64, 5 – zły folder przy cichej instalacji. Drugi instalator uruchomiony w tym samym czasie sam się kończy. Źródło: `packaging/windows/installer/installer.nsi`.
+
 ## Jak jest budowany i sprawdzany
 
 - `just installer-win <adres Studio>` buduje `setup.exe` i `.sha256` w `target/package` z najnowszego zipa. Potrzebne: `sudo apt-get install -y nsis=3.09-4ubuntu1 7zip`.
 - Budowanie sprawdza paczkę, wersję NSIS i skrót stuba. Potem `tools/check-installer.mjs` otwiera gotowy plik i porównuje jego zawartość z zipem bajt po bajcie.
-- `just installer-check-win <adres Studio>` buduje wariant testowy i uruchamia go na Windowsie (`tools/installer-check-win.mjs`, porty 9773 i 9873, folder `%LOCALAPPDATA%\MoonBase\Bridge\installer-check`). Nie dotyka Bridge właściciela na porcie 9473.
+- `just installer-check-win <adres Studio>` buduje wariant testowy i uruchamia go na Windowsie (`tools/installer-check-win.mjs`, porty 9773 i 9873, folder `%LOCALAPPDATA%\Moonbase\Bridge\installer-check`). Nie dotyka Bridge właściciela na porcie 9473.
 - `release.yaml`: zadanie `package` na `ubuntu-24.04` buduje instalator, zadanie `smoke` instaluje go, aktualizuje i usuwa z tożsamością wydania (`--identity release --purge`), szkic wydania dostaje `setup.exe` i `.sha256`.
 - `ci.yaml`: testy narzędzi na Linuksie budują prawdziwy instalator przy każdym PR.
 - Cały lokalny przebieg: `just package-win URL && just installer-win URL && just smoke-win URL && just installer-check-win URL`.
+- **Studio zależy od nazw w wydaniu.** Przycisk „Pobierz Bridge” w Studio czyta najnowsze opublikowane wydanie z GitHuba. Tag musi mieć postać `vX.Y.Z`, a instalator musi się nazywać dokładnie `moonbase-bridge-<wersja>-windows-x64-setup.exe`. Przy innej nazwie przycisk prowadzi tylko do strony wydania.
 
 ## Wyniki
 
@@ -45,18 +58,18 @@ Plan: `plans-stage10/installer-plan.md` (poza repozytorium). Decyzja techniczna:
 - SmartScreen na pobranym pliku.
 - Kody wyjścia 3, 4 i 5.
 - Windows 10 i ARM64.
-- Tożsamość wydania (tylko w CI, przy pierwszym tagu).
+- Tożsamość wydania w automacie: zadanie `smoke` w `release.yaml` jeszcze nie ruszyło, bo workflow pada wcześniej.
 - Czy zgoda na kamerę pyta ponownie dla nowej ścieżki.
 
 ## Decyzje właściciela, które zostały
 
-- Ikona.
+- Ostateczna ikona (obecna jest zastępcza, kształty z favicony Studio).
 - Wysłanie pliku do VirusTotal.
 - Podpis kodu.
 
 ## Uwaga dla komputera deweloperskiego
 
-Usunięcie danych przy odinstalowaniu (`/PURGE` albo zaznaczona opcja) kasuje cały `%LOCALAPPDATA%\MoonBase\Bridge`, także foldery `dev`, `av-check` i `package-check`. Na komputerze deweloperskim odinstalowuj bez usuwania danych.
+Usunięcie danych przy odinstalowaniu (`/PURGE` albo zaznaczona opcja) kasuje cały `%LOCALAPPDATA%\Moonbase\Bridge`, także foldery `dev`, `av-check` i `package-check`. Na komputerze deweloperskim odinstalowuj bez usuwania danych.
 
 ## Wydanie 0.1.1 (21 grudnia 2026)
 

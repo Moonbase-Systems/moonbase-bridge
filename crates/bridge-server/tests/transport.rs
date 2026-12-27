@@ -3,21 +3,23 @@
 use std::fmt::Write as _;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bridge_contract::{
     AudioLevels, CLOSE_CONTRACT_MISMATCH, CONTRACT_VERSION, ChannelLevel, ClientFrame, ClientHello, ClientInfo,
-    DevicePlatform, DevicesChanged, Empty, ErrorCode, LevelReading, MAX_FRAME_BYTES, ServerFrame, SessionState,
-    Version,
+    DevicePlatform, DevicesChanged, Empty, ErrorCode, LevelReading, MAX_FRAME_BYTES, PreviewSetScene, SceneId,
+    ServerFrame, SessionState, Version,
 };
-use bridge_server::{Application, AssetStore, BindError, Config, Connections, Publisher, Server, Snapshot};
+use bridge_server::{
+    Application, AssetStore, BindError, Config, ConnectionId, Connections, Publisher, SceneChoice, Server, Snapshot,
+};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -44,6 +46,8 @@ struct ProbeState {
     release: Notify,
     /// Set by a test: `snapshot` publishes an event, as an output report racing a new client would.
     publish_on_snapshot: std::sync::Mutex<Option<Publisher>>,
+    /// Set by a test: `preview.setScene` goes here, per connection.
+    scene_choice: OnceLock<SceneChoice>,
 }
 
 impl Probe {
@@ -57,6 +61,7 @@ impl Probe {
                 entered: Notify::new(),
                 release: Notify::new(),
                 publish_on_snapshot: std::sync::Mutex::new(None),
+                scene_choice: OnceLock::new(),
             }),
         }
     }
@@ -102,6 +107,26 @@ impl Application for Probe {
             });
         }
         std::future::ready(snapshot)
+    }
+
+    async fn handle_from(
+        &self,
+        connection: ConnectionId,
+        command: ClientFrame,
+    ) -> Result<(), bridge_contract::ErrorPayload> {
+        if let ClientFrame::PreviewSetScene { payload, .. } = &command
+            && let Some(choice) = self.inner.scene_choice.get()
+        {
+            choice.set(connection, payload.scene_id.clone());
+            return Ok(());
+        }
+        self.handle(command).await
+    }
+
+    fn disconnected(&self, connection: ConnectionId) {
+        if let Some(choice) = self.inner.scene_choice.get() {
+            choice.set(connection, None);
+        }
     }
 
     async fn handle(&self, _command: ClientFrame) -> Result<(), bridge_contract::ErrorPayload> {
@@ -182,13 +207,16 @@ fn test_config(port: u16) -> Config {
         bridge_version: VERSION.to_owned(),
         assets: None,
         preview: None,
+        scene_preview: None,
         source_previews: None,
+        late_features: bridge_server::LateFeatures::default(),
         capabilities: bridge_contract::Capabilities {
             device_platform: DevicePlatform::None,
             encoders: Vec::new(),
             features: Vec::new(),
             project_format_versions: Vec::new(),
             renderer: None,
+            effects: Vec::new(),
         },
     }
 }
@@ -393,7 +421,9 @@ fn assert_error(frame: ServerFrame, id: Option<&str>, code: ErrorCode) {
 struct HttpResponse {
     status: u16,
     headers: Vec<(String, String)>,
+    /// Empty when the body is not text.
     body: String,
+    bytes: Vec<u8>,
 }
 
 impl HttpResponse {
@@ -426,14 +456,18 @@ async fn http_body(addr: SocketAddr, method: &str, path: &str, headers: &[(&str,
     // The server may answer before reading the whole body (`413`); a refused write is fine.
     let _ = stream.write_all(body).await;
     let mut raw = Vec::new();
-    timeout(Duration::from_secs(2), stream.read_to_end(&mut raw))
+    // A still of a closed source takes 2 seconds to give up.
+    timeout(Duration::from_secs(5), stream.read_to_end(&mut raw))
         .await
         .expect("http response")
         .expect("read");
-    let text = String::from_utf8(raw).expect("utf-8");
-    let (head, body) = text
-        .split_once("\r\n\r\n")
-        .unwrap_or_else(|| panic!("no header end: {text}"));
+    let end = raw
+        .windows(4)
+        .position(|four| four == b"\r\n\r\n")
+        .unwrap_or_else(|| panic!("no header end: {}", String::from_utf8_lossy(&raw)));
+    let bytes = raw.split_off(end + 4);
+    raw.truncate(end);
+    let head = String::from_utf8(raw).expect("utf-8");
     let mut lines = head.lines();
     let status_line = lines.next().expect("status");
     let status = status_line
@@ -451,7 +485,8 @@ async fn http_body(addr: SocketAddr, method: &str, path: &str, headers: &[(&str,
     HttpResponse {
         status,
         headers,
-        body: body.to_owned(),
+        body: String::from_utf8(bytes.clone()).unwrap_or_default(),
+        bytes,
     }
 }
 
@@ -616,6 +651,25 @@ async fn different_major_closes_with_4001() {
     assert_eq!(running.probe.snapshots(), 0);
 }
 
+/// The browser engine of Linux may arrive while Bridge runs.
+#[tokio::test]
+async fn a_late_feature_is_in_the_hello_of_later_connections() {
+    let config = test_config(0);
+    let late = config.late_features.clone();
+    let running = start_with(config).await;
+    let mut before = open(running.addr, None).await;
+    late.add("browser_source");
+    late.add("browser_source");
+    let mut after = connect(running.addr, None).await.expect("connect");
+    let ServerFrame::BridgeHello { payload } = expect_frame(&mut after).await else {
+        panic!("expected bridge.hello");
+    };
+    assert_eq!(payload.capabilities.features, ["browser_source"]);
+    // The connection that was there goes on.
+    send_text(&mut before, "not-json").await;
+    assert_error(expect_frame(&mut before).await, None, ErrorCode::InvalidFrame);
+}
+
 #[tokio::test]
 async fn malformed_frames_do_not_drop_the_socket() {
     let running = start().await;
@@ -713,6 +767,60 @@ async fn one_client_disconnect_does_not_call_handle_or_change_the_snapshot() {
 
     let health = http(running.addr, "GET", "/health", &[]).await;
     assert_eq!(health.status, 200);
+}
+
+#[tokio::test]
+async fn the_preview_scene_is_kept_per_connection_and_leaves_with_it() {
+    async fn choose(socket: &mut Ws, scene: Option<&str>) {
+        send_client(
+            socket,
+            &ClientFrame::PreviewSetScene {
+                id: "c-preview".into(),
+                payload: PreviewSetScene {
+                    scene_id: scene.map(SceneId::from),
+                },
+            },
+        )
+        .await;
+        match expect_frame(socket).await {
+            ServerFrame::Ack { id, .. } => assert_eq!(id.0, "c-preview"),
+            other => panic!("expected ack, got {other:?}"),
+        }
+    }
+
+    let running = start().await;
+    let (drawn, mut seen) = watch::channel(None);
+    assert!(running.probe.inner.scene_choice.set(SceneChoice::new(drawn)).is_ok());
+    let mut first = open(running.addr, None).await;
+    let mut second = open(running.addr, None).await;
+    send_hello(&mut first, "c-first", CONTRACT_VERSION.minor).await;
+    send_hello(&mut second, "c-second", CONTRACT_VERSION.minor).await;
+    let _ = read_frames(&mut first, 4).await;
+    let _ = read_frames(&mut second, 4).await;
+
+    choose(&mut first, Some("a")).await;
+    choose(&mut second, None).await;
+    assert_eq!(*seen.borrow(), Some(SceneId::from("a")));
+    choose(&mut second, Some("b")).await;
+    assert_eq!(*seen.borrow_and_update(), Some(SceneId::from("b")));
+
+    second.send(Message::Close(None)).await.expect("close");
+    drop(second);
+    timeout(
+        Duration::from_secs(2),
+        seen.wait_for(|scene| *scene == Some(SceneId::from("a"))),
+    )
+    .await
+    .expect("the wish of the closed socket is gone")
+    .expect("open");
+
+    // A socket that vanishes without a close frame counts too.
+    drop(first);
+    timeout(Duration::from_secs(2), seen.wait_for(Option::is_none))
+        .await
+        .expect("no wishes left")
+        .expect("open");
+    assert_eq!(running.probe.handles(), 0);
 }
 
 #[tokio::test]
@@ -1006,6 +1114,82 @@ async fn program_preview_is_missing_without_a_renderer() {
     assert_eq!(http(running.addr, "GET", "/program.mjpeg", &[]).await.status, 404);
 }
 
+/// Records the width each client asked the renderer for.
+struct RecordingPreview {
+    frame: Arc<bridge_server::PreviewPixels>,
+    widths: Arc<std::sync::Mutex<Vec<u32>>>,
+}
+
+impl bridge_server::ProgramPreview for RecordingPreview {
+    fn watch(&self, width: u32) -> Box<dyn bridge_server::PreviewWatch> {
+        self.widths.lock().expect("widths").push(width);
+        Box::new(CountingWatch {
+            frame: Arc::clone(&self.frame),
+            open: Arc::new(AtomicUsize::new(1)),
+        })
+    }
+}
+
+#[tokio::test]
+async fn the_scene_preview_clamps_what_a_client_asks_for() {
+    let widths = Arc::<std::sync::Mutex<Vec<u32>>>::default();
+    let preview = Arc::new(RecordingPreview {
+        frame: Arc::new(bridge_server::PreviewPixels::memory(
+            64,
+            32,
+            [0, 0, 255, 255].repeat(64 * 32),
+        )),
+        widths: Arc::clone(&widths),
+    });
+    let mut config = test_config(0);
+    config.scene_preview = Some(bridge_server::PreviewSource(preview));
+    let running = start_with(config).await;
+
+    let mut stream = TcpStream::connect(running.addr).await.expect("tcp");
+    let request = format!(
+        "GET /preview.mjpeg?fps=15&width=5000 HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        running.addr
+    );
+    let began = tokio::time::Instant::now();
+    stream.write_all(request.as_bytes()).await.expect("write");
+    let mut raw = Vec::new();
+    let mut buf = [0; 8192];
+    while raw.windows(2).filter(|pair| pair == b"\xff\xd8").count() < 4 {
+        let n = timeout(Duration::from_secs(3), stream.read(&mut buf))
+            .await
+            .expect("read")
+            .expect("read");
+        assert_ne!(n, 0, "the stream ended");
+        raw.extend_from_slice(&buf[..n]);
+    }
+    // Four pictures at 10 a second take 0.4 s; at the 15 asked for they would take 0.27 s.
+    assert!(began.elapsed() >= Duration::from_millis(350), "{:?}", began.elapsed());
+    assert_eq!(*widths.lock().expect("widths"), [640]);
+    let image = image::load_from_memory(jpeg_after_boundary(&raw))
+        .expect("jpeg")
+        .to_rgb8();
+    assert_eq!((image.width(), image.height()), (640, 320));
+}
+
+#[tokio::test]
+async fn the_scene_preview_is_missing_without_the_feature() {
+    let running = start().await;
+    assert_eq!(http(running.addr, "GET", "/preview.mjpeg", &[]).await.status, 404);
+}
+
+#[tokio::test]
+async fn the_scene_preview_refuses_a_foreign_origin() {
+    let running = start().await;
+    let response = http(
+        running.addr,
+        "GET",
+        "/preview.mjpeg",
+        &[("Origin", "https://evil.example")],
+    )
+    .await;
+    assert_eq!(response.status, 403);
+}
+
 /// Source previews with a limit of `limit` clients and frames that count up.
 struct CountingSources {
     open: Arc<AtomicUsize>,
@@ -1060,6 +1244,40 @@ impl bridge_server::SourcePreviews for CountingSources {
             open: Arc::clone(&self.open),
             asked: Arc::clone(&self.asked),
         }))
+    }
+
+    fn still(&self, source_id: &str, _width: u32) -> Option<Box<dyn bridge_server::SourceWatch>> {
+        match source_id {
+            "known" => Some(Box::new(StillWatch(Some(7)))),
+            "closed" => Some(Box::new(StillWatch(None))),
+            _ => None,
+        }
+    }
+}
+
+/// A source that does not change: a wide picture, red in its middle square and blue beside it.
+/// `None` is a source that never gives a frame.
+struct StillWatch(Option<u64>);
+
+impl bridge_server::SourceWatch for StillWatch {
+    fn newest(&self) -> Option<u64> {
+        self.0
+    }
+
+    fn latest(&self, width: u32) -> Option<(u64, bridge_server::PreviewPixels)> {
+        let height = width * 9 / 16;
+        let margin = (width - height) / 2;
+        let rgba = (0..height)
+            .flat_map(|_| 0..width)
+            .flat_map(|x| {
+                if (margin..width - margin).contains(&x) {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                }
+            })
+            .collect();
+        Some((self.0?, bridge_server::PreviewPixels::memory(width, height, rgba)))
     }
 }
 
@@ -1169,6 +1387,43 @@ async fn an_unknown_source_is_404_and_a_ninth_preview_is_503_with_retry_after() 
     assert_eq!(busy.status, 503);
     assert_eq!(busy.header("retry-after"), Some("1"));
     drop(first);
+}
+
+#[tokio::test]
+async fn a_still_is_the_middle_square_and_takes_no_preview_place() {
+    let (config, open, _, _) = source_config(1);
+    let running = start_with(config).await;
+    let _stream = open_source_stream(running.addr, "/sources/known.mjpeg").await;
+    while open.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for (path, side) in [
+        ("/sources/known.jpg", 128),
+        ("/sources/known.jpg?size=96", 96),
+        ("/sources/known.jpg?size=1", 64),
+        ("/sources/known.jpg?size=9999", 512),
+    ] {
+        let response = http(running.addr, "GET", path, &[]).await;
+        assert_eq!(response.status, 200, "{path}");
+        assert_eq!(response.header("content-type"), Some("image/jpeg"));
+        assert_eq!(response.header("cache-control"), Some("no-store"));
+        let picture = image::load_from_memory(&response.bytes).expect("jpeg").into_rgb8();
+        assert_eq!(picture.dimensions(), (side, side), "{path}");
+        for (x, y) in [(2, 2), (side / 2, side / 2), (side - 3, side - 3)] {
+            let [red, _, blue] = picture.get_pixel(x, y).0;
+            assert!(red > 200 && blue < 60, "{path}: {red} {blue} at {x}, {y}");
+        }
+    }
+    assert_eq!(http(running.addr, "GET", "/sources/other.jpg", &[]).await.status, 404);
+}
+
+#[tokio::test]
+async fn a_still_of_a_source_without_a_picture_is_503() {
+    let (config, _, _, _) = source_config(1);
+    let running = start_with(config).await;
+    let response = http(running.addr, "GET", "/sources/closed.jpg", &[]).await;
+    assert_eq!(response.status, 503);
+    assert_eq!(response.header("retry-after"), Some("1"));
 }
 
 #[tokio::test]
@@ -1342,6 +1597,7 @@ async fn a_foreign_host_name_is_refused() {
         ("POST", "/assets/missing"),
         ("GET", "/assets/missing"),
         ("GET", "/program.mjpeg"),
+        ("GET", "/preview.mjpeg"),
         ("GET", "/sources/x.mjpeg"),
         ("OPTIONS", "/health"),
     ];

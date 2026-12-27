@@ -1,16 +1,73 @@
 # Linux: plan implementacji
 
-Plan kroku H z [stage-8-devices.md](./stage-8-devices.md), przesuniętego na koniec (decyzja operatora z 12 grudnia 2026). Cel: Bridge na Linuksie przechwytuje ekran, okno i kamery take jak na Windows. Document zbiera wszystko, co trzeba wiedzieć, żeby zrobić to szybko, bez ponownego rozpoznania kodu.
+Cel: Bridge na Linuksie robi to samo co na Windows (ADR-001). Plan obejmuje całość: kamery, ekran i okna, dźwięk, realizatora, zasobnik, skróty, paczkę i strony internetowe.
 
-Stan kodu, na którym plan stoi: gałąź `feature/devices-cameras` po krokach D–J, G i animacjach (`f7867d7` w Bridge). Gdy kod się zmieni, sprawdź punkty styku z rozdziału „Gdzie wpiąć”.
+**Stan na 25 grudnia 2026:** zakres potwierdzony przez właściciela („wszystkie punkty”). Części L0–L7 są zrobione i mają testy automatyczne. Na prawdziwym Linuksie sprawdza Mateusz według [linux-trial.md](./linux-trial.md).
 
-## W skrócie
+## Części i kolejność
 
-- Około 3 dni, w czterech częściach (H1–H4). H1 i H4 da się sprawdzić w WSL i CI. H2 i H3 tylko na Linuksie z pulpitem.
-- Kamery przez crate `v4l` 0.14, nie `nokhwa`.
-- Ekran i okno przez portal ScreenCast (`ashpd`) i PipeWire (`pipewire`). Klatki tylko w pamięci, bez DMA-BUF.
-- Token przywrócenia trzyma Bridge, nie document (do potwierdzenia, pytanie 1).
-- Przed startem w WSL: `sudo apt install libclang-dev`.
+| Część | Zakres | Zależy od | Bez pulpitu sprawdzi się |
+| --- | --- | --- | --- |
+| L0 | Zależności, CI, moduł `src/linux/`, cechy zamiast `cfg!(windows)` | | wszystko |
+| L1 | Kamery V4L2: lista, sesja, podgląd (STU-65) | L0 | lista, konwersje, błędy |
+| L2 | Ekran i okna: portal i PipeWire, `screen.pick`, przycisk w Studio (STU-66) | L0 | tokeny, stany z atrapą portalu, strumień z prywatnego PipeWire |
+| L3 | Dźwięk: lista, mikrofony, dźwięk systemu, odsłuch | L0 | całość na prywatnym PipeWire z wirtualnymi węzłami |
+| L4 | Realizator, `mixer.set`, dźwięk filmów i nakładek | L3 | cechy i testy miksu |
+| L5 | Zasobnik, skróty globalne, autostart, folder nagrań, karta VA-API | L0 | model menu, wybór karty |
+| L6 | Paczka, wydanie, link w Studio | L1–L5 | instalacja i odinstalowanie w katalogu tymczasowym |
+| L7 | Strony internetowe w osobnym procesie | L6 | całość na renderze programowym |
+
+L1, L2 i L3 używają innych plików i mogą iść równolegle po L0. Wspólne są tylko `lib.rs`, `linux/mod.rs` i `main.rs`: L0 zakłada w nich puste miejsca. L7 jest ostatnie, bo jest największe i niczego nie blokuje: pierwsze wydanie może wyjść bez niego.
+
+## Decyzje dla nowych części
+
+Rozdziały od „Zanim zaczniesz” do „Sprawdzenie” opisują L0–L2 (dawne H1–H4) i pozostają w mocy z poprawkami:
+
+- Kontrakt `dev` jest już 1.21, więc `screen.pick` wchodzi w **1.22**.
+- Libclang z WSL (`libclang1-18`) wystarcza, `libclang-dev` jest potrzebne tylko w CI. Sprawdzone 25 grudnia 2026: `ashpd` 0.14.3, `pipewire` 0.10.1, `v4l` 0.14.0 i `ksni` 0.3.9 budują się na Ubuntu 24.04. `set_timeout` w `v4l` istnieje.
+- Pytania 1, 3, 5, 6 i 7 z końca planu są przyjęte zgodnie z zaleceniem. Pytanie 2: testuje Mateusz. Pytanie 4: lista audio wchodzi w L3.
+
+### L3: dźwięk
+
+- **Odstępstwo od planu:** każda sesja, wyjście i lista urządzeń ma własne połączenie z PipeWire i własny wątek, zamiast jednego wspólnego. Awaria albo restart demona dotyczy wtedy jednego miejsca. Własne strumienie Bridge rozpoznaje po znaczniku instancji i numerze procesu, nie po połączeniu.
+- Urządzenie to `node.name`. Wejścia: `Audio/Source`, wyjścia: `Audio/Sink`, domyślne z metadanych `default`.
+- Mikrofon: strumień z `target.object`, F32, natywna liczba kanałów, do istniejącego `AudioSink`. Czas pakietu z `pw_stream_get_time_n`, przeliczony na `MediaClock`.
+- Odsłuch: implementacja `AudioOutputFactory`. `OutputFeed::fill` już dziś nie alokuje i nie blokuje, więc może działać w wątku czasu rzeczywistego PipeWire.
+- **Dźwięk systemu bez odsłuchu Bridge:** własny węzeł przechwytywania, do którego Bridge łączy porty każdego strumienia `Stream/Output/Audio` poza strumieniami własnego procesu. Nowe strumienie dochodzą z rejestru. To odpowiednik „process loopback z wykluczeniem” z Windows.
+- **Zapas:** monitor domyślnego ujścia (`stream.capture.sink`). Wtedy Bridge ustawia `LoopbackState`, a mikser już dziś trzyma dźwięk systemu z dala od odsłuchu.
+- Priorytet: PipeWire sam daje go swoim wątkom przez rtkit. Wątek miksera próbuje tego samego, a bez zgody systemu działa dalej.
+
+### L4: realizator
+
+Bez nowego kodu realizatora. Warunek `cfg!(windows)` w `AudioSetup::new` (`main.rs`) zamienia się na pytanie do platformy, czy dźwięk działa. Od niego zależą `audio_mix`, `mixer_control`, `audio_monitor`, `director`, `system_audio`, `visual_audio` i `overlay_sounds`. Testy z `cfg!(windows)` dostają ten sam warunek.
+
+### L5: pulpit
+
+- **Zasobnik:** `ksni` (StatusNotifierItem), czysty Rust przez D-Bus. Model menu, teksty i kontroler w `bridge-tray` są wspólne. GNOME pokazuje ikonę tylko z rozszerzeniem AppIndicator, więc brak zasobnika nie jest błędem.
+- **Aktualizacja:** tylko informacja i otwarcie strony wydania. `UpdateView::Available { install: false }` już to obsługuje.
+- **Skróty globalne:** portal GlobalShortcuts (`ashpd`). Działa w KDE Plasma i w GNOME od 48. Klawisze przydziela użytkownik w oknie systemu, więc wynik `set` mówi, które skróty system przyjął. Bez portalu cecha nie jest ogłaszana.
+- **Folder nagrań:** `xdg-open` na istniejącym folderze, z tymi samymi kontrolami co na Windows.
+- **VA-API:** próba kodowania na każdym `/dev/dri/renderD*`, pierwszy działający zostaje. Dziś `renderD128` jest wpisany na stałe w `encoders.rs`.
+
+### L6: paczka
+
+- `moonbase-bridge-{wersja}-linux-{x64,arm64}.tar.gz` ze skryptem `install.sh`: instalacja do `~/.local` bez praw administratora, skrót w menu, ikona i jednostka `systemd --user`. Ten sam skrypt odinstalowuje. Działa tak samo na Arch, Fedorze i Ubuntu.
+- `ffmpeg` pochodzi z systemu (ADR-003), a skrypt mówi, gdy go brakuje.
+- Budowanie na Ubuntu 24.04, więc potrzebny jest glibc 2.39 (Ubuntu 24.04, Fedora 40, Debian 13 i nowsze).
+- Informacje o licencjach z `tools/notices.mjs` obejmują też drzewo zależności Linuksa.
+- Studio: `bridge-release.ts` i `bridge-download.ts` znają dziś tylko `windows-x64-setup.exe`. Dostają paczki dla Linuksa.
+
+### L7: strony internetowe
+
+- **CEF**, crate `cef` (Apache-2.0 albo MIT). Ma obraz poza ekranem i dźwięk strony. WebKitGTK jest związany z widżetami GTK, a drogi do obrazu poza ekranem nie potwierdzono.
+- **Osobny proces** `moonbase-bridge-browser`. Awaria silnika nie kończy transmisji (ryzyko opisane w ADR-014), a CEF i tak potrzebuje własnego programu dla procesów potomnych.
+- Klatki idą przez pamięć współdzieloną (`memfd`), polecenia i zdarzenia przez gniazdo Unix. Po stronie Bridge to zwykła sesja `Cpu(DeviceMemory)`.
+- **Silnik pobiera się na żądanie** przez `bridge-modules`, jak pakiet twarzy: przypięty adres, rozmiar i SHA-256. Paczka Bridge nie rośnie o silnik.
+- Zasady dla stron z `stage-10-browser.md` obowiązują w całości i są testowane pojedynczo. Limity stron i pikseli są już wspólne (`browser.rs`).
+- Ograniczenia: standardowe buildy CEF nie odtwarzają H.264 ani AAC. Ktoś musi śledzić wydania Chromium i podnosić przypiętą wersję.
+- Wymaga nowego ADR, bo ADR-014 na razie odrzuca CEF.
+
+**Zrobione 25 grudnia 2026** ([ADR-022](./decisions.md), [stage-10-browser.md](./stage-10-browser.md#on-linux)). Pakiet `browser` to 340 MB do pobrania i 330 MB na dysku, tylko x64. Strona nie ma WebGL. Jej dźwięk jest w miksie od 26 grudnia ([ADR-024](./decisions.md)). Zostaje: przycisk w Studio, który pobiera pakiet `browser`, i próba na Ubuntu, które domyślnie nie pozwala na piaskownicę silnika.
 
 ## Zanim zaczniesz
 
@@ -51,11 +108,11 @@ Portal daje token, który działa raz. Każde `Start` zwraca nowy. Gdyby token b
 
 - byłby nieaktualny po każdym otwarciu sesji przez Bridge, także bez połączonego Studio;
 - dwie sesje tego samego ekranu (z kursorem i bez) walczyłyby o jeden token;
-- document zmienia tylko Studio, a token zmienia Bridge.
+- dokument zmienia tylko Studio, a token zmienia Bridge.
 
-Katalog opcji Studio (`.ai/docs/ustawienia-dostepnosc.md:130`) już mówi „Token portalu należy do Bridge na Linuxie”. Document trzyma stały `displayId = "portal:<32 znaki hex>"`, a Bridge mapuje go na najnowszy token w pliku z prawami 0600. Wyłączona opcja `restoreToken` w Studio znika. Zapisać w `decisions.md`.
+Katalog opcji Studio (`.ai/docs/ustawienia-dostepnosc.md:130`) już mówi „Token portalu należy do Bridge na Linuxie”. Dokument trzyma stały `displayId = "portal:<32 znaki hex>"`, a Bridge mapuje go na najnowszy token w pliku z prawami 0600. Wyłączona opcja `restoreToken` w Studio znika. Zapisać w `decisions.md`.
 
-To zmienia text kroku H („Studio zapisuje token w `restoreToken`”), więc wymaga zgody operatora przed implementacją.
+To zmienia tekst kroku H („Studio zapisuje token w `restoreToken`”), więc wymaga zgody operatora przed implementacją.
 
 ## Zależności
 
@@ -107,8 +164,8 @@ cargo tree -p bridge-platform --target x86_64-pc-windows-msvc | grep -E 'pipewir
    - `system_sessions_with(slot)` na Linuksie zwraca `linux::LinuxSessions::shared()` i ignoruje `slot`.
    - `NoSessions` dostaje `cfg(not(any(windows, target_os = "linux")))`.
    - `device_platform()` na Linuksie to `V4l2`.
-   - Now: `configure_state_dir(dir: PathBuf)` (raz, przed otwarciem sesji), `screen_picker() -> Option<Arc<dyn ScreenPicker>>`, `capture_support() -> CaptureSupport`. Windows: wszystko `true` poza `pick`. Linux pyta portal z limitem 1 s.
-   - Stan procesu w `OnceLock<Arc<LinuxCapture>>`: wątek portalu, magazyn tokenów, zaparkowane sesje. Portal i take jest jeden na process, a sygnatury z kroku J zostają.
+   - Nowe: `configure_state_dir(dir: PathBuf)` (raz, przed otwarciem sesji), `screen_picker() -> Option<Arc<dyn ScreenPicker>>`, `capture_support() -> CaptureSupport`. Windows: wszystko `true` poza `pick`. Linux pyta portal z limitem 1 s.
+   - Stan procesu w `OnceLock<Arc<LinuxCapture>>`: wątek portalu, magazyn tokenów, zaparkowane sesje. Portal i tak jest jeden na proces, a sygnatury z kroku J zostają.
 
 ## `src/linux/` (tylko Linux)
 
@@ -135,9 +192,9 @@ cargo tree -p bridge-platform --target x86_64-pc-windows-msvc | grep -E 'pipewir
 Ten sam kształt co `CameraCapture` na Windows: wątek, kanał `ready`, `Drop` zatrzymuje i dołącza wątek.
 
 - Otwarcie urządzenia, `pick_mode(request)` spośród NV12/YUYV/MJPG, `S_FMT`, odczyt `G_FMT` (`bytesperline` i pola koloru), potem ustawienie klatkażu (ioctl parametrów strumienia).
-- `MmapStream::with_buffers(&dev, Type::VideoCapture, 4)` z limitem 500 ms, żeby sprawdzać flagę zatrzymania. **Sprawdzić, czy `set_timeout` istnieje w 0.14.**
+- `MmapStream::with_buffers(&dev, Type::VideoCapture, 4)` z limitem 500 ms (`set_timeout`), żeby sprawdzać flagę zatrzymania.
 - NV12 zostaje NV12 (płaszczyzny `[0, stride*h]`) i idzie do shadera. YUYV przez `yuy2_to_bgra`. MJPEG dekoduje zune-jpeg do BGRA jako `ColorInfo::RGB`. Zepsuty JPEG jest pomijany i logowany raz.
-- Ścieżka `Cpu(DeviceMemory)`. Podgląd CPU take jak w `windows/camera.rs`.
+- Ścieżka `Cpu(DeviceMemory)`. Podgląd CPU tak jak w `windows/camera.rs`.
 - `captured_ns = MediaClock::now_ns() - (CLOCK_MONOTONIC teraz - znacznik bufora)`. `Instant` na Linuksie to CLOCK_MONOTONIC.
 - Mapowanie errno jako czysta funkcja `v4l_error_code(errno)` z testami:
 
@@ -197,13 +254,13 @@ Jeden wątek z runtime tokio `current_thread`, jednym proxy `ashpd::desktop::scr
   - `dequeue_buffer`, `data[0]`; pominięcie, gdy rozmiar chunka to 0 albo chunk jest oznaczony jako uszkodzony;
   - stride z `chunk.stride()`, a gdy 0, `width*4`; offset z `chunk.offset()`;
   - `xrgb_to_bgra`, potem `VideoFrame::bgra(seq, MediaClock::now_ns(), ..)`, podgląd CPU, `publish`. Bufor wraca do PipeWire przy zwolnieniu.
-- **Zmiana rozmiaru:** now `param_changed` ustawia rozmiar, renderer już odtwarza teksturę.
+- **Zmiana rozmiaru:** nowe `param_changed` ustawia rozmiar, renderer już odtwarza teksturę.
 - **Stan strumienia:** `Error` albo `Unconnected` po starcie daje `Failed(device_lost)`, a menedżer otwiera ponownie z tokenem. Nieruchomy ekran to nie błąd: nie ma limitu czasu na klatkę.
 - Ścieżka `Cpu(GpuPathDisabled)`. Kursor w trybie Embedded, a bez niego jeden wpis w logu i brak kursora.
 
 ## Kontrakt
 
-Zalecane jako dodatek do 1.7: wersja 1.6 niesie dźwięk (etap 9), patrz pytanie 3.
+Dodatek w wersji 1.22.
 
 - `hello.rs`: `FEATURE_SCREEN_PICK = "screen_pick"`.
 - Komenda `ClientFrame::ScreenPick { id, payload: ScreenPick { target: display | window } }`, `"screen.pick"`, ważna w każdym stanie sesji.
@@ -276,7 +333,7 @@ Repo `moonbase-studio-web`, ta sama gałąź.
 | H3 | 1–1,25 d | Linux z pulpitem | Wątek portalu, strumień PipeWire, `screen.pick` w kontrakcie i driverze, cechy, `main.rs` |
 | H4 | 0,5 d | Vitest w WSL | Przycisk w Studio, identyfikatory portalu, i18n, usunięcie `restoreToken` |
 
-H1 i H4 można robić równolegle. H3 wymaga H1. Now przepisy w `justfile` (tylko Linux): `devices-linux` (`examples/devices.rs`), `camera-linux` (`examples/camera.rs`), `screen-linux` (nowy `examples/pick.rs`: wybór, otwarcie, `screen.png`, klatkaż) i opcjonalny `pw-test`.
+H1 i H4 można robić równolegle. H3 wymaga H1. Nowe przepisy w `justfile` (tylko Linux): `devices-linux` (`examples/devices.rs`), `camera-linux` (`examples/camera.rs`), `screen-linux` (nowy `examples/pick.rs`: wybór, otwarcie, `screen.png`, klatkaż) i opcjonalny `pw-test`.
 
 ## Sprawdzenie
 
@@ -317,27 +374,21 @@ ffmpeg -re -f lavfi -i testsrc2=size=1280x720:rate=30 -pix_fmt yuyv422 -f v4l2 /
 
 - `device_busy` (kamera otwarta w innym programie), `permission_denied` (`chmod 600 /dev/videoN`), odłączenie i ponowne podłączenie, nowa kamera na liście w ciągu 2–3 s, podgląd w Studio.
 
-## Dźwięk (etap 9)
-
-Kod dopiero po zamknięciu etapu 9 na Windows. Tu tylko decyzje z D17 z [stage-9-audio.md](./stage-9-audio.md).
-
-- Wejścia i lista: PipeWire. Węzły `Audio/Source`, `deviceId` z `node.name` (stały między restartami). Lista z rejestru.
-- Dźwięk systemu: monitor domyślnego ujścia (`stream.capture.sink = true`). Przechwytywanie pomija węzeł odsłuchu Bridge. Do sprawdzenia, czy da się to bez własnego ujścia.
-- Odsłuch: strumień PipeWire z `target.object`.
-- Reszta bez zmian: łącze TCP do `ffmpeg`, kompensator dryfu i `bridge-audio`.
-
 ## Otwarte pytania z zaleceniami
 
-1. **Token w dokumencie czy w Bridge?** Zalecenie: Bridge (rozdział „Decyzje”). Wymaga zgody operatora, bo zmienia text kroku H.
+1. **Token w dokumencie czy w Bridge?** Zalecenie: Bridge (rozdział „Decyzje”). Wymaga zgody operatora, bo zmienia tekst kroku H.
 2. **Czy jest Linux z pulpitem do sprawdzenia?** Jeśli nie, H kończy się jako „zbudowane i przetestowane bez urządzeń”, a niesprawdzone punkty trafiają do „Do sprawdzenia”, jak przy Windows.
 3. **`screen.pick` w 1.5 czy 1.7?** Wersja 1.6 to dźwięk (etap 9), więc `screen.pick` idzie do 1.7. Studio używa go tylko przy cesze.
 4. **Lista audio na Linuksie w H?** Zalecenie: nie, do etapu 9 razem z miksem. Krok F już obsługuje pustą listę.
 5. **Kamery bez linku by-id?** Zalecenie: pozwolić na `/dev/videoN` i zapisać w kontrakcie. Inaczej v4l2loopback, najprostszy test, nie zadziała.
-6. **Binarka wymaga `libpipewire`.** Zalecenie: take, Bridge na Linuksie to aplikacja pulpitu. Zapisać w README i notach wydania.
+6. **Binarka wymaga `libpipewire`.** Zalecenie: tak, Bridge na Linuksie to aplikacja pulpitu. Zapisać w README i notach wydania.
 7. **Kursor przy wyborze.** Wybór używa Embedded. Sesja z drugim ustawieniem kursora przywraca się z tokenu, bez okna. Zalecenie: bez pola `cursor` w `screen.pick`.
 
 ## Poza zakresem
 
-- Lista audio na Linuksie (PipeWire): sekcja „Dźwięk (etap 9)”.
 - DMA-BUF z PipeWire do Vulkana.
 - Test portalu z atrapą D-Bus.
+
+## Próby na prawdziwym Linuksie
+
+Pełna lista z miejscem na wyniki: [linux-trial.md](./linux-trial.md).

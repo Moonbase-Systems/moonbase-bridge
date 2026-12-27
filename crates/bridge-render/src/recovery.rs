@@ -10,7 +10,7 @@ use bridge_platform::{CpuReason, GpuShareSlot, LiveError, SessionKey, SourceMana
 
 use crate::geometry::Size;
 use crate::gpu::{Compositor, Gpu, RenderError, SoftwareAdapter};
-use crate::live::BrowserEngine;
+use crate::live::BrowserEngineSlot;
 use crate::program::Rebuild;
 use crate::textures::AssetDir;
 
@@ -33,9 +33,8 @@ pub struct RendererSetup {
     pub share_allowed: bool,
     /// Where video decoders read the time of the newest tick.
     pub tick_hint: Option<Arc<TickHint>>,
-    /// Whether a browser engine exists, and the port of Bridge itself. Off until the engine is
-    /// wired in. Every compositor this setup opens, also after a GPU loss, gets it.
-    pub browser_engine: Option<BrowserEngine>,
+    /// Whether a browser engine exists, and the port of Bridge itself. Every compositor this setup opens, also after a GPU loss, gets it.
+    pub browser_engine: BrowserEngineSlot,
     /// Whether the first device was a software adapter. Such a Bridge may rebuild on one at once.
     started_on_software: Option<bool>,
 }
@@ -50,7 +49,7 @@ impl RendererSetup {
             share: None,
             share_allowed,
             tick_hint: None,
-            browser_engine: None,
+            browser_engine: BrowserEngineSlot::default(),
             started_on_software: None,
         }
     }
@@ -82,7 +81,7 @@ impl RendererSetup {
                 None => slot.set(None, CpuReason::NotDx12),
             }
         }
-        compositor.set_browser_engine(self.browser_engine);
+        compositor.set_browser_engine(Arc::clone(&self.browser_engine));
         if let Some(sources) = &self.sources {
             compositor.set_sources(Arc::clone(sources));
         }

@@ -1,9 +1,9 @@
-MoonBase Bridge {{VERSION}} dla Windows (x64)
+Moonbase Bridge {{VERSION}} dla Windows (x64)
 =============================================
 
 {{KIND}}
 
-MoonBase Bridge to mały program, który działa na Twoim komputerze obok MoonBase Studio. Studio
+Moonbase Bridge to mały program, który działa na Twoim komputerze obok Moonbase Studio. Studio
 w przeglądarce edytuje projekt, a Bridge otwiera kamery, mikrofony i ekrany oraz wysyła
 transmisję przez FFmpeg.
 
@@ -11,10 +11,10 @@ Instalacja (zalecana)
 
 1. Uruchom plik moonbase-bridge-{{VERSION}}-windows-x64-setup.exe. Instalator działa dla Twojego
    konta i nie potrzebuje praw administratora. Program trafia do
-   %LOCALAPPDATA%\Programs\MoonBase Bridge.
+   %LOCALAPPDATA%\Programs\Moonbase Bridge.
 2. Instalator robi skróty w menu Start. Możesz też zaznaczyć skrót na pulpicie oraz uruchamianie
    razem z Windows.
-3. Uruchamiaj Bridge z menu Start (MoonBase Bridge). Nie pojawi się żadne okno i to jest normalne.
+3. Uruchamiaj Bridge z menu Start (Moonbase Bridge). Nie pojawi się żadne okno i to jest normalne.
    Bridge startuje w tle i przed otwarciem portu sprawdza kodeki, więc może to potrwać kilka
    sekund. Gdy będzie gotowy, zobaczysz jego ikonę w zasobniku (obok zegara).
 4. Otwórz Studio pod adresem {{ORIGINS}}. Jeśli przeglądarka zapyta o dostęp do urządzeń lokalnych
@@ -23,7 +23,7 @@ Instalacja (zalecana)
 
 Wersja z zipa (bez instalatora)
 
-1. Rozpakuj WSZYSTKO z zipa do stałego folderu, na przykład C:\MoonBase\Bridge. Nie uruchamiaj
+1. Rozpakuj WSZYSTKO z zipa do stałego folderu, na przykład C:\Moonbase\Bridge. Nie uruchamiaj
    programu z wnętrza zipa. Bez pliku ffmpeg.exe obok moonbase-bridge.exe nie ma transmisji,
    a Windows pamięta zgodę na kamerę osobno dla każdej ścieżki programu.
 2. Kliknij dwukrotnie moonbase-bridge.exe i otwórz Studio jak wyżej.
@@ -39,7 +39,7 @@ W Windows 11 nowa ikona może schować się pod strzałką ^ obok zegara. Przeci
 pasek zadań, a zostanie na wierzchu. Jeśli jej nie ma, sprawdź Ustawienia > Personalizacja > Pasek
 zadań > Inne ikony w zasobniku systemowym.
 
-Jeśli Bridge już działa, a uruchomisz go drugi raz, pojawi się dymek „MoonBase Bridge już działa”
+Jeśli Bridge już działa, a uruchomisz go drugi raz, pojawi się dymek „Moonbase Bridge już działa”
 i nic więcej się nie stanie.
 
 Zatrzymanie transmisji z ikony
@@ -52,7 +52,7 @@ nagrywania kończy plik normalnie.
 Zamykanie
 
 Wybierz „Zakończ” w menu ikony. Gdy trwa transmisja lub nagrywanie, Bridge zapyta, czy na pewno,
-bo zamknięcie urwie transmisję. Możesz też użyć „Zatrzymaj MoonBase Bridge” w menu Start albo
+bo zamknięcie urwie transmisję. Możesz też użyć „Zatrzymaj Moonbase Bridge” w menu Start albo
 stop-bridge.cmd z folderu programu (zapyta, czy na pewno). Zatrzymuje on tylko Bridge uruchomiony
 z tego folderu. Ostatecznie możesz zakończyć moonbase-bridge.exe w Menedżerze zadań.
 
@@ -79,8 +79,8 @@ wyłącza ikonę i wszystkie sprawdzenia.
 
 Usunięcie
 
-Ustawienia > Aplikacje > MoonBase Bridge > Odinstaluj. Odinstalowanie może też usunąć dane
-w %LOCALAPPDATA%\MoonBase\Bridge. Nagrania w folderze Wideo\MoonBase zostają zawsze. Wersję
+Ustawienia > Aplikacje > Moonbase Bridge > Odinstaluj. Odinstalowanie może też usunąć dane
+w %LOCALAPPDATA%\Moonbase\Bridge. Nagrania w folderze Wideo\Moonbase zostają zawsze. Wersję
 z zipa usuniesz, kasując jej folder.
 
 Dobrze wiedzieć
@@ -96,9 +96,9 @@ Dobrze wiedzieć
   kontrola aplikacji, niepodpisane programy są blokowane i nie ma wyjątku dla jednego z nich.
 - Realizator może, gdy poprosi o to Studio, pobrać pakiet wykrywania twarzy (ok. 84 MB z github.com i
   raw.githubusercontent.com: ONNX Runtime 1.31.0 firmy Microsoft na licencji MIT i model UltraFace
-  na licencji MIT) do %LOCALAPPDATA%\MoonBase\Bridge\modules. Bridge pobiera go dopiero po
+  na licencji MIT) do %LOCALAPPDATA%\Moonbase\Bridge\modules. Bridge pobiera go dopiero po
   kliknięciu w Studio. Usunięcie danych przy odinstalowaniu usuwa też ten pakiet.
-- Dzienniki: %LOCALAPPDATA%\MoonBase\Bridge\logs
+- Dzienniki: %LOCALAPPDATA%\Moonbase\Bridge\logs
 - Kamery i mikrofony: Ustawienia Windows, Prywatność, dostęp dla aplikacji klasycznych.
 - Licencje: THIRD-PARTY-NOTICES.txt i folder licenses. ffmpeg.exe jest na licencji GPLv3, źródła
   podano w THIRD-PARTY-NOTICES.txt.
@@ -106,11 +106,11 @@ Dobrze wiedzieć
 
 --------------------------------------------------------------------------------
 
-MoonBase Bridge {{VERSION}} for Windows (x64)
+Moonbase Bridge {{VERSION}} for Windows (x64)
 
 {{KIND_EN}}
 
-MoonBase Bridge is a small program that runs on your computer next to MoonBase Studio. Studio, in
+Moonbase Bridge is a small program that runs on your computer next to Moonbase Studio. Studio, in
 the browser, edits the project. Bridge opens cameras, microphones and screens, and sends the
 stream through FFmpeg.
 
@@ -118,10 +118,10 @@ Install (recommended)
 
 1. Run moonbase-bridge-{{VERSION}}-windows-x64-setup.exe. The installer works for your account
    and needs no administrator rights. The program goes to
-   %LOCALAPPDATA%\Programs\MoonBase Bridge.
+   %LOCALAPPDATA%\Programs\Moonbase Bridge.
 2. The installer makes Start menu shortcuts. You can also tick a desktop shortcut and starting
    with Windows.
-3. Start Bridge from the Start menu (MoonBase Bridge). No window opens; that is normal. Bridge
+3. Start Bridge from the Start menu (Moonbase Bridge). No window opens; that is normal. Bridge
    starts in the background and tests the encoders before it opens its port, so it can take some
    seconds.
 4. Open Studio at {{ORIGINS}}. If the browser asks for access to local devices or the local
@@ -130,7 +130,7 @@ Install (recommended)
 
 Zip version (no installer)
 
-1. Extract EVERYTHING from the zip to a permanent folder, for example C:\MoonBase\Bridge. Do not
+1. Extract EVERYTHING from the zip to a permanent folder, for example C:\Moonbase\Bridge. Do not
    run the program from inside the zip. Without ffmpeg.exe beside moonbase-bridge.exe there is no
    streaming, and Windows keeps its camera consent per program path.
 2. Double click moonbase-bridge.exe and open Studio as above.
@@ -146,7 +146,7 @@ In Windows 11 a new icon may hide under the ^ arrow next to the clock. Drag it f
 taskbar and it stays visible. If it is not there, check Settings > Personalization > Taskbar >
 Other system tray icons.
 
-If Bridge already runs and you start it again, a balloon says "MoonBase Bridge is already running"
+If Bridge already runs and you start it again, a balloon says "Moonbase Bridge is already running"
 and nothing else happens.
 
 Stop the stream from the icon
@@ -159,7 +159,7 @@ Stopping a recording finishes the file normally.
 Quit
 
 Choose "Quit" in the icon menu. While a stream or a recording runs, Bridge asks first, because
-quitting cuts it off. You can also use "Stop MoonBase Bridge" in the Start menu, or stop-bridge.cmd
+quitting cuts it off. You can also use "Stop Moonbase Bridge" in the Start menu, or stop-bridge.cmd
 in the program folder (it asks first). It stops only the Bridge that runs from that folder. As a
 last resort, end moonbase-bridge.exe in Task Manager.
 
@@ -185,8 +185,8 @@ option turns off the icon and all checks.
 
 Removal
 
-Settings > Apps > MoonBase Bridge > Uninstall. The uninstaller can also remove the data in
-%LOCALAPPDATA%\MoonBase\Bridge. Recordings in the Videos\MoonBase folder are always kept. For
+Settings > Apps > Moonbase Bridge > Uninstall. The uninstaller can also remove the data in
+%LOCALAPPDATA%\Moonbase\Bridge. Recordings in the Videos\Moonbase folder are always kept. For
 the zip version, delete its folder.
 
 Good to know
@@ -202,10 +202,10 @@ Good to know
   program.
 - The director can, when Studio asks for it, download the face detection package (about 84 MB from
   github.com and raw.githubusercontent.com: ONNX Runtime 1.31.0 by Microsoft under the MIT license
-  and the UltraFace model under the MIT license) to %LOCALAPPDATA%\MoonBase\Bridge\modules.
+  and the UltraFace model under the MIT license) to %LOCALAPPDATA%\Moonbase\Bridge\modules.
   Bridge downloads it only after you click in Studio. Removing the data when you uninstall removes this
   package too.
-- Logs: %LOCALAPPDATA%\MoonBase\Bridge\logs
+- Logs: %LOCALAPPDATA%\Moonbase\Bridge\logs
 - Cameras and microphones: Windows Settings, Privacy, access for desktop apps.
 - Licenses: THIRD-PARTY-NOTICES.txt and the licenses folder. ffmpeg.exe is under the GPLv3; its
   source is named in THIRD-PARTY-NOTICES.txt.
