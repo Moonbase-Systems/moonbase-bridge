@@ -1,0 +1,16 @@
+{
+  "api": 1,
+  "id": "example.audio-levels",
+  "name": { "en": "Listens to the microphones", "pl": "Słucha mikrofonów" },
+  "description": {
+    "en": "An example plugin: reads the sound of each microphone and logs its level. It never cuts.",
+    "pl": "Przykładowa wtyczka: czyta dźwięk z każdego mikrofonu i zapisuje w logu jego poziom. Nie przełącza scen."
+  },
+  "version": "1.0.0",
+  "run": {
+    "linux-x86_64": { "program": "run.sh" },
+    "linux-aarch64": { "program": "run.sh" },
+    "windows-x86_64": { "program": "run.cmd" }
+  },
+  "inputs": { "audio": { "sampleRate": 16000 } }
+}

@@ -94,10 +94,9 @@ Dobrze wiedzieć
   że jest rzadko pobierany; wybierz „Zachowaj”. Po pobraniu zipa możesz przed rozpakowaniem kliknąć
   go prawym przyciskiem, wybrać Właściwości i zaznaczyć „Odblokuj”. Gdzie jest włączona Inteligentna
   kontrola aplikacji, niepodpisane programy są blokowane i nie ma wyjątku dla jednego z nich.
-- Realizator może, gdy poprosi o to Studio, pobrać pakiet wykrywania twarzy (ok. 84 MB z github.com i
-  raw.githubusercontent.com: ONNX Runtime 1.31.0 firmy Microsoft na licencji MIT i model UltraFace
-  na licencji MIT) do %LOCALAPPDATA%\Moonbase\Bridge\modules. Bridge pobiera go dopiero po
-  kliknięciu w Studio. Usunięcie danych przy odinstalowaniu usuwa też ten pakiet.
+- Realizator to osobna wtyczka. Bridge niczego dla niego nie pobiera: rozpakuj wtyczkę do folderu
+  %LOCALAPPDATA%\Moonbase\Bridge\directors. Wtyczka działa z prawami Twojego konta, więc instaluj
+  tylko te, którym ufasz.
 - Dzienniki: %LOCALAPPDATA%\Moonbase\Bridge\logs
 - Kamery i mikrofony: Ustawienia Windows, Prywatność, dostęp dla aplikacji klasycznych.
 - Licencje: THIRD-PARTY-NOTICES.txt i folder licenses. ffmpeg.exe jest na licencji GPLv3, źródła
@@ -200,11 +199,9 @@ Good to know
   downloaded the zip, you can right-click it before unpacking, choose Properties and tick "Unblock".
   Where Smart App Control is on, unsigned programs are blocked and there is no exception for one
   program.
-- The director can, when Studio asks for it, download the face detection package (about 84 MB from
-  github.com and raw.githubusercontent.com: ONNX Runtime 1.31.0 by Microsoft under the MIT license
-  and the UltraFace model under the MIT license) to %LOCALAPPDATA%\Moonbase\Bridge\modules.
-  Bridge downloads it only after you click in Studio. Removing the data when you uninstall removes this
-  package too.
+- A director is a separate plugin. Bridge downloads nothing for it: unpack the plugin into the folder
+  %LOCALAPPDATA%\Moonbase\Bridge\directors. A plugin runs with the rights of your account, so install
+  only plugins you trust.
 - Logs: %LOCALAPPDATA%\Moonbase\Bridge\logs
 - Cameras and microphones: Windows Settings, Privacy, access for desktop apps.
 - Licenses: THIRD-PARTY-NOTICES.txt and the licenses folder. ffmpeg.exe is under the GPLv3; its

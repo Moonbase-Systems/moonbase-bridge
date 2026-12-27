@@ -17,6 +17,7 @@ use crate::pan::{PanGains, pan_mono, pan_stereo};
 use crate::pcm::BASE_LATENCY_FRAMES;
 use crate::plan::{Chain, ChannelPlan, MixPlan, OverlayBusPlan};
 use crate::ramp::Ramp;
+use crate::sound::{MAX_HEARD_CHANNELS, pcm16};
 
 /// Plan values are f64; the mixer works in f32.
 #[expect(clippy::cast_possible_truncation, reason = "gains and pans fit f32")]
@@ -50,6 +51,16 @@ pub(crate) struct Levels {
     pan: f32,
     mute: f32,
 }
+
+/// A channel whose sound is copied out: its place in the plan and the number of the hearing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Tap {
+    pub(crate) channel: usize,
+    pub(crate) id: u32,
+}
+
+/// Every heard channel of a graph.
+pub(crate) type Taps = [Option<Tap>; MAX_HEARD_CHANNELS];
 
 /// The gains of every strip of `plan`.
 pub(crate) fn plan_levels(plan: &MixPlan) -> Vec<(Strip, Levels)> {
@@ -105,6 +116,10 @@ pub(crate) struct ChannelStrip {
     meter: Meter,
     /// Channels of the last block after the effects. 0 before the first.
     width: usize,
+    /// The number of the hearing when the channel is heard.
+    tap: Option<u32>,
+    /// The last block of a heard channel: mono, after the fader and the mute, before the pan.
+    heard: Vec<f32>,
     /// Mono or stereo sum of the inputs, `BLOCK_FRAMES * 2` long.
     sum: Vec<f32>,
     /// Stereo after the pan.
@@ -139,6 +154,8 @@ impl ChannelStrip {
             monitor_send: Ramp::new(gain(plan.monitor_send)),
             meter: Meter::new(),
             width: 0,
+            tap: None,
+            heard: vec![0.0; BLOCK_FRAMES],
             sum: vec![0.0; BLOCK_FRAMES * CHANNELS],
             out: vec![0.0; BLOCK_FRAMES * CHANNELS],
         }
@@ -170,6 +187,9 @@ impl ChannelStrip {
         // A compressor makes a mono channel stereo, as Chrome's does: fader and pan see that.
         let width = self.effects.process(&mut self.sum, width);
         self.fader.apply(&mut self.sum[..BLOCK_FRAMES * width], width);
+        if self.tap.is_some() {
+            self.hear(width);
+        }
         self.pan_into(width);
         self.mute.apply(&mut self.out, CHANNELS);
         // The meter tap: post-mute, pre-send (D10).
@@ -178,6 +198,21 @@ impl ChannelStrip {
         self.delay.process(&self.out, &mut self.sum);
         self.program_send.add_scaled(&self.sum, program, CHANNELS);
         self.monitor_send.add_scaled(&self.out, monitor, CHANNELS);
+    }
+
+    /// Copies this block for the plugin: what the channel has before the pan, muted as the output
+    /// is. A stereo channel is `(L + R) / 2`.
+    fn hear(&mut self, width: usize) {
+        if width == 1 {
+            self.heard.copy_from_slice(&self.sum[..BLOCK_FRAMES]);
+        } else {
+            for (to, pair) in self.heard.iter_mut().zip(self.sum.as_chunks::<2>().0) {
+                *to = f32::midpoint(pair[0], pair[1]);
+            }
+        }
+        // A copy of the ramp: the output's own is applied after the pan.
+        let mut mute = self.mute;
+        mute.apply(&mut self.heard, 1);
     }
 
     /// Sums the live inputs into `sum`. The channel is stereo when any input is, and then a mono
@@ -443,6 +478,22 @@ impl MixGraph {
             Strip::Master => {
                 self.master.volume.set(levels.level);
                 self.master.mute.set(levels.mute);
+            }
+        }
+    }
+
+    /// Copies the channels of `taps` from the next block on, and no others.
+    pub(crate) fn set_taps(&mut self, taps: &Taps) {
+        for (index, channel) in self.channels.iter_mut().enumerate() {
+            channel.tap = taps.iter().flatten().find(|tap| tap.channel == index).map(|tap| tap.id);
+        }
+    }
+
+    /// The last block of every heard channel, as 16 bit, with the number of its hearing.
+    pub(crate) fn heard(&self, mut take: impl FnMut(u32, [i16; BLOCK_FRAMES])) {
+        for channel in &self.channels {
+            if let Some(id) = channel.tap {
+                take(id, std::array::from_fn(|at| pcm16(channel.heard[at])));
             }
         }
     }

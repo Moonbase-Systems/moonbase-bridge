@@ -525,10 +525,13 @@ pub(crate) mod testing {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::catalog::{
-        ArchiveKind, Extracted, Keep, MODEL_FILE, MODEL_LICENSE_FILE, Platform, RUNTIME_LICENSE_FILE,
-        RUNTIME_NOTICES_FILE,
-    };
+    use crate::catalog::{ArchiveKind, Extracted, Keep, Platform};
+
+    /// Files of the fixture package.
+    pub(crate) const MODEL_FILE: &str = "model.onnx";
+    const MODEL_LICENSE_FILE: &str = "model-LICENSE.txt";
+    const RUNTIME_LICENSE_FILE: &str = "runtime-LICENSE.txt";
+    const RUNTIME_NOTICES_FILE: &str = "runtime-ThirdPartyNotices.txt";
 
     pub(crate) fn sha(bytes: &[u8]) -> String {
         hex(&Sha256::digest(bytes))
@@ -640,7 +643,7 @@ pub(crate) mod testing {
         };
 
         let package = Package {
-            id: bridge_contract::director_module::FACE,
+            id: "fixture",
             version: "1.0.0".into(),
             platform: Platform::LinuxX64,
             archive: pinned("https://github.com/test/ort.tgz", &archive),
@@ -682,9 +685,8 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use super::testing::{fixture, sha};
+    use super::testing::{MODEL_FILE, fixture, sha};
     use super::*;
-    use crate::catalog::MODEL_FILE;
 
     fn names(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)
@@ -719,10 +721,10 @@ mod tests {
             vec![
                 "lib.so.1".to_owned(),
                 "manifest.json".to_owned(),
-                "onnxruntime-LICENSE.txt".to_owned(),
-                "onnxruntime-ThirdPartyNotices.txt".to_owned(),
-                "ultraface-LICENSE.txt".to_owned(),
-                "version-RFB-320.onnx".to_owned(),
+                "model-LICENSE.txt".to_owned(),
+                "model.onnx".to_owned(),
+                "runtime-LICENSE.txt".to_owned(),
+                "runtime-ThirdPartyNotices.txt".to_owned(),
             ]
         );
         assert_eq!(fs::read(ready.file(MODEL_FILE)).expect("read"), fx.model);
@@ -882,10 +884,10 @@ mod tests {
             .expect("install");
         fs::create_dir_all(dir.path().join("tmp/x")).expect("tmp");
         fs::write(dir.path().join("tmp/x/part"), b"half").expect("write");
-        fs::create_dir_all(dir.path().join("face/0.9.0")).expect("old");
+        fs::create_dir_all(dir.path().join("fixture/0.9.0")).expect("old");
         let installer = open(&fx, dir.path());
         assert!(names(&dir.path().join("tmp")).is_empty());
-        assert_eq!(names(&dir.path().join("face")), vec!["1.0.0".to_owned()]);
+        assert_eq!(names(&dir.path().join("fixture")), vec!["1.0.0".to_owned()]);
         assert!(installer.check().is_some());
     }
 
@@ -894,12 +896,12 @@ mod tests {
         let fx = fixture();
         let dir = tempfile::tempdir().expect("dir");
         for version in ["0.8.0", "0.9.0"] {
-            fs::create_dir_all(dir.path().join("face").join(version)).expect("old");
+            fs::create_dir_all(dir.path().join("fixture").join(version)).expect("old");
         }
         let fetcher: Arc<dyn Fetcher> = fx.fetcher.clone();
         let kept = ["0.9.0".to_owned()];
         Installer::open_keeping(dir.path(), vec![fx.package.clone()], &kept, &fetcher).expect("open");
-        assert_eq!(names(&dir.path().join("face")), vec!["0.9.0".to_owned()]);
+        assert_eq!(names(&dir.path().join("fixture")), vec!["0.9.0".to_owned()]);
     }
 
     #[test]
@@ -923,10 +925,10 @@ mod tests {
         let first = open(&fx, dir.path());
         fs::create_dir_all(dir.path().join("tmp/x")).expect("tmp");
         fs::write(dir.path().join("tmp/x/part"), b"half").expect("write");
-        fs::create_dir_all(dir.path().join("face/0.9.0")).expect("old");
+        fs::create_dir_all(dir.path().join("fixture/0.9.0")).expect("old");
         let second = open(&fx, dir.path());
         assert_eq!(names(&dir.path().join("tmp")), vec!["x".to_owned()]);
-        assert_eq!(names(&dir.path().join("face")), vec!["0.9.0".to_owned()]);
+        assert_eq!(names(&dir.path().join("fixture")), vec!["0.9.0".to_owned()]);
         drop(first);
         // The second one still uses it.
         let third = open(&fx, dir.path());
@@ -934,7 +936,7 @@ mod tests {
         drop((second, third));
         let _last = open(&fx, dir.path());
         assert!(names(&dir.path().join("tmp")).is_empty());
-        assert!(names(&dir.path().join("face")).is_empty());
+        assert!(names(&dir.path().join("fixture")).is_empty());
     }
 
     #[test]

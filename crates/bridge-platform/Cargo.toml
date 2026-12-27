@@ -17,6 +17,8 @@ bridge-contract.workspace = true
 bridge-pages.workspace = true
 bridge-project.workspace = true
 rtrb.workspace = true
+# The description of a simulated studio; on Linux also the restore tokens of the portal.
+serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tracing.workspace = true
@@ -66,7 +68,6 @@ windows-core.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 # The restore tokens of the portal.
 serde.workspace = true
-serde_json.workspace = true
 futures-util.workspace = true
 ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "screencast", "global_shortcuts"] }
 # Ubuntu 24.04 ships PipeWire 1.0.5: never enable `v1_2_0`.
@@ -79,7 +80,6 @@ zune-jpeg = "0.5.15"
 [dev-dependencies]
 tracing-subscriber.workspace = true
 pretty_assertions.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["time", "rt"] }
 image = { workspace = true, features = ["png"] }

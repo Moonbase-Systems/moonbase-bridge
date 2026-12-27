@@ -254,7 +254,7 @@ fn multipart_headers(content_type: &str, body: &[u8], headers: &[(&str, String)]
 }
 
 /// JPEG of `frame`, scaled to `width` when the GPU copy is wider.
-fn encode_jpeg(frame: &PreviewPixels, width: u32) -> Result<Vec<u8>, String> {
+pub(crate) fn encode_jpeg(frame: &PreviewPixels, width: u32) -> Result<Vec<u8>, String> {
     let image = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone())
         .ok_or_else(|| "preview frame has the wrong number of bytes".to_owned())?;
     let fitted = if frame.width == width {

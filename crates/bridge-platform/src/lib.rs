@@ -41,6 +41,7 @@ mod manager;
 mod pick;
 mod preview;
 mod share;
+mod simulated_studio;
 mod sync_test;
 pub mod tone_check;
 mod video;
@@ -92,6 +93,10 @@ pub use manager::{LINGER, RECOVERY_DELAYS, RETRY, Session, SessionFactory, Sessi
 pub use pick::{CaptureSupport, PORTAL_ID_PREFIX, PickError, PickTarget, PickedScreen, ScreenPicker};
 pub use preview::{PreviewDemand, PreviewLease, PreviewPace, PreviewPath, PreviewPicture, preview_size};
 pub use share::{GpuShareSlot, is_device_removed};
+pub use simulated_studio::{
+    PACK_FILE, PACK_SAMPLE_RATE, PackError, SIMULATED_PREFIX, SimulatedCamera, SimulatedDevices, SimulatedMicrophone,
+    SimulatedMicrophones, SimulatedStudio, WavInfo, read_wav_header,
+};
 pub use sync_test::{
     BEEP_AMPLITUDE, BEEP_HZ, FLASH_NS, FLASH_PERIOD_NS, SYNC_TEST_DEVICE, SyncTestAudio, SyncTestSessions, flash_on,
     next_edge, sync_test_key,

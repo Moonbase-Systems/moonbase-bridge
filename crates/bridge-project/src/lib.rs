@@ -8,8 +8,9 @@
 //!   asset location `kind`, and an unknown value of a plain string enum all read as `Unknown`.
 //!   The document is accepted.
 //! - A known `type` with a bad field rejects the whole document with the path of that field.
-//! - Format 4 and 5 read the same way. Format 5 adds `project.studio`, `scene.settings.director`
-//!   and `project.settings.director`, all optional.
+//! - Format 4, 5 and 6 read the same way. Format 5 adds `project.studio`, `scene.settings.director`
+//!   and `project.settings.director`, all optional. Format 6 changes `project.settings.director`
+//!   to `{ plugin, values }` (a director plugin); in format 4 and 5 there is no plugin.
 //! - Duplicate ids are rejected. A project without scenes is valid. A dangling reference is a
 //!   [`ProjectIssue`].
 
@@ -60,11 +61,9 @@ pub use project::Project;
 pub use rate::Rate;
 pub use scene::{ColorBackground, ImageBackground, Scene, SceneBackground, SceneDirector, SceneGroup, SceneSettings};
 pub use settings::{
-    AUTO_ENCODER, AnalysisSetting, AudioSettings, CaptureSettings, DEFAULT_AUDIO_BITRATE_KBPS,
-    DEFAULT_KEYFRAME_INTERVAL_SEC, DEFAULT_MIN_SHOT_MS, DEFAULT_SPEAKER_HOLD_MS, DEFAULT_SPEECH_THRESHOLD_DB,
-    DEFAULT_SWITCH_MARGIN, DEFAULT_VIDEO_BITRATE_KBPS, DirectorSettings, OutputProfile, OutputSettings,
-    ProjectSettings, StreamAudioSettings, StreamDestination, StreamService, StreamVideoSettings,
-    VideoSettings as ProjectVideo,
+    AUTO_ENCODER, AudioSettings, CaptureSettings, DEFAULT_AUDIO_BITRATE_KBPS, DEFAULT_KEYFRAME_INTERVAL_SEC,
+    DEFAULT_VIDEO_BITRATE_KBPS, DirectorSettings, OutputProfile, OutputSettings, ProjectSettings, StreamAudioSettings,
+    StreamDestination, StreamService, StreamVideoSettings, VideoSettings as ProjectVideo,
 };
 pub use source::{
     AnimationFormat, AnimationSource, AnimationTrigger, AssetSource, AudioSource, BrowserRefresh, BrowserSource,
@@ -78,7 +77,7 @@ pub use transition::{Dissolve, Fade, FadeCurve, Slide, SlideDirection, Transitio
 pub use validate::{MissingRef, ProjectIssue};
 
 /// `formatVersion` values this Bridge reads. Bridge advertises them in `bridge.hello`.
-pub const SUPPORTED_FORMAT_VERSIONS: [u32; 2] = [4, 5];
+pub const SUPPORTED_FORMAT_VERSIONS: [u32; 3] = [4, 5, 6];
 
 /// A document that passed [`parse`].
 #[derive(Debug, Clone, PartialEq)]
@@ -111,6 +110,11 @@ pub fn parse(blob: &ProjectBlob) -> Result<Parsed, ParseError> {
     };
     let mut project: Project =
         serde_path_to_error::deserialize(value).map_err(|error| ParseError::structure("project", error))?;
+    // Format 6 introduced the plugin. An older document has none, whatever it carries.
+    if format.and_then(Value::as_u64) < Some(6) {
+        project.settings.director.plugin = None;
+        project.settings.director.values.clear();
+    }
     let issues = validate::check(&mut project)?;
     Ok(Parsed { project, issues })
 }
