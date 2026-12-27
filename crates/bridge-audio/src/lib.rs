@@ -14,6 +14,7 @@
 
 mod block;
 mod control;
+mod decimate;
 mod delay;
 mod drift;
 mod effects;
@@ -31,6 +32,7 @@ mod pcm;
 mod plan;
 mod ramp;
 mod routing;
+mod sound;
 #[cfg(test)]
 mod test_alloc;
 #[cfg(test)]
@@ -54,4 +56,5 @@ pub use plan::{
     PlanIssue, SYSTEM_DEVICE_ID, SourceInput, SourcePlan,
 };
 pub use routing::{ChannelRouteInput, OverlayRouteInput, Route, route_channel, route_overlay_bus, scene_has_solo};
+pub use sound::{ChannelSound, MAX_HEARD_CHANNELS, SoundChunk, SoundRate};
 pub use voices::{AudioClip, VoiceBank};

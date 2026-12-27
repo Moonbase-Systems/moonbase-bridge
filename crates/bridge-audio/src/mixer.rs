@@ -25,6 +25,7 @@ use crate::meter::MeterBoard;
 use crate::monitor::{MonitorConfig, MonitorControl, MonitorStats, UNKNOWN_LATENCY_NS};
 use crate::pcm::{PcmBus, PcmProducer};
 use crate::plan::Chain;
+use crate::sound::{ChannelSound, QUEUE_BLOCKS};
 use crate::voices::VoiceBank;
 
 /// How often the control thread looks at the view and the sessions.
@@ -96,6 +97,8 @@ pub struct MixStats {
     pub(crate) meters: Arc<Mutex<Option<MeterBoard>>>,
     /// Blocks made when [`Self::take_levels`] last ran.
     levels_at: Arc<AtomicU64>,
+    /// The sound of single channels, for who asked to hear them.
+    pub(crate) sound: ChannelSound,
     /// Set once by [`Mixer::spawn`] when the mixer has a monitor.
     monitor: Arc<OnceLock<MonitorStats>>,
 }
@@ -126,6 +129,11 @@ impl MixStats {
     /// The counters of the monitor. `None` when this mixer has none.
     pub fn monitor(&self) -> Option<MonitorStats> {
         self.monitor.get().cloned()
+    }
+
+    /// The sound of single channels: say which with [`ChannelSound::hear`], then read them.
+    pub fn sound(&self) -> ChannelSound {
+        self.sound.clone()
     }
 
     /// Blocks made.
@@ -264,6 +272,7 @@ impl Mixer {
         let counters = Arc::clone(&stats.counters);
         let (command_tx, command_rx) = rtrb::RingBuffer::new(QUEUE_CAPACITY);
         let (garbage_tx, garbage_rx) = rtrb::RingBuffer::new(QUEUE_CAPACITY);
+        let (sound_tx, sound_rx) = rtrb::RingBuffer::new(QUEUE_BLOCKS);
         let tone_slot = test_tone.as_ref().map(|_| MAX_INPUTS - 1);
         let (monitor, monitor_port) = match monitor {
             Some(config) => {
@@ -273,7 +282,8 @@ impl Mixer {
             }
             None => (None, None),
         };
-        let mut core = MixerCore::new(command_rx, garbage_tx, producer, Arc::clone(&counters), tone_slot);
+        let mut core =
+            MixerCore::new(command_rx, garbage_tx, producer, Arc::clone(&counters), tone_slot).with_sound(sound_tx);
         if let Some(port) = monitor_port {
             core = core.with_monitor(port);
         }
@@ -292,6 +302,7 @@ impl Mixer {
             AudioReports::new(events),
             stats.clone(),
         )
+        .with_sound_queue(sound_rx)
         .with_test_tone(test_tone)
         .with_loopback(loopback)
         .with_pages(pages)
@@ -375,6 +386,7 @@ fn run_control(
                 break;
             }
             thread::sleep(left.min(LIVE_INTERVAL));
+            control.take_sound();
             if live.has_changed().unwrap_or(false) && !view.has_changed().unwrap_or(false) {
                 control.take_live(live.borrow_and_update().clone());
                 control.send_levels(&current);

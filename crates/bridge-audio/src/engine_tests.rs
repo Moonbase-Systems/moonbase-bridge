@@ -24,6 +24,7 @@ use crate::engine::{MixCounters, MixerCore, MonitorPort, QUEUE_CAPACITY};
 use crate::mixer::{AudioSourceEvent, MixStats, run_guarded};
 use crate::pcm::{IDLE_KEEP_FRAMES, PROGRAM_RESERVE_FRAMES, PcmBus, PcmSubscription, samples_for_tick};
 use crate::plan::Chain;
+use crate::sound::SoundRate;
 use crate::test_alloc::assert_no_alloc;
 use crate::testing::{
     HOST_SOURCE, PAGE_ELEMENT, PAGE_SOURCE, VIDEO_ELEMENT, VIDEO_ELEMENT_2, VIDEO_SOURCE, empty, fixture,
@@ -141,6 +142,7 @@ impl Harness {
         let record = PcmBus::new();
         let record_producer = record.take_producer().expect("record producer");
         let (voice_bank_in, voices) = voice_bank();
+        let (sound_tx, sound_rx) = rtrb::RingBuffer::new(crate::sound::QUEUE_BLOCKS);
         let (rings_tx, rings_rx) = rtrb::RingBuffer::new(4);
         let (monitor_garbage_tx, monitor_garbage_rx) = rtrb::RingBuffer::new(4);
         let mut core = MixerCore::new(
@@ -155,7 +157,8 @@ impl Harness {
             garbage: monitor_garbage_tx,
         })
         .with_voices(voice_bank_in)
-        .with_record(record_producer);
+        .with_record(record_producer)
+        .with_sound(sound_tx);
         core.tap = Some(Vec::new());
         let (events_tx, events) = mpsc::unbounded_channel();
         let loopback = LoopbackState::default();
@@ -169,6 +172,7 @@ impl Harness {
             AudioReports::new(Some(events_tx)),
             stats.clone(),
         )
+        .with_sound_queue(sound_rx)
         .with_test_tone(test_tone)
         .with_loopback(loopback.clone())
         .with_pages(pages.clone())
@@ -756,6 +760,9 @@ fn the_mix_does_not_allocate() {
             ..FakeScript::default()
         },
     );
+    // Both channels are heard too, and nobody empties the queue inside the window: it fills, and
+    // blocks are dropped.
+    harness.stats.sound().hear(&[HOST_CHANNEL.into(), GUEST_CHANNEL.into()]);
     harness.run(3.0);
     // Two voices play through the window: a loop that is stopped inside it, and a clip that ends
     // inside it. Their commands arrive from outside the window, as the desk sends them.
@@ -2523,4 +2530,110 @@ fn a_film_channel_reports_the_position_of_the_sound_at_the_ear_and_only_while_th
     film_clock.clear();
     harness.run(0.1);
     assert_eq!(host(&harness.stats.take_levels().expect("levels")), None);
+}
+
+// --- The sound of single channels ---
+
+/// Level of 16 bit samples in dB.
+fn heard_db(samples: &[i16]) -> f64 {
+    let sum: f64 = samples.iter().map(|&s| (f64::from(s) / 32_768.0).powi(2)).sum();
+    #[expect(clippy::cast_precision_loss, reason = "a few seconds of samples")]
+    let count = samples.len() as f64;
+    10.0 * (sum / count).log10()
+}
+
+/// What the channel `id` sounded like from index `from` at 48 kHz.
+fn heard(harness: &mut Harness, id: &str, from: u64) -> crate::sound::SoundChunk {
+    harness.control.take_sound();
+    harness.stats.sound().read(&id.into(), Some(from), SoundRate::Hz48000)
+}
+
+fn end_of(harness: &Harness) -> u64 {
+    harness.stats.blocks() * 480
+}
+
+/// The newest `samples` of the host channel.
+fn heard_back(harness: &mut Harness, samples: u64) -> crate::sound::SoundChunk {
+    let from = end_of(harness) - samples;
+    heard(harness, HOST_CHANNEL, from)
+}
+
+#[test]
+fn a_heard_channel_is_3_db_above_its_centred_meter_and_the_pan_does_not_move_it() {
+    let mut harness = Harness::with_doc(fixture());
+    harness.stats.sound().hear(&[HOST_CHANNEL.into()]);
+    harness.run(2.0);
+    let _ = harness.stats.take_levels();
+    harness.run(0.1);
+    let levels = harness.stats.take_levels().expect("levels");
+    let (_, meter) = channel(&levels, HOST_CHANNEL);
+    let chunk = heard_back(&mut harness, 48_000);
+    assert_eq!(chunk.next, end_of(&harness));
+    let centre = heard_db(&chunk.samples);
+    assert!((centre - meter - 3.01).abs() < 0.05, "heard {centre}, meter {meter}");
+
+    harness.edit(|doc| mixer(doc)["channels"][0]["pan"] = json!(1));
+    harness.run(1.0);
+    let right = heard_back(&mut harness, 24_000);
+    assert!((heard_db(&right.samples) - centre).abs() < 0.05);
+}
+
+#[test]
+fn a_muted_channel_is_heard_as_silence_and_not_at_all_when_not_asked_for() {
+    let mut harness = Harness::with_doc(fixture());
+    harness.run(1.0);
+    assert!(heard(&mut harness, HOST_CHANNEL, 0).samples.is_empty(), "nobody asked");
+    harness.stats.sound().hear(&[HOST_CHANNEL.into(), GUEST_CHANNEL.into()]);
+    harness.run(1.0);
+    let guest = heard(&mut harness, GUEST_CHANNEL, 0);
+    assert!(
+        !guest.samples.is_empty() && guest.samples.iter().all(|&s| s == 0),
+        "muted in the fixture"
+    );
+    let host = heard(&mut harness, HOST_CHANNEL, 0);
+    assert!(host.first >= 48_000, "heard from the asking on: {}", host.first);
+    assert_eq!(host.next, guest.next, "one clock");
+    assert!(host.samples.iter().any(|&s| s != 0));
+
+    harness.stats.sound().hear(&[]);
+    harness.run(0.2);
+    assert!(
+        heard(&mut harness, HOST_CHANNEL, 0).samples.is_empty(),
+        "the history goes with the asking"
+    );
+}
+
+#[test]
+fn a_change_of_the_document_and_of_the_heard_channels_leaves_no_gap() {
+    let mut harness = Harness::with_doc(fixture());
+    harness.stats.sound().hear(&[HOST_CHANNEL.into()]);
+    harness.run(1.0);
+    let first = heard(&mut harness, HOST_CHANNEL, 0);
+    for step in 0..20 {
+        harness.edit(|doc| mixer(doc)["master"]["volume"] = json!(0.8 - f64::from(step) * 0.01));
+        if step == 10 {
+            harness.stats.sound().hear(&[GUEST_CHANNEL.into(), HOST_CHANNEL.into()]);
+        }
+        harness.run(0.05);
+    }
+    let rest = heard(&mut harness, HOST_CHANNEL, first.next);
+    assert_eq!((rest.first, rest.next), (first.next, end_of(&harness)));
+}
+
+#[test]
+fn blocks_the_mixer_skips_show_as_a_gap_in_the_indices() {
+    let mut harness = Harness::with_doc(fixture());
+    harness.stats.sound().hear(&[HOST_CHANNEL.into()]);
+    harness.run(1.0);
+    let before = heard(&mut harness, HOST_CHANNEL, 0);
+    harness.next_wake = harness.now + 500 * MS;
+    harness.run(0.5);
+    harness.run(0.1);
+    let after = heard(&mut harness, HOST_CHANNEL, before.next);
+    assert!(
+        after.first >= before.next + 40 * 480,
+        "{} after {}",
+        after.first,
+        before.next
+    );
 }
