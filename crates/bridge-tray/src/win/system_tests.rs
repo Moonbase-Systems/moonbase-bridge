@@ -1,5 +1,5 @@
 //! Tests of the system module. The registry is touched only under the test subkey of
-//! `HKCU\Software\MoonBase\Bridge\tests`, never the real `Run` key.
+//! `HKCU\Software\Moonbase\Bridge\tests`, never the real `Run` key.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -19,7 +19,7 @@ struct Root {
 impl Root {
     fn new() -> Self {
         let base = format!(
-            r"Software\MoonBase\Bridge\tests\{}-{}",
+            r"Software\Moonbase\Bridge\tests\{}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::SeqCst)
         );
@@ -38,8 +38,8 @@ impl Drop for Root {
 
 fn run_entry() -> RunEntry {
     RunEntry {
-        name: "MoonBaseBridgeTest".to_owned(),
-        command: r#""C:\Program Files\MoonBase Bridge\moonbase-bridge.exe" --tray-hidden"#.to_owned(),
+        name: "MoonbaseBridgeTest".to_owned(),
+        command: r#""C:\Program Files\Moonbase Bridge\moonbase-bridge.exe" --tray-hidden"#.to_owned(),
     }
 }
 
@@ -123,11 +123,11 @@ fn uninstall_enumeration_against_a_fake_root() {
     assert!(root.system.uninstall_entries().is_empty());
     let list = root.system.uninstall_key();
     let app = format!(r"{list}\MoonBaseBridge");
-    write_string(&app, "DisplayName", "MoonBase Bridge").unwrap();
+    write_string(&app, "DisplayName", "Moonbase Bridge").unwrap();
     write_string(
         &app,
         "InstallLocation",
-        r"C:\Users\x\AppData\Local\Programs\MoonBase Bridge",
+        r"C:\Users\x\AppData\Local\Programs\Moonbase Bridge",
     )
     .unwrap();
     write_string(&app, "BridgeRunCommand", r#""C:\x\moonbase-bridge.exe" --tray-hidden"#).unwrap();
@@ -141,10 +141,10 @@ fn uninstall_enumeration_against_a_fake_root() {
     entries.sort_by(|a, b| a.key.cmp(&b.key));
     assert_eq!(entries.len(), 2, "{entries:?}");
     assert_eq!(entries[0].key, "MoonBaseBridge");
-    assert_eq!(entries[0].display_name, "MoonBase Bridge");
+    assert_eq!(entries[0].display_name, "Moonbase Bridge");
     assert_eq!(
         entries[0].install_location,
-        Path::new(r"C:\Users\x\AppData\Local\Programs\MoonBase Bridge")
+        Path::new(r"C:\Users\x\AppData\Local\Programs\Moonbase Bridge")
     );
     assert_eq!(
         entries[0].run_command.as_deref(),

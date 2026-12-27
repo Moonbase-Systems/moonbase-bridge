@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Moonbase Bridge
+Comment=Cameras, sound and streaming for Moonbase Studio
+Comment[pl]=Kamery, dźwięk i transmisja dla Moonbase Studio
+Exec=moonbase-bridge
+Icon=pl.moonbasestudio.Bridge
+Terminal=false
+Categories=AudioVideo;
+StartupNotify=false

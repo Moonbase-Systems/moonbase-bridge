@@ -9,14 +9,17 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use bridge_contract::{
-    ClientFrame, Device, DevicesChanged, ErrorCode, ErrorPayload, MediaFilm, MediaStatePayload, ProgramSetScene,
-    RecordingState, RequestId, SceneId, ServerFrame, SessionState, SourceId, WindowInfo, WindowsListed,
+    ClientFrame, Device, DevicesChanged, ErrorCode, ErrorPayload, MediaFilm, MediaStatePayload, MixerSet,
+    ProgramSetScene, RecordingState, RequestId, SceneId, ScreenPickOutcome, ScreenPickTarget, ScreenPickedPayload,
+    ServerFrame, SessionState, SourceId, WindowInfo, WindowsListed,
 };
+use bridge_platform::{PickError, PickTarget, PickedScreen, ScreenPicker};
 use bridge_project::{AssetId, AssetKind, AssetLocation, MediaKind, Project, Scene, SourceKind};
 use bridge_server::{Application, Publisher, Snapshot};
 use tokio::sync::{mpsc, watch};
 
 use crate::films::Films;
+use crate::live_mix::LiveMix;
 use crate::overlay::{OverlayVoices, VoiceRequest};
 use crate::recording::{Recorder, RecorderEvent};
 use crate::session::{Command, Effect, LoadedProject, OutputCommand, OutputEvent, ProgramChange, Session};
@@ -181,6 +184,8 @@ struct Shared<O> {
     publisher: Publisher,
     project: watch::Sender<Option<Arc<LoadedProject>>>,
     program: watch::Sender<ProgramView>,
+    /// What `mixer.set` changed over the document. Always sent after `program`.
+    live_mix: watch::Sender<LiveMix>,
     state: watch::Sender<SessionState>,
     recording: watch::Sender<RecordingState>,
     clock: Clock,
@@ -188,6 +193,8 @@ struct Shared<O> {
     devices: OnceLock<watch::Receiver<Vec<Device>>>,
     /// Lists windows for `windows.list`. Without it the list is empty.
     windows: OnceLock<WindowLister>,
+    /// Shows the system's dialog for `screen.pick`. Without it the command is `not_supported`.
+    screen_picker: OnceLock<Arc<dyn ScreenPicker>>,
     /// Plays overlay sounds. Without it `overlay.voice.*` is `not_supported`.
     overlay: OnceLock<Arc<dyn OverlayVoices>>,
     /// Writes Program to a file. Without it `recording.*` is `not_supported`.
@@ -234,6 +241,7 @@ impl<O: Output> SessionApp<O> {
         }
         let (project, _) = watch::channel(None);
         let (program, _) = watch::channel(ProgramView::default());
+        let (live_mix, _) = watch::channel(LiveMix::default());
         let (state, _) = watch::channel(session.state());
         let (recording, _) = watch::channel(session.recording_state());
         let shared = Arc::new(Shared {
@@ -241,11 +249,13 @@ impl<O: Output> SessionApp<O> {
             publisher,
             project,
             program,
+            live_mix,
             state,
             recording,
             clock,
             devices: OnceLock::new(),
             windows: OnceLock::new(),
+            screen_picker: OnceLock::new(),
             overlay: OnceLock::new(),
             recorder: OnceLock::new(),
             films: OnceLock::new(),
@@ -314,6 +324,14 @@ impl<O: Output> SessionApp<O> {
         self
     }
 
+    /// Answers `screen.pick` with the dialog `picker` shows. Call it once, right after
+    /// [`SessionApp::new`]. Without it Bridge answers `screen.pick` with `not_supported`.
+    #[must_use]
+    pub fn with_screen_picker(self, picker: Arc<dyn ScreenPicker>) -> Self {
+        let _ = self.shared.screen_picker.set(picker);
+        self
+    }
+
     /// Plays `overlay.voice.*` commands with `voices`. Call it once, right after
     /// [`SessionApp::new`]. Without it Bridge answers them `not_supported`.
     pub fn set_overlay(&self, voices: Arc<dyn OverlayVoices>) {
@@ -374,6 +392,15 @@ impl<O: Output> SessionApp<O> {
         self.shared.program.subscribe()
     }
 
+    /// The mixer values `mixer.set` changed. The mixer reads this. Without a reader Bridge answers
+    /// `mixer.set` with `not_supported`.
+    ///
+    /// A reader of both takes this one first and [`Self::program`] second: a document is sent
+    /// before the live values it replaces go.
+    pub fn live_mix(&self) -> watch::Receiver<LiveMix> {
+        self.shared.live_mix.subscribe()
+    }
+
     /// Recording state as it changes.
     pub fn recording_state(&self) -> watch::Receiver<RecordingState> {
         self.shared.recording.subscribe()
@@ -423,46 +450,27 @@ impl<O: Output> Shared<O> {
             });
             return Ok(());
         }
+        if let ClientFrame::ScreenPick { id, payload } = &frame {
+            return self.screen_pick(id.clone(), payload.target);
+        }
         if let ClientFrame::OverlayVoiceStart { .. }
         | ClientFrame::OverlayVoiceStop { .. }
         | ClientFrame::OverlayVoiceGain { .. } = frame
         {
             return self.overlay_voice(frame);
         }
-        if let ClientFrame::BenchmarkStart { .. } | ClientFrame::BenchmarkCancel { .. } = frame {
-            // The benchmark belongs to Bridge's executable, which answers these before they get here.
+        if let Some(message) = belongs_to_the_executable(&frame) {
             return Err(ErrorPayload {
                 code: ErrorCode::NotSupported,
-                message: "this Bridge has no benchmark".to_owned(),
-                details: None,
-            });
-        }
-        if let ClientFrame::DirectorSetMode { .. } = frame {
-            // The director belongs to Bridge's executable, which answers this before it gets here.
-            return Err(ErrorPayload {
-                code: ErrorCode::NotSupported,
-                message: "this Bridge has no director".to_owned(),
-                details: None,
-            });
-        }
-        if let ClientFrame::DirectorModulesInstall { .. } = frame {
-            // Bridge's executable answers this when it has packages; without them it lands here.
-            return Err(ErrorPayload {
-                code: ErrorCode::NotSupported,
-                message: "this Bridge does not download packages".to_owned(),
-                details: None,
-            });
-        }
-        if let ClientFrame::RecordingOpenFolder { .. } = frame {
-            // Bridge's executable answers this before it gets here: it owns the folder.
-            return Err(ErrorPayload {
-                code: ErrorCode::NotSupported,
-                message: "this Bridge cannot open the recording folder".to_owned(),
+                message: message.to_owned(),
                 details: None,
             });
         }
         if let ClientFrame::MediaControl { payload, .. } = frame {
             return self.media_control(&payload.source_id, payload.action);
+        }
+        if let ClientFrame::MixerSet { payload, .. } = frame {
+            return self.mixer_set(&payload);
         }
         let Some(command) = Command::from_frame(frame) else {
             return Err(ErrorPayload {
@@ -472,11 +480,18 @@ impl<O: Output> Shared<O> {
             });
         };
         let name = command.name();
+        let load = matches!(command, Command::Load(_));
         let mut core = lock(&self.core);
         let now = (self.clock)();
         match core.session.handle(command, &now) {
             Ok(effects) => {
                 self.apply(&mut core, effects);
+                if load {
+                    // The document of a load is the whole truth: a move that was cut short by a
+                    // lost connection does not stay in the mix.
+                    self.live_mix
+                        .send_if_modified(|live| std::mem::take(live) != LiveMix::default());
+                }
                 Ok(())
             }
             Err(error) => {
@@ -546,6 +561,68 @@ impl<O: Output> Shared<O> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// `mixer.set`. The values go to the mixer beside the document, which does not change.
+    fn mixer_set(&self, set: &MixerSet) -> Result<(), ErrorPayload> {
+        let fail = |code, message: &str| {
+            Err(ErrorPayload {
+                code,
+                message: message.to_owned(),
+                details: None,
+            })
+        };
+        if self.live_mix.receiver_count() == 0 {
+            return fail(ErrorCode::NotSupported, "this Bridge does not mix the program");
+        }
+        // Under the core lock, so the document cannot change between the check and the send.
+        let _core = lock(&self.core);
+        if !matches!(
+            *self.state.borrow(),
+            SessionState::Ready | SessionState::Running | SessionState::Stopping
+        ) {
+            return fail(ErrorCode::InvalidState, "no document is loaded");
+        }
+        let Some(loaded) = self.project.borrow().clone() else {
+            return fail(ErrorCode::InvalidState, "no document is loaded");
+        };
+        let mut live = self.live_mix.borrow().clone();
+        if let Err(message) = live.set(&loaded.project.audio_mixer, set) {
+            return fail(ErrorCode::InvalidPayload, message);
+        }
+        self.live_mix.send_replace(live);
+        Ok(())
+    }
+
+    /// `screen.pick`. The `ack` goes out first and `screen.picked` follows when the operator has
+    /// answered the dialog.
+    fn screen_pick(&self, command_id: RequestId, target: ScreenPickTarget) -> Result<(), ErrorPayload> {
+        let not_supported = |message: &str| ErrorPayload {
+            code: ErrorCode::NotSupported,
+            message: message.to_owned(),
+            details: None,
+        };
+        let Some(picker) = self.screen_picker.get().cloned() else {
+            return Err(not_supported("this Bridge cannot pick screens"));
+        };
+        let publisher = self.publisher.clone();
+        let target = match target {
+            ScreenPickTarget::Display => PickTarget::Display,
+            ScreenPickTarget::Window => PickTarget::Window,
+        };
+        // A thread of its own, not the blocking pool: the dialog can stay open for minutes, and
+        // the runtime waits for its pool when Bridge exits.
+        std::thread::Builder::new()
+            .name("screen-pick".to_owned())
+            .spawn(move || {
+                let payload = screen_picked(command_id, picker.pick(target));
+                publisher.publish(&ServerFrame::ScreenPicked { payload });
+            })
+            .map(drop)
+            .map_err(|error| {
+                tracing::error!(%error, "cannot start the screen pick thread");
+                not_supported("this Bridge cannot show the dialog now")
+            })
     }
 
     /// `media.control`. The session finds the source in the document, and the port finds its film.
@@ -678,12 +755,69 @@ impl<O: Output> Shared<O> {
             }
         }
         if let Some(program) = program {
+            let loaded = program.project.clone();
             self.program.send_replace(program);
+            if let Some(loaded) = loaded {
+                self.live_mix.send_if_modified(|live| {
+                    let before = live.clone();
+                    live.follow(&loaded.project.audio_mixer);
+                    *live != before
+                });
+            }
         }
         if films_loaded {
             self.publish_films(true);
         }
     }
+}
+
+/// The `screen.picked` that tells how the pick of command `command_id` ended.
+fn screen_picked(command_id: RequestId, result: Result<PickedScreen, PickError>) -> ScreenPickedPayload {
+    let mut payload = ScreenPickedPayload {
+        command_id,
+        outcome: ScreenPickOutcome::Picked,
+        display_id: None,
+        capture_target: None,
+        width: None,
+        height: None,
+        code: None,
+        message: None,
+    };
+    match result {
+        Ok(picked) => {
+            payload.capture_target = Some(match picked.target {
+                PickTarget::Display => ScreenPickTarget::Display,
+                PickTarget::Window => ScreenPickTarget::Window,
+            });
+            payload.display_id = Some(picked.id);
+            payload.width = picked.width;
+            payload.height = picked.height;
+        }
+        Err(PickError::Cancelled) => payload.outcome = ScreenPickOutcome::Cancelled,
+        Err(PickError::Busy) => payload.outcome = ScreenPickOutcome::Busy,
+        Err(PickError::Failed(error)) => {
+            payload.outcome = ScreenPickOutcome::Failed;
+            payload.code = Some(error.code.to_owned());
+            payload.message = Some(error.message);
+        }
+    }
+    payload
+}
+
+/// Why the session cannot answer a command Bridge's executable answers before it gets here: this
+/// Bridge runs without the part the command is for.
+const fn belongs_to_the_executable(frame: &ClientFrame) -> Option<&'static str> {
+    Some(match frame {
+        ClientFrame::BenchmarkStart { .. } | ClientFrame::BenchmarkCancel { .. } => "this Bridge has no benchmark",
+        ClientFrame::DirectorSetMode { .. } | ClientFrame::DirectorPause { .. } => "this Bridge has no director",
+        ClientFrame::DirectorModulesInstall { .. } | ClientFrame::DirectorModulesChoose { .. } => {
+            "this Bridge does not download packages"
+        }
+        ClientFrame::HotkeysSet { .. } => "this Bridge has no global hotkeys",
+        ClientFrame::PreviewSetScene { .. } => "this Bridge has no scene preview",
+        ClientFrame::RecordingOpenFolder { .. } => "this Bridge cannot open the recording folder",
+        _ => return None,
+    })
 }
 
 /// Whether `source_id` is an animation that is a video file with a stored file: what a film is.

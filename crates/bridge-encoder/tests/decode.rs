@@ -9,7 +9,7 @@ use bridge_platform::{
     Attachment, AudioKey, AudioLive, AudioManager, AudioReader, AudioSink, CapturePath, CpuReason, FilmAction,
     FilmHold, FilmState, FramePixels, LiveError, LiveSink, LiveSource, LiveStatus, MediaClock, NoAudioSessions,
     PixelFormat, Session, SessionFactory, SessionKey, SourceManager, Subscription, TickHint, VideoFrame, VideoKey,
-    VideoSoundSessions, VideoSounds,
+    VisualSoundSessions, VisualSounds,
 };
 use pretty_assertions::assert_eq;
 
@@ -33,7 +33,7 @@ struct Bench {
     manager: Arc<SourceManager>,
     /// Where the sound of videos goes. Only a bench made with [`bench_with_sound`] gives it to the
     /// sessions.
-    sounds: VideoSounds,
+    sounds: VisualSounds,
     /// The newest Program tick, which a test moves like a renderer whose clock restarts.
     ticks: Arc<TickHint>,
 }
@@ -49,7 +49,7 @@ fn bench_with_sound() -> Bench {
 
 fn bench_with(ffmpeg: Option<PathBuf>, sound: bool) -> Bench {
     let dir = tempfile::tempdir().expect("dir");
-    let sounds = VideoSounds::default();
+    let sounds = VisualSounds::default();
     let ticks = Arc::new(TickHint::new());
     let mut sessions = VideoSessions::new(ffmpeg, dir.path().to_owned(), Box::new(NoDevices), Arc::clone(&ticks));
     if sound {
@@ -82,6 +82,7 @@ fn key(id: char) -> VideoKey {
         restart_on_activate: false,
         autoplay: true,
         sound: false,
+        preview: false,
     }
 }
 
@@ -461,7 +462,7 @@ impl Bench {
     fn attach(&self, key: &VideoKey) -> Ring {
         let (sink, live) = AudioSink::new();
         Ring {
-            _attachment: self.sounds.attach(key.clone(), sink),
+            _attachment: self.sounds.attach(SessionKey::Video(key.clone()), sink),
             live,
             reader: None,
             read: Vec::new(),
@@ -943,7 +944,8 @@ fn closing_the_session_ends_the_threads_and_the_child() {
     let alive = |bench: &Bench| {
         std::fs::read_to_string(bench.dir.path().join(format!("{}.alive", digest('a')))).unwrap_or_default()
     };
-    assert!(!alive(&bench).is_empty(), "the child writes");
+    // The child empties the file each time it writes it, so one look can find nothing.
+    wait_until("the child writes", || !alive(&bench).is_empty());
 
     drop(video);
     let (done, closed) = std::sync::mpsc::channel();
@@ -1117,7 +1119,7 @@ impl Bench {
     fn mix(&self) -> AudioManager {
         self.sounds.set_pictures(&self.manager);
         AudioManager::manual(
-            Box::new(VideoSoundSessions::new(self.sounds.clone(), Box::new(NoAudioSessions))),
+            Box::new(VisualSoundSessions::new(self.sounds.clone(), Box::new(NoAudioSessions))),
             Duration::from_secs(10),
             Duration::from_secs(2),
         )

@@ -1,4 +1,4 @@
-//! Contract between MoonBase Studio and MoonBase Bridge.
+//! Contract between Moonbase Studio and Moonbase Bridge.
 //!
 //! Frames on the wire are JSON objects `{ "type", "id"?, "payload" }`. Studio sends
 //! [`ClientFrame`]. Bridge sends [`ServerFrame`]. A command carries a [`RequestId`] and is
@@ -18,7 +18,11 @@ mod error;
 mod event;
 mod frame;
 mod hello;
+mod hotkeys;
 mod ids;
+mod mixer;
+mod preview;
+mod screen;
 mod state;
 mod version;
 
@@ -28,9 +32,10 @@ pub use command::{
 };
 pub use device::{Device, DeviceKind, VideoMode, WindowInfo};
 pub use director::{
-    DecisionReason, DirectorDecision, DirectorMode, DirectorModule, DirectorModulesInstall,
-    DirectorModulesStatePayload, DirectorSetMode, DirectorStatePayload, ModuleError, ModuleState, RuleContribution,
-    SceneScore, Signal, SignalSubject, SignalSubjectType, director_module, director_reason, module_error, signal_kind,
+    DecisionReason, DirectorDecision, DirectorMode, DirectorModule, DirectorModulesChoose, DirectorModulesInstall,
+    DirectorModulesStatePayload, DirectorSetMode, DirectorStatePayload, ModuleError, ModuleNextVersion, ModuleNotice,
+    ModuleState, ModuleVersion, ModuleVersions, NextVersionState, RuleContribution, SceneScore, Signal, SignalSubject,
+    SignalSubjectType, director_module, director_reason, module_error, module_notice, signal_kind,
 };
 pub use error::{ErrorCode, ErrorPayload};
 pub use event::{
@@ -44,13 +49,18 @@ pub use frame::{
 };
 pub use hello::{
     AdapterInfo, BridgeHello, Capabilities, ClientHello, ClientInfo, DevicePlatform, EncoderInfo, FEATURE_ASSET_UPLOAD,
-    FEATURE_AUDIO_MIX, FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_BROWSER_SOURCE, FEATURE_CAMERA_CAPTURE,
-    FEATURE_DIRECTOR, FEATURE_DIRECTOR_MODULES, FEATURE_MEDIA_CONTROL, FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW,
-    FEATURE_RECORDING, FEATURE_RECORDING_OPEN_FOLDER, FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE,
-    FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO, FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE, HealthResponse,
-    RendererInfo,
+    FEATURE_AUDIO_MIX, FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_BROWSER_AUDIO, FEATURE_BROWSER_SOURCE,
+    FEATURE_CAMERA_CAPTURE, FEATURE_DIRECTOR, FEATURE_DIRECTOR_MODULES, FEATURE_GLOBAL_HOTKEYS, FEATURE_MEDIA_CONTROL,
+    FEATURE_MIXER_CONTROL, FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING,
+    FEATURE_RECORDING_OPEN_FOLDER, FEATURE_SCENE_PREVIEW, FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE,
+    FEATURE_SCREEN_PICK, FEATURE_SOURCE_PREVIEW, FEATURE_SOURCE_STILL, FEATURE_SYSTEM_AUDIO, FEATURE_VISUAL_AUDIO,
+    FEATURE_WINDOW_CAPTURE, HealthResponse, RendererInfo,
 };
+pub use hotkeys::{HotkeyBinding, HotkeyBindingState, HotkeyKeys, HotkeyModifier, HotkeysSet, HotkeysStatePayload};
 pub use ids::{DeviceId, RequestId, SceneId, SourceId};
+pub use mixer::{MixerSet, MixerTarget};
+pub use preview::PreviewSetScene;
+pub use screen::{ScreenPick, ScreenPickOutcome, ScreenPickTarget, ScreenPickedPayload};
 pub use state::{
     BenchmarkKind, BenchmarkProgress, BenchmarkResult, BenchmarkState, BenchmarkStatePayload, EncoderSpeed, MediaFilm,
     MediaFilmState, MediaStatePayload, MonitorState, MonitorStatePayload, RecordingState, RecordingStatePayload,

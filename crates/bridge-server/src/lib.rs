@@ -1,4 +1,4 @@
-//! HTTP and WebSocket transport for MoonBase Bridge.
+//! HTTP and WebSocket transport for Moonbase Bridge.
 //!
 //! The process listens on `127.0.0.1`. `GET /health` identifies it. `GET /ws` carries
 //! [`bridge_contract`] frames. This crate checks the browser `Origin`, the frame size, and the
@@ -10,14 +10,16 @@ pub mod assets;
 mod linger;
 mod preview;
 mod publisher;
+mod scene_choice;
 mod server;
 mod socket;
 
-pub use app::{Application, Snapshot};
+pub use app::{Application, ConnectionId, Snapshot};
 pub use assets::AssetStore;
 pub use preview::{
     PreviewMeter, PreviewPixels, PreviewSource, PreviewWatch, ProgramPreview, SourcePreviewError, SourcePreviewSource,
     SourcePreviews, SourceWatch,
 };
 pub use publisher::Publisher;
-pub use server::{BindError, Config, Connections, Server};
+pub use scene_choice::SceneChoice;
+pub use server::{BindError, Config, Connections, LateFeatures, Server};

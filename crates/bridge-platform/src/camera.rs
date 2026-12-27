@@ -1,8 +1,10 @@
 //! What a camera delivers and which mode to ask for (D7), without any operating system calls.
 //!
-//! The Windows session in `windows/camera.rs` reads the modes from Media Foundation and calls
-//! [`pick_mode`]. Colors are converted here so the same arithmetic serves the CPU path (YUY2, the
+//! The sessions in `windows/camera.rs` and `linux/camera.rs` read the modes from the system and
+//! call [`pick_mode`]. Colors are converted here so the same arithmetic serves the CPU path (YUY2, the
 //! editor preview) and the test that checks the GPU shader.
+
+use bridge_contract::VideoMode;
 
 use crate::frame::{ColorInfo, ColorMatrix, ColorRange, PixelFormat, Plane, VideoFrame};
 
@@ -71,6 +73,38 @@ pub fn pick_mode(modes: &[CameraMode], request: CameraRequest) -> Option<CameraM
     })
 }
 
+/// The modes the contract lists: one per size and rate whatever the format, largest first.
+#[cfg_attr(
+    not(any(windows, target_os = "linux")),
+    allow(dead_code, reason = "used by the camera lists; tested on every system")
+)]
+pub(crate) fn video_modes(modes: &[CameraMode]) -> Vec<VideoMode> {
+    let mut list: Vec<VideoMode> = Vec::new();
+    for mode in modes {
+        let rate = (mode.frame_rate > 0.0).then(|| (mode.frame_rate * 100.0).round() / 100.0);
+        if !list
+            .iter()
+            .any(|known| known.width == mode.width && known.height == mode.height && known.frame_rate == rate)
+        {
+            list.push(VideoMode {
+                width: mode.width,
+                height: mode.height,
+                frame_rate: rate,
+            });
+        }
+    }
+    list.sort_by(|a, b| {
+        (u64::from(b.width) * u64::from(b.height))
+            .cmp(&(u64::from(a.width) * u64::from(a.height)))
+            .then(
+                b.frame_rate
+                    .partial_cmp(&a.frame_rate)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+    });
+    list
+}
+
 impl ColorInfo {
     /// What a camera delivers without saying otherwise: BT.709 from 720 lines up and BT.601
     /// below, over the limited range.
@@ -100,6 +134,32 @@ impl ColorInfo {
                 // MFNominalRange_0_255, then _16_235.
                 Some(1) => ColorRange::Full,
                 Some(2) => ColorRange::Limited,
+                _ => default.range,
+            },
+        }
+    }
+
+    /// The color of a V4L2 format from its `colorspace`, `ycbcr_enc` and `quantization`. An
+    /// explicit encoding wins over the colorspace. The default encoding is the one the kernel
+    /// gives that colorspace (`V4L2_MAP_YCBCR_ENC_DEFAULT`): most USB cameras say sRGB and
+    /// nothing else, which is BT.601 at every size. A driver that names no colorspace, or one
+    /// Bridge has no matrix for, falls back to [`Self::camera_default`].
+    pub const fn from_v4l2(colorspace: u32, ycbcr_enc: u32, quantization: u32, height: u32) -> Self {
+        let default = Self::camera_default(height);
+        Self {
+            matrix: match (ycbcr_enc, colorspace) {
+                // V4L2_YCBCR_ENC_709 and _XV709, or the default encoding of V4L2_COLORSPACE_REC709
+                // and _DCI_P3.
+                (2 | 4, _) | (0, 3 | 12) => ColorMatrix::Bt709,
+                // V4L2_YCBCR_ENC_601 and _XV601, or the default encoding of V4L2_COLORSPACE_SMPTE170M,
+                // _470_SYSTEM_M, _470_SYSTEM_BG, _JPEG, _SRGB and _OPRGB.
+                (1 | 3, _) | (0, 1 | 5..=9) => ColorMatrix::Bt601,
+                _ => default.matrix,
+            },
+            range: match (quantization, colorspace) {
+                // V4L2_QUANTIZATION_FULL_RANGE, or the default of V4L2_COLORSPACE_JPEG, then _LIM_RANGE.
+                (1, _) | (0, 7) => ColorRange::Full,
+                (2, _) => ColorRange::Limited,
                 _ => default.range,
             },
         }
@@ -237,6 +297,65 @@ mod tests {
             width,
             height,
             frame_rate,
+        }
+    }
+
+    #[test]
+    fn the_contract_lists_each_size_and_rate_once_largest_first() {
+        let mode = |width, height, frame_rate, format| CameraMode {
+            width,
+            height,
+            frame_rate,
+            format,
+        };
+        let list = video_modes(&[
+            mode(640, 480, 30.0, CameraFormat::Yuy2),
+            mode(1920, 1080, 30.0, CameraFormat::Mjpeg),
+            mode(1920, 1080, 30.0, CameraFormat::Nv12),
+            mode(1920, 1080, 60.0, CameraFormat::Mjpeg),
+            mode(1280, 720, 29.97003, CameraFormat::Nv12),
+        ]);
+        let sizes: Vec<_> = list
+            .iter()
+            .map(|mode| (mode.width, mode.height, mode.frame_rate))
+            .collect();
+        assert_eq!(
+            sizes,
+            vec![
+                (1920, 1080, Some(60.0)),
+                (1920, 1080, Some(30.0)),
+                (1280, 720, Some(29.97)),
+                (640, 480, Some(30.0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn v4l2_colors_are_read_and_unknown_ones_get_the_default() {
+        let color = |matrix, range| ColorInfo { matrix, range };
+        let bt601_full = color(ColorMatrix::Bt601, ColorRange::Full);
+        let bt709 = color(ColorMatrix::Bt709, ColorRange::Limited);
+        // REC709 and SMPTE170M colorspaces with the default encoding.
+        assert_eq!(ColorInfo::from_v4l2(3, 0, 0, 480), bt709);
+        assert_eq!(ColorInfo::from_v4l2(1, 0, 1, 1080), bt601_full);
+        // An explicit encoding wins over the colorspace.
+        assert_eq!(ColorInfo::from_v4l2(3, 1, 1, 1080), bt601_full);
+        assert_eq!(ColorInfo::from_v4l2(1, 2, 2, 480), bt709);
+        // What most USB cameras say: sRGB and the defaults. BT.601 also at 1080 lines.
+        let bt601 = color(ColorMatrix::Bt601, ColorRange::Limited);
+        assert_eq!(ColorInfo::from_v4l2(8, 0, 0, 1080), bt601);
+        assert_eq!(ColorInfo::from_v4l2(8, 2, 0, 1080), bt709);
+        // JPEG is BT.601 over the full range, unless the driver says otherwise.
+        assert_eq!(ColorInfo::from_v4l2(7, 0, 0, 1080), bt601_full);
+        assert_eq!(ColorInfo::from_v4l2(7, 0, 2, 1080), bt601);
+        // No colorspace, BT.2020 and nonsense values.
+        for (colorspace, encoding, quantization) in [(0, 0, 0), (10, 6, 0), (99, 99, 99)] {
+            for height in [480, 1080] {
+                assert_eq!(
+                    ColorInfo::from_v4l2(colorspace, encoding, quantization, height),
+                    ColorInfo::camera_default(height)
+                );
+            }
         }
     }
 

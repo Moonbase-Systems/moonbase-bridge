@@ -1,4 +1,4 @@
-# Architectural Decisions — MoonBase Bridge
+# Architectural Decisions — Moonbase Bridge
 
 ## ADR-001: Rust process without an operator window, on Windows and Linux
 
@@ -190,11 +190,11 @@ The `browser` source is a separate question. It needs an engine that renders a p
 
 **Decision:** `bridge-render` draws the Program scene with `wgpu` into an off-screen `Rgba8Unorm` texture the size of `settings.outputProfile`, rounded to even numbers. There is no window and no surface.
 
-- Backends: D3D12 on Windows, Vulkan on Linux. A hardware adapter first, then the software one (WARP, lavapipe), which is logged as a warning and reported as `capabilities.renderer.software`. Tests run on lavapipe in CI and in WSL, and on WARP in `just test-win`.
+- Backends: D3D12 on Windows, Vulkan on Linux. A hardware adapter first, then the software one (WARP, lavapipe), which is logged as a warning and reported as `capabilities.renderer.software`. Tests run on lavapipe in CI and in WSL; `just test-win` takes the same choice, so on a machine with a GPU they run on that GPU.
 - Blending follows the Studio preview in Pixi: sRGB values without linearization, premultiplied alpha, `normal`, `add`, `multiply`, and `screen` as fixed-function blend states. A group multiplies the opacity of its members, without an isolated layer.
 - Placement is a port of `composition-geometry.ts` and `composition-scene-sync.ts`: anchor as pivot, flip around the box center, crop as fractions, fit modes, and group members in `group.elementIds` order. A pure `layout()` function produces a draw list without the GPU. Studio exports the same layout for its fixtures (`*.layout.json`), and Bridge must match it within 0.01 px.
-- The renderer runs on its own OS thread and reads frames back through a ring of three mapped buffers, two frames behind. Every frame is published in the order it was drawn (`FrameBus`): the preview takes the newest, and the bus remembers the last four for the frame writer. It sleeps when nobody consumes frames.
-- The encoder reads raw frames from stdin (`-f rawvideo -pix_fmt rgba`). A writer task owns the stream clock: it writes one frame per tick, repeats a frame when the renderer is late, and skips a tick when `ffmpeg` does not take the frame in time. `ffmpeg` therefore gets a constant frame rate, and timestamps follow the frame count. Stop closes stdin. From stage 9 the writer also writes the program mix: per tick `s(n+1) − s(n)` samples, `s(n) = ⌊n·48000·den/num⌋`, audio before the frame. A skipped tick skips its audio, and missing samples are filled with silence. The sound leads: the writer sends the frame that was drawn when the samples of the tick were captured, from a queue of the last 250 ms, so it may repeat or skip a frame when the latency of the mix changes. `--test-pattern` keeps `sine`.
+- The renderer runs on its own OS thread and reads frames back through a ring of three mapped buffers, two frames behind. Every frame is published in the order it was drawn (`FrameBus`): the preview takes the newest, and the bus remembers the last four for the frame writer. It sleeps when nobody consumes frames, and after 2 s of sleep it lets go of its sources, unless a stream (also a paused one) or a recording is on.
+- The encoder reads raw frames from stdin (`-f rawvideo -pix_fmt rgba`). A writer task owns the stream clock: it writes one frame per tick, repeats a frame when the renderer is late, and skips a tick when `ffmpeg` does not take the frame in time. `ffmpeg` therefore gets a constant frame rate, and timestamps follow the frame count. Stop closes stdin. From stage 9 the writer also writes the program mix: per tick `s(n+1) − s(n)` samples, `s(n) = ⌊n·48000·den/num⌋`, audio before the frame. The sound of the first ticks, enough for one packet of `ffmpeg` (4096 samples, 85 ms), goes out as silence before the first frame, because `ffmpeg` 8 and 9 take no more pictures until that packet is there; so a stream and a recording begin with about 0.1 s of silence. The count per tick stays exact, so the sound does not move against the picture. A skipped tick skips its audio, and missing samples are filled with silence. The sound leads: the writer sends the frame that was drawn when the samples of the tick were captured, from a queue of the last 250 ms, so it may repeat or skip a frame when the latency of the mix changes. `--test-pattern` keeps `sine`.
 - A lost device (driver reset) is rebuilt on the renderer thread: at once, then after 1, 2, 5 and 10 s, on hardware first. The bus keeps the last frame meanwhile. `wgpu` is pinned to an exact version, because the detection relies on how it reports the loss: a callback, and a panic in `poll`.
 - `program.setScene` swaps the draw list on the next tick. The process, the pipe, and the clock do not change.
 - Studio keeps its own editor preview in Pixi. Bridge serves the Program picture as MJPEG (`GET /program.mjpeg`, 1–15 fps, up to 1280 px wide), scaled on the GPU and encoded on the CPU, for a Program monitor next to the editor.
@@ -215,7 +215,7 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 
 **Why:**
 
-- Without them `ffmpeg` converts RGB to YUV with the BT.601 matrix and leaves the stream untagged. Players read untagged HD video as BT.709, so colors shift: MoonBase green (33, 255, 136) reached a viewer as (14, 225, 133), and pure red picked up 23 of green. With the arguments it arrives as (32, 254, 135).
+- Without them `ffmpeg` converts RGB to YUV with the BT.601 matrix and leaves the stream untagged. Players read untagged HD video as BT.709, so colors shift: Moonbase green (33, 255, 136) reached a viewer as (14, 225, 133), and pure red picked up 23 of green. With the arguments it arrives as (32, 254, 135).
 - The e2e test `publishes_colors_in_bt709` decodes with an explicit BT.709 matrix and checks the tag, so it holds whichever way a player treats a tag.
 - RTMP arguments are therefore not byte-identical to those before this change; they are stable from here on, and the golden tests pin them.
 
@@ -223,7 +223,7 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 
 **Decision:** Bridge records Program (picture and the mixed sound) to a Matroska file with its own `ffmpeg` process (`FfmpegRecorder` in `bridge-encoder`). The recorder has its own subscription to the frame bus, its own `PcmBus` (a second output of the mixer), its own frame writer and its own encode at constant quality. It shares no queue, clock or pipe with the stream. Recording is a third state machine next to the session and RTMP (`recording.state`: `idle`, `starting`, `recording`, `stopping`, `error`), and with only a recording the session stays `ready`.
 
-- **Only Bridge picks the folder.** `--recording-dir` or `MOONBASE_BRIDGE_RECORDING_DIR`, default `MoonBase` in the user's Videos folder (the home folder when there is none). No command carries a path, so a page on an allowed origin, or a client without an `Origin` (ADR-007), cannot write video anywhere else, probe paths, or reach a network share. This follows ADR-010: no paths in the document, no file dialog. The folder is made when a recording starts.
+- **Only Bridge picks the folder.** `--recording-dir` or `MOONBASE_BRIDGE_RECORDING_DIR`, default `Moonbase` in the user's Videos folder (the home folder when there is none). No command carries a path, so a page on an allowed origin, or a client without an `Origin` (ADR-007), cannot write video anywhere else, probe paths, or reach a network share. This follows ADR-010: no paths in the document, no file dialog. The folder is made when a recording starts.
 - **File name** `{project}-{YYYYMMDD}-{HHMMSS}.mkv` in the user's local time. The project name is untrusted text and is cleaned. A name that exists gets `-2`, `-3`. `ffmpeg -n` is the last guard, and Bridge never overwrites.
 - **Matroska with 1 s clusters,** because a hard kill is a normal way for Bridge to end (the child guard kills `ffmpeg` with Bridge, and the Windows release has no console). A plain MP4 would lose everything. A kill loses about the last second.
 - **One recording at a time, one project.** While one is active, `session.load` and `project.update` with another `project.id` are `invalid_state`. A change of the output size or rate of the same project restarts the recording into a new file: the renderer changes size at once, and the writer would otherwise repeat a frame of the old size.
@@ -240,14 +240,14 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 
 ## ADR-014: Browser sources run WebView2 inside the Bridge process, behind a command and event channel
 
-**Decision:** A `browser` source shows its page with Microsoft Edge WebView2. The pages, the GPU and the network run in WebView2's own processes. Its client library (`webview2-com`, linked statically) runs inside Bridge, on one STA thread `browser` with its own message loop and a top-level window that is never shown. All access goes through `BrowserHost`: commands go in through an unbounded queue and events come out, and nobody waits for that thread (`open`, `consumers_changed` and `Drop` only post). Frames come from Windows graphics capture of that window, on the renderer's GPU. The feature `browser_source` (1.14) is advertised only with a renderer and an installed WebView2 runtime.
+**Decision:** A `browser` source shows its page with Microsoft Edge WebView2. The pages, the GPU and the network run in WebView2's own processes. Its client library (`webview2-com`, linked statically) runs inside Bridge, on one STA thread `browser` with its own message loop and a top-level window that is never shown. All access goes through `BrowserHost`: commands go in through an unbounded queue and events come out, and nobody waits for that thread (`open`, `consumers_changed` and `Drop` only post). Frames come from Windows graphics capture of the page's visual (`GraphicsCaptureItem::CreateFromVisual`), on the renderer's GPU. The feature `browser_source` (1.14) is advertised only with a renderer and an installed WebView2 runtime.
 
-**Risk:** A fault in the client library, or in a callback of it, runs in Bridge's process and could end Bridge, and with it the stream. The channel keeps the code that touches WebView2 in one place, so it can move into a helper process later without a change in the contract. **The owner confirms this decision before public use.**
+**Risk:** A fault in the client library, or in a callback of it, runs in Bridge's process and could end Bridge, and with it the stream. The channel keeps the code that touches WebView2 in one place, so it can move into a helper process later without a change in the contract. **The owner was to confirm this decision before public use.** Bridge has been published with it since 0.1.0; a separate confirmation is not recorded, so the choice between this and a helper process stays open.
 
 - **SmartScreen stays on.** Only the owner turns it off.
-- **Rules for the page** (new window, download, permission, screen capture, dialog, login, Bridge's own port, other programs) are listed in the browser plan and tested one by one. User data is `{local data}/MoonBase/Bridge/browser/{port}`, private, and emptied at start. Crash reports are not sent.
+- **Rules for the page** (new window, download, permission, screen capture, dialog, login, Bridge's own port, other programs) are listed in [stage-10-browser.md](./stage-10-browser.md#rules-for-the-page) and tested one by one. User data is `{local data}/Moonbase/Bridge/browser/{port}`, private, and emptied at start. Crash reports are not sent.
 - **No runtime, no engine.** Bridge asks the loader for the installed runtime at start. Without one a browser source costs one `unsupported`.
-- **No sound yet.** The page is always muted. `browser_audio` is a later feature.
+- **No sound.** The page is always muted. `browser_audio` exists on Linux only (ADR-024).
 - **Life cycle and failures.** A page that reloads (back on screen with `refreshOnActivate`, or `intervalMs`) blocks its frames, reloads, and lets them through when the new document has drawn two frames; a page that must not show its old picture is cleared directly in `consumers_changed(0)` and again on the browser thread after the copier's lock. A failed page waits 2 to 60 s per key before it opens again. A lost browser process fails every page of its environment and the next page makes one new environment (an event of an older one is ignored). A panic on the browser thread fails all pages and not Bridge. A watch thread pings the browser thread and, after 10 s of silence, fails all pages and ends the browser process. A page whose script never returns is failed by a script check. Limits: 8 shown pages, 33 177 600 pixels together, 8 idle pages.
 - **Two known gaps in the page rules.** (1) A WebSocket opened by a page does reach Bridge's port: the request filter may not see it. It is refused there by the exact `Origin` list (an `Origin` of a web page is never one of Bridge's). (2) A redirect of the main page to Bridge's port can arrive as one `GET` before the page is failed; the `GET` requests of Bridge change nothing.
 
@@ -255,10 +255,11 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 
 - A helper process costs a second program to ship and sign. The channel makes the later move cheap, and the risk is named instead of hidden.
 - The runtime updates itself, so Bridge does not ship a browser.
+- **CEF rejected for now** (Linux uses it since ADR-022, in a helper process). It needs a clang and ninja toolchain, adds about 175 MB to the package, has no H.264 and AAC in its stock builds, and somebody would have to follow Chromium about every two weeks. It stays the alternative when page sound or Linux need it: CEF hands over PCM, WebView2 has no such interface.
 
 ## ADR-015: The Windows installer is NSIS, built on Linux, per user, without administrator rights
 
-**Decision:** The installer is one `setup.exe` made with NSIS 3.09 (`makensis`) on Linux, in WSL and on `ubuntu-24.04` in CI. The version of NSIS is pinned (package version and the hash of the stub) and the build stops when it differs. The installer runs as the user (`RequestExecutionLevel user`) and installs into `%LOCALAPPDATA%\Programs\MoonBase Bridge`. It writes only to `HKCU`, so it never asks for administrator rights. Pages and texts are in English and Polish, chosen by the language of Windows. The zip stays as a second way to get Bridge, and the files of the installer are checked byte for byte against that zip.
+**Decision:** The installer is one `setup.exe` made with NSIS 3.09 (`makensis`) on Linux, in WSL and on `ubuntu-24.04` in CI. The version of NSIS is pinned (package version and the hash of the stub) and the build stops when it differs. The installer runs as the user (`RequestExecutionLevel user`) and installs into `%LOCALAPPDATA%\Programs\Moonbase Bridge`. It writes only to `HKCU`, so it never asks for administrator rights. Pages and texts are in English and Polish, chosen by the language of Windows. The zip stays as a second way to get Bridge, and the files of the installer are checked byte for byte against that zip.
 
 **Alternatives rejected:**
 
@@ -267,7 +268,7 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 
 **Consequences:**
 
-- **Unsigned.** SmartScreen warns on a downloaded `setup.exe`, and Smart App Control may block it. Signing is an owner decision.
+- **Unsigned.** SmartScreen warns on a downloaded `setup.exe`, and Smart App Control may block it. The owner decided on 26 December 2026 that a paid certificate is out of scope.
 - **Antivirus risk.** An unsigned installer that stops a running program can be flagged. The stop logic is limited to the Bridge of the same folder, and the check on Windows includes a Defender scan.
 - **Two ways to install.** The zip is kept for people who want a portable copy, so both must be checked in every release.
 - **Updates stop Bridge.** A new installer closes the Bridge of its folder, so a running stream is cut. It never touches a Bridge in another folder.
@@ -306,8 +307,148 @@ A scene can come in with a fade (stage 10). The renderer keeps the last Program 
 **Consequences:**
 
 - **Unsigned.** The installer Bridge downloads is not signed. The `.sha256` file comes from the same release, so it catches a damaged download and not a changed release. TLS protects the path. A stolen GitHub account could ship code to every user who clicks "Install update".
-- **No Mark-of-the-Web.** A file that Bridge downloads has no zone mark, so SmartScreen does not check it. Authenticode with `WinVerifyTrust` and a pinned publisher, or an ed25519 signature with the public key inside Bridge, would close both gaps. This is an owner decision, together with code signing.
-- **Privacy.** Once a day GitHub sees the IP address and the Bridge version (`User-Agent: MoonBase-Bridge/{version}`). No token, cookie or identifier is sent. `--no-update-check` turns it off, `--no-tray` turns off the tray and every check.
+- **No Mark-of-the-Web.** A file that Bridge downloads has no zone mark, so SmartScreen does not check it. Authenticode with `WinVerifyTrust` and a pinned publisher, or an ed25519 signature with the public key inside Bridge, would close both gaps. A paid certificate is out of scope (owner, 26 December 2026), so Authenticode is not planned. The ed25519 signature needs no certificate and stays possible.
+- **Privacy.** Once a day GitHub sees the IP address and the Bridge version (`User-Agent: Moonbase-Bridge/{version}`). No token, cookie or identifier is sent. `--no-update-check` turns it off, `--no-tray` turns off the tray and every check.
 - **A panic stays in the tray.** Every window procedure runs inside `catch_unwind`; on a panic the icon is removed, the tray thread ends and Bridge keeps serving.
 - **A second start** finds the running Bridge by its hidden window and exits after showing a balloon there. A fatal start error (for example a busy port) leaves an error icon with "Restart" and "Quit" instead of a silent exit.
 - **Not checked by a person yet:** the visible icon, menus, message boxes and balloons, real HTTPS and proxies, and an update between two published versions (see [stage-11-tray.md](./stage-11-tray.md)).
+
+## ADR-018: Global hotkeys are Bridge's, registered on a thread of their own
+
+**Decision:** Bridge registers the scene hotkeys with `RegisterHotKey` on Windows and keeps the list in its own file. The thread `hotkeys` in `bridge-platform` registers without a window (`hwnd = NULL`), so `WM_HOTKEY` arrives in the thread's own queue. It only sends the index of the pressed key over a channel; the thread `hotkey-press` in `moonbase-bridge` counts the scene in the loaded project and switches Program the way `program.setScene { keepAuto: true }` does.
+
+**Why:** The keys must work while Studio is closed, so the list cannot live in the browser. A binding names a number and not a scene, so a change of project needs nothing from Studio.
+
+**Alternatives rejected:**
+
+- **The tray thread:** `--no-tray` turns it off, a panic in its window procedure ends it, and `bridge-tray` depends on `bridge-platform`, not the other way.
+- **A low-level keyboard hook:** it sees every key the user types, and security software treats it as a keylogger. `RegisterHotKey` receives only the registered chords and says when another program holds one.
+- **Switching on the message thread:** it would wait for the locks of the session and the director.
+
+## ADR-019: On Linux the portal picks the screen, and Bridge keeps its restore token
+
+**Decision:** On Linux Studio does not list screens or windows. It sends `screen.pick` (contract 1.22), Bridge shows the dialog of the screen cast portal and answers with a stable id `portal:<32 hex digits>`, which the document stores in `screen.displayId`. Bridge maps the id to the restore token of the portal in `portal-tokens.json` (mode 0600) in its own folder. Frames come from a PipeWire stream through shared memory, without DMA-BUF.
+
+**Why the token is not in the document:** a token works once, and every `Start` returns the next one. A token in the document would be stale after each time Bridge opens the source, also with no Studio connected; two sessions of one screen (with and without the cursor) would fight over it; and only Studio changes the document.
+
+**Rules:**
+
+- Without a token the source fails with `permission_denied` and the portal is not asked, so a retry cannot show a dialog again and again. A cancelled dialog or a stopped share deletes the token.
+- Sources open on one thread, so opening never waits for the portal: each session asks on a thread of its own.
+- The sessions with a token take turns. `xdg-desktop-portal` 1.21.1 (Ubuntu 26.04) can block itself for about half a minute when two sources get their picture at the same time.
+- The portal knows the app of a connection only while it runs. When it starts again, Bridge makes a new connection, says its app id again and binds the shortcuts again, unless the user had refused them.
+- The portal of Hyprland (1.5.0) restores a session with the cursor setting of its pick and ignores the one in the request, so the cursor switch of Studio would do nothing. For this portal Bridge keeps a second token for the picture without the cursor. The first time a screen is shown without it, the system's dialog appears once more. When that dialog is cancelled, the picture keeps the cursor and Bridge does not ask again until it is restarted.
+- One pick at a time. The session of a pick waits 30 s for the source that uses it, so the first open needs no second `Start`.
+- Screen features are advertised only when the portal answered, within 5 s, asked once. The question starts early in the start of Bridge, so the rest of the start runs beside it. Without a bus or without the service the answer is an error at once; only a portal that is still being activated after login takes long.
+
+**Alternatives rejected:** DMA-BUF into Vulkan (much more code, and the copy through memory costs a few milliseconds at most); an X11 capture path (a second backend, and it does not work on Wayland).
+
+**Consequences:** a document with a portal screen moved to another computer has to pick the screen again. A portal that needs more than 5 s after login is missed, and Bridge offers no screens until it is restarted. Not checked on a real desktop yet: the dialog itself, restoring without a dialog on GNOME and KDE, and the pictures their compositors send.
+
+## ADR-021: The Linux package is a tar.gz with a shell script, per user
+
+**Decision:** Bridge ships for Linux as `moonbase-bridge-{version}-linux-{x64,arm64}.tar.gz` with `install.sh` (POSIX sh). The script installs into `~/.local` without root: the program, a menu entry `pl.moonbasestudio.Bridge.desktop` with its icon, and its own copy under `$XDG_DATA_HOME/moonbase-bridge` for `--uninstall`. It downloads nothing. The same script upgrades, by renaming each new file over the old one, and removes. Builds are native, on Ubuntu 24.04, so the program needs glibc 2.39.
+
+**Why:** one file works on Ubuntu, Fedora and Arch. Bridge uses the system's `ffmpeg` (ADR-003), PipeWire, the screen portal, cameras and the tray, which a sandbox would have to be opened for one by one.
+
+**Rules:**
+
+- By default no service is made: the switch in the tray menu starts Bridge at login. `--service` installs and enables the user unit `moonbase-bridge.service` and removes the entry of that switch, so there is never both. An upgrade never restarts a running Bridge, because that would cut a stream; it says to restart.
+- The glibc version written into the script is read from the program when the package is made. The check of the package fails on a shared library that is not on its list, and on glibc newer than 2.39.
+- `--uninstall` keeps data and logs; `--purge` removes Bridge's two folders. Neither removes a recording (`*.mkv`), also one inside those folders.
+- A missing or weak `ffmpeg` is a warning. A wrong architecture, an old glibc or a missing PipeWire library stops the script.
+
+**Alternatives rejected:** `.deb` and `.rpm` with an AUR recipe (three formats and repositories to keep, and installing needs root); AppImage (no menu entry or unit by itself, and FUSE is not everywhere); Flatpak (the sandbox against a system `ffmpeg`, devices and a systemd unit).
+
+**Consequences:** no updates through the system's package manager; the tray only opens the release page. The files are not signed, and the `.sha256` file shows damage only. Not tried yet on Fedora, Arch, Debian, arm64 or a real desktop.
+
+## ADR-022: On Linux web pages run in the Chromium Embedded Framework, in a process of its own, downloaded on demand
+
+**Decision:** On Linux a `browser` source shows its page with the Chromium Embedded Framework (CEF), through the crate `cef`. The engine runs in the program `moonbase-bridge-browser`, which Bridge starts with the first page and ends when no page is left. The same program is the one of the engine's own processes. Pages are drawn off screen by the CPU. The frames come over through shared memory (`memfd`), commands and events through a Unix socket, and in Bridge a page is an ordinary session with frames in memory. This replaces "CEF rejected for now" of ADR-014 for Linux. Windows keeps WebView2 inside Bridge.
+
+**The engine is not in the package.** It is the package `browser` of `bridge-modules` (contract 1.23), installed by the command that also installs the face model: one address of CEF's own server, with its size and SHA-256 fixed in the source, or in a list the project signed (ADR-023). 340 MB are downloaded. The library in the archive is 1.5 GB, nearly all of it names for a debugger, so Bridge keeps only the part that a program loads (285 MB, itself with a fixed SHA-256). The whole package takes 330 MB on disk. The build links against an empty `libcef.so` with the same names, so neither a build nor the CI downloads anything.
+
+**Why:**
+
+- **A process of its own.** CEF needs a separate program for its processes anyway, and so a fault in the engine ends pages and not the stream, which is the open risk of ADR-014 on Windows.
+- **CEF and not WebKitGTK.** WebKitGTK is tied to GTK widgets, and no supported way to a picture off screen was found.
+- **On demand.** Most productions have no web page, and the package of Bridge would grow by more than ten times.
+
+**Rules:**
+
+- **The sandbox stays on.** It is built from user namespaces. Where the system does not allow them (Ubuntu since 23.10, through AppArmor), pages are `unsupported` and the log says so. README.txt of the package shows the permission for this one program. Bridge has no option that turns the sandbox off.
+- **The rules for a page** are those of Windows, set by the helper and tested one by one with the real engine ([stage-10-browser.md](./stage-10-browser.md#on-linux)). Both known gaps of ADR-014 are closed here: the engine makes no connection to Bridge's port under any name or number that means this computer, which also stops a WebSocket and a request from a worker, and a redirect of the main page is refused before it is sent. One way stays, as on Windows: a public name whose name server answers `127.0.0.1` leads the engine to the port. The request then carries that name as its host, and Bridge answers every foreign host with 403, on every path.
+- **Nothing is kept.** Pages share one private profile in memory. With the default profile the engine wrote the addresses of pages, tokens included, into files of the data folder, even without a cache folder. The helper gets a short list of environment variables, no address of a session bus and no display, writes no core dump and sends no reports.
+- **`just test-browser` runs with every engine before it is listed.** The crate `cef` may stay behind: CEF keeps the interface of older versions (ADR-023).
+
+**Alternatives rejected:**
+
+- **The engine in the package of Bridge or of the distribution:** 330 MB for everyone, or a version that somebody else picks. The interface of CEF changes with every version of Chromium.
+- **Linking against the engine in the build:** every build and every CI run would need the 340 MB.
+- **Frames on the graphics card (DMA-BUF):** the CPU path gives 60 frames a second at 1920x1080, and the card stays with the renderer.
+
+**Consequences:**
+
+- **Somebody has to follow Chromium.** A new version comes about every four weeks, with security fixes in between. Bridge gets a new engine without a new version of itself (ADR-023). Between a release of Chromium and the signed list pages run in an old browser. The sandbox, the private profile and the rules limit what a bad page can do, but only known overlays should be sources.
+- **x86-64 only.** CEF has builds for arm64, but they are not tried, so on arm64 pages stay `unsupported` and its package has no helper.
+- **No H.264, no AAC and no WebGL.** The stock builds of CEF have no such codecs. A page with WebGL needs the graphics card, or a software renderer that is not installed.
+- **The sound of a page goes to the mix** and never to an audio device (ADR-024).
+- **The engine never delays the start.** When the files of the package are there with their sizes, the first `bridge.hello` has `browser_source`. Bridge reads the 330 MB and tries the engine beside its start, and pages say `Starting` until that has an answer, one to a few seconds. An engine that does not run makes each page `unsupported` with the reason.
+- **The first start of an engine is slow, so no page waits for it if Bridge can help it.** The font library inside CEF keeps a cache of its own format, and without one it reads every font of the system before the engine is ready: 11 s and once more than 20 s on Ubuntu 26.04. Bridge starts a new engine once before a page asks. A start may take 90 s, because fonts that are installed later make it slow again, and that time does not count as the time of a page.
+- **`browser_source` may come late.** A Bridge that installs the engine while it runs shows pages at once and announces the feature to later connections.
+- **An upgrade does not change the engine's program of a Bridge that runs.** Bridge holds the file of the helper open from its start and runs that file, and the engine starts its own processes from it. On a system where a permission names the program by its path (AppArmor on Ubuntu), a helper that starts after the upgrade has no permission: its pages fail, and the reason says to restart Bridge.
+- **Bridges share the modules folder.** Each holds a shared lock on it, and only one that is alone cleans it.
+
+## ADR-023: The browser engine of Linux updates by itself, from a list the project signs
+
+**Decision:** Bridge knows the versions of the engine from a list: address, size and SHA-256 of the archive and of every file kept. One list is built in. A newer one is on the branch `browser-engines` of this repository, signed with Ed25519; the public key is in Bridge. Once the engine is installed, Bridge looks at that list a minute after its start and then once a day. It downloads the version it should use beside the one in use, starts it once on trial, and changes to it. In Studio the operator can choose one of the newest three versions instead, which turns the updates off (contract 1.24).
+
+**Why:**
+
+- **The engine opens pages from the internet,** and Chromium closes security faults every one to four weeks. Releases of Bridge are rarer.
+- **A list of the project and not "the newest of CEF".** Every version on the list passed the page rules with the real engine. The checksum on CEF's server protects nothing when that server is the one that was changed.
+- **A signature, although GitHub serves the list over HTTPS.** Whoever can push to the repository still cannot hand programs to every Bridge. The key is on the computer of the project's owner, not in GitHub.
+- **Only the engine changes, not the helper.** CEF keeps the interface of older versions; the helper built for 158 passed all tests with 160. An entry can name the oldest and the newest Bridge it works with (`minBridge`, `maxBridge`).
+
+**Rules:**
+
+- **Never on air.** While Bridge streams or records, no update begins, a running download of one stops, and no engine is changed, also when the stream began while the new one was on trial. Only the download of a version chosen by hand goes on. Unpacking that began before the stream ends first, on one core.
+- **The old engine stays until the new one is ready.** If the new one does not start, Bridge keeps the old one, says so (`did_not_start`), and does not try that version again until Bridge itself is updated or somebody chooses it. The files of the version before stay on the disk. A new engine that takes Bridge down during two trials counts as one that does not start.
+- **The serial number of the list only grows.** Bridge refuses an older signed list.
+- **An entry is withdrawn, never removed.** A Bridge that runs the version still needs its sums. It moves to another version, also when that one was chosen, and says so (`withdrawn`).
+- **Open pages load again** when the engine changes, with their last picture until then.
+- **A failed download does not repeat every hour.** After a broken connection the wait doubles up to a day. After a wrong checksum or a full disk Bridge waits a day, or for a new list.
+- **`--no-update-check`** also turns these updates off. A version chosen in Studio still comes, and Bridge still leaves a version it knows to be withdrawn.
+- **One Bridge takes care of a modules folder.** A second one on the same folder uses what is there and changes the engine only on command, and nothing it chose is remembered.
+
+**Alternatives rejected:**
+
+- **Another engine to choose from:** each needs its own rules for pages and its own tests, and no other one gives pictures off screen in a supported way (ADR-022).
+- **The browser of the system:** every distribution has another version, and pictures from it were never measured.
+- **The key in GitHub Actions:** no work by hand, but then a stolen token or a changed workflow is enough to reach every Bridge.
+
+**Consequences:**
+
+- **Somebody has to publish.** The workflow `browser-engine.yaml` finds and tests a new version every day and writes a comment in the pull request that brought it. A person merges the change, and the owner of the key runs one command that shows what is new before it signs. Without the owner nothing is published.
+- **Whoever holds back the list holds back the updates,** and Bridge cannot tell. It only cannot be given a wrong or an older one.
+- **A lost key needs a new version of Bridge** with another public key. Until then Bridges keep the engine they have, or take the one built into a new Bridge.
+- **The disk holds two engines,** about 660 MB. Bridge removes the others at its next start.
+- **Bridge asks `raw.githubusercontent.com` once a day,** with its version and nothing else about the user, and only where the engine is installed.
+
+## ADR-024: The sound of a web page goes from the engine to the mix, on Linux
+
+**Decision:** On Linux a `browser` source is an input of the Program mix (feature `browser_audio`, contract 1.25). CEF hands the sound of every page to the helper as stereo at 48 kHz in packets of 10 ms. The helper sends each packet with the time it plays through the socket that also carries commands and events. Bridge writes it into the ring of the page's audio session, the same way the sound of a film arrives, so channels, faders, effects and meters work as for a film.
+
+**Rules:**
+
+- **No page plays on an audio device.** Pages stay muted and the engine runs with `--disable-audio-output`. The switch `--mute-audio` is not used: with it CEF hands no sound over.
+- **The helper always sends what a page plays.** Bridge drops it when no channel lists the page, and while the page's picture is blocked: hidden, loading or reloading.
+- **A page with a channel never pauses its sound.** The engine stops handing over the sound of a page 2 s after its last tone, and loses up to 0.1 s of the next one: the beginning of nearly every notification. So Bridge tells the helper which pages the mix listens to. Such a page plays a constant level of -68 dB, which the engine takes for sound and nobody can hear, and the helper takes it out again. The script that plays it runs in a world of its own, so the page does not see it and cannot stop it. It ends when the channel goes. The owner chose this on 26 December 2026; the first version left pages alone.
+- **The picture and the sound have the same key.** There is one page and not two. The mix holds the page whose sound it reads, as it does with a film, so the headphone output plays it also while nobody views Program. The copy of a scene that is only previewed is not in the mix.
+- **The helper is not trusted.** A packet has at most 100 ms; a longer or a cut one ends the helper. Samples outside -1 to 1 are limited and a value that is no number becomes silence.
+
+**Consequences:**
+
+- **Cost.** The signal takes about 4 % of one core for each page with a channel. A page without one plays no signal.
+- **Windows stays silent.** WebView2 has no such interface. Whether the capture of a program's sound can replace it is not known yet.
+- **Still no H.264 and no AAC** in a page (ADR-022), so most MP4 files have neither picture nor sound there.

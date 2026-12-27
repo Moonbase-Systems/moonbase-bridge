@@ -123,6 +123,30 @@ impl ColorInfo {
     };
 }
 
+/// Rows of four bytes a pixel (`BGRx`, `BGRA`, and with `swap_rb` `RGBx` or `RGBA`), `stride`
+/// bytes apart, as opaque BGRA with tight rows. The last row needs no padding. `None` when a side
+/// is zero, `stride` is shorter than a row, or `src` is short.
+pub fn xrgb_to_bgra(width: u32, height: u32, stride: usize, src: &[u8], swap_rb: bool) -> Option<Vec<u8>> {
+    let row = (width as usize).checked_mul(4)?;
+    let rows = height as usize;
+    if row == 0 || rows == 0 || stride < row {
+        return None;
+    }
+    let needed = stride.checked_mul(rows - 1)?.checked_add(row)?;
+    let src = src.get(..needed)?;
+    let mut bgra = Vec::with_capacity(row.checked_mul(rows)?);
+    for line in src.chunks(stride) {
+        bgra.extend_from_slice(&line[..row]);
+    }
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        if swap_rb {
+            pixel.swap(0, 2);
+        }
+        pixel[3] = 255;
+    }
+    Some(bgra)
+}
+
 /// The bytes of a frame.
 #[derive(Debug, Clone)]
 pub enum FramePixels {
@@ -524,5 +548,29 @@ mod tests {
         assert!(frame(vec![luma, chroma], 24).is_consistent());
         assert!(!frame(vec![luma], 24).is_consistent());
         assert!(!frame(vec![luma, chroma], 23).is_consistent());
+    }
+
+    #[test]
+    fn padded_rows_become_tight_opaque_bgra() {
+        // Two rows of one pixel, 6 bytes apart; the last row has no padding.
+        let src = [1, 2, 3, 0, 9, 9, 4, 5, 6, 7];
+        assert_eq!(
+            xrgb_to_bgra(1, 2, 6, &src, false),
+            Some(vec![1, 2, 3, 255, 4, 5, 6, 255])
+        );
+    }
+
+    #[test]
+    fn rgbx_swaps_red_and_blue() {
+        assert_eq!(xrgb_to_bgra(1, 1, 4, &[1, 2, 3, 4], true), Some(vec![3, 2, 1, 255]));
+    }
+
+    #[test]
+    fn a_short_buffer_or_stride_is_refused() {
+        assert_eq!(xrgb_to_bgra(2, 2, 8, &[0; 15], false), None);
+        assert_eq!(xrgb_to_bgra(2, 1, 7, &[0; 16], false), None);
+        assert_eq!(xrgb_to_bgra(0, 1, 4, &[0; 4], false), None);
+        assert_eq!(xrgb_to_bgra(1, 0, 4, &[0; 4], false), None);
+        assert_eq!(xrgb_to_bgra(1, u32::MAX, usize::MAX, &[0; 4], false), None);
     }
 }

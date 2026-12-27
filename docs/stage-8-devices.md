@@ -399,7 +399,7 @@ Zmiany względem planu (strona Studio):
 
 - Czytnik działa asynchronicznie (callback). Synchroniczne `ReadSample` nie wracało dla części kamer po `Shutdown()` źródła i zamknięcie sesji wisiało.
 - YUY2 jest konwertowane na CPU w wątku kamery. Zwykłe video processing nie ma przekształcenia YUY2 → NV12 (`0xC00D5212`).
-- **Windows nie da kamery programowi uruchomionemu ze ścieżki `\\wsl.localhost\…`** (`0x80070490`, zgoda na kamerę jest przypisana do ścieżki programu). `just run-win`, `camera-win` i `devices-win` kopiują więc `.exe` do `%LOCALAPPDATA%\MoonBase\Bridge\dev` i stamtąd go uruchamiają.
+- **Windows nie da kamery programowi uruchomionemu ze ścieżki `\\wsl.localhost\…`** (`0x80070490`, zgoda na kamerę jest przypisana do ścieżki programu). `just run-win`, `camera-win` i `devices-win` kopiują więc `.exe` do `%LOCALAPPDATA%\Moonbase\Bridge\dev` i stamtąd go uruchamiają.
 
 Sprawdzone 11 grudnia na kamerach wirtualnych (Smart Connect z telefonem: YUY2 1280×720, 30 kl/s, poprawne kolory; DroidCam: YUY2 1920×1080, 21–22 kl/s, limit źródła, bo build release daje tyle samo) i na 6 kolejnych zamknięciach sesji. Nie sprawdzone: kamera USB z NV12 lub MJPEG, `device_busy`, `permission_denied`, odłączenie. Testy automatyczne obejmują wybór formatu, konwersję kolorów (CPU i shader, ± 2), lustro i wspólną sesję.
 
@@ -499,7 +499,7 @@ Zmiany względem planu:
 
 Efekty:
 
-- Bridge liczy efekty jak Studio. Działa pierwszy włączony blur i pierwsza włączona maska. Pozostałe efekty Bridge pomija i ostrzega o nich w logu.
+- Bridge liczy efekty jak Studio. Działa pierwszy włączony blur i pierwsza włączona maska. Pozostałe efekty Bridge pomija i ostrzega o nich w logu. (Tak było na etapie 8; od kontraktu `1.26` Bridge rysuje wszystkie efekty z [element-effects.md](./element-effects.md).)
 - Element z efektem jest najpierw rysowany na osobnej warstwie, przed głównym przebiegiem. Tryb mieszania działa na całą warstwę.
 - Blur to algorytm Pixi w pikselach wyjścia. Wychodzi poza ramkę elementu o dwa razy siłę blura, tak jak w Pixi.
 - Maska to obraz rozciągnięty na ramkę elementu. Jest nakładana po blurze. O przezroczystości decyduje kanał czerwony razy alfa, jak w Pixi.
@@ -613,3 +613,9 @@ Bridge na Windows (`just run-win`), MediaMTX w WSL, Studio w przeglądarce na ho
 | Wideo z pliku, blur, maska, obrys i cień tekstu | Bridge | G | — |
 | Linux: ekran i kamery | Bridge, Studio | H | C, E |
 | Kamień milowy | Bridge, Studio | M | A–J |
+
+## Dopisane później: częstość klatek przechwytywania
+
+Windows.Graphics.Capture czeka na pełną liczbę odświeżeń monitora, a domyślny najkrótszy odstęp klatek to 16 ms. Na monitorze 200 Hz dawało to najwyżej 50 kl./s, zauważone przy stronach `browser` 20 grudnia 2026. Bridge prosi teraz o 9 ms dla ekranów, okien i stron (`crates/bridge-platform/src/capture_pace.rs`).
+
+Zmierzone na 200 Hz: odstęp 1 ms daje 200 kl./s, 8 ms 100, 9 ms 99, 12 ms 67, 15 ms 59. Wybrano 9 ms, bo daje co najmniej 60 kl./s przy każdym popularnym odświeżaniu (60 do 360 Hz, test w tym samym pliku) i nie leży na granicy całych odświeżeń, gdzie odstępy klatek skakały.

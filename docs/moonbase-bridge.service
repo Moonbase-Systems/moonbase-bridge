@@ -8,7 +8,7 @@
 # Bridge listens on 127.0.0.1:9473 unless --port or MOONBASE_BRIDGE_PORT is set.
 
 [Unit]
-Description=MoonBase Bridge
+Description=Moonbase Bridge
 After=pipewire.service
 
 [Service]

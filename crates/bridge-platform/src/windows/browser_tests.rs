@@ -216,7 +216,7 @@ impl Rig {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let folder = PathBuf::from(std::env::var("LOCALAPPDATA").expect("LOCALAPPDATA"))
-            .join("MoonBase")
+            .join("Moonbase")
             .join("Bridge")
             .join("browser-test")
             .join(format!(
@@ -228,6 +228,7 @@ impl Rig {
             BrowserSettings {
                 data_folder: folder.clone(),
                 bridge_port: 1,
+                sounds: crate::VisualSounds::default(),
             },
             timing,
         )
@@ -736,6 +737,7 @@ fn a_second_host_starts_after_one_that_opened_no_page() {
                 BrowserSettings {
                     data_folder: rig.folder.clone(),
                     bridge_port: 1,
+                    sounds: crate::VisualSounds::default(),
                 },
                 Timing::default(),
             )

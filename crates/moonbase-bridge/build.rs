@@ -25,7 +25,7 @@ fn main() {
             part("CARGO_PKG_VERSION_PATCH"),
             0,
         ],
-        description: "MoonBase Bridge",
+        description: "Moonbase Bridge",
         company: "Moonbase Systems",
         original_filename: "moonbase-bridge.exe",
         copyright: "MIT OR Apache-2.0",

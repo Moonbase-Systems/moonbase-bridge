@@ -4,16 +4,17 @@
 //! than scheme and host: not `Debug`, not an error, not a log line.
 
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, OnceLock};
 
-use bridge_project::{BrowserSource, address_origin};
+use bridge_contract::SourceId;
+use bridge_pages::is_page_address;
+use bridge_project::{BrowserSource, Project, Scene, SourceKind};
 
 use crate::live::LiveError;
-
-/// The longest address Studio accepts.
-pub const MAX_ADDRESS_LEN: usize = 2048;
+use crate::visual_sound::VisualSounds;
 
 pub use bridge_contract::source_error_code::{BROWSER_CRASHED, PAGE_FAILED};
+pub use bridge_pages::{AddressError, MAX_ADDRESS_LEN, PageAddress, check_address, check_frame_address};
 
 /// The longest side of a page in pixels. A key can ask for any size, and every page gets textures.
 pub const MAX_PAGE_SIDE: u32 = 4096;
@@ -48,271 +49,50 @@ pub(crate) fn admit(shown: impl IntoIterator<Item = (u32, u32)>, page: (u32, u32
     })
 }
 
+/// Whether one more page of `page` pixels fits beside the pages `shown`, by the limits
+/// [`SourceManager`](crate::SourceManager) applies. The scene preview asks before it opens a page,
+/// so that it takes no room a Program page needs.
+pub fn pages_fit(shown: impl IntoIterator<Item = (u32, u32)>, page: (u32, u32)) -> bool {
+    admit(shown, page).is_ok()
+}
+
 /// Where the browser engine keeps its files, and which port is Bridge's own.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct BrowserSettings {
+    /// The browser helper, `moonbase-bridge-browser`.
+    #[cfg(target_os = "linux")]
+    pub program: crate::HelperProgram,
+    /// The folder of the downloaded engine. It may arrive while Bridge runs.
+    #[cfg(target_os = "linux")]
+    pub engine: crate::EngineFolder,
+    /// What came out of trying the engine. Pages wait for it.
+    #[cfg(target_os = "linux")]
+    pub verdict: crate::EngineVerdict,
     /// A folder for the browser's user data, used by this Bridge only (`{local data}/browser/{port}`).
     pub data_folder: std::path::PathBuf,
     /// The port Bridge listens on. The page rules (S4) keep pages away from it.
     pub bridge_port: u16,
+    /// Where the sound of the pages goes. On Windows nothing writes there: `WebView2` hands no sound
+    /// over.
+    pub sounds: VisualSounds,
 }
 
-/// Why an address is refused. The text never holds the address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum AddressError {
-    /// No address.
-    #[error("the page has no address")]
-    Empty,
-    /// More than [`MAX_ADDRESS_LEN`] characters.
-    #[error("the page address is longer than {MAX_ADDRESS_LEN} characters")]
-    TooLong,
-    /// White space or a control character inside.
-    #[error("the page address holds white space or a control character")]
-    Whitespace,
-    /// Not `http://` or `https://`.
-    #[error("the page address is not an http or https address")]
-    Scheme,
-    /// A user name or password in front of the host.
-    #[error("the page address holds a user name or password")]
-    Credentials,
-    /// No host, a host that is not plain ASCII, or a port that is not a number.
-    #[error("the page address has no usable host")]
-    Host,
-    /// A loopback host on the port Bridge listens on.
-    #[error("the page address points at Bridge itself")]
-    BridgeItself,
-}
+/// Whether pages have sound, for the mix: filled with the port Bridge listens on, which
+/// [`BrowserKey::new`] needs, when the engine that hands the sound over is there. Never emptied.
+/// Clones share it.
+#[derive(Debug, Clone, Default)]
+pub struct PageSound(Arc<OnceLock<u16>>);
 
-/// An address that passed [`check_address`]: trimmed, `http(s)://`, with a host.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct PageAddress(String);
+impl PageSound {
+    /// Pages have sound from now on.
+    pub fn turn_on(&self, bridge_port: u16) {
+        let _ = self.0.set(bridge_port);
+    }
 
-impl PageAddress {
-    /// The whole address, for the browser engine only. Never log it.
-    pub fn as_str(&self) -> &str {
-        &self.0
+    /// The port of Bridge, or `None` while pages have no sound.
+    pub fn port(&self) -> Option<u16> {
+        self.0.get().copied()
     }
-}
-
-impl fmt::Debug for PageAddress {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&address_origin(&self.0))
-    }
-}
-
-/// Whether `address` may be the main address of a page, and the address to open.
-///
-/// Studio's rules (`isBrowserPageUrl`) plus: `://` after the scheme, no user or password, a plain
-/// ASCII host, and not a loopback host on `bridge_port`. A name that only resolves to loopback is
-/// not seen here.
-pub fn check_address(address: &str, bridge_port: u16) -> Result<PageAddress, AddressError> {
-    parse(address, Some(bridge_port))
-}
-
-/// [`check_address`], where `bridge_port` is `None` when Bridge's own port is not to be refused.
-fn parse(address: &str, bridge_port: Option<u16>) -> Result<PageAddress, AddressError> {
-    let address = address.trim();
-    if address.is_empty() {
-        return Err(AddressError::Empty);
-    }
-    // Studio counts UTF-16 units, as JavaScript does.
-    if address.encode_utf16().count() > MAX_ADDRESS_LEN {
-        return Err(AddressError::TooLong);
-    }
-    if address.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(AddressError::Whitespace);
-    }
-    let lower_start = |prefix: &str| {
-        address
-            .get(..prefix.len())
-            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
-    };
-    let (rest, default_port) = if lower_start("https://") {
-        (&address["https://".len()..], 443)
-    } else if lower_start("http://") {
-        (&address["http://".len()..], 80)
-    } else {
-        return Err(AddressError::Scheme);
-    };
-    // A backslash ends the authority in a browser, as a slash does. Do not guess which.
-    let end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
-    if rest[end..].starts_with('\\') {
-        return Err(AddressError::Host);
-    }
-    let authority = &rest[..end];
-    if authority.contains('@') {
-        return Err(AddressError::Credentials);
-    }
-    let (host, port) = host_and_port(authority, default_port)?;
-    if bridge_port == Some(port) && host.is_loopback() {
-        return Err(AddressError::BridgeItself);
-    }
-    Ok(PageAddress(address.to_owned()))
-}
-
-/// Whether a request of a page, to `http`, `https`, `ws` or `wss`, goes to a loopback host on
-/// `bridge_port`. A user name in front of the host does not hide it, and an address whose host
-/// cannot be read counts as yes: the page rules refuse what they cannot place.
-#[cfg_attr(
-    not(windows),
-    allow(dead_code, reason = "used by the page rules of the Windows engine")
-)]
-pub(crate) fn points_at_bridge(uri: &str, bridge_port: u16) -> bool {
-    let uri = uri.trim();
-    let starts = |prefix: &str| {
-        uri.get(..prefix.len())
-            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
-    };
-    let (rest, default_port) = if starts("https://") {
-        (&uri["https://".len()..], 443)
-    } else if starts("http://") {
-        (&uri["http://".len()..], 80)
-    } else if starts("wss://") {
-        (&uri["wss://".len()..], 443)
-    } else if starts("ws://") {
-        (&uri["ws://".len()..], 80)
-    } else {
-        return false;
-    };
-    let end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
-    let authority = &rest[..end];
-    let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
-    match host_and_port(authority, default_port) {
-        Ok((host, port)) => port == bridge_port && host.is_loopback(),
-        Err(_) => true,
-    }
-}
-
-/// The host and port of an authority without a user name.
-fn host_and_port(authority: &str, default_port: u16) -> Result<(Host, u16), AddressError> {
-    let (host, port) = if let Some(inside) = authority.strip_prefix('[') {
-        let (inside, after) = inside.split_once(']').ok_or(AddressError::Host)?;
-        let port = match after {
-            "" => None,
-            after => Some(after.strip_prefix(':').ok_or(AddressError::Host)?),
-        };
-        (
-            Host::V6(inside.parse::<Ipv6Addr>().map_err(|_| AddressError::Host)?),
-            port,
-        )
-    } else {
-        let (name, port) = match authority.rsplit_once(':') {
-            Some((name, port)) => (name, Some(port)),
-            None => (authority, None),
-        };
-        (host_name(name)?, port)
-    };
-    let port = match port {
-        None | Some("") => default_port,
-        Some(digits) if digits.bytes().all(|byte| byte.is_ascii_digit()) => {
-            digits.parse::<u16>().map_err(|_| AddressError::Host)?
-        }
-        Some(_) => return Err(AddressError::Host),
-    };
-    Ok((host, port))
-}
-
-/// The host of an address, as far as the loopback check needs to know it.
-enum Host {
-    /// A name that is not a number.
-    Name {
-        loopback: bool,
-    },
-    V4(Ipv4Addr),
-    V6(Ipv6Addr),
-}
-
-impl Host {
-    fn is_loopback(&self) -> bool {
-        // `0.0.0.0/8` reaches this computer on Windows, and so does `::`.
-        let local = |address: Ipv4Addr| address.is_loopback() || address.octets()[0] == 0;
-        match self {
-            Self::Name { loopback } => *loopback,
-            Self::V4(address) => local(*address),
-            Self::V6(address) => {
-                address.is_loopback() || address.is_unspecified() || address.to_ipv4().is_some_and(local)
-            }
-        }
-    }
-}
-
-/// A host that is not in brackets: a name, or an IPv4 address in any form a browser reads
-/// (`127.1`, `2130706433`, `0x7f.1`, `0177.0.0.1`).
-fn host_name(name: &str) -> Result<Host, AddressError> {
-    let name = name.to_ascii_lowercase();
-    let name = name.trim_end_matches('.');
-    let plain = !name.is_empty()
-        && name.is_ascii()
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.' || byte == b'_');
-    if !plain || name.starts_with('.') || name.contains("..") {
-        return Err(AddressError::Host);
-    }
-    let last = name.rsplit('.').next().unwrap_or_default();
-    if !is_number(last) {
-        return Ok(Host::Name {
-            loopback: name == "localhost" || name.ends_with(".localhost"),
-        });
-    }
-    // The last label is a number: a browser reads the whole host as an IPv4 address or refuses it.
-    let parts: Vec<&str> = name.split('.').collect();
-    if parts.len() > 4 {
-        return Err(AddressError::Host);
-    }
-    let mut value: u64 = 0;
-    for (index, part) in parts.iter().enumerate() {
-        let number = number(part).ok_or(AddressError::Host)?;
-        if index + 1 == parts.len() {
-            let room = 1_u64 << (8 * (5 - parts.len()));
-            if number >= room {
-                return Err(AddressError::Host);
-            }
-            value = (value << (8 * (5 - parts.len()))) | number;
-        } else {
-            if number > 255 {
-                return Err(AddressError::Host);
-            }
-            value = (value << 8) | number;
-        }
-    }
-    let value = u32::try_from(value).map_err(|_| AddressError::Host)?;
-    Ok(Host::V4(Ipv4Addr::from(value)))
-}
-
-/// Whether a label is written as a number: decimal, `0x` hexadecimal or leading-zero octal.
-fn is_number(label: &str) -> bool {
-    match label.strip_prefix("0x") {
-        Some(hex) => hex.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        None => !label.is_empty() && label.bytes().all(|byte| byte.is_ascii_digit()),
-    }
-}
-
-/// The value of a numeric label, `None` when it is empty of digits or too large.
-fn number(label: &str) -> Option<u64> {
-    let (digits, radix) = if let Some(hex) = label.strip_prefix("0x") {
-        (hex, 16)
-    } else if label.len() > 1 && label.starts_with('0') {
-        (&label[1..], 8)
-    } else {
-        (label, 10)
-    };
-    if digits.is_empty() {
-        // `0x` alone is zero, as in a browser.
-        return (radix == 16).then_some(0);
-    }
-    u64::from_str_radix(digits, radix).ok()
-}
-
-/// Whether a frame inside a page may navigate to `address`: `http(s)`, `about:`, `data:`, `blob:`.
-pub fn check_frame_address(address: &str) -> bool {
-    ["http://", "https://", "about:", "data:", "blob:"]
-        .iter()
-        .any(|prefix| {
-            address
-                .get(..prefix.len())
-                .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
-        })
 }
 
 /// The size of the page in pixels. Studio's `browserPageViewport`: an address with the default
@@ -330,7 +110,7 @@ pub fn page_size(source: &BrowserSource, output: (u32, u32)) -> (u32, u32) {
     };
     // Studio's own test of an address (`resolveBrowserPageUrl`), not Bridge's: the same page
     // decides the size in the editor and on Program.
-    let uses_output = parse(&source.url, None).is_ok()
+    let uses_output = is_page_address(&source.url)
         && source.width.to_bits() == 500.0_f64.to_bits()
         && source.height.to_bits() == 500.0_f64.to_bits()
         && output.0 > 0
@@ -398,6 +178,52 @@ impl BrowserKey {
     }
 }
 
+/// The page a browser source of `project` shows, or why it cannot be opened. `None` when it has no
+/// address. The renderer and the mix both take the key from here: with a key that differed, the sound
+/// would be that of another page.
+pub fn page_key(project: &Project, source: &BrowserSource, bridge_port: u16) -> Option<Result<BrowserKey, LiveError>> {
+    let output = &project.settings.output_profile;
+    let output = (whole_pixels(output.width), whole_pixels(output.height));
+    let key = BrowserKey::new(source, output, bridge_port)?;
+    Some(
+        key.map_err(|error| LiveError {
+            code: PAGE_FAILED,
+            message: error.to_string(),
+        })
+        // A page too large is refused here, so that no session is opened and retried every 2 s.
+        .and_then(|key| key.check_size().map(|()| key)),
+    )
+}
+
+/// The page of the browser source `source_id` while a visible element of `scene` shows it.
+pub fn scene_page_key(
+    project: &Project,
+    scene: &Scene,
+    source_id: &SourceId,
+    bridge_port: u16,
+) -> Option<Result<BrowserKey, LiveError>> {
+    let SourceKind::Browser(source) = &project.source(source_id)?.kind else {
+        return None;
+    };
+    let shown = scene
+        .elements
+        .iter()
+        .any(|element| element.visibility && element.source_id() == Some(source_id));
+    shown.then(|| page_key(project, source, bridge_port)).flatten()
+}
+
+/// A size of the output frame in whole pixels.
+fn whole_pixels(value: f64) -> u32 {
+    // The clamp keeps the cast exact.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let whole = if value.is_finite() {
+        value.round().clamp(0.0, f64::from(u32::MAX)) as u32
+    } else {
+        0
+    };
+    whole
+}
+
 /// What a `ProcessFailed` event of the browser engine means for the page. `kind` is the value of
 /// `COREWEBVIEW2_PROCESS_FAILED_KIND`.
 ///
@@ -445,165 +271,6 @@ mod tests {
             "refreshSettings": { "intervalMs": null, "refreshOnActivate": false, "bypassCache": false }
         }))
         .expect("source")
-    }
-
-    #[test]
-    fn a_request_to_bridges_port_is_recognised() {
-        for uri in [
-            "http://127.0.0.1:9473/x",
-            "HTTP://LOCALHOST:9473/",
-            "ws://localhost:9473/ws",
-            "wss://[::1]:9473/",
-            "http://0.0.0.0:9473",
-            "http://2130706433:9473/",
-            "http://0x7f.1:9473/",
-            "http://user:pw@127.0.0.1:9473/",
-            "http://127.0.0.1.:9473/",
-            "http://a.localhost:9473/",
-            "http://127.0.0.1:9473?x=1",
-            // Cannot be read: refused.
-            "http://exa%6dple.com:9473/",
-            "http://:9473/",
-        ] {
-            assert!(points_at_bridge(uri, PORT), "{uri}");
-        }
-        assert!(points_at_bridge("http://127.0.0.1/", 80));
-        assert!(points_at_bridge("https://localhost/", 443));
-        for uri in [
-            "http://127.0.0.1:9474/x",
-            "http://example.com:9473/",
-            "https://example.com/",
-            "http://127.0.0.1/",
-            "data:text/html,127.0.0.1:9473",
-            "file:///C:/x.html",
-            "blob:http://example.com/1",
-            "about:blank",
-            "",
-        ] {
-            assert!(!points_at_bridge(uri, PORT), "{uri}");
-        }
-    }
-
-    #[test]
-    fn an_address_with_another_scheme_is_refused() {
-        for address in [
-            "javascript:alert(1)",
-            "file:///C:/x.html",
-            "ftp://example.com/",
-            "data:text/html,hi",
-            "chrome://settings",
-            "view-source:https://example.com",
-            "//evil.example",
-            "/overlay/lab",
-            "not-a-url",
-            "http:example.com",
-            "https:/example.com",
-            "https:\\\\example.com",
-            "ws://example.com",
-        ] {
-            assert_eq!(check_address(address, PORT), Err(AddressError::Scheme), "{address}");
-        }
-        assert_eq!(check_address("", PORT), Err(AddressError::Empty));
-        assert_eq!(check_address("   ", PORT), Err(AddressError::Empty));
-        assert_eq!(
-            check_address("https://example.com/a b", PORT),
-            Err(AddressError::Whitespace)
-        );
-        assert_eq!(
-            check_address(&format!("https://example.com/{}", "a".repeat(2048)), PORT),
-            Err(AddressError::TooLong)
-        );
-        assert_eq!(
-            check_address("https://user:pw@example.com/", PORT),
-            Err(AddressError::Credentials)
-        );
-        assert_eq!(check_address("https:///path", PORT), Err(AddressError::Host));
-        assert_eq!(check_address("https://exa%6dple.com/", PORT), Err(AddressError::Host));
-        assert_eq!(
-            check_address("https://example.com:http/", PORT),
-            Err(AddressError::Host)
-        );
-        assert_eq!(
-            check_address("https://example.com:99999/", PORT),
-            Err(AddressError::Host)
-        );
-        // The scheme is not case sensitive, and the address is trimmed like Studio does.
-        let ok = check_address("  HTTPS://Example.com/a?b=c#d ", PORT).expect("accepted");
-        assert_eq!(ok.as_str(), "HTTPS://Example.com/a?b=c#d");
-        assert!(check_address("http://example.com", PORT).is_ok());
-        assert!(check_address(&format!("https://example.com/{}", "a".repeat(2048 - 20)), PORT).is_ok());
-        // Frames: web pages and the empty kinds, nothing that reads a file or runs script.
-        for allowed in [
-            "https://example.com/",
-            "http://example.com",
-            "about:blank",
-            "data:text/html,x",
-            "blob:https://example.com/id",
-        ] {
-            assert!(check_frame_address(allowed), "{allowed}");
-        }
-        for refused in [
-            "file:///C:/x",
-            "javascript:alert(1)",
-            "ftp://example.com",
-            "chrome://settings",
-            "ws://x",
-            "",
-            "//x",
-        ] {
-            assert!(!check_frame_address(refused), "{refused}");
-        }
-    }
-
-    #[test]
-    fn bridges_own_port_is_refused() {
-        for host in [
-            "localhost",
-            "LOCALHOST",
-            "localhost.",
-            "app.localhost",
-            "127.0.0.1",
-            "127.1",
-            "127.0.1",
-            "2130706433",
-            "0x7f.1",
-            "0177.0.0.1",
-            "127.255.255.254",
-            "0.0.0.0",
-            "0",
-            "[::1]",
-            "[::]",
-            "[0:0:0:0:0:0:0:1]",
-            "[::ffff:127.0.0.1]",
-            "[::ffff:7f00:1]",
-        ] {
-            for address in [format!("http://{host}:{PORT}/x"), format!("https://{host}:{PORT}")] {
-                assert_eq!(
-                    check_address(&address, PORT),
-                    Err(AddressError::BridgeItself),
-                    "{address}"
-                );
-            }
-        }
-        // The default port counts as the port when Bridge listens there.
-        assert_eq!(check_address("http://localhost/x", 80), Err(AddressError::BridgeItself));
-        assert_eq!(check_address("https://127.0.0.1", 443), Err(AddressError::BridgeItself));
-        assert_eq!(
-            check_address("http://localhost:80", 80),
-            Err(AddressError::BridgeItself)
-        );
-        // Another port, or another host, is a page like any other.
-        assert!(check_address("http://localhost:3000/overlay", PORT).is_ok());
-        assert!(check_address("http://127.0.0.1/", PORT).is_ok());
-        assert!(check_address("http://[::1]:9474/", PORT).is_ok());
-        assert!(check_address("http://example.com:9473/", PORT).is_ok());
-        assert!(check_address("http://localhost.example.com:9473/", PORT).is_ok());
-        assert!(check_address("http://notlocalhost:9473/", PORT).is_ok());
-        assert!(check_address("http://192.168.1.5:9473/", PORT).is_ok());
-        // A number that is not an address is no page at all.
-        assert_eq!(check_address("http://256.256.256.256/", PORT), Err(AddressError::Host));
-        assert_eq!(check_address("http://1.2.3.4.5/", PORT), Err(AddressError::Host));
-        assert_eq!(check_address("http://[::1/", PORT), Err(AddressError::Host));
     }
 
     #[test]

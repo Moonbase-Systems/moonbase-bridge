@@ -128,6 +128,11 @@ pub(crate) struct Subscription {
 }
 
 impl Subscription {
+    /// The number of this socket, unique while the server runs.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     pub(crate) fn is_lagged(&self) -> bool {
         self.lagged.load(Ordering::SeqCst)
     }

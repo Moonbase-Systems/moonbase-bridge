@@ -36,6 +36,10 @@ const STDERR_DRAIN: Duration = Duration::from_millis(500);
 const PCM_QUEUE_TICKS: usize = 32;
 /// How long the pump may take to write the queue out after the writer stopped.
 const PCM_DRAIN: Duration = Duration::from_millis(500);
+/// The longest packet in which `ffmpeg` reads the PCM input: a tenth of a second of samples,
+/// rounded down to a power of two (4096 at 48 kHz, 85 ms; measured with version 9.1, version 6.1
+/// reads 512). It has no option for this.
+const PCM_PACKET_FRAMES: usize = 1 << (SAMPLE_RATE / 10).ilog2();
 /// Send buffer of the audio socket, in bytes.
 const PCM_SEND_BUFFER: u32 = 64 * 1024;
 /// Frames of the program mix the bus holds at most, and so the most a skip can discard.
@@ -286,6 +290,7 @@ fn start_audio(
         counts: AudioTelemetry::default(),
         trimmed: 0,
         stalled: 0,
+        ahead: ticks_ahead(job.rate),
     };
     (Some(out), Some(pump))
 }
@@ -551,17 +556,43 @@ struct AudioOut {
     trimmed: usize,
     /// Ticks in a row that sent silence because the bus was short.
     stalled: u32,
+    /// The sound of this many first frames is silence and goes before the first frame.
+    ahead: u64,
+}
+
+/// The ticks whose sound is at least one packet of `ffmpeg` ([`PCM_PACKET_FRAMES`]).
+fn ticks_ahead(rate: Rate) -> u64 {
+    let (mut ticks, mut frames) = (0, 0);
+    while frames < PCM_PACKET_FRAMES {
+        frames += samples_for_tick(rate, ticks);
+        ticks += 1;
+    }
+    ticks
 }
 
 /// After this many ticks of silence in a row the sound has no time the picture can follow.
 const MAX_STALLED_TICKS: u32 = 6;
 
 impl AudioOut {
+    /// Queues the sound of the first `ahead` frames as silence, before any frame. `ffmpeg` 8 and 9
+    /// take no more pictures until the first packet of sound is there, and the writer sends the
+    /// sound of a tick only after the picture before it, so each would wait for the other. `send`
+    /// leaves the sound of those frames out, so the samples still follow the frames exactly and the
+    /// sound stays where it was against the picture.
+    async fn send_ahead(&mut self) -> Result<(), ()> {
+        let frames: usize = (0..self.ahead).map(|tick| samples_for_tick(self.rate, tick)).sum();
+        self.queue
+            .send(vec![0; frames * 2 * size_of::<f32>()])
+            .await
+            .map_err(drop)
+    }
+
     /// Queues the audio of frame number `written`: `samples_for_tick(rate, written)` frames, so the
     /// samples sent always equal `floor(frames * 48000 * den / num)` however many ticks were
     /// skipped. Counts silence and drops only while `count` is set (the publication is up). Waits
     /// when `ffmpeg` does not read the audio, which turns into skipped ticks. `Err` when the pump
-    /// is gone. `late` is how long after its due time the tick runs.
+    /// is gone. `late` is how long after its due time the tick runs. The mix of the first `ahead`
+    /// frames is read and thrown away: their sound went out in [`send_ahead`](Self::send_ahead).
     async fn send(&mut self, written: u64, late: Duration, count: bool) -> Result<(), ()> {
         let samples = samples_for_tick(self.rate, written) * 2;
         if self.scratch.len() < samples {
@@ -591,6 +622,9 @@ impl AudioOut {
             .pcm
             .as_ref()
             .map_or(0, |subscription| subscription.available_frames() as u64);
+        if written < self.ahead {
+            return Ok(());
+        }
         let bytes = pcm_bytes(&self.scratch[..samples]);
         self.queue.send(bytes).await.map_err(drop)
     }
@@ -717,6 +751,11 @@ impl FrameWriter {
         let mut next_av_log: Option<tokio::time::Instant> = None;
         let mut watching = true;
         self.take_frames(&mut queue, &mut mismatch_logged);
+        if let Some(audio) = self.audio.as_mut()
+            && audio.send_ahead().await.is_err()
+        {
+            return;
+        }
         loop {
             let deadline = start + self.rate.frame_time(tick);
             loop {
@@ -1056,6 +1095,22 @@ mod tests {
         assert_eq!(queue_frames(&mut frames, &mut queue, (2, 1)), Some((4, 1)));
         assert_eq!(queue.len(), held + 1);
         assert_eq!(queue.newest().map(|frame| frame.seq), Some(41));
+    }
+
+    #[test]
+    fn the_sound_ahead_covers_one_packet_and_not_a_tick_more() {
+        assert_eq!(PCM_PACKET_FRAMES, 4096);
+        for (rate, ticks) in [
+            (Rate { num: 24, den: 1 }, 3),
+            (ntsc(), 3),
+            (Rate { num: 30, den: 1 }, 3),
+            (Rate { num: 50, den: 1 }, 5),
+            (Rate { num: 60, den: 1 }, 6),
+        ] {
+            let sound = |ticks: u64| (0..ticks).map(|tick| samples_for_tick(rate, tick)).sum::<usize>();
+            assert_eq!(ticks_ahead(rate), ticks, "{rate:?}");
+            assert!(sound(ticks) >= PCM_PACKET_FRAMES && sound(ticks - 1) < PCM_PACKET_FRAMES);
+        }
     }
 
     #[test]

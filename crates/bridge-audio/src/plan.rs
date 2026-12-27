@@ -10,14 +10,15 @@ use bridge_project::{
     AssetId, AudioChannel, AudioEffect, AudioEffectKind, ChannelId, Compressor, EffectId, ElementKind, EqBand,
     EqFilter, HighPass, Limiter, NoiseGate, Project, Scene, SourceKind,
 };
-use bridge_session::ProgramView;
+use bridge_session::{LiveMix, ProgramView};
 
 use crate::gain::db_to_gain;
 use crate::routing::{ChannelRouteInput, OverlayRouteInput, route_channel, route_overlay_bus, scene_has_solo};
 
 /// `AudioSource.deviceId` for system audio (D6).
 pub const SYSTEM_DEVICE_ID: &str = "system";
-/// `AudioSource.deviceId` for a browser tab. Bridge does not render `browser` sources (D6).
+/// `AudioSource.deviceId` for a browser tab of the operator (D6). A page Bridge renders is a `browser`
+/// source and plays as [`SourceInput::Page`].
 pub const BROWSER_TAB_DEVICE_ID: &str = "moonbase:browser-tab";
 
 /// What the mixer plays.
@@ -57,7 +58,7 @@ pub struct ChannelPlan {
     /// As in the document. Positive values delay the program only; a negative one plays as 0.
     pub sync_offset_ms: f64,
     /// `global`, or a visible `audioVisual` of the channel is in the Program scene, or a visible
-    /// element of the Program scene shows a video source of the channel.
+    /// element of the Program scene shows a video or a web page of the channel.
     pub enabled_in_scene: bool,
 }
 
@@ -84,6 +85,8 @@ pub enum SourceInput {
     /// The sound of a video, or of an animation that is a video file. It plays while a visible
     /// element of the Program scene shows the source: the sound of the picture on the screen.
     Video(SourceId),
+    /// The sound of a web page, under the same condition.
+    Page(SourceId),
 }
 
 /// One enabled effect of a chain.
@@ -168,7 +171,7 @@ pub enum PlanIssue {
         /// The effect.
         effect_id: EffectId,
     },
-    /// A channel lists a source that is not an `audio` source.
+    /// A channel lists a source that has no sound: a picture, a camera, a screen.
     NotAudio {
         /// The channel.
         channel_id: ChannelId,
@@ -191,11 +194,52 @@ const fn send(on: bool) -> f64 {
     if on { 1.0 } else { 0.0 }
 }
 
+fn trim_gain(db: f64) -> f64 {
+    db_to_gain(db.clamp(-24.0, 24.0))
+}
+
+fn fader_gain(db: f64) -> f64 {
+    db_to_gain(db.clamp(-60.0, 12.0))
+}
+
 impl MixPlan {
     /// The plan for what Program shows now. `None` before the first `session.load`.
     pub fn from_view(view: &ProgramView) -> Option<Self> {
         let loaded = view.project.as_ref()?;
         Some(Self::new(&loaded.project, view.scene()))
+    }
+
+    /// Puts the values of `mixer.set` over those of the document.
+    pub(crate) fn apply_live(&mut self, live: &LiveMix) {
+        for channel in &mut self.channels {
+            let Some(strip) = live.channel(&channel.id) else {
+                continue;
+            };
+            if let Some(db) = strip.trim_db() {
+                channel.trim = trim_gain(db);
+            }
+            if let Some(db) = strip.level() {
+                channel.fader = fader_gain(db);
+            }
+            if let Some(pan) = strip.pan() {
+                channel.pan = pan.clamp(-1.0, 1.0);
+            }
+            if let Some(muted) = strip.muted() {
+                channel.mute = send(!muted);
+            }
+        }
+        if let Some(volume) = live.master().level() {
+            self.master.volume = volume.clamp(0.0, 1.0);
+        }
+        if let Some(muted) = live.master().muted() {
+            self.master.mute = send(!muted);
+        }
+        if let Some(db) = live.overlay().level() {
+            self.overlay.fader = fader_gain(db);
+        }
+        if let Some(muted) = live.overlay().muted() {
+            self.overlay.mute = send(!muted);
+        }
     }
 
     /// `program` is the Program scene. `None` (no scenes) enables only `global` channels.
@@ -214,7 +258,7 @@ impl MixPlan {
             })
             .collect();
 
-        // The video sources a visible element of the scene shows. Their sound plays with them.
+        // The videos and web pages a visible element of the scene shows. Their sound plays with them.
         let shown_sources: HashSet<&SourceId> = program
             .into_iter()
             .flat_map(|scene| &scene.elements)
@@ -259,9 +303,9 @@ impl MixPlan {
             channels.push(ChannelPlan {
                 id: channel.id.clone(),
                 sources,
-                trim: db_to_gain(channel.trim_db.clamp(-24.0, 24.0)),
+                trim: trim_gain(channel.trim_db),
                 effects: effects(&channel.effects, &Chain::Channel(channel.id.clone()), &mut issues),
-                fader: db_to_gain(channel.fader_db.clamp(-60.0, 12.0)),
+                fader: fader_gain(channel.fader_db),
                 pan: channel.pan.clamp(-1.0, 1.0),
                 mute: send(!channel.muted),
                 program_send: send(route.program),
@@ -284,7 +328,7 @@ impl MixPlan {
         });
         let overlay = OverlayBusPlan {
             effects: effects(&bus.effects, &Chain::Overlay, &mut issues),
-            fader: db_to_gain(bus.fader_db.clamp(-60.0, 12.0)),
+            fader: fader_gain(bus.fader_db),
             mute: send(!bus.muted),
             program_send: send(bus_route.program),
             monitor_send: send(bus_route.monitor),
@@ -322,9 +366,13 @@ fn channel_sources(
             // One input for the source, whatever number of elements show it: the key is taken from
             // the first visible element when the mixer opens it.
             if claimed.insert(source_id.clone()) {
+                let input = match &source.kind {
+                    SourceKind::Browser(_) => SourceInput::Page(source_id.clone()),
+                    _ => SourceInput::Video(source_id.clone()),
+                };
                 sources.push(SourcePlan {
                     source_id: source_id.clone(),
-                    input: SourceInput::Video(source_id.clone()),
+                    input,
                 });
             } else {
                 issues.push(PlanIssue::SourceInTwoChannels {

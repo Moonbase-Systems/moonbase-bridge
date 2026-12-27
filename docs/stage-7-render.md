@@ -113,7 +113,7 @@ Tekst nie wchodzi do testu liczbowego poza pudełkiem i wyrównaniem bloku: łam
 - Wyjście: `FrameBus` = `watch<Option<Arc<Frame>>>`, `Frame { seq, pts, width, height, format, data: Bytes }`. Konsumenci (encoder, podgląd) biorą najnowszą klatkę. Brak kolejek w rendererze. (Od etapu 9, krok K, pisarz dostaje każdą klatkę i dobiera ją do dźwięku.)
 - Odczyt: pierścień 3 buforów `MAP_READ`. Klatka `n` jest kopiowana do bufora, a mapowana jest klatka `n-2`. Opóźnienie 2 klatek, bez czekania na GPU w każdym tiku. Wiersze mają wyrównanie 256 B, kopiujemy je do ciągłego `Bytes`.
 - Spóźniony tik (GPU za wolne): pomijamy go i liczymy `renderer.late`. Encoder i tak dostaje stały klatkaż (D6).
-- Renderer pracuje, gdy jest wczytany projekt i jest konsument: transmisja w `running` albo otwarty podgląd. Inaczej śpi. Nie grzeje GPU w `ready` bez podglądu.
+- Renderer pracuje, gdy jest wczytany projekt i jest konsument: transmisja w `running` albo otwarty podgląd. Inaczej śpi. Nie grzeje GPU w `ready` bez podglądu. Po 2 s snu puszcza źródła, chyba że trwa nagranie albo transmisja, także wstrzymana (tabela w [architecture.md](./architecture.md#session)).
 
 ### D6. Encoder: `Input::RawPipe`
 
@@ -172,7 +172,7 @@ Wybór: C. Kopia dzieje się sama, więc dla operatora to jest „Bridge ma plik
 
 Program nie pokazuje plansz zastępczych z podpisami, jak edytor Pixi. Na antenie pusta warstwa jest lepsza niż napis „loading image”.
 
-Efekty (`effects[]`): poza etapem, blur i maska alfa w etapie 8. Pixi ma blur i maskę alfa, więc to jedyna znana różnica z podglądem poza tekstem. Efekt jest pomijany z `warn` raz na element.
+Efekty (`effects[]`): poza etapem, blur i maska alfa w etapie 8. Pixi ma blur i maskę alfa, więc to jedyna znana różnica z podglądem poza tekstem. Efekt jest pomijany z `warn` raz na element. Od kontraktu `1.26` rysowane są wszystkie efekty z [element-effects.md](./element-effects.md).
 
 ### D9. Wideo z pliku: etap 8
 
@@ -345,7 +345,7 @@ Zmiany względem planu:
 Zmiany względem planu (część Bridge):
 
 - `AssetStore` leży w `bridge-server`. Renderer dostaje tylko katalog i licznik przybyć (`AssetDir`), więc `bridge-render` nie zależy od serwera.
-- Katalog: `%LOCALAPPDATA%\\MoonBase\\Bridge\\assets` na Windows, `~/.local/share/moonbase/bridge/assets` na Linuksie, flaga `--asset-dir` / `MOONBASE_BRIDGE_ASSET_DIR`. Bez katalogu nie ma cechy `asset_upload`.
+- Katalog: `%LOCALAPPDATA%\\Moonbase\\Bridge\\assets` na Windows, `~/.local/share/moonbase/bridge/assets` na Linuksie, flaga `--asset-dir` / `MOONBASE_BRIDGE_ASSET_DIR`. Bez katalogu nie ma cechy `asset_upload`.
 - Wysyłka idzie do `tmp/` i dopiero po zgodnym skrócie jest przenoszona na miejsce, więc renderer nie zobaczy połowy pliku. Sprzątanie przy starcie usuwa też porzucone wysyłki.
 - Formaty: PNG, JPEG, WebP, GIF (pierwsza klatka), BMP. SVG i AVIF to `decode_failed`. Obraz większy niż limit GPU jest zmniejszany przy dekodowaniu.
 - Tło obrazkowe nie ma `sourceId`, więc jego brak tylko trafia do logu. Studio i tak wysyła wszystkie skróty z dokumentu.

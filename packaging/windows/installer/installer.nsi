@@ -1,4 +1,4 @@
-; MoonBase Bridge installer. Built on Linux: node tools/installer-win.mjs (it passes every -D value).
+; Moonbase Bridge installer. Built on Linux: node tools/installer-win.mjs (it passes every -D value).
 ; Per user, no administrator rights. Exit codes: 0 ok, 2 aborted, 3 Bridge still running or files locked,
 ; 4 unsupported Windows, 5 bad folder.
 Unicode true
@@ -249,7 +249,7 @@ Section "$(SEC_MAIN)" SecMain
   Delete "$SMPROGRAMS\${APP_NAME}\${STOP_LNK_PL}.lnk"
   CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\moonbase-bridge.exe" "${LNK_ARGS}" "$INSTDIR\moonbase-bridge.exe" 0
   CreateShortCut "$SMPROGRAMS\${APP_NAME}\$(LNK_STOP).lnk" "$INSTDIR\stop-bridge.cmd"
-  WriteINIStr "$SMPROGRAMS\${APP_NAME}\MoonBase Studio.url" "InternetShortcut" "URL" "${STUDIO_URL}"
+  WriteINIStr "$SMPROGRAMS\${APP_NAME}\Moonbase Studio.url" "InternetShortcut" "URL" "${STUDIO_URL}"
 
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${APP_NAME}"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
@@ -436,7 +436,7 @@ Section "un.$(UN_MAIN)" SecUnMain
   Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}\${STOP_LNK_EN}.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}\${STOP_LNK_PL}.lnk"
-  Delete "$SMPROGRAMS\${APP_NAME}\MoonBase Studio.url"
+  Delete "$SMPROGRAMS\${APP_NAME}\Moonbase Studio.url"
   RMDir "$SMPROGRAMS\${APP_NAME}"
   Delete "$DESKTOP\${APP_NAME}.lnk"
   DeleteRegValue HKCU "${RUN_KEY}" "${APP_NAME}"
@@ -450,11 +450,11 @@ Section "un.$(UN_MAIN)" SecUnMain
   RMDir "$INSTDIR"
 SectionEnd
 
-; Unchecked by default; /PURGE selects it in a silent uninstall. Videos\MoonBase is never touched.
+; Unchecked by default; /PURGE selects it in a silent uninstall. Videos\Moonbase is never touched.
 Section /o "un.$(UN_DATA)" SecUnData
   ${If} "${DATA_DIR}" != ""
     RMDir /r "${DATA_DIR}"
-    RMDir "$LOCALAPPDATA\MoonBase"
+    RMDir "$LOCALAPPDATA\Moonbase"
   ${EndIf}
 SectionEnd
 

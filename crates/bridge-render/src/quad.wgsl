@@ -49,12 +49,6 @@ fn vs_main(@builtin(vertex_index) index: u32) -> Varyings {
     return out;
 }
 
-fn rounded_rect(p: vec2<f32>, size: vec2<f32>, radius: f32) -> f32 {
-    let r = min(radius, min(size.x, size.y) * 0.5);
-    let q = abs(p - size * 0.5) - size * 0.5 + vec2(r);
-    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
-}
-
 @fragment
 fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
     let p = in.local;
@@ -68,7 +62,7 @@ fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
     var cover = 1.0;
     if (picture.size.z > 0.0) {
         let d = rounded_rect(p, picture.size.xy, picture.size.z);
-        let aa = max(length(vec2(dpdx(d), dpdy(d))), 1e-4);
+        let aa = rounded_rect_aa(p, picture.size.xy, picture.size.z);
         cover = clamp(0.5 - d / aa, 0.0, 1.0);
     }
     return texel * (picture.size.w * cover);

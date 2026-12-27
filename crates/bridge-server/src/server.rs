@@ -27,9 +27,34 @@ use tower_http::cors::{AllowHeaders, AllowOrigin, AllowPrivateNetwork, CorsLayer
 use crate::app::Application;
 use crate::assets::{AssetStore, StoreError};
 use crate::linger::LingeringListener;
-use crate::preview::{PreviewSource, SourcePreviewSource, program_mjpeg, source_mjpeg};
+use crate::preview::{PreviewSource, SourcePreviewSource, program_mjpeg, scene_mjpeg, source_mjpeg};
 use crate::publisher::Publisher;
 use crate::socket;
+
+/// Features Bridge learned after it began to listen, such as `browser_source` on Linux, whose engine
+/// is downloaded. `bridge.hello` of every later connection has them.
+#[derive(Debug, Clone, Default)]
+pub struct LateFeatures(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl LateFeatures {
+    /// Announces `feature` from now on. Twice is once.
+    pub fn add(&self, feature: &str) {
+        let mut names = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !names.iter().any(|name| name == feature) {
+            names.push(feature.to_owned());
+        }
+    }
+
+    /// `features` and the late ones.
+    pub(crate) fn extend(&self, features: &mut Vec<String>) {
+        let names = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for name in names.iter() {
+            if !features.contains(name) {
+                features.push(name.clone());
+            }
+        }
+    }
+}
 
 /// How many browser origins, which port, and what `bridge.hello` should say.
 #[derive(Debug, Clone)]
@@ -42,10 +67,14 @@ pub struct Config {
     pub bridge_version: String,
     /// Device backend, encoders, and feature flags announced in `bridge.hello`.
     pub capabilities: Capabilities,
+    /// Feature flags that come later.
+    pub late_features: LateFeatures,
     /// Where uploaded files go. `None` answers `404` on `/assets` (no `asset_upload` feature).
     pub assets: Option<Arc<AssetStore>>,
     /// Program frames for `GET /program.mjpeg`. `None` answers `404` (no `program_preview` feature).
     pub preview: Option<PreviewSource>,
+    /// The chosen scene for `GET /preview.mjpeg`. `None` answers `404` (no `scene_preview` feature).
+    pub scene_preview: Option<PreviewSource>,
     /// Sources for `GET /sources/{sourceId}.mjpeg`. `None` answers `404`.
     pub source_previews: Option<SourcePreviewSource>,
 }
@@ -143,8 +172,10 @@ impl Server {
             connections: Arc::clone(&connections),
             shutdown: shutdown_rx,
             hello,
+            late_features: config.late_features,
             assets: config.assets,
             preview: config.preview,
+            scene_preview: config.scene_preview,
             source_previews: config.source_previews,
         };
         let router = router(state);
@@ -198,8 +229,10 @@ pub(crate) struct AppState<A> {
     pub(crate) connections: Arc<AtomicUsize>,
     pub(crate) shutdown: watch::Receiver<bool>,
     pub(crate) hello: Arc<BridgeHello>,
+    pub(crate) late_features: LateFeatures,
     pub(crate) assets: Option<Arc<AssetStore>>,
     pub(crate) preview: Option<PreviewSource>,
+    pub(crate) scene_preview: Option<PreviewSource>,
     pub(crate) source_previews: Option<SourcePreviewSource>,
 }
 
@@ -213,8 +246,10 @@ impl<A> Clone for AppState<A> {
             connections: Arc::clone(&self.connections),
             shutdown: self.shutdown.clone(),
             hello: Arc::clone(&self.hello),
+            late_features: self.late_features.clone(),
             assets: self.assets.clone(),
             preview: self.preview.clone(),
+            scene_preview: self.scene_preview.clone(),
             source_previews: self.source_previews.clone(),
         }
     }
@@ -231,6 +266,7 @@ fn router<A: Application>(state: AppState<A>) -> Router {
             put(asset_upload::<A>).layer(DefaultBodyLimit::disable()),
         )
         .route("/program.mjpeg", get(program_mjpeg::<A>))
+        .route("/preview.mjpeg", get(scene_mjpeg::<A>))
         .route("/sources/{file}", get(source_mjpeg::<A>))
         .layer(cors)
         // Added after the CORS layer, so it runs first: also for preflights, before any body is read.

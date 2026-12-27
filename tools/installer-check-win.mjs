@@ -1,10 +1,10 @@
 // Installs, upgrades and removes the Windows installer for real:
 //   node installer-check-win.mjs <setup.exe> --origins <list> [--identity check|release] [--purge]
 //
-// Run it with the Windows Node, from a folder under %LOCALAPPDATA%\MoonBase\Bridge\installer-check\run.
+// Run it with the Windows Node, from a folder under %LOCALAPPDATA%\Moonbase\Bridge\installer-check\run.
 // `just installer-check-win` copies this file, package-common.mjs and the setup there.
 //   --identity check    (default) installs the "installer check" variant into
-//                       %LOCALAPPDATA%\MoonBase\Bridge\installer-check\app, Bridge on port 9773.
+//                       %LOCALAPPDATA%\Moonbase\Bridge\installer-check\app, Bridge on port 9773.
 //   --identity release  installs the real per-user release (CI only: CI=true is required).
 //   --purge             pass /PURGE to the release uninstaller (the check identity always purges).
 //   --skip-defender     skip the optional Microsoft Defender scan of the setup.
@@ -27,20 +27,20 @@ export const RUN_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'
 export const APPROVED_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run';
 // The stop shortcut in English or Polish, named after the app.
 export const stopLinkNames = (appName) => [`Stop ${appName}`, `Zatrzymaj ${appName}`];
-export const STUDIO_LINK_NAME = 'MoonBase Studio.url';
+export const STUDIO_LINK_NAME = 'Moonbase Studio.url';
 export const PUBLISHER = 'Moonbase Systems';
 
 const win = path.win32;
 
 // What the installer must create for each variant (plan section 2). `base` is %LOCALAPPDATA%.
 export function identityFor(name, base) {
-  const data = win.join(base, 'MoonBase', 'Bridge');
+  const data = win.join(base, 'Moonbase', 'Bridge');
   const root = win.join(data, 'installer-check');
   if (name === 'check') {
     return {
       name,
-      appId: 'MoonBaseBridgeInstallerCheck',
-      appName: 'MoonBase Bridge installer check',
+      appId: 'MoonbaseBridgeInstallerCheck',
+      appName: 'Moonbase Bridge installer check',
       installDir: win.join(root, 'app'),
       extraArgs: ' --port 9773 --no-monitor',
       dataDir: win.join(root, 'data'),
@@ -52,8 +52,8 @@ export function identityFor(name, base) {
     return {
       name,
       appId: 'MoonBaseBridge',
-      appName: 'MoonBase Bridge',
-      installDir: win.join(base, 'Programs', 'MoonBase Bridge'),
+      appName: 'Moonbase Bridge',
+      installDir: win.join(base, 'Programs', 'Moonbase Bridge'),
       extraArgs: '',
       dataDir: data,
       port: 9473,

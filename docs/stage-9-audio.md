@@ -160,7 +160,7 @@ Pierścień jest SPSC, a każde otwarcie sesji tworzy nowy, być może w innym f
 - **Mikser liczy, ile bloków należy się do teraz.** Wątek budzi się co około 10 ms. Robi tyle bloków, ile wynika z `(now − start)·48000/480`. Spóźnione wybudzenie nie zmienia liczby próbek, tylko chwilę ich powstania. Wątek ma priorytet MMCSS „Pro Audio” (`AvSetMmThreadCharacteristicsW`).
 - **Dryf urządzeń.**
   - Zegar karty dźwiękowej różni się od QPC o ±50–200 ppm. Przy 100 ppm to 360 ms na godzinę.
-  - Każde źródło ma pierścień z docelowym zapasem 30 ms.
+  - Każde źródło ma pierścień z docelowym zapasem 30 ms. Gdy braki się powtarzają (PipeWire z cyklem 1024 lub 2048 próbek), zapas tego źródła rośnie, najwyżej do 100 ms, i jego dźwięk jest o tyle późniejszy. Tak samo odsłuch.
   - Mikser czyta z niego przez resampler asynchroniczny `rubato` 5.1: `Async::<f32>::new_sinc(…, FixedAsync::Output)` z sinc o długości 64 i interpolacją liniową. Bufory to adaptery `audioadapter` (`InterleavedSlice`). Stosunek to stosunek formatów razy korekta z regulatora PI na poziomie zapasu, ograniczona do ±1000 ppm i zmieniana płynnie (`Adjustable::set_resample_ratio_relative(…, true)`).
   - Ten sam resampler zamienia 44,1 kHz urządzenia na 48 kHz. Nie używamy `AUTOCONVERTPCM` WASAPI: jedna ścieżka konwersji, ta sama później na Linuksie.
 - **Odsłuch** ma ten sam kompensator, odwrotnie: mikser pisze w tempie QPC, a urządzenie czyta w swoim.
@@ -306,7 +306,7 @@ Kandydaci:
 
 **Wybór: TCP.**
 
-- Bridge słucha na `127.0.0.1:0`, a `ffmpeg` łączy się jako klient: `-thread_queue_size 1024 -probesize 32 -f f32le -ar 48000 -ac 2 -i tcp://127.0.0.1:{port}`. To zastępuje `-re -f lavfi -i anullsrc` w `args.rs:108-113`. Wejście obrazu też dostaje `-thread_queue_size 1024`.
+- Bridge słucha na `127.0.0.1:0`, a `ffmpeg` łączy się jako klient: `-thread_queue_size 1024 -probesize 32 -f f32le -ar 48000 -ac 2 -i tcp://127.0.0.1:{port}`. To zastępuje `-re -f lavfi -i anullsrc` w `args.rs:108-113`. Wejście obrazu też dostaje `-thread_queue_size 1024`. **Zmiana (25.12.2026):** tę opcję dostaje tylko `ffmpeg` 6. Od wersji 7 nic nie robi przy wejściu, a wersja 9.1 z nią nie startuje (`input_queue.rs`).
 - Bridge przyjmuje dokładnie jedno połączenie, w ciągu 5 s od startu procesu (dłużej to `spawn_failed`), i zamyka gniazdo nasłuchujące. `TCP_NODELAY`.
 - Nasłuch na loopbacku nie wywołuje zapory Windows, tak jak port 9473.
 - Nazwany potok zostaje zapasem, gdy pomiar w kroku E pokaże problem.
@@ -675,7 +675,7 @@ Zakres około ±16 ms przy 30 kl./s to sama siatka klatek: błysk może się zac
 - **K5. Dźwięki nakładek startują 30–80 ms po komendzie**, także w słuchawkach. Inaczej wyprzedzałyby obraz, który wywołała ta sama akcja.
 - **K6. Scena czytana w chwili rysowania.** Renderer brał scenę przed snem do następnej klatki, więc zmiana mogła wejść o klatkę później.
 - **K7. Gubione klatki.** Pomiar na Windows pokazał, że ginie około 7 % klatek, także przed krokiem K: gdy dwie wracały z karty naraz, renderer publikował tylko nowszą. Teraz publikuje wszystkie po kolei, a `FrameBus` pamięta 4 ostatnie. Wynik: 0 zgubionych na 2121 klatek (30 kl./s) i na 4295 (60 kl./s).
-- **K8. Dokładny zegar renderera.** `Condvar` na Windows budzi się z zegarem 15,6 ms, więc klatki powstawały do 11 ms obok siatki. Ostatnie 20 ms przed klatką to teraz krótkie `thread::sleep` z zegarem wysokiej rozdzielczości. W granicy ±2 ms mieści się 100 % klatek zamiast 25 %. Ustawienia zegara całego Windows zostają bez zmian.
+- **K8. Dokładny zegar renderera.** `Condvar` na Windows budzi się z zegarem 15,6 ms, więc klatki powstawały do 11 ms obok siatki. Ostatnie 20 ms przed klatką to teraz krótkie `thread::sleep` z zegarem wysokiej rozdzielczości. W granicy ±2 ms mieści się 100 % klatek zamiast 25 %. Ustawienia zegara całego Windows zostają bez zmian. Odrzucone: `timeBeginPeriod(1)` (działa na cały proces, bierze więcej prądu i w Windows 11 nie jest gwarantowane dla programu bez widocznego okna) oraz własny czasomierz Windows (`unsafe`, zostaje jako zapas).
 - **K9. Poprawki po przeglądzie kroku (16 grudnia 2026).** (a) Kolejka klatek jest liczona w czasie, nie w sztukach. Po zmianie projektu z 30 na 60 kl./s w trakcie strumienia sięgała tylko 117 ms wstecz i przy długim łańcuchu efektów obraz wyprzedzał dźwięk. (b) Zatrzymanie grającego dźwięku nakładki czeka tak samo jak start (K5). Wcześniej ponowne wyzwolenie grającego dżingla dawało 21–47 ms ciszy. (c) `just av-check-win` uznaje każdy przyrost `filledMs` i `droppedMs` za błąd. Wcześniej tylko go wypisywał.
 - **K10. Wgranie pliku, który właśnie gra.** Nowy przypadek `av-check` trafił na błąd Bridge: Windows nie podmienia pliku otwartego przez `ffmpeg`, więc ponowne wgranie tego samego pliku, na przykład z drugiej karty Studio, dawało 500. Teraz Bridge uznaje je za zrobione, bo plik na miejscu ma ten sam skrót.
 - **K11. Znane ograniczenia.**

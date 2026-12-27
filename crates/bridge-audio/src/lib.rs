@@ -1,4 +1,4 @@
-//! Program mix of MoonBase Bridge.
+//! Program mix of Moonbase Bridge.
 //!
 //! [`MixPlan`] turns the loaded document and the Program scene into what the mixer plays, in the
 //! order of Studio's Web Audio graph (`docs/stage-9-audio.md`, D8): sources → trim → effects → fader
