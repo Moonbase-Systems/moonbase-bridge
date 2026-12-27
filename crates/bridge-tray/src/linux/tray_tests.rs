@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::{OwnedVariant, Variant};
 
 use super::*;
 use crate::api::{Live, Status, UpdateView};
@@ -48,7 +48,7 @@ fn text_of(item: &MenuItem<Item>) -> &str {
     match item {
         MenuItem::Standard(item) => &item.label,
         MenuItem::Checkmark(item) => &item.label,
-        MenuItem::SubMenu(item) => &item.label,
+        MenuItem::Submenu(item) => &item.label,
         MenuItem::Separator | MenuItem::RadioGroup(_) => "-",
     }
 }
@@ -71,7 +71,7 @@ fn an_idle_menu_quits_with_one_click_and_says_no_windows() {
     let MenuItem::Standard(quit) = find(menu, "Quit") else {
         panic!("a plain item")
     };
-    (quit.activate)(&mut fixture.item);
+    (quit.activate)(&mut fixture.item, None);
     assert_eq!(fixture.commands.try_recv(), Ok(Command::Quit));
 }
 
@@ -82,14 +82,14 @@ fn while_live_quit_and_restart_need_a_second_click() {
         ("Restart", "Cut it off and restart", Command::Restart),
     ] {
         let mut fixture = fixture(true);
-        let MenuItem::SubMenu(menu) = find(ksni::Tray::menu(&fixture.item), label) else {
+        let MenuItem::Submenu(menu) = find(ksni::Tray::menu(&fixture.item), label) else {
             panic!("a submenu")
         };
         assert!(fixture.commands.try_recv().is_err());
         let MenuItem::Standard(item) = find(menu.submenu, confirm) else {
             panic!("an item")
         };
-        (item.activate)(&mut fixture.item);
+        (item.activate)(&mut fixture.item, None);
         assert_eq!(fixture.commands.try_recv(), Ok(command));
     }
 }
@@ -101,7 +101,7 @@ fn a_click_on_a_menu_from_before_the_stream_sends_nothing() {
         panic!("a plain item")
     };
     fixture.item.view = view(true);
-    (quit.activate)(&mut fixture.item);
+    (quit.activate)(&mut fixture.item, None);
     assert!(fixture.commands.try_recv().is_err());
     assert!(matches!(fixture.messages.try_recv(), Ok(Msg::Say(_))));
 }
@@ -138,7 +138,7 @@ impl Watcher {
     }
 }
 
-type Layout = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
+type Layout = (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>);
 
 async fn layout(bus: &zbus::Connection, name: &str) -> Vec<(i32, String)> {
     let reply = bus
@@ -155,12 +155,12 @@ async fn layout(bus: &zbus::Connection, name: &str) -> Vec<(i32, String)> {
     root.2
         .into_iter()
         .map(|child| {
-            let Value::Structure(fields) = Value::from(child) else {
+            let Variant::Structure(fields) = Variant::from(child) else {
                 panic!("a structure")
             };
             let fields = fields.into_fields();
             let id = i32::try_from(&fields[0]).expect("id");
-            let Value::Dict(properties) = &fields[1] else {
+            let Variant::Dict(properties) = &fields[1] else {
                 panic!("properties")
             };
             let label: Option<String> = properties.get(&"label").expect("a label");
@@ -195,11 +195,8 @@ async fn the_icon_appears_when_a_host_starts_later_and_its_menu_works() {
 
     let watcher = Watcher::default();
     let bus = zbus::connection::Builder::session()
-        .expect("a bus")
         .serve_at("/StatusNotifierWatcher", watcher.clone())
-        .expect("served")
         .name("org.kde.StatusNotifierWatcher")
-        .expect("a name")
         .build()
         .await
         .expect("connected");
@@ -213,7 +210,7 @@ async fn the_icon_appears_when_a_host_starts_later_and_its_menu_works() {
         "/MenuBar",
         Some("com.canonical.dbusmenu"),
         "Event",
-        &(quit, "clicked", Value::from(0_i32), 0_u32),
+        &(quit, "clicked", Variant::from(0_i32), 0_u32),
     )
     .await
     .expect("clicked");

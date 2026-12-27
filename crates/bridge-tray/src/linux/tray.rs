@@ -8,10 +8,10 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
-use ksni::{MenuItem, OfflineReason, TrayMethods as _};
+use ksni::menu::{CheckmarkItem, StandardItem, Submenu};
+use ksni::{MenuItem, TrayMethods as _};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use zbus::zvariant::Value;
+use zbus::Variant;
 
 use crate::api::{Command, Language, Notice, TrayView, Ui};
 use crate::linux::{icon, language};
@@ -149,7 +149,7 @@ async fn show(bus: &mut Option<zbus::Connection>, title: &str, text: &str) -> Re
                     title,
                     text,
                     Vec::<&str>::new(),
-                    HashMap::<&str, Value<'_>>::new(),
+                    HashMap::<&str, Variant<'_>>::new(),
                     -1_i32,
                 ),
             )
@@ -197,7 +197,7 @@ impl Item {
                 label: label(lookup(self.language, "autostart.linux")),
                 enabled: entry.enabled,
                 checked: entry.checked,
-                activate: Box::new(|item: &mut Self| item.click(Command::ToggleAutostart)),
+                activate: Box::new(|item: &mut Self, _| item.click(Command::ToggleAutostart)),
                 ..Default::default()
             }
             .into();
@@ -216,7 +216,7 @@ impl Item {
         StandardItem {
             label: label(&entry.label),
             enabled: entry.enabled,
-            activate: Box::new(move |item: &mut Self| item.click(command)),
+            activate: Box::new(move |item: &mut Self, _| item.click(command)),
             ..Default::default()
         }
         .into()
@@ -229,7 +229,7 @@ impl Item {
         } else {
             "confirm.menu.quit"
         };
-        SubMenu {
+        Submenu {
             label: label(title),
             submenu: vec![
                 StandardItem {
@@ -240,7 +240,7 @@ impl Item {
                 .into(),
                 StandardItem {
                     label: label(lookup(self.language, key)),
-                    activate: Box::new(move |item: &mut Self| item.send(command)),
+                    activate: Box::new(move |item: &mut Self, _| item.send(command)),
                     ..Default::default()
                 }
                 .into(),
@@ -303,12 +303,12 @@ impl ksni::Tray for Item {
             .collect()
     }
 
-    fn watcher_online(&self) {
+    fn tray_available(&self) {
         tracing::debug!("a tray host started");
     }
 
-    fn watcher_offline(&self, reason: OfflineReason) -> bool {
-        tracing::info!(?reason, "no tray host; the icon appears when one starts");
+    fn tray_unavailable(&self, reason: ksni::Error) -> bool {
+        tracing::info!(%reason, "no tray host; the icon appears when one starts");
         // Keep waiting for one.
         true
     }
