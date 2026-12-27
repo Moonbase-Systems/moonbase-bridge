@@ -9,7 +9,7 @@
 // Node, and give --bridge the .exe (docs/simulation.md).
 
 import { spawn, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -315,6 +315,15 @@ function watchProcesses(pid, onSample) {
 // ---------------------------------------------------------------------------------------------
 // The run
 
+// Not `cpSync`: on Windows it garbles a path with letters outside ASCII.
+export function copyFolder(from, to) {
+  mkdirSync(to, { recursive: true });
+  for (const entry of readdirSync(from, { withFileTypes: true })) {
+    if (entry.isDirectory()) copyFolder(join(from, entry.name), join(to, entry.name));
+    else copyFileSync(join(from, entry.name), join(to, entry.name));
+  }
+}
+
 // Counts the pictures of the Program preview and keeps the newest one, until `signal` aborts.
 async function watchProgram(port, program, signal) {
   try {
@@ -406,7 +415,7 @@ async function main() {
   const work = mkdtempSync(join(tmpdir(), 'moonbase-simulation-'));
   const out = resolve(options.out ?? join(work, 'out'));
   mkdirSync(out, { recursive: true });
-  cpSync(options.plugin, join(work, 'directors', basename(resolve(options.plugin))), { recursive: true });
+  copyFolder(options.plugin, join(work, 'directors', basename(resolve(options.plugin))), { recursive: true });
   const envelopes = pack.microphones.map((m) => energy(wavSamples(readFileSync(join(packDir, m.file)))));
   const durationMs = pack.durationSeconds * 1000;
 
