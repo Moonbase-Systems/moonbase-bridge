@@ -81,10 +81,11 @@ pub(crate) fn default_directors_dir() -> Result<PathBuf> {
     Ok(default_modules_dir()?.with_file_name("directors"))
 }
 
-/// Per-user directory in which each director plugin gets a data folder: beside `directors`, so an
-/// update of a plugin keeps it.
-pub(crate) fn default_director_data_dir() -> Result<PathBuf> {
-    Ok(default_modules_dir()?.with_file_name("director-data"))
+/// The directory in which each director plugin gets a data folder: `director-data` beside the
+/// modules folder. An update of a plugin keeps it, and a Bridge started with `--modules-dir` keeps
+/// it apart from the operator's.
+pub(crate) fn director_data_dir(modules_dir: &Path) -> PathBuf {
+    modules_dir.with_file_name("director-data")
 }
 
 /// The file of the global hotkeys.

@@ -1022,9 +1022,13 @@ impl DirectorSetup {
             Some(dir) => std::path::absolute(dir).context("cannot use --directors-dir")?,
             None => logging::default_directors_dir()?,
         };
+        let modules_dir = match &cli.modules_dir {
+            Some(dir) => std::path::absolute(dir).context("cannot use --modules-dir")?,
+            None => logging::default_modules_dir()?,
+        };
         Ok(Self {
             plugins_dir,
-            data_dir: logging::default_director_data_dir()?,
+            data_dir: logging::director_data_dir(&modules_dir),
             media_url: Arc::default(),
             pictures: Arc::default(),
         })
@@ -1934,6 +1938,14 @@ impl PreviewWatch for LiveWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn director_data_stays_beside_a_moved_modules_folder() {
+        let base = std::env::temp_dir().join("second-bridge");
+        let modules = base.join("modules").display().to_string();
+        let cli = Cli::try_parse_from(["moonbase-bridge", "--modules-dir", &modules]).unwrap();
+        assert_eq!(DirectorSetup::new(&cli).unwrap().data_dir, base.join("director-data"));
+    }
 
     #[test]
     fn drawn_effects_are_listed_only_with_a_renderer() {

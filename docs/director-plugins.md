@@ -151,7 +151,7 @@ Bridge starts `program` with `args`, with the plugin folder as the working direc
 - **stderr** is the plugin's log. Bridge copies it to its own log, at most 100 lines a second.
 - Bridge ends a plugin by closing its stdin. The plugin MUST exit within 3 seconds; after that Bridge kills it. On Windows the process is in a job object and dies with Bridge.
 - The plugin MUST ignore a message `type` it does not know, and unknown keys. Bridge does the same. A later minor change of the API only adds.
-- Environment: `MOONBASE_DIRECTOR_API=1`, `MOONBASE_DIRECTOR_PLUGIN_DIR` (the plugin folder), and a data folder the plugin may write to, `MOONBASE_DIRECTOR_DATA_DIR`: `director-data/<id>` beside the modules folder of Bridge (`%LOCALAPPDATA%\MoonBase\Bridge\director-data\<id>`, `~/.local/share/moonbase/bridge/director-data/<id>`), also with `--directors-dir`. Bridge creates it; it survives an update of the plugin.
+- Environment: `MOONBASE_DIRECTOR_API=1`, `MOONBASE_DIRECTOR_PLUGIN_DIR` (the plugin folder), and a data folder the plugin may write to, `MOONBASE_DIRECTOR_DATA_DIR`: `director-data/<id>` beside the modules folder of Bridge (`%LOCALAPPDATA%\MoonBase\Bridge\director-data\<id>`, `~/.local/share/moonbase/bridge/director-data/<id>`), also with `--directors-dir`; `--modules-dir` moves it with the modules folder. Bridge creates it; it survives an update of the plugin.
 
 ### Failures
 
