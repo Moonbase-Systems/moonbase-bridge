@@ -77,6 +77,8 @@ async fn start_with(compositor: Option<Compositor>) -> Running {
         preview: None,
         scene_preview: None,
         source_previews: None,
+        director_cameras: None,
+        director_sound: None,
         late_features: bridge_server::LateFeatures::default(),
         capabilities: Capabilities {
             device_platform: DevicePlatform::None,

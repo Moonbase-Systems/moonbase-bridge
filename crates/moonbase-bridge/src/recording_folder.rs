@@ -38,6 +38,10 @@ enum State {
 pub(crate) struct RecordingFolder {
     dir: PathBuf,
     opener: Opener,
+    /// The code of a failure.
+    code: ErrorCode,
+    /// Which folder, for the messages.
+    what: &'static str,
     state: Arc<Mutex<State>>,
     wait: Duration,
     repeat: Duration,
@@ -48,9 +52,30 @@ impl RecordingFolder {
         Self {
             dir,
             opener,
+            code: ErrorCode::RecordingFailed,
+            what: "recording folder",
             state: Arc::new(Mutex::new(State::Free)),
             wait: WAIT,
             repeat: REPEAT,
+        }
+    }
+
+    /// The same command for the directors folder (`director.plugins.openFolder`).
+    pub(crate) fn directors(dir: PathBuf, opener: Opener) -> Self {
+        Self {
+            code: ErrorCode::Internal,
+            what: "directors folder",
+            ..Self::new(dir, opener)
+        }
+    }
+
+    fn failed(&self, what_happened: &str) -> ErrorPayload {
+        let mut details = Map::new();
+        details.insert("reason".to_owned(), Value::from("folder_unavailable"));
+        ErrorPayload {
+            code: self.code,
+            message: format!("the {} {what_happened}", self.what),
+            details: Some(details),
         }
     }
 
@@ -60,10 +85,7 @@ impl RecordingFolder {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             match *state {
                 State::Opening => {
-                    return Err(failed(
-                        "folder_unavailable",
-                        "the recording folder did not answer; the last request is still waiting",
-                    ));
+                    return Err(self.failed("did not answer; the last request is still waiting"));
                 }
                 State::Opened(at) if at.elapsed() < self.repeat => return Ok(()),
                 State::Opened(_) | State::Free => *state = State::Opening,
@@ -83,17 +105,11 @@ impl RecordingFolder {
         match tokio::time::timeout(self.wait, work).await {
             Ok(Ok(Ok(()))) => Ok(()),
             Ok(Ok(Err(cause))) => {
-                tracing::warn!(%cause, "cannot open the recording folder");
-                Err(failed(
-                    "folder_unavailable",
-                    "the recording folder does not exist yet or cannot be opened",
-                ))
+                tracing::warn!(%cause, folder = self.what, "cannot open the folder");
+                Err(self.failed("does not exist yet or cannot be opened"))
             }
-            Ok(Err(_)) => Err(failed("folder_unavailable", "opening the recording folder failed")),
-            Err(_) => Err(failed(
-                "folder_unavailable",
-                "the recording folder did not answer in time",
-            )),
+            Ok(Err(_)) => Err(self.failed("cannot be opened")),
+            Err(_) => Err(self.failed("did not answer in time")),
         }
     }
 }
@@ -104,16 +120,6 @@ fn check(dir: &Path) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::new(io::ErrorKind::NotADirectory, "not a folder"))
-    }
-}
-
-fn failed(reason: &str, message: &str) -> ErrorPayload {
-    let mut details = Map::new();
-    details.insert("reason".to_owned(), Value::from(reason));
-    ErrorPayload {
-        code: ErrorCode::RecordingFailed,
-        message: message.to_owned(),
-        details: Some(details),
     }
 }
 

@@ -20,11 +20,12 @@ use tokio::sync::mpsc;
 use crate::block::MAX_INPUTS;
 use crate::drift::{DriftCompensator, InputStats};
 use crate::engine::{Command, Garbage, MixCounters};
-use crate::graph::{Levels, MixGraph, Strip, build_graph, plan_levels};
+use crate::graph::{Levels, MixGraph, Strip, Tap, Taps, build_graph, plan_levels};
 use crate::meter::MeterBoard;
 use crate::mixer::{AudioSourceEvent, MixStats};
 use crate::pcm::PcmBus;
 use crate::plan::{MixPlan, SourceInput};
+use crate::sound::{ChannelSound, SoundBlock};
 
 /// Why a source cannot be given a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,6 +162,11 @@ pub(crate) struct Control {
     live: LiveMix,
     /// The gains the mixer was told last, for the strips of the graph queued last.
     levels: Vec<(Strip, Levels)>,
+    /// The heard channels, what the mixer queued of them, and which hearing is which channel.
+    sound: ChannelSound,
+    sound_queue: Option<rtrb::Consumer<SoundBlock>>,
+    heard: Vec<(ChannelId, u32)>,
+    hearings: u32,
     revision: u64,
     reports: AudioReports,
     stats: MixStats,
@@ -212,6 +218,10 @@ impl Control {
             graph_channels: Vec::new(),
             live: LiveMix::default(),
             levels: Vec::new(),
+            sound: stats.sound.clone(),
+            sound_queue: None,
+            heard: Vec::new(),
+            hearings: 0,
             revision: 0,
             reports,
             stats,
@@ -243,6 +253,52 @@ impl Control {
     pub(crate) fn with_record(mut self, record: Option<PcmBus>) -> Self {
         self.record = record;
         self
+    }
+
+    /// Takes the sound of single channels from the mixer.
+    pub(crate) fn with_sound_queue(mut self, queue: rtrb::Consumer<SoundBlock>) -> Self {
+        self.sound_queue = Some(queue);
+        self
+    }
+
+    /// The channels of the graph queued last that are to be heard, with a number for each new one.
+    fn choose_taps(&mut self) -> Taps {
+        let mut taps: Taps = [None; crate::sound::MAX_HEARD_CHANNELS];
+        let mut heard = Vec::new();
+        let present = self.sound.wanted().into_iter().filter_map(|channel| {
+            let at = self.graph_channels.iter().position(|id| *id == channel)?;
+            Some((at, channel))
+        });
+        for (slot, (at, channel)) in taps.iter_mut().zip(present) {
+            let id = self.heard.iter().find(|(known, _)| *known == channel).map_or_else(
+                || {
+                    self.hearings = self.hearings.wrapping_add(1);
+                    self.hearings
+                },
+                |(_, id)| *id,
+            );
+            *slot = Some(Tap { channel: at, id });
+            heard.push((channel, id));
+        }
+        if heard != self.heard {
+            self.sound.keep(&heard);
+            self.heard = heard;
+        }
+        taps
+    }
+
+    /// Follows [`ChannelSound::hear`] and moves what the mixer queued into the histories. The
+    /// thread calls it every 10 ms.
+    pub(crate) fn take_sound(&mut self) {
+        let before = self.heard.clone();
+        let taps = self.choose_taps();
+        if before != self.heard {
+            self.pending.push_back(Command::Taps(taps));
+            self.flush_commands();
+        }
+        if let Some(queue) = self.sound_queue.as_mut() {
+            self.sound.take(queue, &self.heard);
+        }
     }
 
     /// Plays the diagnostic tone from `key` in the last slot, which no document source gets.
@@ -292,6 +348,7 @@ impl Control {
             self.rebuild(view);
         }
         self.attach_readers();
+        self.take_sound();
         self.report_status();
         self.flush_commands();
         self.pcm.trim_idle();
@@ -386,7 +443,7 @@ impl Control {
             board.connect_inputs(plan, &input_of, &film_of);
             board
         });
-        let graph = plan.map(|plan| {
+        let mut graph = plan.map(|plan| {
             let mut graph = build_graph(&plan, &slot_of, &self.graph_channels);
             if let Some(board) = &board {
                 graph.connect_meters(board);
@@ -399,6 +456,11 @@ impl Control {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = board;
         self.graph_channels = graph.as_ref().map(|graph| graph.channel_ids()).unwrap_or_default();
+        // Set before the graph is queued: a rebuild, as at every change of Program, leaves no gap.
+        let taps = self.choose_taps();
+        if let Some(graph) = graph.as_mut() {
+            graph.set_taps(&taps);
+        }
         self.publish_reductions(graph.as_deref());
         self.pending.push_back(Command::Graph(graph));
         // Only now release sessions the new graph no longer reads.

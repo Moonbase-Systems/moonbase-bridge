@@ -48,7 +48,7 @@ pub struct SignalSubject {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Signal {
-    /// `speaking`, `audio_level`, `occluded`, `face_visible`.
+    /// The plugin's own string.
     pub kind: String,
     /// What it is about.
     pub subject: SignalSubject,
@@ -60,7 +60,7 @@ pub struct Signal {
     pub at: String,
     /// How long after `at` the signal counts.
     pub ttl_ms: u64,
-    /// Id of the analysis that made it, for example `speaker`.
+    /// Id of the plugin that made it (before 1.27 an analysis of Bridge).
     pub source: String,
 }
 
@@ -68,7 +68,7 @@ pub struct Signal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DecisionReason {
-    /// Stable string, see [`director_reason`]. Studio builds the text.
+    /// The plugin's code, whose text its manifest names, or [`director_reason::OPERATOR`].
     pub code: String,
     /// The speaker, when the scene shows exactly one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -90,14 +90,34 @@ pub struct DirectorDecision {
     pub reason: DecisionReason,
 }
 
+/// Body of `director.cancelNext`. Added in 1.27.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DirectorCancelNext {
+    /// The `id` of the announcement (`director.state.next.id`).
+    pub id: String,
+}
+
+/// The scene the plugin announced it will cut to. Added in 1.27.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectorNext {
+    /// The plugin's id of the announcement, for `director.cancelNext`.
+    pub id: String,
+    /// The scene.
+    pub scene_id: SceneId,
+    /// RFC 3339: the announced time of the cut, `null` without one.
+    pub at: Option<String>,
+    /// Why.
+    pub reason: DecisionReason,
+}
+
 /// Share of one rule in a score.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RuleContribution {
-    /// `speaker`, `shot`, `priority`, `occlusion`, `face`.
+    /// The `tool` of the plugin (1.27). Before that a rule of Bridge.
     pub rule: String,
-    /// Weighted share of the score. The contributions of a scene add up to its score. Negative
-    /// for `occlusion` and `face`, which are listed only when they lower the score.
+    /// Weighted share of the score, as the plugin reports it. May be negative.
     pub value: f64,
 }
 
@@ -132,8 +152,14 @@ pub struct DirectorStatePayload {
     pub decision: Option<DirectorDecision>,
     /// Signals that have not expired.
     pub signals: Vec<Signal>,
-    /// Scenes the director evaluates, in document order, in both modes.
+    /// Scores of the available scenes, in document order, in both modes.
     pub scores: Vec<SceneScore>,
+    /// Id of the running plugin. Added in 1.27.
+    #[serde(default)]
+    pub plugin: Option<String>,
+    /// The announced next scene. Added in 1.27.
+    #[serde(default)]
+    pub next: Option<DirectorNext>,
 }
 
 /// Body of `director.modules.install`. Added in 1.16.
@@ -182,7 +208,7 @@ pub struct ModuleError {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DirectorModule {
-    /// Package id, for example `face`.
+    /// Package id, for example `browser`.
     pub id: String,
     /// Version of the package Bridge installs.
     pub version: String,
@@ -279,8 +305,6 @@ pub struct DirectorModulesStatePayload {
 
 /// `DirectorModule.id` values.
 pub mod director_module {
-    /// Face detection: ONNX Runtime and the `UltraFace` model.
-    pub const FACE: &str = "face";
     /// The engine of `browser` sources on Linux. While it is `ready`, pages draw, and the
     /// `browser_source` feature is in `bridge.hello` of every connection that opens. Added in 1.23.
     pub const BROWSER: &str = "browser";
@@ -296,10 +320,8 @@ pub mod module_error {
     pub const DISK: &str = "disk";
     /// The archive does not hold the expected file.
     pub const ARCHIVE: &str = "archive";
-    /// The library or the model does not load.
+    /// The library does not load.
     pub const LOAD_FAILED: &str = "load_failed";
-    /// The model stopped working while it ran.
-    pub const MODEL_FAILED: &str = "model_failed";
     /// A fault in Bridge itself.
     pub const INTERNAL: &str = "internal";
 }
@@ -313,34 +335,10 @@ pub mod module_notice {
     pub const DID_NOT_START: &str = "did_not_start";
 }
 
-/// `DecisionReason.code` values.
+/// `DecisionReason.code` values of Bridge. Every other code is the plugin's own.
 pub mod director_reason {
-    /// The scene shows who speaks.
-    pub const SPEAKER: &str = "speaker";
-    /// Nobody speaks.
-    pub const SILENCE_WIDE: &str = "silence_wide";
     /// The operator chose: in manual mode, or a pick with `keepAuto` in auto (1.17).
     pub const OPERATOR: &str = "operator";
-    /// Someone speaks, but no evaluated scene shows them.
-    pub const SCORE: &str = "score";
-    /// The director left a scene because a camera of it is covered. `cameraId` names the camera.
-    pub const CAMERA_OCCLUDED: &str = "camera_occluded";
-    /// The director left a scene because a close or medium camera of it sees no face. `cameraId`
-    /// names the camera. Added in 1.16.
-    pub const FACE_MISSING: &str = "face_missing";
-}
-
-/// `Signal.kind` values sent today.
-pub mod signal_kind {
-    /// 1 when the person speaks, otherwise 0.
-    pub const SPEAKING: &str = "speaking";
-    /// Level of the person's loudest microphone, 0..1.
-    pub const AUDIO_LEVEL: &str = "audio_level";
-    /// 1 when the lens of the camera is covered, otherwise 0. Added with the occlusion analysis.
-    pub const OCCLUDED: &str = "occluded";
-    /// 1 when a face is in the picture of the camera, otherwise 0. Sent by the package `face`.
-    /// Added in 1.16.
-    pub const FACE_VISIBLE: &str = "face_visible";
 }
 
 #[cfg(test)]
@@ -392,6 +390,8 @@ mod tests {
                 decision: None,
                 signals: Vec::new(),
                 scores: Vec::new(),
+                plugin: None,
+                next: None,
             },
         };
         let value = serde_json::to_value(&frame).expect("serializes");
@@ -420,7 +420,7 @@ mod tests {
     #[test]
     fn modules_state_omits_progress_and_error_when_absent() {
         let module = DirectorModule {
-            id: "face".to_owned(),
+            id: "browser".to_owned(),
             version: "1.0.0".to_owned(),
             state: ModuleState::Ready,
             progress: None,
@@ -447,7 +447,7 @@ mod tests {
     #[test]
     fn an_unknown_module_state_is_refused() {
         let parsed = serde_json::from_value::<DirectorModule>(
-            json!({ "id": "face", "version": "1", "state": "paused", "sizeBytes": 1, "signals": [] }),
+            json!({ "id": "browser", "version": "1", "state": "paused", "sizeBytes": 1, "signals": [] }),
         );
         assert!(parsed.is_err());
     }

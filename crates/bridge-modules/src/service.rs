@@ -26,8 +26,6 @@ use bridge_contract::{
 use crate::engines::{MOST_LIST_BYTES, Versions};
 use crate::install::{InstallError, Installed, Installer};
 
-/// `Signal.kind` the face package sends once it runs. Added to the contract constants in part H2.
-const FACE_VISIBLE: &str = "face_visible";
 /// Progress events go out at most this often.
 const PROGRESS_EVERY: Duration = Duration::from_millis(500);
 
@@ -196,12 +194,6 @@ impl Offered {
             ),
             _ => (s.state, s.progress, s.error.clone()),
         };
-        let runs = s.state == ModuleState::Ready && s.runtime == Runtime::Running;
-        let signals = if runs && self.id == director_module::FACE {
-            vec![FACE_VISIBLE.to_owned()]
-        } else {
-            Vec::new()
-        };
         DirectorModule {
             id: self.id.to_owned(),
             version: s.version.clone(),
@@ -209,7 +201,7 @@ impl Offered {
             progress,
             size_bytes: s.size_bytes,
             error,
-            signals,
+            signals: Vec::new(),
             versions: versions.map(Versions::report),
         }
     }
@@ -842,7 +834,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let (handle, seen) = start(&fx, dir.path());
         wait(&seen, |m| m.state == ModuleState::Missing);
-        handle.install("face").expect("install");
+        handle.install("fixture").expect("install");
         wait(&seen, |m| m.state == ModuleState::Ready);
         let all = states(&seen);
         assert_eq!(all.first(), Some(&(ModuleState::Missing, None)));
@@ -851,7 +843,7 @@ mod tests {
         let last = seen.lock().expect("lock").last().cloned().expect("last");
         assert_eq!(last.modules[0].signals, Vec::<String>::new());
         assert_eq!(last.modules[0].size_bytes, fx.package.size_bytes());
-        assert!(handle.installed("face").borrow().is_some());
+        assert!(handle.installed("fixture").borrow().is_some());
     }
 
     #[test]
@@ -860,12 +852,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         {
             let (handle, seen) = start(&fx, dir.path());
-            handle.install("face").expect("install");
+            handle.install("fixture").expect("install");
             wait(&seen, |m| m.state == ModuleState::Ready);
         }
         let (handle, seen) = start(&fx, dir.path());
         wait(&seen, |m| m.state == ModuleState::Ready);
-        assert!(handle.installed("face").borrow().is_some());
+        assert!(handle.installed("fixture").borrow().is_some());
         assert_eq!(fx.fetcher.calls.load(Ordering::SeqCst), 3);
     }
 
@@ -874,10 +866,10 @@ mod tests {
         let fx = fixture();
         let dir = tempfile::tempdir().expect("dir");
         let (handle, seen) = start(&fx, dir.path());
-        handle.install("face").expect("first");
-        handle.install("face").expect("second, maybe downloading");
+        handle.install("fixture").expect("first");
+        handle.install("fixture").expect("second, maybe downloading");
         wait(&seen, |m| m.state == ModuleState::Ready);
-        handle.install("face").expect("third, ready");
+        handle.install("fixture").expect("third, ready");
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(fx.fetcher.calls.load(Ordering::SeqCst), 3);
     }
@@ -897,14 +889,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         fx.fetcher.fail_first.store(1, Ordering::SeqCst);
         let (handle, seen) = start(&fx, dir.path());
-        handle.install("face").expect("install");
+        handle.install("fixture").expect("install");
         wait(&seen, |m| m.state == ModuleState::Failed);
         let failed = seen.lock().expect("lock").last().cloned().expect("last");
         assert_eq!(
             failed.modules[0].error.as_ref().map(|e| e.code.as_str()),
             Some("network")
         );
-        handle.install("face").expect("retry");
+        handle.install("fixture").expect("retry");
         wait(&seen, |m| m.state == ModuleState::Ready);
     }
 
@@ -913,10 +905,10 @@ mod tests {
         let fx = fixture();
         let dir = tempfile::tempdir().expect("dir");
         let (handle, seen) = start(&fx, dir.path());
-        handle.install("face").expect("install");
+        handle.install("fixture").expect("install");
         wait(&seen, |m| m.state == ModuleState::Ready);
         handle.set_runtime(
-            "face",
+            "fixture",
             Runtime::Failed {
                 code: module_error::LOAD_FAILED,
                 message: "no dll".to_owned(),
@@ -929,9 +921,9 @@ mod tests {
             Some("load_failed")
         );
         // The files are whole: whoever uses them hears of them again, and nothing is downloaded.
-        let mut installed = handle.installed("face");
+        let mut installed = handle.installed("fixture");
         installed.borrow_and_update();
-        handle.install("face").expect("repair");
+        handle.install("fixture").expect("repair");
         wait(&seen, |m| m.state == ModuleState::Ready);
         assert_eq!(fx.fetcher.calls.load(Ordering::SeqCst), 3);
         assert!(installed.has_changed().expect("the thread runs") && installed.borrow().is_some());
@@ -942,23 +934,10 @@ mod tests {
             code: module_error::LOAD_FAILED,
             message: "no dll".to_owned(),
         };
-        handle.set_runtime("face", failed);
-        handle.install("face").expect("repair");
+        handle.set_runtime("fixture", failed);
+        handle.install("fixture").expect("repair");
         wait(&seen, |m| m.state == ModuleState::Ready);
         assert_eq!(fx.fetcher.calls.load(Ordering::SeqCst), 6);
-    }
-
-    #[test]
-    fn running_models_list_their_signal() {
-        let fx = fixture();
-        let dir = tempfile::tempdir().expect("dir");
-        let (handle, seen) = start(&fx, dir.path());
-        handle.install("face").expect("install");
-        wait(&seen, |m| m.state == ModuleState::Ready);
-        handle.set_runtime("face", Runtime::Running);
-        wait(&seen, |m| !m.signals.is_empty());
-        let last = seen.lock().expect("lock").last().cloned().expect("last");
-        assert_eq!(last.modules[0].signals, vec!["face_visible".to_owned()]);
     }
 
     #[test]
@@ -966,7 +945,7 @@ mod tests {
         let fx = fixture();
         let dir = tempfile::tempdir().expect("dir");
         let (handle, seen) = start(&fx, dir.path());
-        handle.install("face").expect("install");
+        handle.install("fixture").expect("install");
         wait(&seen, |m| m.state == ModuleState::Ready);
         let before = seen.lock().expect("lock").len();
         handle.repeat();
@@ -980,7 +959,7 @@ mod tests {
         let fx = fixture();
         let dir = tempfile::tempdir().expect("dir");
         let (handle, seen) = start(&fx, dir.path());
-        handle.install("face").expect("install");
+        handle.install("fixture").expect("install");
         wait(&seen, |m| m.state == ModuleState::Ready);
         // About 10 chunks arrive within a few milliseconds: only the first state (0.0) goes out.
         let downloading = states(&seen)
@@ -991,7 +970,7 @@ mod tests {
         assert!(downloading <= 3, "{downloading}");
     }
 
-    /// Bridge on Linux offers the face model and the browser engine.
+    /// Two packages do not share a state.
     #[test]
     fn two_packages_have_their_own_states() {
         let dir = tempfile::tempdir().expect("dir");
@@ -1015,7 +994,7 @@ mod tests {
             (state(0), state(1)),
             (Some(ModuleState::Missing), Some(ModuleState::Ready))
         );
-        assert!(handle.installed("face").borrow().is_none());
+        assert!(handle.installed("fixture").borrow().is_none());
         let engine = handle.installed("browser").borrow().clone().expect("installed");
         assert!(engine.dir.ends_with("browser/1.0.0"), "{}", engine.dir.display());
 
@@ -1391,7 +1370,7 @@ mod tests {
         fn a_wrong_choice_is_refused() {
             let rig = rig(&["1.0.0"], &["1.0.0"], false);
             rig.wait(|_| true);
-            for (id, version) in [("browser", "2.0.0"), ("face", "1.0.0"), ("voice", "1.0.0")] {
+            for (id, version) in [("browser", "2.0.0"), ("fixture", "1.0.0"), ("voice", "1.0.0")] {
                 let error = rig.handle.choose(id, Some(version)).expect_err("refused");
                 assert_eq!(error.code, ErrorCode::InvalidPayload);
             }

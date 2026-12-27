@@ -1,0 +1,2 @@
+{ "type": "cut", "sceneId": "scene-marek", "next": "n-17",
+  "reason": { "code": "speaker", "personId": "person-marek", "cameraId": "camera-2" } }

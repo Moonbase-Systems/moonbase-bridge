@@ -2,11 +2,11 @@
 
 How a release is made today. Releases are built **locally in WSL** and uploaded with `gh`. The workflow [`release.yaml`](../.github/workflows/release.yaml) starts on a `v*` tag but has never finished: it stops in Preflight because the repository variable `STUDIO_ORIGIN` is not set. A red `Release` run on a tag is therefore expected.
 
-A release has the Windows x64 files and, from the next one, the Linux packages (not released yet).
+A release has the Windows x64 files and, since 0.4.0, the Linux package for x64.
 
 ## Releases so far
 
-All on 21 December 2026, Windows x64, unsigned.
+Unsigned. 0.1.0 to 0.3.0 are from 21 December 2026 and have Windows x64 files only.
 
 | Version | Contract | `main` | Records |
 | --- | --- | --- | --- |
@@ -14,8 +14,10 @@ All on 21 December 2026, Windows x64, unsigned.
 | 0.1.1 | 1.14 | c3bc982 (PR #13) | first installer, [stage-11-installer.md](./stage-11-installer.md) |
 | 0.2.0 | 1.17 | 0d17880 (PR #14) | director, [stage-11-installer.md](./stage-11-installer.md) |
 | 0.3.0 | 1.17 | 05d147f (PR #15) | tray and updates, [stage-11-tray.md](./stage-11-tray.md) |
+| 0.4.0 | 1.26 | 95dc2f2 (PR #35) | 28 December 2026: element effects, hotkeys, scene preview, live mixer; the first Linux package (x64, no arm64) |
+| 0.5.0 | 1.27 | see `git log main` | director plugins: Bridge has no director of its own any more, [stage-12-director-plugins.md](./stage-12-director-plugins.md) |
 
-`dev` is at contract 1.21 and is not released: `director.pause`, global hotkeys, the scene preview, `mixer.set` and source stills.
+What 0.4.0 taught: `just test-win` runs on the GPU of the computer and found a corner that hardware draws differently from lavapipe, so run it before every release. A new advisory can fail `Dependencies` on the pull request although `just deny` passed the day before. `Web pages (linux)` can time out on the download of the engine; rerun it.
 
 ## What you need once
 

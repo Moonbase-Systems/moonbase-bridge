@@ -27,6 +27,7 @@ mod process;
 mod progress;
 mod recorder;
 mod recording_file;
+mod simulated_camera;
 mod target;
 mod vaapi;
 
@@ -52,5 +53,6 @@ pub use recorder::{
     DISK_CHECK, FfmpegRecorder, NamedHook, RECORDER_STOP_GRACE, RecorderConfig, STALL_TIMEOUT, START_TIMEOUT,
 };
 pub use recording_file::file_name as recording_file_name;
+pub use simulated_camera::SimulatedCameras;
 pub use target::{Destination, MASK, NotUtf8Path, Target};
 pub use vaapi::force_vaapi_device;

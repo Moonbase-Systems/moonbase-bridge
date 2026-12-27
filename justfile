@@ -343,7 +343,7 @@ test-win:
 # Clippy for the Windows crates, as CI would run it
 [linux]
 lint-win:
-    cargo xwin clippy --target {{ win_target }} -p bridge-platform -p bridge-audio -p bridge-encoder -p bridge-tray -p moonbase-bridge --all-targets -- -D warnings
+    cargo xwin clippy --target {{ win_target }} -p bridge-platform -p bridge-audio -p bridge-encoder -p bridge-tray -p bridge-director -p moonbase-bridge --all-targets -- -D warnings
 
 # Show the real tray icon in each state for a few seconds (ignored test, needs a desktop)
 [linux]
@@ -660,3 +660,13 @@ pw-test:
 [linux]
 dbus-test:
     dbus-run-session --config-file=tools/test-bus.conf -- cargo nextest run -p bridge-platform -p bridge-tray --locked --run-ignored ignored-only --test-threads 1 -E 'test(/linux::hotkeys::tests/) | test(/linux::tray::tests/)'
+
+# Run Bridge with a simulated studio: the cameras and microphones of a pack (docs/simulation.md)
+simulate pack *args:
+    cargo run --release --locked -p moonbase-bridge -- --simulate-studio "{{ pack }}" --no-update-check {{ args }}
+
+# Run a real Bridge and a director plugin on a simulated studio, and report what the director did (Linux)
+[linux]
+simulation-check pack *args:
+    cargo build --release --locked -p moonbase-bridge
+    node tools/simulation-check.mjs "{{ pack }}" {{ args }}

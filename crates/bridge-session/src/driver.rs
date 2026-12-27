@@ -809,7 +809,12 @@ fn screen_picked(command_id: RequestId, result: Result<PickedScreen, PickError>)
 const fn belongs_to_the_executable(frame: &ClientFrame) -> Option<&'static str> {
     Some(match frame {
         ClientFrame::BenchmarkStart { .. } | ClientFrame::BenchmarkCancel { .. } => "this Bridge has no benchmark",
-        ClientFrame::DirectorSetMode { .. } | ClientFrame::DirectorPause { .. } => "this Bridge has no director",
+        ClientFrame::DirectorSetMode { .. }
+        | ClientFrame::DirectorPause { .. }
+        | ClientFrame::DirectorPluginsRescan { .. }
+        | ClientFrame::DirectorPluginsRestart { .. }
+        | ClientFrame::DirectorPluginsOpenFolder { .. }
+        | ClientFrame::DirectorCancelNext { .. } => "this Bridge has no director",
         ClientFrame::DirectorModulesInstall { .. } | ClientFrame::DirectorModulesChoose { .. } => {
             "this Bridge does not download packages"
         }

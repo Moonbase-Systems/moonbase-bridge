@@ -11,9 +11,9 @@ Moonbase Bridge is a separate process that the operator downloads and runs next 
 
 Studio works on its own (**Standalone**): edit, undo, and save. With Bridge running it switches to **Connected**, and streaming, the program frame, monitoring, and the director become available. Losing Studio does not stop a running program. Losing Bridge does not stop editing. Losing one source does not stop the program.
 
-From stage 11, Bridge also runs the automatic director: it picks one of the scenes the operator marked in Studio, from microphone levels and camera frames. The director does not write the project. Its failure turns automatic switching off and does not stop the program.
+Bridge is also the host of one director plugin ([docs/director-plugins.md](./docs/director-plugins.md)): a program the operator unpacks into the directors folder, which picks one of the scenes marked in Studio. The director does not write the project. Its failure turns automatic switching off and does not stop the program.
 
-> **Status (25 December 2026):** [release 0.3.0](https://github.com/Moonbase-Systems/moonbase-bridge/releases/latest) for Windows x64 is out (contract 1.17). The code is at contract 1.23. On Windows Bridge renders and mixes the program, streams, records, plays web pages and runs the director. On Linux everything is built and passes automated tests; it has not been tried with real devices and desktops yet. What is left is in [`docs/plan.md`](./docs/plan.md) (Polish). Work is tracked in Linear, project **Moonbase Bridge**.
+> **Status (25 December 2026):** [release 0.3.0](https://github.com/Moonbase-Systems/moonbase-bridge/releases/latest) for Windows x64 is out (contract 1.17). The code is at contract 1.27. On Windows Bridge renders and mixes the program, streams, records, plays web pages and runs the director. On Linux everything is built and passes automated tests; it has not been tried with real devices and desktops yet. What is left is in [`docs/plan.md`](./docs/plan.md) (Polish). Work is tracked in Linear, project **Moonbase Bridge**.
 >
 > **New to the code?** Start with the map: [`docs/README.md`](./docs/README.md).
 
@@ -260,9 +260,8 @@ crates
 ├── bridge-render    # wgpu compositor, Program Output, previews
 ├── bridge-audio     # program mix, effects, meters, headphone monitor
 ├── bridge-encoder   # ffmpeg child processes: stream, recording, decoding
-├── bridge-director  # automatic director
-├── bridge-modules   # download of the optional packages: face model, browser engine of Linux
-├── bridge-faces     # face detection (ONNX Runtime)
+├── bridge-director  # host of the director plugins
+├── bridge-modules   # download of the optional packages: browser engine of Linux
 ├── bridge-tray      # tray icon and updates (Windows, Linux)
 ├── bridge-pages     # rules for web pages, messages and frames of the Linux browser helper
 ├── moonbase-bridge-browser  # the browser helper of Linux (CEF)
@@ -292,7 +291,6 @@ The project document format is owned by Studio (`ProjectFile`, Studio writes `fo
 | Screen capture | Windows.Graphics.Capture (`windows` crate). Linux: xdg-desktop-portal ScreenCast and PipeWire (`ashpd`, `pipewire`) |
 | Web pages | Microsoft Edge WebView2, captured by Windows.Graphics.Capture. Linux: Chromium Embedded Framework (`cef`) in a process of its own, downloaded only on request |
 | Audio | WASAPI (`windows` crate), on Linux PipeWire (`pipewire`), and an in-house DSP chain (EQ, compressor, limiter, gate) |
-| Face detection | ONNX Runtime and UltraFace, downloaded only on request |
 | Encoding and RTMP | an `ffmpeg` child process fed with raw frames and PCM |
 
 The reasons are in [`docs/decisions.md`](./docs/decisions.md).

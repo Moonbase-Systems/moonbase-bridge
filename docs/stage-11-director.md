@@ -1,5 +1,7 @@
 # Etap 11: automatyczny realizator
 
+> **Zastąpione przez etap 12** ([stage-12-director-plugins.md](./stage-12-director-plugins.md), ADR-025) w częściach o analizach, regułach, decyzji i pakiecie twarzy: Bridge nie ma już własnego realizatora. Skróty globalne, podgląd sceny i pakiet `browser` z tego dokumentu obowiązują dalej.
+
 Decyzja: [ADR-016](./decisions.md). Stan na 25 grudnia 2026: części A–J, K6, K7 i K8b są w kodzie na `dev`, a wydanie 0.3.0 ma je do kontraktu 1.17 (część J). **Próby z ludźmi, kamerami i mikrofonami nie było.** Progi i czasy w tym dokumencie to punkt startu, nie wynik pomiaru. Jak ją zrobić: [stage-11-director-trial.md](./stage-11-director-trial.md).
 
 ## Dokument (format 5)

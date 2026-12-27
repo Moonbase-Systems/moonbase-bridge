@@ -430,6 +430,10 @@ fn request_id(frame: &ClientFrame) -> &RequestId {
         | ClientFrame::MediaControl { id, .. }
         | ClientFrame::DirectorSetMode { id, .. }
         | ClientFrame::DirectorPause { id, .. }
+        | ClientFrame::DirectorPluginsRescan { id, .. }
+        | ClientFrame::DirectorPluginsRestart { id, .. }
+        | ClientFrame::DirectorPluginsOpenFolder { id, .. }
+        | ClientFrame::DirectorCancelNext { id, .. }
         | ClientFrame::DirectorModulesInstall { id, .. }
         | ClientFrame::DirectorModulesChoose { id, .. }
         | ClientFrame::HotkeysSet { id, .. }
@@ -462,6 +466,10 @@ fn command_name(frame: &ClientFrame) -> &'static str {
         ClientFrame::MediaControl { .. } => "media.control",
         ClientFrame::DirectorSetMode { .. } => "director.setMode",
         ClientFrame::DirectorPause { .. } => "director.pause",
+        ClientFrame::DirectorPluginsRescan { .. } => "director.plugins.rescan",
+        ClientFrame::DirectorPluginsRestart { .. } => "director.plugins.restart",
+        ClientFrame::DirectorPluginsOpenFolder { .. } => "director.plugins.openFolder",
+        ClientFrame::DirectorCancelNext { .. } => "director.cancelNext",
         ClientFrame::DirectorModulesInstall { .. } => "director.modules.install",
         ClientFrame::DirectorModulesChoose { .. } => "director.modules.choose",
         ClientFrame::HotkeysSet { .. } => "hotkeys.set",
