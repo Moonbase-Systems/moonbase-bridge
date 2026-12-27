@@ -88,13 +88,18 @@ just simulate /path/to/pack --simulate-output
 
 On a machine without a GPU Bridge draws Program on the processor (lavapipe).
 
-Windows, from WSL (not tried yet):
+Windows: run the `.exe` from a folder on a Windows drive, with `ffmpeg.exe` beside it, and give the pack as a Windows path. A second Bridge needs its own port and its own folders, or it shares them with the installed one:
 
 ```
-just run-win --simulate-studio "$(wslpath -w /path/to/pack)"
+moonbase-bridge.exe --simulate-studio C:\sim\pack --simulate-output --port 9495 ^
+  --directors-dir C:\sim\directors --modules-dir C:\sim\modules --asset-dir C:\sim\assets ^
+  --log-dir C:\sim\logs --recording-dir C:\sim\recordings ^
+  --no-monitor --no-tray --no-hotkeys --no-update-check
 ```
 
-The pack path MUST be one Windows can read. A path under `\\wsl.localhost` works but reads slowly; a copy on a Windows drive is better. `ffmpeg.exe` is put beside the program by `run-win`.
+Studio's dev server (`http://localhost:3000`) is allowed by a build from source; a release package needs `--origin`. `just run-win --simulate-studio …` also works in principle, but it first ends every running Bridge, also the installed one.
+
+A pack and `ffmpeg.exe` under `\\wsl.localhost` read slowly. The integration test `simulated_studio` failed there (a camera delivered too few pictures) and passed three times from a Windows drive (27 December 2026).
 
 ## Checking the director with it
 
@@ -102,4 +107,12 @@ The pack path MUST be one Windows can read. A path under `\\wsl.localhost` works
 just simulation-check /path/to/pack --plugin /path/to/plugin-folder --out /path/to/report
 ```
 
-Linux only. It builds a release Bridge, starts it on its own port (9573) with its own data folders, copies the plugin, loads a project made from the pack (one scene for each camera and one scene without cameras that the director may not use), turns the automatic on for `--seconds` (180), and prints: the cuts with their reasons, how often Program showed the person who spoke according to the WAV files, the alignment of pictures and sound, the rate of the Program preview (it watches it as Studio does, so Program is drawn) and the CPU time of Bridge, the decoders and the plugin. It saves camera and Program pictures into `--out`. `--width` and `--height` set the size of Program (1920x1080). `--set speaker.thresholdDb=-30` changes a setting of the plugin in the project. It reads `people`, `cameras[].shot`, `cameras[].people` and `microphones[].person` of the pack, which Bridge itself does not need.
+The recipe is for Linux. It builds a release Bridge, starts it on its own port (9573) with its own data folders, copies the plugin, loads a project made from the pack (one scene for each camera and one scene without cameras that the director may not use), turns the automatic on for `--seconds` (180), and prints: the cuts with their reasons, how often Program showed the person who spoke according to the WAV files, the alignment of pictures and sound, the rate of the Program preview (it watches it as Studio does, so Program is drawn) and the CPU time of Bridge, the decoders and the plugin. It saves camera and Program pictures into `--out`. `--width` and `--height` set the size of Program (1920x1080). `--set speaker.thresholdDb=-30` changes a setting of the plugin in the project. It reads `people`, `cameras[].shot`, `cameras[].people` and `microphones[].person` of the pack, which Bridge itself does not need.
+
+On Windows run the tool with the Windows Node, from WSL too, and give it the `.exe` (release build: `just build-win-release`):
+
+```
+node.exe tools\simulation-check.mjs <pack> --plugin <plugin folder> --bridge <folder>\moonbase-bridge.exe --port 9495 --out <folder>
+```
+
+It takes `ffmpeg` from beside Bridge (or `--ffmpeg`) and reads the processor time from Windows. It keeps its work folders in `%TEMP%`.

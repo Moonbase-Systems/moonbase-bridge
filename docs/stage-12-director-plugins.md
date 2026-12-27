@@ -32,7 +32,7 @@ Sprawdzone na Linuksie w WSL:
 
 Nie sprawdzone:
 
-- Nic nie zostało uruchomione na Windows: ani start wtyczki, ani obiekt zadania (job object), ani `run.cmd`.
+- Na Windows (niżej) nie: kliknięcie w Studio, zakończenie z ikony w zasobniku, pakiet i instalator, prawdziwe kamery i mikrofony, praca dłuższa niż 3 minuty.
 - Gospodarz z prawdziwymi urządzeniami w uruchomionym programie Bridge: w tym WSL nie ma PipeWire. Z symulacją działa (niżej).
 - Klatki z prawdziwych kamer (ścieżka przez renderer i `director_frames.rs` ma testy jednostkowe, bez próby z urządzeniem). Obsługiwane są klatki w pamięci procesora (tak przychodzą kamery USB); klatka, która została na karcie graficznej, dałaby `204`.
 - Studio razem z tym Bridge.
@@ -57,6 +57,23 @@ Znalezione i niezmienione:
 
 Nie sprawdzone: Studio razem z tą próbą, Windows, praca dłuższa niż kilka minut (pętla nagrania zawinęła się tylko w testach), transmisja i nagrywanie w tym czasie.
 
+## Próba na Windows
+
+27 grudnia 2026, Windows 11 uruchamiany z WSL (Ryzen 7 5700X, Radeon RX 9070 XT, Program rysowany na karcie przez dx12), prawdziwy Bridge zbudowany z WSL, paczka `moonbase-podcast` 0.2.0, to samo nagranie 3 minuty. Drugi Bridge z własnym portem i folderami; zainstalowany nie był uruchomiony.
+
+Sprawdzone:
+
+- `/health` zgłasza kontrakt 1.27; są funkcje `director`, `director_plugins`, `simulated_studio`, urządzenia `sim:*`, wtyczka dochodzi do `running`, wykrywanie twarzy działa, obraz kamer przez HTTP przychodzi (mediana wieku 28 ms, najwyżej 51 ms), dźwięk 30 ms po obrazie.
+- `tools/simulation-check.mjs`, dwa przebiegi po 180 s: 17 i 19 cięć, mediana ujęcia 7,7 i 5,4 s, najkrótsze 3,0 s; osoba, której mikrofon dominuje, jest na Programie przez 79 i 81 % czasu (87 i 89 % z opóźnieniem 2 s). Linux z tą samą paczką: 19 cięć, 5,4 s, 82 % (90 %). Różnica między przebiegami na Windows jest więc taka jak między systemami.
+- Procesor (100 % to jeden wątek): Bridge 54–65 %, dekodery ffmpeg ok. 60 %, wtyczka 11–14 %.
+- Zabity proces wtyczki: po ok. 0,1 s `failed` z kodem `exited` i tryb ręczny; `director.plugins.restart` przywraca. Zmiana wtyczki na brak i z powrotem. Zepsuty manifest jest na liście z błędem.
+- `taskkill /F` na Bridge: po 3 s nie ma wtyczki ani ffmpeg, także przy przykładzie w Pythonie (`cmd.exe` i `python.exe` pod `run.cmd`).
+- Ctrl+C (wersja debug z konsolą): Bridge, wtyczka i jej procesy kończą się same.
+- Folder wtyczek ze spacjami i polskimi literami w nazwach. `director.plugins.openFolder` otworzył Eksplorator na tym folderze.
+- Testy `bridge-director` (w tym gospodarz z prawdziwym procesem) i test `simulated_studio` jako programy Windows. Ten drugi przechodzi z dysku Windows, a z `\\wsl.localhost` nie (za wolny odczyt).
+
+Znalezione i poprawione: dane wtyczek trafiały do `%LOCALAPPDATA%` także przy `--modules-dir`; narzędzie próby nie działało na Windows i psuło polskie nazwy przy kopiowaniu.
+
 ## Kolejność wydań
 
 Najpierw Bridge z `director_plugins`, potem Studio, które go potrzebuje. Studio 1.25 z nowym Bridge działa, tylko bez realizatora. Nowe Studio ze starym Bridge: karta „Realizator” mówi, że Bridge jest za stary.
@@ -78,5 +95,5 @@ Lista rośnie w trakcie prac; każdy wpis ma przyjęte założenie, na którym p
 | Automat po zmianie realizatora albo projektu | Zostaje włączony, więc nowy realizator może ciąć od razu |
 | Fixtury dokumentu w Bridge | Plik formatu 6 jest napisany ręcznie. `pnpm bridge:fixtures` w Studio trzeba uruchomić przed scaleniem |
 | Komunikaty błędów wtyczki i manifestu | Po angielsku, także w polskim interfejsie Studio |
-| Windows | Kod się kompiluje i przechodzi lint. Nic nie było uruchomione: start wtyczki, obiekt zadania, `run.cmd`, symulacja |
+| Windows | Start wtyczki, obiekt zadania, `run.cmd` i symulacja sprawdzone 27 grudnia 2026 („Próba na Windows”). Nie sprawdzone: Studio razem z tym Bridge, zasobnik, instalator, prawdziwe urządzenia, VC++ Redistributable na czystym komputerze |
 | Domyślne ustawienia paczki podcastowej | Strojone na jednym nagraniu spotkania z mikrofonami nagłownymi (AMI IS1009a) |
