@@ -2,17 +2,17 @@
 
 State: draft of 26 December 2026, branch `feature/director-plugins`. Decision: [ADR-025](./decisions.md). Work plan: [stage-12-director-plugins.md](./stage-12-director-plugins.md).
 
-Bridge has no director of its own. A **director plugin** is a program in a folder on the operator's computer. Bridge starts it, tells it what the studio looks like and what the microphones and cameras deliver, and the plugin decides which scene goes on Program and when. Bridge executes the cut and shows what the plugin reports. One plugin runs at a time.
+Bridge has no director of its own. A **director plugin** is a program in a folder on the operator's computer. Bridge starts it, tells it what the studio looks like and what the microphones and cameras deliver (levels, camera pictures and, when asked, the sound itself), and the plugin decides which scene goes on Program and when. Bridge executes the cut and shows what the plugin reports. One plugin runs at a time.
 
-This page is the whole standard: the folder, the manifest, the messages, the camera pictures, and what Bridge guards. The words MUST and SHOULD say what Bridge checks or relies on.
+This page is the whole standard: the folder, the manifest, the messages, the camera pictures, the microphone sound, and what Bridge guards. The words MUST and SHOULD say what Bridge checks or relies on.
 
 ## Who does what
 
 | Bridge (host) | Plugin |
 | --- | --- |
-| Finds plugins, checks their manifest, starts and stops the program | Reads levels and pictures, runs its analyses |
+| Finds plugins, checks their manifest, starts and stops the program | Reads levels, pictures and sound, runs its analyses |
 | Sends the studio, the settings, the mode, the Program scene, the levels | Scores scenes, decides what goes on Program and when |
-| Serves camera pictures over HTTP | Announces the next scene (`next`) and cuts (`cut`) |
+| Serves camera pictures and microphone sound over HTTP | Announces the next scene (`next`) and cuts (`cut`) |
 | Executes a cut, when the three guards allow it | Reports scores, signals and reasons for the board in Studio |
 | Shows the plugin's state in Studio | Declares its settings; Studio draws the form |
 
@@ -104,6 +104,7 @@ A **text** is a string, or an object of language code to string (`pl`, `en`). St
 | `run.*.args` | Array of strings, at most 32. Optional |
 | `inputs.levels` | `true`: Bridge sends `levels`. Default `false` |
 | `inputs.frames` | `false` (default) or `{ "width": n }`, 64 to 640: Bridge keeps cameras open and serves their pictures, `width` is the default width |
+| `inputs.audio` | `false` (default) or `{ "sampleRate": n }`, `n` is 16000 or 48000: Bridge serves the sound of the microphones at that rate, see [Microphone sound](#microphone-sound) |
 | `fields` | General settings: array of fields, at most 32. Optional |
 | `tools` | Array of at most 32 tools: `{ id, name, description?, fields }`, each with at most 32 fields. A tool is a group in the form. A tool with no fields is not drawn. Optional |
 | `reasons` | Text for each `reason.code` the plugin sends. Optional; a code without a text is shown as written |
@@ -199,7 +200,8 @@ The studio of the loaded document. Sent after `ready` and after every change of 
       "personIds": ["person-anna"],
       "frameUrl": "http://127.0.0.1:9473/director/cameras/camera-1.rgba" }
   ],
-  "microphones": [ { "id": "mic-1", "name": "Mikrofon Anny", "channelId": "…", "personId": "person-anna" } ],
+  "microphones": [ { "id": "mic-1", "name": "Mikrofon Anny", "channelId": "…", "personId": "person-anna",
+      "audioUrl": "http://127.0.0.1:9473/director/microphones/mic-1.pcm" } ],
   "scenes": [ { "id": "scene-anna", "name": "Anna", "cameraIds": ["camera-1"], "personIds": ["person-anna"] } ] }
 ```
 
@@ -207,6 +209,7 @@ The studio of the loaded document. Sent after `ready` and after every change of 
 - `shot` is `close`, `medium`, `wide` or `unknown`. `priority` is 1 to 5. `personIds` are the people the camera shows.
 - `frameUrl` is `null` when the plugin did not ask for frames or the camera is not one of the watched ones (see below).
 - `microphones[].channelId` is the mixer channel of `levels`. `personId` is `null` for a microphone without a person.
+- `audioUrl` is `null` when the plugin did not ask for audio, the microphone's channel is not in the mixer, or the microphone is past the eighth (see [Microphone sound](#microphone-sound)).
 - `scenes` are the **available scenes**: the operator turned them on for the director and they show at least one studio camera. They are the only scenes a plugin may cut to. `cameraIds` are the studio cameras the scene shows, `personIds` the people those cameras show.
 - Without a studio in the document every list is empty.
 
@@ -329,12 +332,42 @@ The plugin asks as often as it needs pictures. Bridge scales on the request, on 
 
 The address is on the same server as Studio's endpoints and follows the same `Host` and `Origin` rules: a program on the same computer reads it without a header, a web page of another origin cannot.
 
-Raw sound is not part of API 1. A plugin gets levels only.
+## Microphone sound
+
+When the manifest asks for audio, a plugin reads the samples of each microphone, for example to run a speech recogniser and to switch scenes by words.
+
+```
+GET {audioUrl}?from=<sample index>
+```
+
+- `200`: body: mono signed 16-bit little-endian samples at the rate of the manifest, without a gap, from the first sample Bridge still has whose index is `from` or more, up to the newest. Headers: `X-Moonbase-Sample-Rate`, `X-Moonbase-First-Sample` (the index of the first sample of the body) and `X-Moonbase-Next-Sample` (pass it as the next `from`).
+- `204`: nothing at or after `from` yet. `X-Moonbase-Next-Sample` is there too.
+- `404`: no such microphone in the loaded document or not one with an `audioUrl`, or no running plugin that asked for audio.
+- Without `from` the answer is the newest 100 ms: the way to start.
+
+A response ends; the plugin asks again. It SHOULD ask at most 20 times a second for one microphone.
+
+**What is heard.** The mixer channel of the microphone, after its trim, effects, fader and mute, and before the pan and the sends: a muted microphone is silent, a channel that is not in the Program scene is heard all the same. A stereo channel is `(L + R) / 2`. A full-scale sample of the mix is 32768, louder ones are clipped. At 16000 Hz the sound is low-passed first (flat to 6 kHz, more than 40 dB down from 8.5 kHz).
+
+**Against `levels`.** `levels` read `(L + R) / 2` after the pan, so the two differ by the pan law. For a mono channel in the centre `levels` is 3.0 dB **lower** than the sound, and 6.0 dB lower panned fully to one side. For a stereo channel in the centre they are the same. A channel is stereo when its device delivers two channels, and also when it has a compressor.
+
+**Indices.** An index counts samples at the rate of the manifest on the mixer's clock, from the start of Bridge. All microphones count on that one clock: the same index is the same moment of the mix, so a plugin can line microphones up. Effects that delay a channel (a compressor by 6 ms, a limiter by up to 20 ms) delay its sound by as much, as they delay its meter.
+
+**The history.** Bridge keeps the last 5 seconds of each microphone. A `from` older than that gets what is left, and `X-Moonbase-First-Sample` is above `from`: that is the gap. A response never has a hole in it: it ends before one, and the next one starts after it. A hole can appear whenever Bridge was too busy to copy a block; the mixer never waits for the plugin.
+
+**When there is nothing.** Bridge copies sound only while a plugin that asked for it runs and a document is loaded, in every mode, `manual` too. It hears at most 8 microphones: the first 8 of the studio that have a mixer channel. While no Studio is connected and nothing is streamed or recorded, the mixer closes the microphones and the answer is `204`. The history of a microphone is dropped then, and when the plugin stops.
+
+**A count that started again.** Indices start at 0 when Bridge starts. A `from` more than one second past the newest sample can only be from before that: Bridge answers with the newest 100 ms, and `X-Moonbase-First-Sample` is lower than `from`. A plugin that sees this starts over from `X-Moonbase-Next-Sample`.
+
+The address follows the `Host` and `Origin` rules of the camera pictures. Like them it has no password: while such a plugin runs, every program on this computer can read the microphones from it.
+
+A small example: [examples/director-plugin-audio-python](./examples/director-plugin-audio-python).
 
 ## What a plugin may assume, and what it may not
 
 - Ids (`sceneId`, `personId`, camera ids, `channelId`) are stable while the document is loaded and come back unchanged in a later `stage`.
 - Messages arrive in order. `stage`, `settings` and `state` are never dropped; `levels` are.
+- Sound has no gap that its indices do not show. A plugin that asks at least every few seconds and passes `X-Moonbase-Next-Sample` on gets every sample Bridge copied, once.
 - Nothing promises real time: a `cut` is executed when Bridge reads it, usually within a few milliseconds.
 - A plugin runs with the rights of the operator's account. Bridge does not sandbox it. Install only plugins you trust.
 

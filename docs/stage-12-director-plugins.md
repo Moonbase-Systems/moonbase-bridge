@@ -57,6 +57,21 @@ Znalezione i niezmienione:
 
 Nie sprawdzone: Studio razem z tą próbą, Windows, praca dłuższa niż kilka minut (pętla nagrania zawinęła się tylko w testach), transmisja i nagrywanie w tym czasie.
 
+## Dźwięk mikrofonów dla wtyczki
+
+27 grudnia 2026, Linux w WSL, Bridge w wersji release, `--simulate-studio` z paczką `ami-IS1009a-3min`, testowa wtyczka czytająca 4 mikrofony 10 razy na sekundę przez około 68 s w 16 kHz. Zasady są w `director-plugins.md`, rozdział „Microphone sound”.
+
+Sprawdzone:
+
+- Numery próbek są ciągłe: po 680 zapytań na mikrofon, żadnej dziury.
+- Zapisany dźwięk zgadza się z plikami paczki: korelacja 0,991–0,995, to samo przesunięcie dla wszystkich czterech mikrofonów i stałe przez całe nagranie.
+- Poziom: strumień mono jest o 3,0 dB głośniejszy niż `levels` tego samego kanału (mediana 2,99–3,01 dB w oknach miksera).
+- Procesor: proces Bridge około 4,6 % jednego rdzenia z wtyczką czytającą dźwięk i około 2,5 % z taką samą wtyczką bez dźwięku.
+- Paczka `moonbase-podcast` 0.2.1 nie prosi o dźwięk: dostaje `audioUrl: null`, a Bridge zużywa tyle co przed zmianą (2,8–2,9 %).
+- Nagrywanie programu w tym czasie: 0 ms dołożonej ciszy i 0 ms wyrzuconych próbek.
+
+Nie sprawdzone: Windows w działaniu (kompiluje się), prawdziwe mikrofony i PipeWire, 48 kHz w działającym programie (testy jednostkowe), praca dłuższa niż kilka minut, transkrypcja na tym strumieniu.
+
 ## Próba na Windows
 
 27 grudnia 2026, Windows 11 uruchamiany z WSL (Ryzen 7 5700X, Radeon RX 9070 XT, Program rysowany na karcie przez dx12), prawdziwy Bridge zbudowany z WSL, paczka `moonbase-podcast` 0.2.0, to samo nagranie 3 minuty. Drugi Bridge z własnym portem i folderami; zainstalowany nie był uruchomiony.
@@ -88,7 +103,7 @@ Lista rośnie w trakcie prac; każdy wpis ma przyjęte założenie, na którym p
 | --- | --- |
 | Numer kontraktu | 1.27, po scaleniu efektów (1.26) |
 | Repozytorium paczki na GitHubie | Tylko lokalne, bez wysyłania |
-| Surowy dźwięk dla wtyczek | Poza API 1; wtyczka dostaje poziomy |
+| Surowy dźwięk dla wtyczek | Opcjonalne wejście w API 1 (`inputs.audio`, 16000 albo 48000 Hz), domyślnie wyłączone; zgoda właściciela z 27 grudnia 2026. Póki taka wtyczka działa, każdy program na tym komputerze może czytać mikrofony z `127.0.0.1` bez hasła, tak jak obraz z kamer |
 | Wybrana wtyczka | Zapisana w dokumencie projektu, nie w Bridge |
 | Stare projekty (format 5) | Migracja do formatu 6 przenosi ustawienia do `moonbase.podcast` |
 | Praca dyplomowa | Opis realizatora w `moonbase-pks` wymaga zmiany po scaleniu; nie ruszone |

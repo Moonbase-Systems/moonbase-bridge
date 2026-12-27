@@ -2637,3 +2637,16 @@ fn blocks_the_mixer_skips_show_as_a_gap_in_the_indices() {
         before.next
     );
 }
+
+#[test]
+fn a_compressor_makes_a_channel_stereo_and_its_centred_meter_reads_what_is_heard() {
+    let mut harness = Harness::with_doc(fixture_with_effects());
+    harness.stats.sound().hear(&[HOST_CHANNEL.into()]);
+    harness.run(5.0);
+    let _ = harness.stats.take_levels();
+    harness.run(0.1);
+    let levels = harness.stats.take_levels().expect("levels");
+    let (_, meter) = channel(&levels, HOST_CHANNEL);
+    let sound = heard_db(&heard_back(&mut harness, 4_800).samples);
+    assert!((sound - meter).abs() < 0.2, "heard {sound}, meter {meter}");
+}

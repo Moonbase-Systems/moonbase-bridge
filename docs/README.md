@@ -16,7 +16,7 @@ Paths are relative to `crates/`. Dependencies go one way: `bridge-contract` depe
 | `bridge-server` | HTTP and WebSocket on `127.0.0.1`, `Origin` and `Host` checks, events to every tab | `src/server.rs` (routes), `socket.rs`, `publisher.rs`, `preview.rs`, `assets.rs` |
 | `bridge-platform` | Everything that touches a device: cameras, screens, windows, web pages, microphones, system audio, headphones, hotkeys | `src/manager.rs` (`SourceManager`), `live.rs`, `frame.rs`, `clock.rs`, `audio_manager.rs`, `browser.rs`; Windows code in `src/windows/`, Linux code in `src/linux/` |
 | `bridge-render` | `wgpu` compositor and the Program loop, element effects, transitions, scene preview | `src/program.rs` (loop, `FrameBus`), `gpu.rs`, `layout.rs`, `effects.rs` (parameters, blur), `layers.rs` (effect passes), `backdrop.rs` (`backdrop-blur`), `lut.rs` (`.cube` files), `transition.rs`, `scene_preview.rs`, `recovery.rs` |
-| `bridge-audio` | Program mix, effects, meters, headphone monitor, overlay sounds | `src/plan.rs`, `graph.rs`, `engine.rs`, `mixer.rs`, `drift.rs`, `pcm.rs`, `monitor.rs`, `overlay.rs`, `effects/` |
+| `bridge-audio` | Program mix, effects, meters, headphone monitor, overlay sounds | `src/plan.rs`, `graph.rs`, `engine.rs`, `mixer.rs`, `sound.rs`, `drift.rs`, `pcm.rs`, `monitor.rs`, `overlay.rs`, `effects/` |
 | `bridge-encoder` | `ffmpeg` as a child process: stream, recording, encoder probe, and decoding of films and audio files | `src/output.rs`, `process.rs` (frame writer), `args.rs`, `avsync.rs`, `recorder.rs`, `target.rs` (hides the key), `decode/` |
 | `bridge-director` | Host of the director plugin: finds it, runs it, guards its cuts | `src/runner.rs` (thread), `handle.rs`, `registry.rs`, `manifest.rs`, `process.rs`, `child.rs`, `values.rs`, `board.rs`, `stage.rs`; tests `tests/host.rs` with `examples/fake_director.rs` |
 | `bridge-modules` | Download, check and install of the optional packages: the face model, and the browser engine of Linux | `src/catalog.rs` (addresses and hashes), `engines.rs` (versions of the browser engine), `fetch.rs`, `install.rs`, `service.rs` |
@@ -24,7 +24,7 @@ Paths are relative to `crates/`. Dependencies go one way: `bridge-contract` depe
 | `bridge-tray` | Tray icon, its menu and one-click updates (Windows) | `src/controller.rs`, `menu.rs`, `update.rs`, `install.rs`, `win/` |
 | `bridge-pages` | What Bridge and the browser helper of Linux share: rules for addresses, messages, frames | `src/address.rs`, `wire.rs`, `frames.rs` |
 | `moonbase-bridge-browser` | The helper that shows web pages on Linux (CEF) | `src/engine.rs`, `page.rs`, `rules.rs`, `check.rs`, `build.rs` (stub of the engine) |
-| `moonbase-bridge` | The program: options, logs, start, wiring | `src/main.rs`, `cli.rs`, `previews.rs`, `levels.rs`, `stats.rs`, `benchmark.rs`, `desktop.rs` (tray), `director_frames.rs`, `hotkeys.rs` |
+| `moonbase-bridge` | The program: options, logs, start, wiring | `src/main.rs`, `cli.rs`, `previews.rs`, `levels.rs`, `stats.rs`, `benchmark.rs`, `desktop.rs` (tray), `director_frames.rs`, `director_sound.rs`, `hotkeys.rs` |
 
 Outside `crates/`:
 
@@ -45,7 +45,7 @@ Outside `crates/`:
 5. **Live fader:** `mixer.set` → `bridge-session/src/live_mix.rs` (values over the document) → `bridge-audio/src/control.rs` → the mixer. The document and its revision do not change.
 6. **Previews:** `/program.mjpeg`, `/preview.mjpeg`, `/sources/{id}.mjpeg`, `.rgba` and `.jpg` → `bridge-server/src/preview.rs` → `moonbase-bridge/src/previews.rs`.
 7. **Films and images:** Studio sends bytes with `PUT /assets/{sha256}` → `bridge-server/src/assets.rs` → decoder (`bridge-encoder/src/decode/`) or texture (`bridge-render/src/textures.rs`, which also reads the `.cube` tables of the `lut` effect).
-8. **Director:** levels (`moonbase-bridge/src/levels.rs`) → `bridge-director/src/runner.rs` → the plugin's stdin; camera pictures over `/director/cameras` (`bridge-server/src/cameras.rs`, `director_frames.rs`); the plugin's `cut` → `runner.rs` → `SessionApp::set_program_scene`, the same path as `program.setScene`.
+8. **Director:** levels (`moonbase-bridge/src/levels.rs`) → `bridge-director/src/runner.rs` → the plugin's stdin; camera pictures over `/director/cameras` (`bridge-server/src/cameras.rs`, `director_frames.rs`); microphone sound over `/director/microphones` (`bridge-audio/src/sound.rs` and `decimate.rs`, `bridge-server/src/microphones.rs`, `director_sound.rs`); the plugin's `cut` → `runner.rs` → `SessionApp::set_program_scene`, the same path as `program.setScene`.
 9. **Web page:** `bridge-platform/src/windows/browser.rs` (WebView2 on its own thread) → Windows graphics capture → `LiveSource`. Rules for the page: `browser_guard.rs`. On Linux: `bridge-platform/src/linux/browser.rs` → helper `moonbase-bridge-browser` (CEF) → shared memory → `LiveSource`, rules in `moonbase-bridge-browser/src/rules.rs`.
 10. **Update:** `bridge-tray/src/controller.rs` → `releases/latest` on GitHub → download with SHA-256 → `setup.exe /S /LAUNCH=1 /WAITPID=…`.
 
@@ -68,7 +68,7 @@ Outside `crates/`:
 | Recording folder, disk space | `bridge-encoder/src/{recorder,recording_file,disk}.rs` | [stage-10-recording.md](./stage-10-recording.md), ADR-013 |
 | Setup wizard measurement | `moonbase-bridge/src/benchmark.rs` | [stage-10-benchmark.md](./stage-10-benchmark.md) |
 | Trying the whole path without hardware | `bridge-platform/src/simulated_studio.rs`, `bridge-encoder/src/simulated_camera.rs`, `tools/simulation-check.mjs` | [simulation.md](./simulation.md) |
-| Why the director switched | The plugin decides; Bridge logs `the director switches Program` and copies the plugin's stderr to its log | [director-plugins.md](./director-plugins.md), ADR-025. An example plugin: [examples/director-plugin-python](./examples/director-plugin-python) |
+| Why the director switched | The plugin decides; Bridge logs `the director switches Program` and copies the plugin's stderr to its log | [director-plugins.md](./director-plugins.md), ADR-025. An example plugin: [examples/director-plugin-python](./examples/director-plugin-python); one that reads the sound: [examples/director-plugin-audio-python](./examples/director-plugin-audio-python) |
 | Global hotkeys | `bridge-platform/src/windows/hotkeys.rs`, `moonbase-bridge/src/hotkeys.rs` | [stage-11-director.md](./stage-11-director.md), ADR-018 |
 | Tray and updates | `bridge-tray/`, `moonbase-bridge/src/desktop.rs` | [stage-11-tray.md](./stage-11-tray.md), ADR-017 |
 | Installer | `packaging/windows/installer/`, `tools/installer-*.mjs` | [stage-11-installer.md](./stage-11-installer.md), ADR-015 |
@@ -88,7 +88,7 @@ Outside `crates/`:
 | [plan.md](./plan.md) | Polish | What is done and what is left |
 | [rtmp-dev.md](./rtmp-dev.md) | Polish | Local RTMP server for tests |
 | [preview-pipeline.md](./preview-pipeline.md) | Polish | How a source preview reaches the editor, with measurements |
-| [director-plugins.md](./director-plugins.md) | English | The standard of a director plugin: folder, manifest, messages, camera pictures, guards |
+| [director-plugins.md](./director-plugins.md) | English | The standard of a director plugin: folder, manifest, messages, camera pictures, microphone sound, guards |
 | [simulation.md](./simulation.md) | English | `--simulate-studio`: a recorded studio as cameras and microphones, the pack format, `just simulation-check` |
 | [stage-12-director-plugins.md](./stage-12-director-plugins.md) | Polish | Plan and state of the move to plugins |
 | [stage-11-director.md](./stage-11-director.md) | Polish | Hotkeys and scene preview; its director and face package are replaced by stage 12 |

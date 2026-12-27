@@ -478,4 +478,4 @@ Bridge downloads no plugin. The operator puts a folder into the directors folder
 - A plugin is someone's code running with the operator's rights, unsigned and not sandboxed. Bridge only checks the manifest.
 - `bridge-faces`, the package `face` and the dependency on `ort` leave Bridge. `bridge-modules` stays for the browser engine.
 - The contract gains `director_plugins` and the document format 6; Studio 1.25 keeps working with a Bridge that has it, without a director.
-- Raw sound is not in API 1. A plugin sees levels and pictures.
+- Raw sound is not in API 1. A plugin sees levels and pictures. Amended on 27 December 2026 by the owner: sound is an optional input of API 1 (`inputs.audio`), read over HTTP like the pictures, after the fader and mute of the mixer channel, for plugins that listen to words ([director-plugins.md](./director-plugins.md), "Microphone sound").
