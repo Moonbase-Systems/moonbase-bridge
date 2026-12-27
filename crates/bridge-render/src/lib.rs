@@ -7,6 +7,17 @@
 //! [`Compositor`] draws a [`DrawList`] with `wgpu` into an off-screen target and reads the
 //! frame back. [`ProgramRenderer`] runs it on the Program clock and feeds the [`FrameBus`].
 
+/// A shader that draws a rounded box, after the functions of `rounded_rect.wgsl`. Before the
+/// modules, which see it only so.
+macro_rules! rounded_box_shader {
+    ($file:literal) => {
+        wgpu::ShaderModuleDescriptor {
+            label: Some($file),
+            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("rounded_rect.wgsl"), include_str!($file)).into()),
+        }
+    };
+}
+
 mod backdrop;
 pub mod bench;
 pub mod color;
