@@ -5,12 +5,14 @@
 // temporary directors folder, loads a project made from the pack, turns the automatic on and
 // records for --seconds: decisions, announcements, levels, camera pictures and CPU time. Then it
 // measures how far the pictures and the sound are apart and whether Program followed the speaker.
-// It stops only the processes it started. Linux only (it reads /proc).
+// It stops only the processes it started. Linux and Windows. On Windows run it with the Windows
+// Node, and give --bridge the .exe (docs/simulation.md).
 
 import { spawn, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(fileURLToPath(import.meta.url), '../..');
@@ -268,6 +270,48 @@ function processes() {
   return found;
 }
 
+// Bridge and its children on Windows, a list a second. One PowerShell for the whole run, so a
+// sample never holds up the script. `ticks` are hundredths of a second, as in /proc.
+const windowsList = (pid) => `while ($true) {
+  Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid} OR ParentProcessId = ${pid}' | ForEach-Object {
+    [Console]::Out.WriteLine('{0} {1} {2} {3}', $_.ProcessId, $_.ParentProcessId, [math]::Floor(($_.KernelModeTime + $_.UserModeTime) / 100000), $_.Name)
+  }
+  [Console]::Out.WriteLine('.')
+  [Console]::Out.Flush()
+  Start-Sleep -Seconds 1
+}`;
+
+export function parseProcessList(lines) {
+  const found = new Map();
+  for (const line of lines) {
+    const [, pid, parent, ticks, name] = /^(\d+) (\d+) (\d+) (.+?)\s*$/.exec(line) ?? [];
+    if (pid) found.set(Number(pid), { parent: Number(parent), ticks: Number(ticks), name });
+  }
+  return found;
+}
+
+// Gives `onSample` the processes about once a second. `fresh()` waits for the next sample.
+function watchProcesses(pid, onSample) {
+  let waiting = [];
+  const sample = (all) => {
+    onSample(all);
+    for (const done of waiting.splice(0)) done();
+  };
+  const fresh = () => Promise.race([new Promise((done) => waiting.push(done)), sleep(10_000)]);
+  if (process.platform !== 'win32') {
+    const timer = setInterval(() => sample(processes()), 1000);
+    return { fresh, stop: () => clearInterval(timer) };
+  }
+  const shell = spawn('powershell.exe', ['-NoProfile', '-Command', windowsList(pid)], { stdio: ['ignore', 'pipe', 'inherit'] });
+  let lines = [];
+  createInterface({ input: shell.stdout }).on('line', (line) => {
+    if (line.trim() !== '.') return lines.push(line);
+    sample(parseProcessList(lines));
+    lines = [];
+  });
+  return { fresh, stop: () => shell.kill() };
+}
+
 // ---------------------------------------------------------------------------------------------
 // The run
 
@@ -331,9 +375,9 @@ class Client {
 }
 
 export function parseArgs(argv) {
-  const options = { seconds: 180, port: 9573, out: null, plugin: null, pack: null, bridge: join(ROOT, 'target/release/moonbase-bridge'), width: 1920, height: 1080, set: {} };
+  const options = { seconds: 180, port: 9573, out: null, plugin: null, pack: null, bridge: join(ROOT, `target/release/moonbase-bridge${process.platform === 'win32' ? '.exe' : ''}`), ffmpeg: null, width: 1920, height: 1080, set: {} };
   for (let i = 0; i < argv.length; i += 1) {
-    const flag = /^--(seconds|port|out|plugin|bridge|width|height)$/.exec(argv[i])?.[1];
+    const flag = /^--(seconds|port|out|plugin|bridge|ffmpeg|width|height)$/.exec(argv[i])?.[1];
     if (flag) {
       const value = argv[(i += 1)];
       if (value === undefined) throw new Error(`--${flag} needs a value`);
@@ -345,7 +389,7 @@ export function parseArgs(argv) {
     } else if (!options.pack && !argv[i].startsWith('--')) options.pack = argv[i];
     else throw new Error(`unknown argument ${argv[i]}`);
   }
-  if (!options.pack || !options.plugin) throw new Error('usage: simulation-check.mjs <pack> --plugin <plugin folder> [--seconds n] [--out dir] [--port n] [--bridge path] [--width n --height n] [--set field=value]');
+  if (!options.pack || !options.plugin) throw new Error('usage: simulation-check.mjs <pack> --plugin <plugin folder> [--seconds n] [--out dir] [--port n] [--bridge path] [--ffmpeg path] [--width n --height n] [--set field=value]');
   return options;
 }
 
@@ -355,6 +399,10 @@ async function main() {
   const pack = JSON.parse(readFileSync(join(packDir, 'symulacja.json'), 'utf8'));
   const manifest = JSON.parse(readFileSync(join(options.plugin, 'manifest.json'), 'utf8'));
   if (!existsSync(options.bridge)) throw new Error(`no Bridge at ${options.bridge}`);
+  // The ffmpeg beside Bridge, as Bridge looks for it, then PATH.
+  const beside = join(dirname(resolve(options.bridge)), process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg');
+  const ffmpeg = options.ffmpeg ?? (existsSync(beside) ? beside : 'ffmpeg');
+  const plugin = manifest.run?.[`windows-${process.arch === 'x64' ? 'x86_64' : 'aarch64'}`]?.program;
   const work = mkdtempSync(join(tmpdir(), 'moonbase-simulation-'));
   const out = resolve(options.out ?? join(work, 'out'));
   mkdirSync(out, { recursive: true });
@@ -408,17 +456,20 @@ async function main() {
   };
 
   const cpu = new Map();
-  const sampleCpu = () => {
-    const all = processes();
+  const sampleCpu = (all) => {
     for (const [pid, p] of all) {
       if (pid !== bridge.pid && p.parent !== bridge.pid) continue;
+      // Windows gives a console program a `conhost.exe` child; it is none of the three.
+      if (process.platform === 'win32' && pid !== bridge.pid && !p.name.startsWith('ffmpeg') && p.name !== basename(plugin ?? '')) continue;
       const kind = pid === bridge.pid ? 'bridge' : p.name.startsWith('ffmpeg') ? 'ffmpeg (decoders)' : 'plugin';
       const seen = cpu.get(pid) ?? { kind, first: autoAt === null ? p.ticks : 0, last: 0 };
+      if (autoAt === null) seen.first = p.ticks;
       seen.last = p.ticks;
       cpu.set(pid, seen);
     }
   };
 
+  const watched = watchProcesses(bridge.pid, sampleCpu);
   try {
     let client;
     for (let attempt = 0; ; attempt += 1) {
@@ -448,7 +499,9 @@ async function main() {
     console.log(`plugin: ${listed?.state} ${listed?.error ? JSON.stringify(listed.error) : ''}; director.state.plugin = ${director?.plugin}`);
     if (director?.plugin !== manifest.id) throw new Error(`the plugin did not start, see ${log}`);
     events.levels.length = 0;
-    sampleCpu();
+    // What the processes used until now does not count.
+    await watched.fresh();
+    events.levels.length = 0;
     // The renderer sleeps while nobody watches: watch Program as the preview of Studio does.
     const program = { frames: 0, last: null };
     const watching = new AbortController();
@@ -464,7 +517,6 @@ async function main() {
     const saved = [];
     const answers = new Map();
     let turn = 0;
-    let nextCpu = 0;
     const end = autoAt + options.seconds * 1000;
     while (now() < end) {
       const index = turn % cameraIds.length;
@@ -501,14 +553,11 @@ async function main() {
         }
         saved.push(files);
       }
-      if (now() >= nextCpu) {
-        sampleCpu();
-        nextCpu = now() + 1000;
-      }
       turn += 1;
       await sleep(130);
     }
-    sampleCpu();
+    await watched.fresh();
+    watched.stop();
     const seconds = (now() - autoAt) / 1000;
     watching.abort();
     const final = director;
@@ -520,7 +569,7 @@ async function main() {
     // Where the loop started, from the pictures.
     const starts = pack.cameras.map(() => []);
     for (const [camera, entry] of pack.cameras.entries()) {
-      const decoded = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', join(packDir, entry.file), '-vf', 'scale=80:60:flags=area,format=gray', '-f', 'rawvideo', 'pipe:1'], { maxBuffer: 1 << 30 });
+      const decoded = spawnSync(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-i', join(packDir, entry.file), '-vf', 'scale=80:60:flags=area,format=gray', '-f', 'rawvideo', 'pipe:1'], { maxBuffer: 1 << 30 });
       const count = decoded.stdout.length / 4800;
       const mine = pictures.filter((p) => p.camera === camera);
       for (let i = 0; i < mine.length; i += Math.max(1, Math.floor(mine.length / 60))) {
@@ -624,13 +673,15 @@ async function main() {
     client.ws.close();
   } finally {
     const exited = new Promise((done) => (bridge.exitCode === null ? bridge.once('exit', done) : done()));
+    watched.stop();
+    // On Windows this ends Bridge at once; its plugin dies with it (a job object).
     bridge.kill('SIGINT');
     await Promise.race([exited, sleep(8000)]);
     if (bridge.exitCode === null && bridge.signalCode === null) bridge.kill('SIGKILL');
     console.log(`\nBridge log: ${log}`);
-    for (const name of ['directors', 'data', 'state', 'config', 'assets', 'modules', 'logs', 'recordings']) rmSync(join(work, name), { recursive: true, force: true });
+    for (const name of ['directors', 'data', 'state', 'config', 'assets', 'modules', 'director-data', 'logs', 'recordings']) rmSync(join(work, name), { recursive: true, force: true, maxRetries: 5 });
     // Nothing of it is left to read when the report went elsewhere.
-    if (!out.startsWith(work)) rmSync(work, { recursive: true, force: true });
+    if (!out.startsWith(work)) rmSync(work, { recursive: true, force: true, maxRetries: 5 });
   }
 }
 

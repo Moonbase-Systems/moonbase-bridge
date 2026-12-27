@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { buildProject, energy, findFrame, levelAt, parseArgs, soundStart, speakerAt, wavSamples } from './simulation-check.mjs';
+import { buildProject, energy, findFrame, levelAt, parseArgs, parseProcessList, soundStart, speakerAt, wavSamples } from './simulation-check.mjs';
 
 const pack = {
   people: [{ id: 1, label: 'A' }, { id: 2, label: 'B' }],
@@ -70,4 +70,12 @@ test('the pack and the plugin are asked for', () => {
   const options = parseArgs(['pack', '--plugin', 'p', '--seconds', '5']);
   assert.equal(options.seconds, 5);
   assert.equal(options.pack, 'pack');
+});
+
+test('the Windows process list is read line by line', () => {
+  const found = parseProcessList(['120 4 250 moonbase-bridge.exe', '130 120 7 ffmpeg.exe\r', '']);
+  assert.deepEqual([...found], [
+    [120, { parent: 4, ticks: 250, name: 'moonbase-bridge.exe' }],
+    [130, { parent: 120, ticks: 7, name: 'ffmpeg.exe' }],
+  ]);
 });
