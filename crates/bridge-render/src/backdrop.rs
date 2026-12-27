@@ -77,7 +77,7 @@ pub(crate) struct Backdrops {
 impl Backdrops {
     pub(crate) fn new(device: &wgpu::Device, textures: &TextureLayout) -> Self {
         let uniforms = Uniforms::new(device, "backdrop", size_of::<BackdropUniform>());
-        let shader = device.create_shader_module(wgpu::include_wgsl!("backdrop.wgsl"));
+        let shader = device.create_shader_module(rounded_box_shader!("backdrop.wgsl"));
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("backdrop"),
             bind_group_layouts: &[Some(uniforms.layout()), Some(&textures.bind_layout)],
