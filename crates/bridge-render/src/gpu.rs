@@ -721,7 +721,7 @@ impl Compositor {
         let target = Target::new(device, logical);
 
         let shapes = Uniforms::new(device, "shape", size_of::<ShapeUniform>());
-        let shader = device.create_shader_module(wgpu::include_wgsl!("shape.wgsl"));
+        let shader = device.create_shader_module(rounded_box_shader!("shape.wgsl"));
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("shape"),
             bind_group_layouts: &[Some(&shapes.layout)],
@@ -731,7 +731,7 @@ impl Compositor {
 
         let pictures = Uniforms::new(device, "picture", size_of::<PictureUniform>());
         let texture_layout = TextureLayout::new(device);
-        let shader = device.create_shader_module(wgpu::include_wgsl!("quad.wgsl"));
+        let shader = device.create_shader_module(rounded_box_shader!("quad.wgsl"));
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("picture"),
             bind_group_layouts: &[Some(&pictures.layout), Some(&texture_layout.bind_layout)],

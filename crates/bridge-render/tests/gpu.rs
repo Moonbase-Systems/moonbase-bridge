@@ -185,6 +185,23 @@ fn group_moves_and_fades_its_members() {
 }
 
 #[test]
+fn a_sharp_box_covers_its_corner_pixels_whole() {
+    // Hardware takes one derivative for each 2x2 block of pixels, so a corner is checked on an
+    // even and on an odd column and row.
+    for [left, top, width, height] in [[20, 20, 41, 31], [21, 21, 40, 30], [20, 21, 40, 31], [21, 20, 41, 30]] {
+        let rect = shape(10, [left, top, width, height].map(f64::from), &json!({}));
+        let Some(frame) = render(&project(json!({ "kind": "none" }), vec![rect], &[])) else {
+            return;
+        };
+        for x in [left, left + width - 1] {
+            for y in [top, top + height - 1] {
+                assert_pixel(&frame, x, y, [0, 0, 255, 255]);
+            }
+        }
+    }
+}
+
+#[test]
 fn rows_without_256_byte_alignment_read_back_unpadded() {
     // 1366 px is 5464 B per row; the GPU copy pads it to 5632 B. The rectangle runs past the
     // bottom-right corner, so the last pixel is fully inside it.

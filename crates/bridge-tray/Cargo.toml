@@ -45,10 +45,11 @@ windows = { workspace = true, features = [
 
 # The tray is a StatusNotifierItem and the notifications are a D-Bus call. ureq as in bridge-modules.
 [target.'cfg(target_os = "linux")'.dependencies]
-ksni = "0.3.9"
+ksni = "0.4.0"
 rustls.workspace = true
 ureq.workspace = true
-zbus = { version = "5", default-features = false, features = ["tokio"] }
+# 6.9 or newer: older ones stop reading from D-Bus (RUSTSEC-2026-0724).
+zbus = { version = "6.9", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
 pretty_assertions.workspace = true
