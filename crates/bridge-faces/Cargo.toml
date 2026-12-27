@@ -1,6 +1,6 @@
 [package]
 name = "bridge-faces"
-description = "Face detection for the MoonBase Bridge director: the UltraFace model run through ONNX Runtime loaded at run time"
+description = "Face detection for the Moonbase Bridge director: the UltraFace model run through ONNX Runtime loaded at run time"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -75,13 +75,16 @@ async fn start_with(compositor: Option<Compositor>) -> Running {
         bridge_version: "0.0.0".to_owned(),
         assets: None,
         preview: None,
+        scene_preview: None,
         source_previews: None,
+        late_features: bridge_server::LateFeatures::default(),
         capabilities: Capabilities {
             device_platform: DevicePlatform::None,
             encoders: encoders.clone(),
             features: Vec::new(),
             project_format_versions: vec![4],
             renderer: None,
+            effects: Vec::new(),
         },
     };
     let mut ffmpeg = FfmpegConfig::new(Some(PathBuf::from(env!("CARGO_BIN_EXE_fake-ffmpeg"))), encoders);

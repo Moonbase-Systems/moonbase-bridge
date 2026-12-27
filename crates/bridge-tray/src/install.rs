@@ -6,7 +6,8 @@ use std::path::Path;
 use crate::api::{InstallKind, RunEntry, UninstallEntry};
 use crate::release::{parse_url, repo_path};
 
-/// Name of the uninstall subkey of the release installer.
+/// Name of the uninstall subkey of the release installer. It keeps the old letter case: the registry
+/// keeps the name of an existing key, and 0.3.0 compares it exactly.
 pub const RELEASE_APP_ID: &str = "MoonBaseBridge";
 
 /// Normal form for comparing folders: `/` separators, no `\\?\` prefix, no trailing slash,
@@ -136,19 +137,19 @@ mod tests {
     fn release_entry() -> UninstallEntry {
         entry(
             RELEASE_APP_ID,
-            r"C:\Users\Kidi\AppData\Local\Programs\MoonBase Bridge",
-            "MoonBase Bridge",
-            Some(r#""C:\Users\Kidi\AppData\Local\Programs\MoonBase Bridge\moonbase-bridge.exe" --port 9473"#),
+            r"C:\Users\Kidi\AppData\Local\Programs\Moonbase Bridge",
+            "Moonbase Bridge",
+            Some(r#""C:\Users\Kidi\AppData\Local\Programs\Moonbase Bridge\moonbase-bridge.exe" --port 9473"#),
         )
     }
 
     #[test]
     fn classify_release_copy_with_case_slashes_and_prefix() {
         for exe in [
-            r"C:\Users\Kidi\AppData\Local\Programs\MoonBase Bridge\moonbase-bridge.exe",
+            r"C:\Users\Kidi\AppData\Local\Programs\Moonbase Bridge\moonbase-bridge.exe",
             r"c:\users\kidi\appdata\local\programs\moonbase bridge\MOONBASE-BRIDGE.EXE",
-            r"\\?\C:\Users\Kidi\AppData\Local\Programs\MoonBase Bridge\moonbase-bridge.exe",
-            "C:/Users/Kidi/AppData/Local/Programs/MoonBase Bridge/moonbase-bridge.exe",
+            r"\\?\C:\Users\Kidi\AppData\Local\Programs\Moonbase Bridge\moonbase-bridge.exe",
+            "C:/Users/Kidi/AppData/Local/Programs/Moonbase Bridge/moonbase-bridge.exe",
         ] {
             let kind = classify(Path::new(exe), &[release_entry()]);
             let InstallKind::Installed {
@@ -163,9 +164,9 @@ mod tests {
             assert_eq!(app_id, "MoonBaseBridge");
             assert_eq!(
                 dir,
-                PathBuf::from(r"C:\Users\Kidi\AppData\Local\Programs\MoonBase Bridge")
+                PathBuf::from(r"C:\Users\Kidi\AppData\Local\Programs\Moonbase Bridge")
             );
-            assert_eq!(run.name, "MoonBase Bridge");
+            assert_eq!(run.name, "Moonbase Bridge");
             assert!(run.command.ends_with("--port 9473"));
             assert!(updatable);
         }
@@ -174,9 +175,9 @@ mod tests {
     #[test]
     fn classify_trailing_slash_in_the_registry() {
         let mut e = release_entry();
-        e.install_location = PathBuf::from(r"C:\Users\Kidi\AppData\Local\Programs\MoonBase Bridge\");
+        e.install_location = PathBuf::from(r"C:\Users\Kidi\AppData\Local\Programs\Moonbase Bridge\");
         let kind = classify(
-            Path::new(r"C:\Users\Kidi\AppData\Local\Programs\MoonBase Bridge\moonbase-bridge.exe"),
+            Path::new(r"C:\Users\Kidi\AppData\Local\Programs\Moonbase Bridge\moonbase-bridge.exe"),
             &[e],
         );
         assert!(matches!(kind, InstallKind::Installed { updatable: true, .. }));
@@ -184,7 +185,7 @@ mod tests {
 
     #[test]
     fn classify_without_run_command_builds_the_default() {
-        let e = entry(RELEASE_APP_ID, r"C:\Apps\Bridge\", "MoonBase Bridge", None);
+        let e = entry(RELEASE_APP_ID, r"C:\Apps\Bridge\", "Moonbase Bridge", None);
         let InstallKind::Installed { run, .. } = classify(Path::new(r"C:\Apps\Bridge\moonbase-bridge.exe"), &[e])
         else {
             panic!("installed");
@@ -194,8 +195,8 @@ mod tests {
 
     #[test]
     fn dev_and_check_identities_are_installed_but_not_updatable() {
-        for key in ["MoonBaseBridgeDev", "MoonBaseBridgeInstallerCheck"] {
-            let e = entry(key, r"D:\x\bridge", "MoonBase Bridge (dev)", None);
+        for key in ["MoonbaseBridgeDev", "MoonbaseBridgeInstallerCheck"] {
+            let e = entry(key, r"D:\x\bridge", "Moonbase Bridge (dev)", None);
             let kind = classify(Path::new(r"D:\x\bridge\moonbase-bridge.exe"), &[e]);
             assert!(matches!(kind, InstallKind::Installed { updatable: false, .. }), "{key}");
         }
@@ -206,8 +207,8 @@ mod tests {
         let entries = [release_entry()];
         for exe in [
             r"D:\Downloads\moonbase-bridge-0.1.1\moonbase-bridge.exe",
-            r"C:\Users\Kidi\AppData\Local\Programs\MoonBase Bridge\sub\moonbase-bridge.exe",
-            r"C:\Users\Kidi\AppData\Local\Programs\MoonBase Bridge2\moonbase-bridge.exe",
+            r"C:\Users\Kidi\AppData\Local\Programs\Moonbase Bridge\sub\moonbase-bridge.exe",
+            r"C:\Users\Kidi\AppData\Local\Programs\Moonbase Bridge2\moonbase-bridge.exe",
             r"C:\Users\Kidi\AppData\Local\Programs\moonbase-bridge.exe",
             "moonbase-bridge.exe",
         ] {
@@ -225,7 +226,7 @@ mod tests {
 
     #[test]
     fn an_empty_install_location_never_matches() {
-        let e = entry(RELEASE_APP_ID, "", "MoonBase Bridge", None);
+        let e = entry(RELEASE_APP_ID, "", "Moonbase Bridge", None);
         assert!(matches!(
             classify(Path::new("moonbase-bridge.exe"), std::slice::from_ref(&e)),
             InstallKind::Portable { .. }
@@ -254,12 +255,12 @@ mod tests {
     fn installer_arguments_put_dir_last_and_unquoted() {
         let args = installer_arguments(
             4242,
-            Path::new(r"C:\Users\Kid i\AppData\Local\Programs\MoonBase Bridge"),
+            Path::new(r"C:\Users\Kid i\AppData\Local\Programs\Moonbase Bridge"),
         )
         .expect("ok");
         assert_eq!(
             args,
-            r"/S /LAUNCH=1 /WAITPID=4242 /D=C:\Users\Kid i\AppData\Local\Programs\MoonBase Bridge"
+            r"/S /LAUNCH=1 /WAITPID=4242 /D=C:\Users\Kid i\AppData\Local\Programs\Moonbase Bridge"
         );
         assert!(!args.contains('"'));
         assert_eq!(args.matches("/D=").count(), 1);

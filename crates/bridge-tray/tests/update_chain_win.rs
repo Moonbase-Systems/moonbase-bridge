@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
 
 const NAME: &str = "moonbase-bridge-0.2.0-windows-x64-setup.exe";
-const INSTALL_DIR: &str = r"C:\Users\kidi\AppData\Local\Programs\MoonBase Bridge";
+const INSTALL_DIR: &str = r"C:\Users\kidi\AppData\Local\Programs\Moonbase Bridge";
 
 fn payload() -> Vec<u8> {
     (0..200_000_u32).map(|n| u8::try_from(n % 251).expect("fits")).collect()
@@ -169,7 +169,7 @@ impl System for FakeSystem {
             app_id: "MoonBaseBridge".to_owned(),
             dir: PathBuf::from(INSTALL_DIR),
             run: RunEntry {
-                name: "MoonBase Bridge".to_owned(),
+                name: "Moonbase Bridge".to_owned(),
                 command: format!("\"{INSTALL_DIR}\\moonbase-bridge.exe\""),
             },
             updatable: true,

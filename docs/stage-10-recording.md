@@ -26,7 +26,7 @@ Brak wolnej sesji kodera to `encoder_failed`. Bridge nie przechodzi po cichu na 
 
 ### D3. Folder i nazwa
 
-- `--recording-dir` albo `MOONBASE_BRIDGE_RECORDING_DIR`. Domyślnie `MoonBase` w folderze Wideo użytkownika, a gdy go nie ma, w folderze domowym.
+- `--recording-dir` albo `MOONBASE_BRIDGE_RECORDING_DIR`. Domyślnie `Moonbase` w folderze Wideo użytkownika, a gdy go nie ma, w folderze domowym.
 - Folder powstaje dopiero przy starcie nagrywania. Bridge, który nie nagrywa, niczego nie tworzy. Skrypty `tools/av-check.mjs` i `tools/smoke-win.mjs` same podają folder w swoim katalogu roboczym.
 - Żadna komenda nie niesie ścieżki (ADR-013). `recording.openFolder` (1.13) otwiera ten folder w Eksploratorze: bez danych od klienta, po sprawdzeniu, że to folder, przez `explorer.exe` z katalogu Windows (bez powłoki), z limitem jednego uruchomienia na 2 s dla wszystkich kart. Folder, którego jeszcze nie ma, to `recording_failed` z `folder_unavailable`.
 - Nazwa `{projekt}-{RRRRMMDD}-{GGMMSS}.mkv` w czasie lokalnym użytkownika. Gdzie strefy nie da się odczytać, jest UTC. Nazwa projektu to tekst z dokumentu, więc jest czyszczona. Zajęta nazwa dostaje `-2`, `-3`.
@@ -138,7 +138,7 @@ Nie sprawdzono: prawdziwie zawieszonego dysku (test zawiesza proces, nie dysk), 
 
 ## Kamień milowy
 
-Windows, MediaMTX i AMF, według rozdziału 4 planu (`plan-stage10-recording-opus.md`):
+Windows, MediaMTX i AMF:
 
 1. `just test` i `just test-win` na zielono, bez zmiany istniejącego testu i tolerancji.
 2. `record` (20 s, bez transmisji): sesja zostaje `ready`, 600 ± 3 % klatek przy 30 fps, średnia synchronizacji w ±8 ms, brak pominiętych klatek.
@@ -168,4 +168,4 @@ Windows, MediaMTX i AMF, według rozdziału 4 planu (`plan-stage10-recording-opu
 - Pamięć prywatna Bridge 622,0 do 622,5 MB, uchwyty 474 do 475 po rozgrzewce. `filledMs`, `droppedMs` i pominięte klatki kodera: 0 przez cały czas. Transmisja bez błędu RTMP.
 - Rdzenie po rozgrzewce: Bridge 0,43, `ffmpeg` transmisji 0,46, `ffmpeg` nagrania 0,51. Prędkość kodera od 0,917 do 1.
 
-Log: `plans-stage10/win-logs/long-record.log` poza repozytorium.
+Liczby są z logu tego przebiegu, którego repozytorium nie przechowuje.

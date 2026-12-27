@@ -1,4 +1,4 @@
-//! Tests of the page rules (section 2 of the browser plan) against pages that this test serves from
+//! Tests of the page rules (docs/stage-10-browser.md) against pages that this test serves from
 //! 127.0.0.1. A second server on another port plays Bridge: it counts every connection it gets.
 //!
 //! Every page sends a beacon before and after an attempt, so a page that never ran cannot pass. The
@@ -41,6 +41,7 @@ use windows::core::{BOOL, HSTRING, Interface, PWSTR};
 use super::browser::{BrowserHost, Timing};
 use super::browser_guard::{self, BACKSTOP, Backstop};
 use crate::browser::{BrowserKey, BrowserSettings, PAGE_FAILED, check_address};
+use crate::browser_data::prepare_data_folder;
 use crate::live::{CpuReason, LiveSink, LiveSource, LiveStatus};
 use crate::manager::Session;
 
@@ -185,7 +186,7 @@ static FOLDERS: AtomicU32 = AtomicU32::new(0);
 
 fn scratch(name: &str) -> PathBuf {
     PathBuf::from(std::env::var("LOCALAPPDATA").expect("LOCALAPPDATA"))
-        .join("MoonBase")
+        .join("Moonbase")
         .join("Bridge")
         .join("browser-test")
         .join(format!(
@@ -279,6 +280,7 @@ impl Rig {
             BrowserSettings {
                 data_folder: folder.clone(),
                 bridge_port,
+                sounds: crate::VisualSounds::default(),
             },
             timing,
         )
@@ -302,6 +304,7 @@ impl Rig {
                 BrowserSettings {
                     data_folder: self.folder.clone(),
                     bridge_port: self.bridge.port,
+                    sounds: crate::VisualSounds::default(),
                 },
                 Timing::default(),
             )
@@ -1275,21 +1278,21 @@ fn only_an_own_folder_is_emptied() {
     let foreign = base.join("foreign");
     std::fs::create_dir_all(&foreign).expect("dir");
     std::fs::write(foreign.join("precious.txt"), "x").expect("file");
-    let error = browser_guard::prepare_data_folder(&foreign).expect_err("a foreign folder is refused");
+    let error = prepare_data_folder(&foreign).expect_err("a foreign folder is refused");
     assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     assert!(foreign.join("precious.txt").exists(), "a foreign file was removed");
     // A new folder, and an empty one, become ours.
     let fresh = base.join("fresh");
-    browser_guard::prepare_data_folder(&fresh).expect("a new folder");
+    prepare_data_folder(&fresh).expect("a new folder");
     assert!(fresh.join(".moonbase-browser-data").exists());
     let empty = base.join("empty");
     std::fs::create_dir_all(&empty).expect("dir");
-    browser_guard::prepare_data_folder(&empty).expect("an empty folder");
+    prepare_data_folder(&empty).expect("an empty folder");
     // Ours is emptied, the marker stays.
     std::fs::create_dir_all(fresh.join("a").join("b")).expect("dirs");
     std::fs::write(fresh.join("a").join("b").join("c.txt"), "x").expect("file");
     std::fs::write(fresh.join("d.txt"), "x").expect("file");
-    browser_guard::prepare_data_folder(&fresh).expect("own folder");
+    prepare_data_folder(&fresh).expect("own folder");
     let left: Vec<String> = std::fs::read_dir(&fresh)
         .expect("read")
         .map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned())
@@ -1306,7 +1309,7 @@ fn only_an_own_folder_is_emptied() {
         "C:\\..\\x",
         "C:\\a\\..\\b",
     ] {
-        let error = browser_guard::prepare_data_folder(Path::new(bad)).expect_err(bad);
+        let error = prepare_data_folder(Path::new(bad)).expect_err(bad);
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{bad:?}");
     }
     remove_folder(&base);
@@ -1337,10 +1340,10 @@ fn links_out_of_the_folder_are_not_followed() {
     // A link inside our folder: the link goes, what it points at stays.
     let own = base.join("own");
     std::fs::create_dir_all(&own).expect("dir");
-    browser_guard::prepare_data_folder(&own).expect("own");
+    prepare_data_folder(&own).expect("own");
     junction(&own.join("link"), &outside);
     std::fs::write(own.join("plain.txt"), "x").expect("file");
-    browser_guard::prepare_data_folder(&own).expect("emptied");
+    prepare_data_folder(&own).expect("emptied");
     assert!(!own.join("link").exists() && !own.join("plain.txt").exists());
     assert!(outside.join("precious.txt").exists(), "the link was followed");
     assert!(
@@ -1351,7 +1354,7 @@ fn links_out_of_the_folder_are_not_followed() {
     std::fs::write(outside.join(".moonbase-browser-data"), "").expect("marker");
     let linked = base.join("linked");
     junction(&linked, &outside);
-    let error = browser_guard::prepare_data_folder(&linked).expect_err("a linked folder is refused");
+    let error = prepare_data_folder(&linked).expect_err("a linked folder is refused");
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     assert!(outside.join("precious.txt").exists(), "the folder link was followed");
     // The junction first, so that removing the base cannot follow it.

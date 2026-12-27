@@ -1,12 +1,12 @@
 @echo off
 setlocal
-rem Stops only the MoonBase Bridge (and its ffmpeg) that run from the folder of this script.
-rem Zatrzymuje tylko MoonBase Bridge (i jego ffmpeg) uruchomiony z folderu tego skryptu.
+rem Stops only the Moonbase Bridge (and its ffmpeg) that run from the folder of this script.
+rem Zatrzymuje tylko Moonbase Bridge (i jego ffmpeg) uruchomiony z folderu tego skryptu.
 rem Use /y to skip the question. / Z parametrem /y bez pytania.
 set "MBB_DIR=%~dp0"
 if /i "%~1"=="/y" goto stop
-echo This closes MoonBase Bridge from this folder at once. A running stream is cut. Stop it in Studio first.
-echo To zamyka MoonBase Bridge z tego folderu od razu. Trwajaca transmisja sie urwie. Najpierw zatrzymaj ja w Studio.
+echo This closes Moonbase Bridge from this folder at once. A running stream is cut. Stop it in Studio first.
+echo To zamyka Moonbase Bridge z tego folderu od razu. Trwajaca transmisja sie urwie. Najpierw zatrzymaj ja w Studio.
 choice /C YN /M "Close / Zamknac"
 if errorlevel 2 exit /b 0
 :stop

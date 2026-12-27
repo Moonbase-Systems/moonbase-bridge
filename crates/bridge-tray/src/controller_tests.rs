@@ -20,7 +20,7 @@ use crate::release::{self, AllowList};
 
 const SETUP: &[u8] = b"pretend this is a 0.2.0 installer";
 const NAME: &str = "moonbase-bridge-0.2.0-windows-x64-setup.exe";
-const INSTALL_DIR: &str = r"C:\Users\kidi\AppData\Local\Programs\MoonBase Bridge";
+const INSTALL_DIR: &str = r"C:\Users\kidi\AppData\Local\Programs\Moonbase Bridge";
 
 fn hex(data: &[u8]) -> String {
     use std::fmt::Write as _;
@@ -261,7 +261,7 @@ fn installed() -> InstallKind {
         app_id: "MoonBaseBridge".to_owned(),
         dir: PathBuf::from(INSTALL_DIR),
         run: RunEntry {
-            name: "MoonBase Bridge".to_owned(),
+            name: "Moonbase Bridge".to_owned(),
             command: format!("\"{INSTALL_DIR}\\moonbase-bridge.exe\" --headless"),
         },
         updatable: true,
@@ -740,7 +740,7 @@ async fn a_dev_install_gets_the_release_page_too() {
     };
     let rig = rig(Options {
         kind: InstallKind::Installed {
-            app_id: "MoonBaseBridgeDev".to_owned(),
+            app_id: "MoonbaseBridgeDev".to_owned(),
             dir,
             run,
             updatable: false,

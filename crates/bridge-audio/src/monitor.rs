@@ -35,8 +35,8 @@ const HOLD_NS: u64 = 10_000_000_000;
 /// A failed output is tried again after this long.
 const RETRY_NS: u64 = 2_000_000_000;
 
-/// The reserve of the monitor's ring, 20 ms, and the resampler's 32 frames (0.7 ms at 48 kHz).
-const RESERVE_NS: u64 = 20_700_000;
+/// The resampler's 32 frames at 48 kHz, in milliseconds.
+const RESAMPLER_MS: f64 = 0.7;
 /// What the audio engine of the system adds between the buffer and the ear. Not measured here.
 const ENGINE_NS: u64 = 10_000_000;
 /// The latency to the ear assumed while the monitor does not play: about what it is when it does.
@@ -121,14 +121,14 @@ impl MonitorStats {
         if self.state() != MonitorState::Playing {
             return UNKNOWN_LATENCY_NS;
         }
-        let padding = self.padding_ms().clamp(0.0, 1000.0);
+        let known = (self.shared.input.reserve_ms() + RESAMPLER_MS + self.padding_ms()).clamp(0.0, 1000.0);
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
-            reason = "clamped, at most 1.03 s"
+            reason = "clamped, at most 1 s"
         )]
-        let padding_ns = (padding * 1e6) as u64;
-        RESERVE_NS + padding_ns + ENGINE_NS
+        let known_ns = (known * 1e6) as u64;
+        known_ns + ENGINE_NS
     }
 
     /// Frames the mixer wrote that did not fit into the ring.
@@ -1157,6 +1157,11 @@ mod tests {
             .shared
             .state
             .store(encode(MonitorState::Playing), Ordering::Relaxed);
+        let _feed = monitor_feed(
+            Source::new(0.1).reader.expect("reader"),
+            48_000,
+            Arc::clone(&stats.shared),
+        );
         stats.shared.padding_ms.store(20.0_f64.to_bits(), Ordering::Relaxed);
         assert_eq!(stats.latency_ns(), 20_700_000 + 20_000_000 + 10_000_000);
         stats.shared.padding_ms.store(35.5_f64.to_bits(), Ordering::Relaxed);

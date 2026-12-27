@@ -1,6 +1,6 @@
 [package]
 name = "bridge-encoder"
-description = "FFmpeg child process that publishes the MoonBase Bridge program over RTMP"
+description = "FFmpeg child process that publishes the Moonbase Bridge program over RTMP"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

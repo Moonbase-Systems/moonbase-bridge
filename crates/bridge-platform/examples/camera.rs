@@ -2,7 +2,7 @@
 //! every change of status, and saves the last frame as a PNG so its colors can be checked by eye.
 //! Unplug the camera, or open it in another program, to see `device_lost` and `device_busy`.
 //!
-//! `just camera-win` runs it on Windows. Arguments: the number of the camera in the list
+//! `just camera-win` runs it on Windows, `just camera-linux` on Linux. Arguments: the number of the camera in the list
 //! (default 0), seconds (default 15), then the width, the height and the frame rate to ask for
 //! (default 1920, 1080 and 30).
 

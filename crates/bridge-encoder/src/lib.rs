@@ -1,4 +1,4 @@
-//! Publishes the MoonBase Bridge program over RTMP with `ffmpeg` as a child process (ADR-003).
+//! Publishes the Moonbase Bridge program over RTMP with `ffmpeg` as a child process (ADR-003).
 //!
 //! The pure parts (command line, `-progress` parser, failure classification, encoder choice)
 //! are tested without a process. [`FfmpegOutput`] runs them behind the session's `Output` port.
@@ -19,6 +19,7 @@ mod classify;
 mod decode;
 mod disk;
 mod encoders;
+mod input_queue;
 mod locate;
 mod output;
 mod probe;
@@ -27,6 +28,7 @@ mod progress;
 mod recorder;
 mod recording_file;
 mod target;
+mod vaapi;
 
 pub use args::{EncoderJob, Input, build_args, redacted_args};
 pub use bench::{BenchError, BenchFrames, BenchTiming, encoder_fps};
@@ -51,3 +53,4 @@ pub use recorder::{
 };
 pub use recording_file::file_name as recording_file_name;
 pub use target::{Destination, MASK, NotUtf8Path, Target};
+pub use vaapi::force_vaapi_device;

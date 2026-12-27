@@ -1,16 +1,20 @@
-//! MoonBase Bridge: local execution engine for MoonBase Studio.
+//! Moonbase Bridge: local execution engine for Moonbase Studio.
 //!
 //! The process has no operator window. Studio shows its state.
 
 // Release builds on Windows start without a console window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod arenas;
 mod benchmark;
+mod browser_engine;
 mod cli;
 mod desktop;
 mod director_faces;
 mod director_frames;
 mod films;
+mod hotkeys;
 mod levels;
 mod logging;
 mod monitor_events;
@@ -19,9 +23,11 @@ mod recording_folder;
 mod shutdown;
 mod source_events;
 mod stats;
+mod usage;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -31,29 +37,30 @@ use bridge_audio::{
 };
 use bridge_contract::{
     CONTRACT_VERSION, Capabilities, Device, EncoderInfo, FEATURE_ASSET_UPLOAD, FEATURE_AUDIO_MIX,
-    FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_BROWSER_SOURCE, FEATURE_CAMERA_CAPTURE, FEATURE_DIRECTOR,
-    FEATURE_DIRECTOR_MODULES, FEATURE_MEDIA_CONTROL, FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW,
-    FEATURE_RECORDING, FEATURE_RECORDING_OPEN_FOLDER, FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE,
-    FEATURE_SOURCE_PREVIEW, FEATURE_SYSTEM_AUDIO, FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE, MonitorStatePayload,
-    OverlayVoiceEnded, RecordingState, RendererInfo, SceneId, ServerFrame, SessionState, SourceId,
+    FEATURE_AUDIO_MONITOR, FEATURE_BENCHMARK, FEATURE_BROWSER_AUDIO, FEATURE_BROWSER_SOURCE, FEATURE_CAMERA_CAPTURE,
+    FEATURE_DIRECTOR, FEATURE_DIRECTOR_MODULES, FEATURE_GLOBAL_HOTKEYS, FEATURE_MEDIA_CONTROL, FEATURE_MIXER_CONTROL,
+    FEATURE_OVERLAY_SOUNDS, FEATURE_PROGRAM_PREVIEW, FEATURE_RECORDING, FEATURE_RECORDING_OPEN_FOLDER,
+    FEATURE_SCENE_PREVIEW, FEATURE_SCENE_TRANSITIONS, FEATURE_SCREEN_CAPTURE, FEATURE_SCREEN_PICK,
+    FEATURE_SOURCE_PREVIEW, FEATURE_SOURCE_STILL, FEATURE_SYSTEM_AUDIO, FEATURE_VISUAL_AUDIO, FEATURE_WINDOW_CAPTURE,
+    MonitorStatePayload, OverlayVoiceEnded, RecordingState, RendererInfo, SceneId, ServerFrame, SessionState, SourceId,
 };
 use bridge_encoder::{
     AudioClips, AudioFileSessions, FfmpegConfig, FfmpegOutput, FfmpegRecorder, Input, RecorderConfig, ShutdownTrigger,
     Telemetry, VideoSessions, shutdown_pair,
 };
 use bridge_platform::{
-    AudioManager, DeviceWatcher, GpuShareSlot, SourceManager, SyncTestAudio, SyncTestSessions, TestToneSessions,
-    TickHint, VideoSoundSessions, VideoSounds, test_tone_key,
+    AudioManager, CaptureSupport, DeviceWatcher, GpuShareSlot, PageSound, SourceManager, SyncTestAudio,
+    SyncTestSessions, TestToneSessions, TickHint, VisualSoundSessions, VisualSounds, capture_support, test_tone_key,
 };
 use bridge_render::{
-    AssetDir, Compositor, FrameBus, PreviewSubscription, ProgramHooks, ProgramRenderer, RendererSetup, Size,
-    SoftwareAdapter, SourceEvent,
+    AssetDir, BrowserEngineSlot, Compositor, FrameBus, PreviewSubscription, ProgramHooks, ProgramRenderer,
+    RendererSetup, Size, SoftwareAdapter, SourceEvent,
 };
 use bridge_server::{
-    Application as _, AssetStore, Config, PreviewMeter, PreviewPixels, PreviewSource, PreviewWatch, ProgramPreview,
-    Publisher, Server,
+    Application as _, AssetStore, Config, ConnectionId, LateFeatures, PreviewMeter, PreviewPixels, PreviewSource,
+    PreviewWatch, ProgramPreview, Publisher, SceneChoice, Server,
 };
-use bridge_session::{Clock, Output, ProgramView, SessionApp, SimulatedOutput};
+use bridge_session::{Clock, LiveMix, Output, ProgramView, SessionApp, SimulatedOutput};
 use bridge_tray::api::Exit;
 use clap::Parser;
 use time::OffsetDateTime;
@@ -65,6 +72,7 @@ use bridge_modules::Installer;
 use crate::benchmark::{Benchmark, FfmpegSpeeds, Speeds};
 use crate::cli::{CapturePathChoice, Cli};
 use crate::films::FilmDesk;
+use crate::hotkeys::{HotkeysService, Registrar};
 use crate::monitor_events::LastMonitor;
 use crate::previews::Hub;
 use crate::recording_folder::RecordingFolder;
@@ -121,6 +129,104 @@ struct RecorderSetup {
     shutdown: bridge_encoder::ShutdownSignal,
     /// `recording.openFolder` is advertised, so Bridge answers it.
     open_folder: bool,
+}
+
+/// What the global hotkeys need, ready before the session exists. The keys are registered when
+/// [`App::new`] reads the stored list.
+struct HotkeysSetup {
+    registrar: Arc<dyn Registrar>,
+    /// Indexes of the pressed keys, from the hotkey thread.
+    presses: std::sync::mpsc::Receiver<usize>,
+    file: PathBuf,
+    /// Filled when the service is built, so `run` can give the keys back at exit.
+    slot: Arc<OnceLock<HotkeysService>>,
+}
+
+/// The hotkey thread, when this system can register keys and `--no-hotkeys` is not set. Adds
+/// `global_hotkeys` to the features then. A thread that does not start leaves Bridge without them.
+fn open_hotkeys(cli: &Cli, features: &mut Vec<String>) -> Result<Option<HotkeysSetup>> {
+    if cli.no_hotkeys || !bridge_platform::can_register_hotkeys() {
+        return Ok(None);
+    }
+    let file = cli
+        .hotkeys_file
+        .clone()
+        .map_or_else(logging::default_hotkeys_file, Ok)?;
+    let (sender, presses) = std::sync::mpsc::channel();
+    let started = bridge_platform::Hotkeys::start(Box::new(move |index| {
+        let _ = sender.send(index);
+    }));
+    let registrar = match started {
+        Ok(hotkeys) => Arc::new(hotkeys),
+        Err(error) => {
+            tracing::warn!(%error, "cannot start the hotkey thread; there are no global hotkeys");
+            return Ok(None);
+        }
+    };
+    features.push(FEATURE_GLOBAL_HOTKEYS.to_owned());
+    Ok(Some(HotkeysSetup {
+        registrar,
+        presses,
+        file,
+        slot: Arc::default(),
+    }))
+}
+
+/// Registers the stored keys and starts the thread that acts on a press. A press does what
+/// `program.setScene` with `keepAuto` does.
+fn start_hotkeys(
+    setup: HotkeysSetup,
+    publisher: &Publisher,
+    session: &Session,
+    director: Option<&bridge_director::Handle>,
+    program: &watch::Receiver<ProgramView>,
+) -> HotkeysService {
+    let HotkeysSetup {
+        registrar,
+        presses,
+        file,
+        slot,
+    } = setup;
+    let publisher = publisher.clone();
+    let service = HotkeysService::start(
+        file,
+        registrar,
+        Arc::new(move |payload| publisher.publish(&ServerFrame::HotkeysState { payload })),
+    );
+    let _ = slot.set(service.clone());
+    let (session, director) = (session.clone(), director.cloned());
+    let listening = hotkeys::listen(presses, &service, program.clone(), move |scene| {
+        operator_scene(&session, director.as_ref(), scene, true)
+    });
+    if let Err(error) = listening {
+        tracing::error!(%error, "cannot start the hotkey press thread; a pressed hotkey does nothing");
+    }
+    service
+}
+
+/// The scene the operator picked. With a director, the pick goes through it: an accepted one turns
+/// it to manual or, with `keep_auto`, keeps or pauses `auto`, under the director's lock.
+fn operator_scene(
+    session: &Session,
+    director: Option<&bridge_director::Handle>,
+    scene: &SceneId,
+    keep_auto: bool,
+) -> Result<(), bridge_contract::ErrorPayload> {
+    let apply = || session.set_program_scene(scene.clone());
+    match director {
+        Some(director) => director.operator_scene(scene, keep_auto, apply),
+        None => apply(),
+    }
+}
+
+/// `capabilities.effects`: what Program Output draws, nothing without a renderer.
+fn drawn_effects(has_renderer: bool) -> Vec<String> {
+    let drawn: &[&str] = if has_renderer {
+        bridge_render::DRAWN_EFFECTS
+    } else {
+        &[]
+    };
+    drawn.iter().map(|&kind| kind.to_owned()).collect()
 }
 
 /// Whether Bridge advertises `recording`: Program is drawn (a renderer), `ffmpeg` is there with at
@@ -222,6 +328,14 @@ struct Render {
     setup: RendererSetup,
     /// Bridge controls films: `media.control` is wired to `sources`, and `media_control` is advertised.
     films: bool,
+    /// Where `preview.setScene` puts its scene, for the renderer alone. `None` with
+    /// `--no-scene-preview`: then `scene_preview` is not advertised.
+    scene_preview: Option<watch::Sender<Option<SceneId>>>,
+}
+
+/// The channel of the scene preview, unless the command line turns it off.
+fn scene_preview_channel(cli: &Cli) -> Option<watch::Sender<Option<SceneId>>> {
+    (!cli.no_scene_preview).then(|| watch::Sender::new(None))
 }
 
 /// Who sent a source report.
@@ -312,6 +426,8 @@ struct AudioSetup {
     monitor: bool,
     /// What system audio reports: the endpoint it captures when process loopback is not available.
     loopback: bridge_platform::LoopbackState,
+    /// Whether web pages have sound.
+    pages: PageSound,
     /// Decodes the clips of the overlay sounds. Set only when Bridge advertises `overlay_sounds`.
     clips: Option<Arc<AudioClips>>,
 }
@@ -322,9 +438,9 @@ struct AudioFiles {
     ffmpeg: Option<PathBuf>,
     /// `None` when the asset directory did not open.
     assets: Option<PathBuf>,
-    /// Where the sound of video layers goes: the mix registers its sinks here and the video
-    /// decoders of the renderer write to them.
-    sounds: VideoSounds,
+    /// Where the sound of films and web pages goes: the mix registers its sinks here, and the video
+    /// decoders of the renderer and the browser engine write to them.
+    sounds: VisualSounds,
 }
 
 impl AudioFiles {
@@ -333,7 +449,7 @@ impl AudioFiles {
         Self {
             ffmpeg,
             assets: store.map(|store| store.dir().to_owned()),
-            sounds: VideoSounds::default(),
+            sounds: VisualSounds::default(),
         }
     }
 }
@@ -360,7 +476,8 @@ impl AudioSetup {
     ///
     /// The program is the mix unless `--test-pattern` publishes a sine instead, and with a renderer
     /// or a simulated output, because without one `with_audio` is not wired. Then Bridge
-    /// advertises `audio_mix` and sends `audio.levels`, on Windows only, where devices open. It
+    /// advertises `audio_mix` and sends `audio.levels`, only where the platform opens audio
+    /// devices. It
     /// also advertises `system_audio`, and `audio_monitor` with the monitor, unless `--no-monitor`,
     /// and `overlay_sounds` when the asset store is open and `ffmpeg` is there. No output has to
     /// exist yet: one can be plugged in later.
@@ -374,7 +491,7 @@ impl AudioSetup {
         }
         // The sound of a video layer has no device: its decoder writes into the sink that the mix
         // registers here. Nothing asks for it until the mix has a video source (V4).
-        factory = Box::new(VideoSoundSessions::new(files.sounds.clone(), factory));
+        factory = Box::new(VisualSoundSessions::new(files.sounds.clone(), factory));
         if cli.av_sync_test {
             factory = Box::new(SyncTestAudio::new(factory));
             tracing::warn!("the camera and microphone moonbase:sync-test flash and beep together (--av-sync-test)");
@@ -390,10 +507,11 @@ impl AudioSetup {
             .ok()
             .map(Arc::new);
         let carries_mix = !cli.test_pattern && (cli.simulate_output || has_renderer);
-        let announce = cfg!(windows) && carries_mix && sessions.is_some();
+        let announce = capture_support().audio && carries_mix && sessions.is_some();
         let monitor = announce && !cli.no_monitor;
         if announce {
             features.push(FEATURE_AUDIO_MIX.to_owned());
+            features.push(FEATURE_MIXER_CONTROL.to_owned());
         }
         if monitor {
             features.push(FEATURE_AUDIO_MONITOR.to_owned());
@@ -426,6 +544,7 @@ impl AudioSetup {
             announce,
             monitor,
             loopback,
+            pages: PageSound::default(),
             clips,
         }
     }
@@ -454,6 +573,11 @@ struct App {
     modules: Option<bridge_modules::ModulesHandle>,
     /// The automatic scene choice. `None` when Bridge does not advertise `director`.
     director: Option<bridge_director::Handle>,
+    /// The global hotkeys. `None` when Bridge does not advertise `global_hotkeys`.
+    hotkeys: Option<HotkeysService>,
+    /// The scene of the scene preview, chosen among the connections. `None` when Bridge does not
+    /// advertise `scene_preview`.
+    scene_preview: Option<SceneChoice>,
     /// Dropping it stops the device polling thread.
     _devices: Option<DeviceWatcher>,
 }
@@ -545,7 +669,13 @@ impl Session {
         }
     }
 
-    #[cfg_attr(not(windows), allow(dead_code, reason = "only the Windows tray reads it"))]
+    fn live_mix(&self) -> watch::Receiver<LiveMix> {
+        match self {
+            Self::Simulated(app) => app.live_mix(),
+            Self::Ffmpeg(app) => app.live_mix(),
+        }
+    }
+
     fn recording(&self) -> watch::Receiver<RecordingState> {
         match self {
             Self::Simulated(app) => app.recording_state(),
@@ -573,16 +703,18 @@ impl App {
     #[expect(clippy::too_many_arguments, reason = "the parts `run` made, handed over once")]
     fn new(
         publisher: Publisher,
-        modules: Option<Installer>,
+        modules: ModulesSetup,
         choice: OutputChoice,
         render: Option<Render>,
         devices: Option<DeviceWatcher>,
         previews: Option<&Arc<Hub>>,
         meter: Option<Arc<PreviewMeter>>,
         audio: AudioSetup,
+        hotkeys: Option<HotkeysSetup>,
     ) -> Self {
         let clock: Clock = Arc::new(rfc3339_now);
-        let modules = modules.and_then(|installer| start_modules(installer, &publisher));
+        let on_air = Arc::clone(&modules.on_air);
+        let modules = start_modules(modules, &publisher);
         let device_list = devices.as_ref().map(DeviceWatcher::devices);
         let monitor_devices = device_list.clone();
         let (session, program, telemetry, benchmark, encoder_use, recorder_feed, folder) = match choice {
@@ -643,22 +775,42 @@ impl App {
             .clone()
             .and_then(|clips| spawn_overlay(&publisher, program.clone(), clips))
             .unzip();
-        let mixer = start_mixer(program.clone(), audio, audio_events, monitor, voices);
+        let counter = publisher.clone();
+        let attended = usage::spawn(usage::Inputs {
+            session: session.state(),
+            recording: session.recording(),
+            clients: Arc::new(move || counter.subscribers()),
+            bus: render.as_ref().map(|render| render.bus.clone()),
+            on_air,
+        });
+        let mixer = start_mixer(
+            program.clone(),
+            session.live_mix(),
+            audio,
+            audio_events,
+            monitor,
+            voices,
+            attended.clone(),
+        );
         let director = start_levels(announce, director_on, mixer.as_ref(), &session, &program, &publisher);
         // Without cameras there are no pictures, so the model would only load for nothing.
         let sources = render.as_ref().and_then(|r| r.sources.clone());
         let faces = sources
             .as_ref()
             .and_then(|_| director_faces(director.as_ref(), modules.as_ref()));
-        director_frames::start(director.as_ref(), sources, &program, faces);
+        director_frames::start(director.as_ref(), sources, &program, &attended, faces);
         set_overlay(&session, mixer.is_some(), desk);
         set_films(&session, render.as_ref());
+        let hotkeys = hotkeys.map(|setup| start_hotkeys(setup, &publisher, &session, director.as_ref(), &program));
         let renderer_view = program.clone();
+        let scene_preview = render.as_ref().and_then(|render| render.scene_preview.clone());
+        let preview_scene = scene_preview.as_ref().map(watch::Sender::subscribe);
         let renderer = render.and_then(|render| {
             let hooks = ProgramHooks {
                 events: Some(events),
                 rebuild: Some(Box::new(render.setup)),
-                delays: None,
+                preview_scene,
+                ..ProgramHooks::default()
             };
             ProgramRenderer::spawn_with(render.compositor, renderer_view, render.bus, hooks)
                 .inspect_err(|error| tracing::error!(%error, "cannot start the Program Output thread"))
@@ -687,6 +839,8 @@ impl App {
             _mixer: mixer,
             modules,
             director,
+            hotkeys,
+            scene_preview: scene_preview.map(SceneChoice::new),
             _devices: devices,
         }
     }
@@ -723,10 +877,35 @@ impl bridge_server::Application for App {
         if let Some(modules) = &self.modules {
             modules.repeat();
         }
+        if let Some(hotkeys) = &self.hotkeys {
+            hotkeys.repeat();
+        }
         if let Some(benchmark) = &self.benchmark {
             benchmark.repeat();
         }
         snapshot
+    }
+
+    async fn handle_from(
+        &self,
+        connection: ConnectionId,
+        command: bridge_contract::ClientFrame,
+    ) -> Result<(), bridge_contract::ErrorPayload> {
+        // The renderer's own. Only it may hear of the scene: the mixer follows Program alone.
+        // Without a preview the session answers `not_supported`.
+        if let bridge_contract::ClientFrame::PreviewSetScene { payload, .. } = &command
+            && let Some(preview) = &self.scene_preview
+        {
+            preview.set(connection, payload.scene_id.clone());
+            return Ok(());
+        }
+        self.handle(command).await
+    }
+
+    fn disconnected(&self, connection: ConnectionId) {
+        if let Some(preview) = &self.scene_preview {
+            preview.set(connection, None);
+        }
     }
 
     async fn handle(&self, command: bridge_contract::ClientFrame) -> Result<(), bridge_contract::ErrorPayload> {
@@ -737,22 +916,35 @@ impl bridge_server::Application for App {
         {
             return modules.install(&payload.id);
         }
-        // The director first: `director.setMode` is Bridge's own, and an accepted `program.setScene`
+        if let bridge_contract::ClientFrame::DirectorModulesChoose { payload, .. } = &command
+            && let Some(modules) = &self.modules
+        {
+            return modules.choose(&payload.id, payload.version.as_deref());
+        }
+        // Bridge's own keys. Without them the session answers `not_supported`.
+        if let bridge_contract::ClientFrame::HotkeysSet { payload, .. } = &command
+            && let Some(hotkeys) = &self.hotkeys
+        {
+            return hotkeys.set(payload);
+        }
+        // The director first: `director.setMode` and `director.pause` are Bridge's own, and an accepted `program.setScene`
         // from Studio turns the director to manual (or, with `keepAuto`, keeps or pauses `auto`)
         // under the director's lock. Without the director both go on to the session as before
-        // (`director.setMode` is `not_supported`).
+        // (`director.setMode` and `director.pause` are `not_supported`).
         if let bridge_contract::ClientFrame::DirectorSetMode { payload, .. } = &command
             && let Some(director) = &self.director
         {
             return director.set_mode(payload.mode);
         }
+        if let bridge_contract::ClientFrame::DirectorPause { .. } = &command
+            && let Some(director) = &self.director
+        {
+            return director.pause();
+        }
         if let bridge_contract::ClientFrame::ProgramSetScene { payload, .. } = &command
             && let Some(director) = &self.director
         {
-            let scene = payload.scene_id.clone();
-            return director.operator_scene(&payload.scene_id, payload.keep_auto, || {
-                self.session.set_program_scene(scene)
-            });
+            return operator_scene(&self.session, Some(director), &payload.scene_id, payload.keep_auto);
         }
         // Bridge's own folder, nothing from the command. Without the feature the session answers
         // `not_supported`.
@@ -826,13 +1018,16 @@ fn start_director(
 /// session, whatever the document says.
 fn start_mixer(
     view: watch::Receiver<ProgramView>,
+    live: watch::Receiver<LiveMix>,
     audio: AudioSetup,
     events: mpsc::UnboundedSender<AudioSourceEvent>,
     monitor: Option<MonitorConfig>,
     voices: Option<VoiceBank>,
+    attended: watch::Receiver<bool>,
 ) -> Option<Mixer> {
     Mixer::spawn(MixerConfig {
         view,
+        live,
         sessions: audio.sessions?,
         pcm: audio.pcm,
         record: Some(audio.record),
@@ -841,6 +1036,8 @@ fn start_mixer(
         monitor,
         loopback: audio.loopback.clone(),
         voices,
+        pages: audio.pages.clone(),
+        attended: Some(attended),
     })
     .inspect_err(|error| tracing::error!(%error, "cannot start the mixer; the program mix stays silent"))
     .ok()
@@ -923,14 +1120,20 @@ fn open_renderer(
     cli: &Cli,
     assets: Option<AssetDir>,
     ffmpeg: Option<PathBuf>,
-    sounds: &VideoSounds,
+    sounds: &VisualSounds,
+    browser: Option<(&bridge_platform::BrowserSettings, &BrowserEngineSlot)>,
 ) -> Option<(Render, RendererInfo)> {
     let (assets_open, decoder_found) = (assets.is_some(), ffmpeg.is_some());
     let slot = GpuShareSlot::resetting();
     let tick_hint = Arc::new(TickHint::new());
-    let browser = browser_settings(cli);
-    let mut sessions = match &browser {
-        Some(settings) => bridge_platform::system_sessions_with_browser(slot.clone(), settings.clone()),
+    let mut sessions = match browser {
+        Some((settings, _)) => {
+            let settings = bridge_platform::BrowserSettings {
+                sounds: sounds.clone(),
+                ..settings.clone()
+            };
+            bridge_platform::system_sessions_with_browser(slot.clone(), settings)
+        }
         None => bridge_platform::system_sessions_with(slot.clone()),
     };
     if cli.av_sync_test {
@@ -952,7 +1155,7 @@ fn open_renderer(
         }
     };
     if let Some(sources) = &sources {
-        // The mix subscribes to the film it plays, so it decodes while the renderer sleeps.
+        // The mix subscribes to the film or the page it plays, so it runs while the renderer sleeps.
         sounds.set_pictures(sources);
     }
     let mut setup = RendererSetup::new(cli.gpu.clone(), cli.capture_path == CapturePathChoice::Auto);
@@ -960,9 +1163,9 @@ fn open_renderer(
     setup.sources.clone_from(&sources);
     setup.share = Some(slot);
     setup.tick_hint = Some(tick_hint);
-    setup.browser_engine = browser.map(|settings| bridge_render::BrowserEngine {
-        bridge_port: settings.bridge_port,
-    });
+    if let Some((_, engine)) = browser {
+        setup.browser_engine = Arc::clone(engine);
+    }
     // The loop resizes to the loaded profile; this is only the first target.
     match setup.open(Size::new(1920.0, 1080.0), SoftwareAdapter::Allow) {
         Ok(compositor) => {
@@ -975,6 +1178,7 @@ fn open_renderer(
                 sources,
                 setup,
                 films,
+                scene_preview: scene_preview_channel(cli),
             };
             Some((render, info))
         }
@@ -983,22 +1187,6 @@ fn open_renderer(
             None
         }
     }
-}
-
-/// The browser engine's settings, or `None` when the `WebView2` runtime is not installed (or no data
-/// folder can be found). Without them a browser source is reported once as `unsupported`.
-fn browser_settings(cli: &Cli) -> Option<bridge_platform::BrowserSettings> {
-    if !bridge_platform::browser_runtime_installed() {
-        tracing::info!("no WebView2 runtime; browser sources are unsupported");
-        return None;
-    }
-    let data_folder = logging::browser_data_dir(cli.port)
-        .inspect_err(|error| tracing::warn!(%error, "no folder for the browser; browser sources are unsupported"))
-        .ok()?;
-    Some(bridge_platform::BrowserSettings {
-        data_folder,
-        bridge_port: cli.port,
-    })
 }
 
 /// The asset directory as the renderer reads it.
@@ -1051,41 +1239,102 @@ fn open_folders(cli: &Cli) -> Result<(PathBuf, PathBuf, Option<Arc<AssetStore>>)
     Ok((asset_dir, recording_dir, assets))
 }
 
-/// The installer of the downloadable packages, when this platform has one and the folder opens.
+/// The installers of the packages, and the versions of the browser engine where it is one of them.
+type OpenModules = (Vec<Installer>, Option<bridge_modules::Versions>);
+
+/// The installers of the downloadable packages, when this platform has any and the folder opens.
 /// The check of the files on disk and the thread are started later, in [`App::new`], where the
 /// publisher exists.
-fn open_modules(dir: &Path) -> Option<Installer> {
+fn open_modules(dir: &Path) -> OpenModules {
     #[cfg(target_arch = "x86_64")]
     {
-        let fetcher = Arc::new(bridge_modules::HttpsFetcher::new(env!("CARGO_PKG_VERSION")));
-        open_modules_with(dir, fetcher)
+        let fetcher: Arc<dyn bridge_modules::Fetcher> =
+            Arc::new(bridge_modules::HttpsFetcher::new(env!("CARGO_PKG_VERSION")));
+        open_modules_with(dir, &fetcher)
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = dir;
-        None
+        OpenModules::default()
     }
 }
 
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-fn open_modules_with(dir: &Path, fetcher: Arc<dyn bridge_modules::Fetcher>) -> Option<Installer> {
-    let platform = bridge_modules::Platform::current()?;
-    Installer::open(dir.to_path_buf(), bridge_modules::face_package(platform), fetcher)
+fn open_modules_with(dir: &Path, fetcher: &Arc<dyn bridge_modules::Fetcher>) -> OpenModules {
+    let Some(platform) = bridge_modules::Platform::current() else {
+        return OpenModules::default();
+    };
+    bridge_modules::open_packages(dir, platform, env!("CARGO_PKG_VERSION"), fetcher)
         .inspect_err(|error| {
             tracing::error!(%error, dir = %dir.display(), "cannot open the modules folder; packages are off");
         })
-        .ok()
+        .unwrap_or_default()
 }
 
-/// The installer of the packages and the folder it uses. Adds `director_modules` to the features
-/// when the packages work. Independent of the director: it also runs without the mixer.
-fn announce_modules(cli: &Cli, features: &mut Vec<String>) -> Result<(Option<Installer>, PathBuf)> {
+/// The downloadable packages before the server runs.
+struct ModulesSetup {
+    dir: PathBuf,
+    /// Empty when there are none.
+    installers: Vec<Installer>,
+    /// The versions of the browser engine, where it is a package.
+    versions: Option<Box<bridge_modules::Versions>>,
+    /// Whether the engine may update by itself.
+    update: bool,
+    /// Set while a stream or a recording runs.
+    on_air: Arc<AtomicBool>,
+    /// The browser engine, where it is one of them and there is a renderer to draw pages.
+    browser: Option<browser_engine::Waiting>,
+}
+
+/// The installers of the packages and the folder they use.
+fn modules_setup(cli: &Cli) -> Result<ModulesSetup> {
     let dir = cli.modules_dir.clone().map_or_else(logging::default_modules_dir, Ok)?;
-    let installer = open_modules(&dir);
-    if installer.is_some() {
-        features.push(FEATURE_DIRECTOR_MODULES.to_owned());
+    let (installers, versions) = open_modules(&dir);
+    let engine = installers
+        .iter()
+        .find(|installer| installer.package().id == bridge_contract::director_module::BROWSER)
+        .map(Installer::target);
+    let browser = browser_engine::settings(cli, engine).map(|settings| {
+        let (slot, sound) = browser_engine::slots(&settings, &installers);
+        browser_engine::Waiting {
+            settings,
+            slot,
+            sound,
+            mixed: false,
+            late: LateFeatures::default(),
+        }
+    });
+    Ok(ModulesSetup {
+        dir,
+        installers,
+        versions: versions.map(Box::new),
+        update: !cli.no_update_check,
+        on_air: Arc::default(),
+        browser,
+    })
+}
+
+impl ModulesSetup {
+    /// Adds `director_modules` when there are packages. Independent of the director: it is also there
+    /// without the mixer.
+    fn announce(&self, features: &mut Vec<String>) {
+        if !self.installers.is_empty() {
+            features.push(FEATURE_DIRECTOR_MODULES.to_owned());
+        }
     }
-    Ok((installer, dir))
+
+    /// Gives the sound of web pages to the mix, and adds `browser_audio` when Bridge advertises the mix
+    /// and the engine is there. An engine that comes later adds it then.
+    fn mix_pages(&mut self, audio: &mut AudioSetup, features: &mut Vec<String>) {
+        let Some(browser) = &mut self.browser else {
+            return;
+        };
+        audio.pages = browser.sound.clone();
+        browser.mixed = audio.announce;
+        if browser.mixed && browser.sound.port().is_some() {
+            features.push(FEATURE_BROWSER_AUDIO.to_owned());
+        }
+    }
 }
 
 /// The face model thread, when Bridge has the director and the packages.
@@ -1102,16 +1351,32 @@ fn director_faces(
 /// Starts the modules thread. A failure turns the packages off: the command then lands in the
 /// session, which answers `not_supported`. The feature was announced by then (a thread that cannot
 /// start is rare, and it is logged).
-fn start_modules(installer: Installer, publisher: &Publisher) -> Option<bridge_modules::ModulesHandle> {
+fn start_modules(setup: ModulesSetup, publisher: &Publisher) -> Option<bridge_modules::ModulesHandle> {
+    if setup.installers.is_empty() {
+        return None;
+    }
     let publisher = publisher.clone();
     let publish: bridge_modules::PublishModules = Arc::new(move |payload| {
         publisher.publish(&bridge_contract::ServerFrame::DirectorModulesState {
             payload: payload.clone(),
         });
     });
-    bridge_modules::spawn(installer, publish)
+    let engine = setup
+        .versions
+        .zip(setup.browser.as_ref())
+        .and_then(|(versions, browser)| {
+            let on_air = setup.on_air;
+            let busy = Arc::new(move || on_air.load(Ordering::Relaxed));
+            let trial = browser_engine::trial(browser.settings.clone())?;
+            Some((*versions, bridge_modules::EngineUpdates::new(setup.update, busy, trial)))
+        });
+    let modules = bridge_modules::spawn_with(setup.installers, engine, publish)
         .inspect_err(|error| tracing::error!(%error, "cannot start the modules thread; packages are off"))
-        .ok()
+        .ok();
+    if let Some(browser) = setup.browser {
+        browser_engine::follow(browser, modules.clone());
+    }
+    modules
 }
 
 /// The output Bridge runs, the encoders that work with it, and what finishes their files at exit.
@@ -1141,6 +1406,9 @@ async fn choose_output(
             recorder_trigger: None,
             benchmark: None,
         };
+    }
+    if let Some(node) = &cli.vaapi_device {
+        bridge_encoder::force_vaapi_device(node.clone());
     }
     let (ffmpeg, working) = discover_ffmpeg(cli.ffmpeg.as_ref()).await;
     let (stream_trigger, shutdown) = shutdown_pair();
@@ -1198,8 +1466,15 @@ async fn choose_output(
     }
 }
 
+fn main() -> Result<()> {
+    // Before the runtime starts its threads.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    arenas::limit();
+    start()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn start() -> Result<()> {
     let cli = Cli::parse();
     let log_dir = cli.log_dir.clone().map_or_else(logging::default_log_dir, Ok)?;
     let _log_guard = logging::init(&log_dir, &cli.log_filter)?;
@@ -1234,6 +1509,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+#[expect(clippy::too_many_lines, reason = "the start and the end of Bridge, in order")]
 async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot: &SessionSlot) -> Result<Exit> {
     let origins = cli.origins.len();
     let simulate = cli.simulate_output;
@@ -1243,13 +1519,34 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
     // Video files need it even when nothing is streamed. `discover_ffmpeg` says when it is missing.
     let decoder = bridge_encoder::locate(cli.ffmpeg.as_deref());
     let audio_files = AudioFiles::new(decoder.clone(), assets.as_deref());
-    let (render, renderer_info) = open_renderer(&cli, asset_dir_for_render, decoder, &audio_files.sounds).unzip();
+    // Before the renderer and the features: both ask capture what this system can do.
+    match logging::default_state_dir() {
+        Ok(dir) => bridge_platform::configure_state_dir(dir),
+        Err(error) => tracing::warn!(%error, "picked screens are not kept after a restart"),
+    }
+    let mut modules = modules_setup(&cli)?;
+    let browser = modules
+        .browser
+        .as_ref()
+        .map(|browser| (&browser.settings, &browser.slot));
+    let (render, renderer_info) =
+        open_renderer(&cli, asset_dir_for_render, decoder, &audio_files.sounds, browser).unzip();
+    if render.is_none() {
+        // Nothing to draw a page on, so an engine that comes later turns nothing on.
+        modules.browser = None;
+    }
 
+    if !cli.no_hotkeys {
+        // Beside the portal questions below, not after them.
+        bridge_platform::begin_hotkeys_probe();
+    }
     let (mut features, preview) = preview_and_features(render.as_ref(), assets.is_some());
+    let scene_preview = scene_preview_source(render.as_ref(), &mut features);
     let meter = Arc::default();
     let hub = source_preview_hub(render.as_ref(), cli.max_previews, &mut features);
     let source_previews = hub.as_ref().map(|hub| Hub::source(hub, &meter));
-    let audio = AudioSetup::new(&cli, render.is_some(), &mut features, audio_files);
+    let mut audio = AudioSetup::new(&cli, render.is_some(), &mut features, audio_files);
+    modules.mix_pages(&mut audio, &mut features);
     let Chosen {
         output: choice,
         encoders,
@@ -1258,7 +1555,14 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
         benchmark,
     } = choose_output(&cli, render.as_ref(), &audio, &recording_dir, &mut features).await;
 
-    let (modules, modules_dir) = announce_modules(&cli, &mut features)?;
+    modules.announce(&mut features);
+    let modules_dir = modules.dir.clone();
+    let late_features = modules
+        .browser
+        .as_ref()
+        .map_or_else(LateFeatures::default, |browser| browser.late.clone());
+    let hotkeys = open_hotkeys(&cli, &mut features)?;
+    let hotkeys_slot = hotkeys.as_ref().map(|setup| Arc::clone(&setup.slot));
 
     let devices = DeviceWatcher::spawn(bridge_platform::system_backend(), bridge_platform::POLL_INTERVAL)
         .inspect_err(|error| tracing::error!(%error, "cannot start the device list; Studio sees no devices"))
@@ -1272,14 +1576,17 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
             bridge_version: env!("CARGO_PKG_VERSION").to_owned(),
             assets: assets.clone(),
             preview,
+            scene_preview,
             source_previews,
             capabilities: Capabilities {
                 device_platform: bridge_platform::device_platform(),
                 encoders: encoders.clone(),
                 features,
                 project_format_versions: bridge_project::SUPPORTED_FORMAT_VERSIONS.to_vec(),
+                effects: drawn_effects(renderer_info.is_some()),
                 renderer: renderer_info.clone(),
             },
+            late_features,
         },
         move |publisher| {
             let app = App::new(
@@ -1291,6 +1598,7 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
                 hub.as_ref(),
                 Some(meter),
                 audio,
+                hotkeys,
             );
             *session_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(app.session.clone());
             app
@@ -1324,10 +1632,12 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
     let reason: Arc<OnceLock<Exit>> = Arc::default();
     let why = Arc::clone(&reason);
     let tray_exit = desktop.map(desktop::Desktop::exit_watch);
-    server
-        .serve(wait_for_stop(tray_exit, why))
-        .await
-        .context("http server failed")?;
+    let outcome = server.serve(wait_for_stop(tray_exit, why)).await;
+    // First, and also after a failure: a Bridge started next must find the keys free.
+    if let Some(hotkeys) = hotkeys_slot.as_ref().and_then(|slot| slot.get()) {
+        hotkeys.close();
+    }
+    outcome.context("http server failed")?;
     let exit = reason.get().copied().unwrap_or(Exit::Quit);
     if let Some(desktop) = desktop {
         desktop.stopping();
@@ -1383,24 +1693,35 @@ async fn wind_down(
     );
 }
 
-/// Serves the platform's devices and, where windows are captured, its window list to Studio.
+/// Serves the platform's devices, where windows are captured its window list, and where the system
+/// has its own dialog the picker to Studio.
 fn wire<O: Output>(app: SessionApp<O>, devices: Option<watch::Receiver<Vec<Device>>>) -> SessionApp<O> {
     let app = match devices {
         Some(list) => app.with_devices(list),
         None => app,
     };
-    if cfg!(windows) {
+    let app = if capture_support().window {
         app.with_windows(Arc::new(bridge_platform::list_windows))
     } else {
         app
+    };
+    match bridge_platform::screen_picker() {
+        Some(picker) => app.with_screen_picker(picker),
+        None => app,
     }
 }
 
-/// Source previews, where sources are captured (Windows with a renderer).
+/// Whether there is a captured source a preview can show.
+const fn previews_supported(support: CaptureSupport) -> bool {
+    support.screen || support.window || support.camera
+}
+
+/// Source previews, where sources are captured (with a renderer).
 fn source_preview_hub(render: Option<&Render>, max: usize, features: &mut Vec<String>) -> Option<Arc<Hub>> {
     let manager = render?.sources.clone()?;
-    let hub = cfg!(windows).then(|| Arc::new(Hub::new(manager, max)))?;
+    let hub = previews_supported(capture_support()).then(|| Arc::new(Hub::new(manager, max)))?;
     features.push(FEATURE_SOURCE_PREVIEW.to_owned());
+    features.push(FEATURE_SOURCE_STILL.to_owned());
     Some(hub)
 }
 
@@ -1420,15 +1741,37 @@ fn preview_and_features(render: Option<&Render>, assets: bool) -> (Vec<String>, 
     if render.is_some_and(|render| render.films) {
         features.push(FEATURE_MEDIA_CONTROL.to_owned());
     }
-    if render.is_some() && cfg!(windows) {
-        features.push(FEATURE_SCREEN_CAPTURE.to_owned());
-        features.push(FEATURE_WINDOW_CAPTURE.to_owned());
-        features.push(FEATURE_CAMERA_CAPTURE.to_owned());
+    if render.is_some() {
+        capture_features(capture_support(), &mut features);
     }
-    if render.is_some_and(|render| render.setup.browser_engine.is_some()) {
+    if render.is_some_and(|render| render.setup.browser_engine.get().is_some()) {
         features.push(FEATURE_BROWSER_SOURCE.to_owned());
     }
     (features, preview)
+}
+
+/// The feature of each kind of source this platform captures.
+fn capture_features(support: CaptureSupport, features: &mut Vec<String>) {
+    let kinds = [
+        (support.screen, FEATURE_SCREEN_CAPTURE),
+        (support.window, FEATURE_WINDOW_CAPTURE),
+        (support.pick, FEATURE_SCREEN_PICK),
+        (support.camera, FEATURE_CAMERA_CAPTURE),
+    ];
+    features.extend(
+        kinds
+            .into_iter()
+            .filter(|(supported, _)| *supported)
+            .map(|(_, name)| name.to_owned()),
+    );
+}
+
+/// `GET /preview.mjpeg`, and its `scene_preview` feature: with a renderer, unless
+/// `--no-scene-preview`.
+fn scene_preview_source(render: Option<&Render>, features: &mut Vec<String>) -> Option<PreviewSource> {
+    let render = render.filter(|render| render.scene_preview.is_some())?;
+    features.push(FEATURE_SCENE_PREVIEW.to_owned());
+    Some(PreviewSource(Arc::new(LiveScenePreview(render.bus.clone()))))
 }
 
 /// `GET /program.mjpeg` reading the renderer's preview frames.
@@ -1437,6 +1780,15 @@ struct LivePreview(FrameBus);
 impl ProgramPreview for LivePreview {
     fn watch(&self, width: u32) -> Box<dyn PreviewWatch> {
         Box::new(LiveWatch(self.0.open_preview(width)))
+    }
+}
+
+/// `GET /preview.mjpeg` reading the pictures of the previewed scene.
+struct LiveScenePreview(FrameBus);
+
+impl ProgramPreview for LiveScenePreview {
+    fn watch(&self, width: u32) -> Box<dyn PreviewWatch> {
+        Box::new(LiveWatch(self.0.open_scene_preview(width)))
     }
 }
 
@@ -1453,6 +1805,12 @@ impl PreviewWatch for LiveWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drawn_effects_are_listed_only_with_a_renderer() {
+        assert_eq!(drawn_effects(true), bridge_render::DRAWN_EFFECTS);
+        assert!(drawn_effects(false).is_empty());
+    }
 
     fn encoder(id: &str) -> EncoderInfo {
         bridge_encoder::info(bridge_encoder::spec(id).expect("known encoder"))
@@ -1553,7 +1911,7 @@ mod tests {
     #[test]
     fn asking_for_the_recorder_makes_no_folder() {
         let root = std::env::temp_dir().join(format!("moonbase-no-folder-{}", std::process::id()));
-        let dir = root.join("Videos").join("MoonBase");
+        let dir = root.join("Videos").join("Moonbase");
         let mut features = Vec::new();
         let path = PathBuf::from("ffmpeg");
         let record = PcmBus::new();
@@ -1603,15 +1961,23 @@ mod tests {
             sources: None,
             setup: RendererSetup::new(None, false),
             films: false,
+            scene_preview: None,
         };
         assert!(has(&preview_and_features(Some(&render), false).0));
     }
 
     #[test]
-    fn browser_source_needs_a_renderer_and_the_runtime() {
-        let has = |features: &[String]| features.iter().any(|name| name == FEATURE_BROWSER_SOURCE);
-        // No renderer: nothing to draw a page on.
-        assert!(!has(&preview_and_features(None, true).0));
+    fn scene_preview_is_announced_with_a_renderer_and_not_with_no_scene_preview() {
+        let announced = |render: Option<&Render>| {
+            let mut features = Vec::new();
+            let source = scene_preview_source(render, &mut features);
+            assert_eq!(source.is_some(), features == [FEATURE_SCENE_PREVIEW]);
+            source.is_some()
+        };
+        assert!(!announced(None));
+        let channel = |arguments: &[&str]| scene_preview_channel(&Cli::try_parse_from(arguments).unwrap());
+        assert!(channel(&["moonbase-bridge"]).is_some());
+        assert!(channel(&["moonbase-bridge", "--no-scene-preview"]).is_none());
         let Ok(gpu) = bridge_render::Gpu::new() else {
             return;
         };
@@ -1621,10 +1987,36 @@ mod tests {
             sources: None,
             setup: RendererSetup::new(None, false),
             films: false,
+            scene_preview: channel(&["moonbase-bridge"]),
         };
-        // A renderer, but no engine (no WebView2 runtime): the feature stays off.
+        assert!(announced(Some(&render)));
+        render.scene_preview = channel(&["moonbase-bridge", "--no-scene-preview"]);
+        assert!(!announced(Some(&render)));
+    }
+
+    #[test]
+    fn browser_source_needs_a_renderer_and_the_engine() {
+        let has = |features: &[String]| features.iter().any(|name| name == FEATURE_BROWSER_SOURCE);
+        // No renderer: nothing to draw a page on.
+        assert!(!has(&preview_and_features(None, true).0));
+        let Ok(gpu) = bridge_render::Gpu::new() else {
+            return;
+        };
+        let render = Render {
+            compositor: Compositor::new(gpu, bridge_render::Size::new(200.0, 100.0)),
+            bus: FrameBus::new(),
+            sources: None,
+            setup: RendererSetup::new(None, false),
+            films: false,
+            scene_preview: None,
+        };
+        // A renderer, but no engine (no WebView2 runtime, or its package is not there): off.
         assert!(!has(&preview_and_features(Some(&render), true).0));
-        render.setup.browser_engine = Some(bridge_render::BrowserEngine { bridge_port: 9473 });
+        render
+            .setup
+            .browser_engine
+            .set(bridge_render::BrowserEngine { bridge_port: 9473 })
+            .unwrap();
         assert!(has(&preview_and_features(Some(&render), true).0));
     }
 
@@ -1632,29 +2024,56 @@ mod tests {
         AudioFiles {
             ffmpeg: ffmpeg.then(|| PathBuf::from("ffmpeg")),
             assets: assets.then(|| PathBuf::from("assets")),
-            sounds: VideoSounds::default(),
+            sounds: VisualSounds::default(),
         }
     }
 
     #[test]
+    fn each_capture_feature_and_the_previews_follow_the_platform() {
+        let none = CaptureSupport::default();
+        let advertised = |support| {
+            let mut features = Vec::new();
+            capture_features(support, &mut features);
+            features
+        };
+        assert_eq!(advertised(none), Vec::<String>::new());
+        assert!(!previews_supported(CaptureSupport {
+            audio: true,
+            pick: true,
+            ..none
+        }));
+        for (support, name) in [
+            (CaptureSupport { screen: true, ..none }, FEATURE_SCREEN_CAPTURE),
+            (CaptureSupport { window: true, ..none }, FEATURE_WINDOW_CAPTURE),
+            (CaptureSupport { camera: true, ..none }, FEATURE_CAMERA_CAPTURE),
+        ] {
+            assert_eq!(advertised(support), [name]);
+            assert!(previews_supported(support), "{name}");
+        }
+        // The dialog is not a source: without a screen or a window there is nothing to show.
+        let pick = CaptureSupport { pick: true, ..none };
+        assert_eq!(advertised(pick), [FEATURE_SCREEN_PICK]);
+    }
+
+    #[test]
     fn system_audio_is_advertised_with_the_mix_even_without_the_monitor() {
-        let windows = cfg!(windows);
+        let audio = capture_support().audio;
         let both = advertised(&["moonbase-bridge", "--simulate-output"]);
-        assert_eq!(both.iter().any(|name| name == FEATURE_AUDIO_MIX), windows);
-        assert_eq!(both.iter().any(|name| name == FEATURE_AUDIO_MONITOR), windows);
-        assert_eq!(both.iter().any(|name| name == FEATURE_SYSTEM_AUDIO), windows);
+        assert_eq!(both.iter().any(|name| name == FEATURE_AUDIO_MIX), audio);
+        assert_eq!(both.iter().any(|name| name == FEATURE_AUDIO_MONITOR), audio);
+        assert_eq!(both.iter().any(|name| name == FEATURE_SYSTEM_AUDIO), audio);
         let silent = advertised(&["moonbase-bridge", "--simulate-output", "--no-monitor"]);
         assert!(!silent.iter().any(|name| name == FEATURE_AUDIO_MONITOR));
-        assert_eq!(silent.iter().any(|name| name == FEATURE_SYSTEM_AUDIO), windows);
+        assert_eq!(silent.iter().any(|name| name == FEATURE_SYSTEM_AUDIO), audio);
     }
 
     #[test]
     fn director_is_announced_with_audio_mix_only() {
         assert!(director_announced(true));
         assert!(!director_announced(false));
-        let windows = cfg!(windows);
+        let audio = capture_support().audio;
         let features = advertised(&["moonbase-bridge", "--simulate-output"]);
-        assert_eq!(features.iter().any(|name| name == FEATURE_DIRECTOR), windows);
+        assert_eq!(features.iter().any(|name| name == FEATURE_DIRECTOR), audio);
         assert_eq!(
             features.iter().any(|name| name == FEATURE_DIRECTOR),
             features.iter().any(|name| name == FEATURE_AUDIO_MIX)
@@ -1696,7 +2115,7 @@ mod tests {
             let features = advertised_with(&simulate, files(ffmpeg, assets));
             assert_eq!(
                 has(&features),
-                cfg!(windows) && ffmpeg && assets,
+                capture_support().audio && ffmpeg && assets,
                 "ffmpeg {ffmpeg}, assets {assets}"
             );
         }
@@ -1738,7 +2157,7 @@ mod tests {
             let _audio = AudioSetup::new(&cli, true, &mut features, files(ffmpeg, assets));
             assert_eq!(
                 has(&features),
-                cfg!(windows) && ffmpeg && assets,
+                capture_support().audio && ffmpeg && assets,
                 "ffmpeg {ffmpeg}, assets {assets}"
             );
         }
@@ -1764,13 +2183,38 @@ mod tests {
     #[test]
     fn director_modules_is_announced_only_on_supported_platforms() {
         let dir = tempfile::tempdir().unwrap();
-        let installer = open_modules_with(&dir.path().join("modules"), Arc::new(NoFetch));
-        assert_eq!(installer.is_some(), bridge_modules::Platform::current().is_some());
+        let no_fetch: Arc<dyn bridge_modules::Fetcher> = Arc::new(NoFetch);
+        let (installers, versions) = open_modules_with(&dir.path().join("modules"), &no_fetch);
+        assert_eq!(
+            versions.is_some(),
+            cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        );
+        assert_eq!(!installers.is_empty(), bridge_modules::Platform::current().is_some());
 
         // A file where the folder should be: the packages are off.
         let file = dir.path().join("not-a-folder");
         std::fs::write(&file, b"x").unwrap();
-        assert!(open_modules_with(&file, Arc::new(NoFetch)).is_none());
+        assert_eq!(open_modules_with(&file, &no_fetch).0.len(), 0);
+    }
+
+    /// Where keys can be registered this starts the hotkey thread; it registers nothing.
+    #[test]
+    fn global_hotkeys_is_announced_where_keys_can_be_registered_and_not_with_no_hotkeys() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hotkeys.json");
+        let open = |extra: &[&str]| {
+            let base = ["moonbase-bridge", "--hotkeys-file", file.to_str().unwrap()];
+            let cli = Cli::try_parse_from(base.iter().chain(extra)).unwrap();
+            let mut features = Vec::new();
+            let setup = open_hotkeys(&cli, &mut features).unwrap();
+            (setup.is_some(), features)
+        };
+        let (started, features) = open(&[]);
+        // Linux can where the desktop has the portal: not in CI, but on a developer's computer.
+        let can = bridge_platform::can_register_hotkeys();
+        assert_eq!(started, can);
+        assert_eq!(features.iter().any(|f| f == FEATURE_GLOBAL_HOTKEYS), can);
+        assert_eq!(open(&["--no-hotkeys"]), (false, Vec::new()));
     }
 
     #[test]
@@ -1779,10 +2223,11 @@ mod tests {
         let modules = dir.path().join("modules");
         let cli = Cli::try_parse_from(["moonbase-bridge", "--modules-dir", modules.to_str().unwrap()]).unwrap();
         let mut features = Vec::new();
-        let (installer, used) = announce_modules(&cli, &mut features).unwrap();
-        assert_eq!(used, modules);
+        let setup = modules_setup(&cli).unwrap();
+        setup.announce(&mut features);
+        assert_eq!(setup.dir, modules);
         let announced = features.iter().any(|f| f == FEATURE_DIRECTOR_MODULES);
-        assert_eq!(announced, installer.is_some());
+        assert_eq!(announced, !setup.installers.is_empty());
         assert_eq!(announced, bridge_modules::Platform::current().is_some());
     }
 }

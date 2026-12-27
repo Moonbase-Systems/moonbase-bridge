@@ -1,6 +1,6 @@
 [package]
 name = "bridge-render"
-description = "Program Output of MoonBase Bridge: scene layout and the GPU compositor"
+description = "Program Output of Moonbase Bridge: scene layout and the GPU compositor"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

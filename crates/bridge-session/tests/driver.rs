@@ -9,13 +9,14 @@ use std::time::Duration;
 use bridge_contract::{
     CONTRACT_VERSION, Capabilities, ClientFrame, ClientHello, ClientInfo, DevicePlatform, DevicesList, Empty,
     ErrorCode, MediaAction, MediaControl, MediaFilm, MediaFilmState, OverlayVoiceGain, OverlayVoiceStart,
-    OverlayVoiceStop, ProgramSetScene, ProjectBlob, ProjectUpdate, RecordingState, RtmpState, SceneId, ServerFrame,
-    SessionLoad, SessionState, WindowInfo,
+    OverlayVoiceStop, ProgramSetScene, ProjectBlob, ProjectUpdate, RecordingState, RtmpState, SceneId, ScreenPick,
+    ScreenPickOutcome, ScreenPickTarget, ServerFrame, SessionLoad, SessionState, WindowInfo, source_error_code,
 };
+use bridge_platform::{LiveError, PickError, PickTarget, PickedScreen, ScreenPicker};
 use bridge_server::{Config, Server};
 use bridge_session::{
-    Clock, Films, NoOutput, OverlayVoices, ProgramView, RecorderCommand, RecorderEvent, RecorderReporter, SessionApp,
-    SimulatedOutput, VoiceRequest,
+    Clock, Films, LiveMix, NoOutput, OverlayVoices, ProgramView, RecorderCommand, RecorderEvent, RecorderReporter,
+    SessionApp, SimulatedOutput, VoiceRequest,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -53,6 +54,8 @@ struct Running {
     addr: std::net::SocketAddr,
     stop: Option<oneshot::Sender<()>>,
     program: Option<watch::Receiver<ProgramView>>,
+    /// What the mixer would read.
+    live_mix: Option<watch::Receiver<LiveMix>>,
 }
 
 impl Drop for Running {
@@ -70,13 +73,16 @@ fn config() -> Config {
         bridge_version: "0.0.0".to_owned(),
         assets: None,
         preview: None,
+        scene_preview: None,
         source_previews: None,
+        late_features: bridge_server::LateFeatures::default(),
         capabilities: Capabilities {
             device_platform: DevicePlatform::None,
             encoders: Vec::new(),
             features: Vec::new(),
             project_format_versions: vec![4],
             renderer: None,
+            effects: Vec::new(),
         },
     }
 }
@@ -124,7 +130,17 @@ async fn start_with(simulate: bool, overlay: Option<Arc<Recorder>>) -> Running {
 }
 
 async fn start_all(simulate: bool, overlay: Option<Arc<Recorder>>, films: Option<Arc<FakeFilms>>) -> Running {
+    start_mixing(simulate, overlay, films, false).await
+}
+
+async fn start_mixing(
+    simulate: bool,
+    overlay: Option<Arc<Recorder>>,
+    films: Option<Arc<FakeFilms>>,
+    mixing: bool,
+) -> Running {
     let mut program = None;
+    let mut live_mix = None;
     let (server, _) = if simulate {
         let (server, publisher) = Server::bind(config(), |publisher| {
             let app = SessionApp::new(publisher, test_clock(), |reporter| {
@@ -137,6 +153,7 @@ async fn start_all(simulate: bool, overlay: Option<Arc<Recorder>>, films: Option
                 app.set_films(films);
             }
             program = Some(app.program());
+            live_mix = mixing.then(|| app.live_mix());
             app
         })
         .await
@@ -162,6 +179,7 @@ async fn start_all(simulate: bool, overlay: Option<Arc<Recorder>>, films: Option
         addr,
         stop: Some(stop),
         program,
+        live_mix,
     }
 }
 
@@ -669,6 +687,7 @@ async fn the_device_list_reaches_the_snapshot_the_answer_and_the_events() {
         addr,
         stop: Some(stop),
         program: None,
+        live_mix: None,
     };
 
     let (mut studio, snapshot) = Client::open(&running).await;
@@ -733,6 +752,7 @@ async fn windows_list_answers_with_what_the_lister_finds() {
         addr,
         stop: Some(stop),
         program: None,
+        live_mix: None,
     };
     let (mut studio, _) = Client::open(&running).await;
     let id = studio
@@ -743,6 +763,105 @@ async fn windows_list_answers_with_what_the_lister_finds() {
         ServerFrame::WindowsListed { payload } => assert_eq!(payload.windows, vec![chrome]),
         other => panic!("expected windows.listed, got {other:?}"),
     }
+}
+
+/// A dialog that answers with what the test queued, in order.
+struct FakePicker(Mutex<Vec<Result<PickedScreen, PickError>>>);
+
+impl ScreenPicker for FakePicker {
+    fn pick(&self, target: PickTarget) -> Result<PickedScreen, PickError> {
+        let answer = self.0.lock().expect("answers").remove(0);
+        if let Ok(picked) = &answer {
+            assert_eq!(picked.target, target);
+        }
+        answer
+    }
+}
+
+#[tokio::test]
+async fn a_screen_pick_is_acked_and_then_answered_with_screen_picked() {
+    let picked = PickedScreen {
+        id: "portal:0123456789abcdef0123456789abcdef".to_owned(),
+        target: PickTarget::Window,
+        width: Some(1280),
+        height: Some(720),
+    };
+    let failed = LiveError {
+        code: source_error_code::UNSUPPORTED,
+        message: "no portal".to_owned(),
+    };
+    let dialog = Arc::new(FakePicker(Mutex::new(vec![
+        Ok(picked.clone()),
+        Err(PickError::Busy),
+        Err(PickError::Cancelled),
+        Err(PickError::Failed(failed)),
+    ])));
+    let (server, _) = Server::bind(config(), move |publisher| {
+        SessionApp::new(publisher, test_clock(), |_| NoOutput).with_screen_picker(dialog)
+    })
+    .await
+    .expect("bind");
+    let addr = server.local_addr();
+    let (stop, stopped) = oneshot::channel();
+    tokio::spawn(async move {
+        let _ = server
+            .serve(async move {
+                let _ = stopped.await;
+            })
+            .await;
+    });
+    let running = Running {
+        addr,
+        stop: Some(stop),
+        program: None,
+        live_mix: None,
+    };
+    // No document is loaded: the command is valid in every state of the session.
+    let (mut studio, _) = Client::open(&running).await;
+    let mut answers = Vec::new();
+    for _ in 0..4 {
+        let id = studio
+            .send(|id| ClientFrame::ScreenPick {
+                id,
+                payload: ScreenPick {
+                    target: ScreenPickTarget::Window,
+                },
+            })
+            .await;
+        studio.expect_ack(&id).await;
+        match studio.frame().await {
+            ServerFrame::ScreenPicked { payload } => {
+                assert_eq!(payload.command_id.as_ref(), id);
+                answers.push(payload);
+            }
+            other => panic!("expected screen.picked, got {other:?}"),
+        }
+    }
+    assert_eq!(answers[0].outcome, ScreenPickOutcome::Picked);
+    assert_eq!(answers[0].display_id.as_deref(), Some(picked.id.as_str()));
+    assert_eq!(answers[0].capture_target, Some(ScreenPickTarget::Window));
+    assert_eq!((answers[0].width, answers[0].height), (Some(1280), Some(720)));
+    assert_eq!(answers[1].outcome, ScreenPickOutcome::Busy);
+    assert_eq!(answers[2].outcome, ScreenPickOutcome::Cancelled);
+    assert_eq!(answers[2].display_id, None);
+    assert_eq!(answers[3].outcome, ScreenPickOutcome::Failed);
+    assert_eq!(answers[3].code.as_deref(), Some(source_error_code::UNSUPPORTED));
+    assert_eq!(answers[3].message.as_deref(), Some("no portal"));
+}
+
+#[tokio::test]
+async fn without_a_picker_screen_pick_is_not_supported() {
+    let running = start(false).await;
+    let (mut studio, _) = Client::open(&running).await;
+    let id = studio
+        .send(|id| ClientFrame::ScreenPick {
+            id,
+            payload: ScreenPick {
+                target: ScreenPickTarget::Display,
+            },
+        })
+        .await;
+    studio.expect_error(&id, ErrorCode::NotSupported).await;
 }
 
 // --- The recorder behind the socket ----------------------------------------------------------
@@ -805,6 +924,7 @@ async fn start_recording(with_recorder: bool) -> Recording {
             addr,
             stop: Some(stop),
             program: None,
+            live_mix: None,
         },
         recorder,
         reporter,
@@ -918,6 +1038,45 @@ async fn the_session_alone_has_no_director() {
             payload: bridge_contract::DirectorSetMode {
                 mode: bridge_contract::DirectorMode::Auto,
             },
+        })
+        .await;
+    studio.expect_error(&id, ErrorCode::NotSupported).await;
+}
+
+#[tokio::test]
+async fn the_session_alone_cannot_pause_a_director() {
+    let rec = start_recording(false).await;
+    let (mut studio, _) = Client::open(&rec.running).await;
+    let id = studio
+        .send(|id| ClientFrame::DirectorPause { id, payload: Empty {} })
+        .await;
+    studio.expect_error(&id, ErrorCode::NotSupported).await;
+}
+
+#[tokio::test]
+async fn the_session_alone_has_no_global_hotkeys() {
+    let rec = start_recording(false).await;
+    let (mut studio, _) = Client::open(&rec.running).await;
+    let id = studio
+        .send(|id| ClientFrame::HotkeysSet {
+            id,
+            payload: bridge_contract::HotkeysSet {
+                enabled: true,
+                bindings: Vec::new(),
+            },
+        })
+        .await;
+    studio.expect_error(&id, ErrorCode::NotSupported).await;
+}
+
+#[tokio::test]
+async fn the_session_alone_has_no_scene_preview() {
+    let rec = start_recording(false).await;
+    let (mut studio, _) = Client::open(&rec.running).await;
+    let id = studio
+        .send(|id| ClientFrame::PreviewSetScene {
+            id,
+            payload: bridge_contract::PreviewSetScene { scene_id: None },
         })
         .await;
     studio.expect_error(&id, ErrorCode::NotSupported).await;
@@ -1114,4 +1273,99 @@ async fn a_new_socket_and_a_new_document_get_the_films_that_do_not_play() {
         ["retain 2 sources", "retain 2 sources"],
         "each document is offered to the port"
     );
+}
+
+const HOST_CHANNEL: &str = "00000000-0000-4000-8000-000000000005";
+
+fn audio_document() -> Value {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../bridge-project/tests/fixtures/studio/audio-mixer.json");
+    serde_json::from_str(&fs::read_to_string(path).expect("fixture")).expect("json")
+}
+
+/// `mixer.set` with a payload as Studio writes it.
+fn mixer_set(payload: Value) -> impl FnOnce(bridge_contract::RequestId) -> ClientFrame {
+    let payload = serde_json::from_value(payload).expect("payload");
+    move |id| ClientFrame::MixerSet { id, payload }
+}
+
+fn host_fader(live: &watch::Receiver<LiveMix>) -> Option<f64> {
+    live.borrow().channel(&HOST_CHANNEL.into())?.level()
+}
+
+#[tokio::test]
+async fn without_a_mixer_mixer_set_is_not_supported() {
+    let running = start(true).await;
+    let (mut studio, _) = Client::open(&running).await;
+    studio.command(load(1, audio_document())).await;
+    studio.session().await;
+    let id = studio
+        .send(mixer_set(serde_json::json!({ "target": "master", "volume": 0.5 })))
+        .await;
+    studio.expect_error(&id, ErrorCode::NotSupported).await;
+}
+
+#[tokio::test]
+async fn mixer_set_needs_a_document_and_a_strip_that_has_the_field() {
+    let running = start_mixing(true, None, None, true).await;
+    let live = running.live_mix.clone().expect("live values");
+    let (mut studio, _) = Client::open(&running).await;
+    let master = serde_json::json!({ "target": "master", "volume": 0.5 });
+    let id = studio.send(mixer_set(master)).await;
+    studio.expect_error(&id, ErrorCode::InvalidState).await;
+
+    studio.command(load(1, audio_document())).await;
+    studio.session().await;
+    for payload in [
+        serde_json::json!({ "target": "master" }),
+        serde_json::json!({ "target": "master", "faderDb": -3.0 }),
+        serde_json::json!({ "target": "master", "channelId": HOST_CHANNEL, "muted": true }),
+        serde_json::json!({ "target": "overlay", "volume": 0.5 }),
+        serde_json::json!({ "target": "channel", "faderDb": -3.0 }),
+        serde_json::json!({ "target": "channel", "channelId": "nobody", "faderDb": -3.0 }),
+        serde_json::json!({ "target": "channel", "channelId": HOST_CHANNEL, "volume": 0.5 }),
+    ] {
+        let id = studio.send(mixer_set(payload)).await;
+        studio.expect_error(&id, ErrorCode::InvalidPayload).await;
+    }
+    assert_eq!(*live.borrow(), LiveMix::default(), "nothing reached the mixer");
+}
+
+#[tokio::test]
+async fn a_live_fader_holds_until_the_document_changes_it() {
+    let running = start_mixing(true, None, None, true).await;
+    let live = running.live_mix.clone().expect("live values");
+    let (mut studio, _) = Client::open(&running).await;
+    let mut doc = audio_document();
+    studio.command(load(1, doc.clone())).await;
+    studio.session().await;
+
+    for db in [-1.0, -2.0, -3.0] {
+        let set = serde_json::json!({ "target": "channel", "channelId": HOST_CHANNEL, "faderDb": db });
+        studio.command(mixer_set(set)).await;
+    }
+    let mute = serde_json::json!({ "target": "channel", "channelId": HOST_CHANNEL, "muted": true });
+    studio.command(mixer_set(mute)).await;
+    assert_eq!(host_fader(&live), Some(-3.0));
+
+    // Somebody renames the channel while the hand is on the fader.
+    doc["project"]["audioMixer"]["channels"][0]["name"] = "Anna".into();
+    studio.command(update(1, 2, doc.clone())).await;
+    studio.session().await;
+    assert_eq!(host_fader(&live), Some(-3.0));
+
+    // The hand lets go: the document gets the value, and only this value is the document's again.
+    doc["project"]["audioMixer"]["channels"][0]["faderDb"] = (-3.0).into();
+    studio.command(update(2, 3, doc.clone())).await;
+    studio.session().await;
+    assert_eq!(host_fader(&live), None);
+    let muted = live
+        .borrow()
+        .channel(&HOST_CHANNEL.into())
+        .and_then(bridge_session::LiveStrip::muted);
+    assert_eq!(muted, Some(true));
+
+    studio.command(load(4, doc)).await;
+    studio.session().await;
+    assert_eq!(*live.borrow(), LiveMix::default(), "a load starts from the document");
 }

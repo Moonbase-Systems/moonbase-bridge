@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::watch;
 
+use crate::browser::BrowserKey;
 use crate::live::LiveStatus;
 use crate::video::VideoKey;
 
@@ -32,8 +33,10 @@ pub enum AudioKey {
     },
     /// The sound of a video decoder: the sound track of the file of the key, decoded with its
     /// picture. The session holds no device and no decoder; it names where the decoder writes
-    /// (`VideoSounds`).
+    /// (`VisualSounds`).
     Video(VideoKey),
+    /// What a web page plays. The session names where the browser engine's sound goes, as for a film.
+    Page(BrowserKey),
 }
 
 /// The format of a device: sample rate and channels.

@@ -15,13 +15,15 @@ use bridge_project::{
 };
 use bytemuck::{Pod, Zeroable};
 
+use crate::backdrop::{Backdrops, Glass};
 use crate::color::{self, Rgba};
-use crate::effects::{self, BlurKernel, CompositeUniform, EffectLayers, IRect};
+use crate::effects::{self, IRect};
 use crate::geometry::{Affine, Rect, Size};
+use crate::layers::{self, CompositeUniform, EffectLayers};
 use crate::layout::{Background, DrawItem, DrawList, MediaSizes, MetadataSizes, element_asset, shows_live};
-use crate::live::{self, BrowserEngine, LiveReport, LiveTextures};
+use crate::live::{self, BrowserEngineSlot, LiveReport, LiveTextures};
 use crate::text::{Placement, TextLayer};
-use crate::textures::{AssetDir, TextureLayout, TextureStatus, Textures};
+use crate::textures::{AssetDir, LutTable, TextureLayout, TextureStatus, Textures};
 use crate::transition::{FadeLayer, Mix};
 
 /// Format of the target and of every frame read back: 8-bit RGBA, sRGB values, alpha 1.
@@ -596,6 +598,10 @@ enum Draw<'a> {
         index: usize,
         source: &'a SourceId,
     },
+    /// The frame so far, blurred under the box of the element drawn next.
+    Backdrop {
+        index: usize,
+    },
     /// The layer of an element with effects.
     Layer {
         blend: usize,
@@ -609,6 +615,8 @@ enum Draw<'a> {
 struct LayerJob<'a> {
     element: &'a ElementId,
     content: Draw<'a>,
+    mask: Option<&'a Asset>,
+    lut: Option<&'a Asset>,
 }
 
 /// The draws of one frame and their uniform blocks.
@@ -669,13 +677,14 @@ pub struct Compositor {
     /// Where the video decoders read the time of the newest tick.
     tick_hint: Option<Arc<TickHint>>,
     /// Whether browser sources can open pages. Off until a browser engine is wired in.
-    browser_engine: Option<BrowserEngine>,
+    browser_engine: BrowserEngineSlot,
     /// When the tick being drawn was due, and the time between ticks: what the hint gets.
     tick_plan: Option<(u64, u64)>,
     /// Media clock time of the last `update_live`, which the next `submit` stamps on its frame.
     drawn_ns: u64,
     text: TextLayer,
     effects: Box<EffectLayers>,
+    backdrops: Box<Backdrops>,
     scale: Box<ScalePipeline>,
     /// The picture a fade starts from.
     fade: Box<FadeLayer>,
@@ -683,6 +692,19 @@ pub struct Compositor {
     preview: Option<PreviewCopy>,
     /// Width of the preview to record on the next submit. `0` records nothing.
     preview_width: u32,
+    /// The second target of the scene preview, made on its first draw.
+    scene: Option<Box<ScenePreview>>,
+    /// Width of the scene preview. `0` draws none.
+    scene_width: u32,
+}
+
+/// The target the scene preview draws into, in the size of Program's, and its small copy.
+#[derive(Debug)]
+struct ScenePreview {
+    size: (u32, u32),
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    copy: Option<PreviewCopy>,
 }
 
 const BLENDS: [BlendMode; 4] = [
@@ -699,7 +721,7 @@ impl Compositor {
         let target = Target::new(device, logical);
 
         let shapes = Uniforms::new(device, "shape", size_of::<ShapeUniform>());
-        let shader = device.create_shader_module(wgpu::include_wgsl!("shape.wgsl"));
+        let shader = device.create_shader_module(rounded_box_shader!("shape.wgsl"));
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("shape"),
             bind_group_layouts: &[Some(&shapes.layout)],
@@ -709,7 +731,7 @@ impl Compositor {
 
         let pictures = Uniforms::new(device, "picture", size_of::<PictureUniform>());
         let texture_layout = TextureLayout::new(device);
-        let shader = device.create_shader_module(wgpu::include_wgsl!("quad.wgsl"));
+        let shader = device.create_shader_module(rounded_box_shader!("quad.wgsl"));
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("picture"),
             bind_group_layouts: &[Some(&pictures.layout), Some(&texture_layout.bind_layout)],
@@ -720,6 +742,7 @@ impl Compositor {
         let textures = Textures::new(max_side);
         let text = TextLayer::new(device, &gpu.queue, &texture_layout, max_side);
         let effects = Box::new(EffectLayers::new(device, &gpu.queue, &texture_layout, BLENDS, max_side));
+        let backdrops = Box::new(Backdrops::new(device, &texture_layout));
         let scale = Box::new(ScalePipeline::new(device));
         let fade = Box::new(FadeLayer::new(device));
 
@@ -734,15 +757,18 @@ impl Compositor {
             textures,
             live: Box::default(),
             tick_hint: None,
-            browser_engine: None,
+            browser_engine: BrowserEngineSlot::default(),
             tick_plan: None,
             drawn_ns: 0,
             text,
             effects,
+            backdrops,
             scale,
             fade,
             preview: None,
             preview_width: 0,
+            scene: None,
+            scene_width: 0,
         }
     }
 
@@ -780,28 +806,82 @@ impl Compositor {
 
     /// The preview copy that has come back, if it was ready. Does not wait.
     pub fn take_preview(&mut self) -> Option<Frame> {
-        let preview = self.preview.as_mut()?;
-        preview.pending.as_ref()?.mapped.get()?;
-        let pending = preview.pending.take()?;
-        if !matches!(pending.mapped.get(), Some(Ok(()))) {
-            return None;
+        self.preview.as_mut()?.take()
+    }
+
+    /// The width of the scene preview drawn by [`Self::draw_scene_preview`], in output pixels.
+    /// `0` draws none and frees its target.
+    pub fn request_scene_preview(&mut self, width: u32) {
+        self.scene_width = width;
+        if width == 0 {
+            self.scene = None;
         }
-        let row = (preview.width * BYTES_PER_PIXEL) as usize;
-        let mut data = Vec::with_capacity(row * preview.height as usize);
-        {
-            let mapped = preview.buffer.slice(..).get_mapped_range().ok()?;
-            for line in mapped.chunks(preview.padded_row as usize) {
-                data.extend_from_slice(&line[..row]);
-            }
+    }
+
+    /// Whether the last scene preview is still on its way back from the GPU.
+    pub(crate) fn scene_preview_busy(&self) -> bool {
+        self.scene
+            .as_deref()
+            .and_then(|scene| scene.copy.as_ref())
+            .and_then(|copy| copy.pending.as_ref())
+            .is_some_and(|pending| pending.mapped.get().is_none())
+    }
+
+    /// Draws `list` as frame `seq` of the scene preview, in a submission of its own, and starts
+    /// its readback without waiting. `false` when none was asked for, or the one before has not
+    /// been taken yet.
+    ///
+    /// Call it after [`Self::submit_mixed`] of the same tick: the uniform blocks written here go
+    /// to the next submission, which must not be Program's.
+    pub fn draw_scene_preview(&mut self, list: &DrawList<'_>, seq: u64) -> bool {
+        if self.scene_width == 0 {
+            return false;
         }
-        preview.buffer.unmap();
-        Some(Frame {
-            seq: pending.seq,
-            width: preview.width,
-            height: preview.height,
-            drawn_ns: pending.drawn_ns,
-            data,
-        })
+        let waiting = self
+            .scene
+            .as_deref()
+            .and_then(|scene| scene.copy.as_ref())
+            .is_some_and(|copy| copy.pending.is_some());
+        if waiting {
+            return false;
+        }
+        let size = (self.target.width, self.target.height);
+        let mut scene = match self.scene.take() {
+            Some(scene) if scene.size == size => scene,
+            _ => Box::new(ScenePreview::new(&self.gpu.device, size)),
+        };
+        let (width, height) = preview_size(size.0, size.1, self.scene_width);
+        ensure_copy(
+            &mut scene.copy,
+            &self.gpu.device,
+            &self.scale,
+            &scene.texture,
+            size,
+            (width, height),
+        );
+
+        let mut encoder = self.draw_into(list, &scene.texture, &scene.view);
+        if let Some(copy) = &scene.copy {
+            copy.record(&self.scale, &mut encoder);
+        }
+        self.gpu.queue.submit([encoder.finish()]);
+        // Program gave the shared textures back after its own submission; so does this one.
+        self.live.finish_preview(
+            list.items
+                .iter()
+                .filter(|item| item.live)
+                .filter_map(|item| item.element.source_id()),
+        );
+        if let Some(copy) = &mut scene.copy {
+            copy.map(seq, self.drawn_ns);
+        }
+        self.scene = Some(scene);
+        true
+    }
+
+    /// The scene preview that has come back, if it was ready. Does not wait.
+    pub fn take_scene_preview(&mut self) -> Option<Frame> {
+        self.scene.as_deref_mut()?.copy.as_mut()?.take()
     }
 
     /// The adapter in use.
@@ -824,6 +904,7 @@ impl Compositor {
         if logical != self.target.logical {
             self.target = Target::new(&self.gpu.device, logical);
             self.fade.clear();
+            self.scene = None;
         }
     }
 
@@ -838,6 +919,7 @@ impl Compositor {
             .update(&self.gpu.device, &self.gpu.queue, &self.texture_layout, revision);
         self.text.begin_frame(revision);
         self.effects.begin_frame(revision);
+        self.backdrops.begin_frame(revision);
     }
 
     /// What capture needs to keep frames on the GPU. `None` when this renderer is not on
@@ -846,10 +928,10 @@ impl Compositor {
         self.live.enable_gpu(&self.gpu.device, &self.gpu.queue)
     }
 
-    /// Tells the renderer whether a browser engine exists. Without one, browser sources are
-    /// reported as unsupported and never open a session. A renderer rebuilt after a GPU loss must
+    /// Tells the renderer where to read whether a browser engine exists. Until there is one, browser
+    /// sources are reported as unsupported and open no session. A renderer rebuilt after a GPU loss must
     /// be told again.
-    pub fn set_browser_engine(&mut self, engine: Option<BrowserEngine>) {
+    pub fn set_browser_engine(&mut self, engine: BrowserEngineSlot) {
         self.browser_engine = engine;
     }
 
@@ -861,11 +943,29 @@ impl Compositor {
     /// Follows the live sources of `scene`: subscribes to new ones, releases the ones that left,
     /// and uploads each one's newest frame. Once per frame, before the layout.
     pub fn update_live(&mut self, project: &Project, scene: Option<&Scene>) {
-        let wanted = scene
-            .map(|scene| live::wanted(project, scene, self.browser_engine))
-            .unwrap_or_default();
-        self.live
-            .update(&self.gpu.device, &self.gpu.queue, &self.texture_layout, &wanted);
+        self.update_live_with_preview(project, scene, None, false);
+    }
+
+    /// [`Self::update_live`] that also follows the sources only the scene preview shows. They are
+    /// subscribed all the time, and uploaded only when `upload_preview` says that the preview
+    /// draws in this tick.
+    pub fn update_live_with_preview(
+        &mut self,
+        project: &Project,
+        scene: Option<&Scene>,
+        preview: Option<&Scene>,
+        upload_preview: bool,
+    ) {
+        let (wanted, preview_only) =
+            live::wanted_with_preview(project, scene, preview, self.browser_engine.get().copied());
+        self.live.update(
+            &self.gpu.device,
+            &self.gpu.queue,
+            &self.texture_layout,
+            &wanted,
+            &preview_only,
+            upload_preview,
+        );
         self.drawn_ns = MediaClock::now_ns();
         if let Some(hint) = &self.tick_hint {
             // Without a plan the draw time is all there is, and no period.
@@ -878,9 +978,17 @@ impl Compositor {
     /// without subscribing to anything or uploading. A sleeping renderer calls it so the sessions
     /// of an old document can close.
     pub fn prune_live(&mut self, project: &Project, scene: Option<&Scene>) {
-        let wanted = scene
-            .map(|scene| live::wanted(project, scene, self.browser_engine))
-            .unwrap_or_default();
+        self.prune_live_with_preview(project, scene, None);
+    }
+
+    /// [`Self::prune_live`] that keeps what the scene preview shows.
+    pub(crate) fn prune_live_with_preview(
+        &mut self,
+        project: &Project,
+        scene: Option<&Scene>,
+        preview: Option<&Scene>,
+    ) {
+        let (wanted, _) = live::wanted_with_preview(project, scene, preview, self.browser_engine.get().copied());
         self.live.retain_wanted(&wanted);
     }
 
@@ -917,7 +1025,12 @@ impl Compositor {
         asset.is_some_and(|asset| self.textures.status(asset) == TextureStatus::Ready)
     }
 
-    /// Whether a picture is still decoding.
+    /// The state of `asset` as the `.cube` table of a `lut`. Starts reading it when it is new.
+    pub fn lut_status(&mut self, asset: &Asset) -> TextureStatus {
+        self.textures.lut_status(asset)
+    }
+
+    /// Whether a picture or a table is still loading.
     pub fn textures_loading(&self) -> bool {
         self.textures.loading()
     }
@@ -1033,137 +1146,23 @@ impl Compositor {
         if wanted == 0 || self.preview.as_ref().is_some_and(|preview| preview.pending.is_some()) {
             return None;
         }
-        let (width, height) = preview_size(self.target.width, self.target.height, wanted);
-        self.ensure_preview(width, height);
-        let preview = self.preview.as_ref()?;
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("preview"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &preview.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.scale.pipeline);
-            pass.set_bind_group(0, &preview.source, &[]);
-            pass.draw(0..6, 0..1);
-        }
-        let preview = self.preview.as_ref()?;
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &preview.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &preview.buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(preview.padded_row),
-                    rows_per_image: Some(preview.height),
-                },
-            },
-            wgpu::Extent3d {
-                width: preview.width,
-                height: preview.height,
-                depth_or_array_layers: 1,
-            },
+        let source_size = (self.target.width, self.target.height);
+        ensure_copy(
+            &mut self.preview,
+            &self.gpu.device,
+            &self.scale,
+            &self.target.texture,
+            source_size,
+            preview_size(source_size.0, source_size.1, wanted),
         );
+        self.preview.as_ref()?.record(&self.scale, encoder);
         Some(seq)
     }
 
     fn map_preview(&mut self, seq: Option<u64>, drawn_ns: u64) {
-        let Some(seq) = seq else {
-            return;
-        };
-        let Some(preview) = self.preview.as_mut() else {
-            return;
-        };
-        let mapped = Arc::new(OnceLock::new());
-        let done = Arc::clone(&mapped);
-        preview.buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-            let _ = done.set(result);
-        });
-        preview.pending = Some(PreviewPending { seq, drawn_ns, mapped });
-    }
-
-    fn ensure_preview(&mut self, width: u32, height: u32) {
-        let source_changed = self
-            .preview
-            .as_ref()
-            .is_none_or(|preview| preview.source_size != (self.target.width, self.target.height));
-        let size_changed = self
-            .preview
-            .as_ref()
-            .is_none_or(|preview| preview.width != width || preview.height != height);
-        if !size_changed && !source_changed {
-            return;
+        if let (Some(seq), Some(preview)) = (seq, self.preview.as_mut()) {
+            preview.map(seq, drawn_ns);
         }
-        if let Some(preview) = self.preview.as_mut()
-            && let Some(pending) = preview.pending.take()
-            && pending.mapped.get().is_some()
-        {
-            preview.buffer.unmap();
-        }
-        let device = &self.gpu.device;
-        let padded_row = (width * BYTES_PER_PIXEL).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("preview"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let source_view = self.target.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let source = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("preview-source"),
-            layout: &self.scale.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&source_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.scale.sampler),
-                },
-            ],
-        });
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("preview-readback"),
-            size: u64::from(padded_row) * u64::from(height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        self.preview = Some(PreviewCopy {
-            width,
-            height,
-            source_size: (self.target.width, self.target.height),
-            texture,
-            view,
-            source,
-            buffer,
-            padded_row,
-            pending: None,
-        });
     }
 
     /// Waits for every frame in flight and returns the newest.
@@ -1208,12 +1207,26 @@ impl Compositor {
 
     /// Records the draw of `list` into the target.
     fn draw(&mut self, list: &DrawList<'_>) -> wgpu::CommandEncoder {
+        let (texture, view) = (self.target.texture.clone(), self.target.view.clone());
+        self.draw_into(list, &texture, &view)
+    }
+
+    /// Records the draw of `list` into `target`, a frame of the size of the target, and `view`,
+    /// its view.
+    fn draw_into(
+        &mut self,
+        list: &DrawList<'_>,
+        target: &wgpu::Texture,
+        view: &wgpu::TextureView,
+    ) -> wgpu::CommandEncoder {
         self.effects.clear();
+        self.backdrops.clear();
         let plan = self.plan(list);
         self.shapes.write(&self.gpu.device, &self.gpu.queue, &plan.shapes);
         self.pictures.write(&self.gpu.device, &self.gpu.queue, &plan.pictures);
         self.effects.upload(&self.gpu.device, &self.gpu.queue, &plan.composites);
-        self.encode(list, &plan)
+        self.backdrops.upload(&self.gpu.device, &self.gpu.queue);
+        self.encode(list, &plan, target, view)
     }
 
     /// The draws of `list` in order, with their uniform blocks. Pictures not ready are skipped.
@@ -1261,65 +1274,122 @@ impl Compositor {
         let mask = match item.effects.mask {
             Some(mask) => {
                 let ready = self.texture_status_ready(mask.asset);
-                let (true, Some(asset), Some(inverse)) = (ready, mask.asset, item.transform.inverse()) else {
+                let (true, Some(asset)) = (ready, mask.asset) else {
                     return;
                 };
-                Some((asset, inverse))
+                Some(asset)
             }
             None => None,
         };
-        let Some((content, bounds)) = self.content(item) else {
-            return;
+        // A table that is missing, still loading or not a table leaves the element as it is
+        // without the effect.
+        let mut effects = item.effects;
+        let lut = effects.lut.and_then(|lut| self.table(&item.element.id, lut.asset));
+        if lut.is_none() {
+            effects.lut = None;
+        }
+        // A box squeezed to nothing has no inside for a vignette, a feather or a mask.
+        let place = if effects.needs_box() {
+            let Some(inverse) = item.transform.inverse() else {
+                return;
+            };
+            Some((inverse, item.size))
+        } else {
+            None
         };
         let frame = Mapping::frame(logical);
         let blend = blend_index(item.blend);
-        if !item.effects.any() {
+        // The frame under the box, whether the element has something to draw on it or not.
+        if let Some(radius) = effects.backdrop_blur {
+            let glass = Glass {
+                transform: item.transform,
+                size: item.size,
+                corner_radius: item.corner_radius,
+                opacity: item.opacity,
+                radius,
+            };
+            let size = (self.target.width, self.target.height);
+            if let Some(index) = self
+                .backdrops
+                .prepare(&self.gpu.device, &self.texture_layout, &glass, logical, size)
+            {
+                plan.draws.push(Draw::Backdrop { index });
+            }
+        }
+        let Some((content, bounds)) = self.content(item) else {
+            return;
+        };
+        if !effects.needs_layer() {
             if let Some(draw) = Self::emit(item, &content, blend, frame, plan) {
                 plan.draws.push(draw);
             }
             return;
         }
 
-        let kernel = item.effects.blur.map(BlurKernel::pixi);
         let corners = bounds.corners().map(|point| item.transform.apply(point));
-        let pad = kernel.map_or(0, |kernel| kernel.padding);
-        let Some(rect) = effects::layer_rect(corners, pad, logical) else {
+        let Some(rect) = effects::layer_rect(corners, effects.edge_reach(), effects.padding(), logical) else {
             return;
         };
-        if !self.effects.prepare(
+        let placed = layers::Placed {
+            rect,
+            frame: logical,
+            place,
+            effects: &effects,
+            table: lut.map(|(_, table)| table),
+            opacity: item.opacity,
+        };
+        let Some(composite) = self.effects.prepare(
             &self.gpu.device,
             &self.texture_layout,
             &item.element.id,
-            rect,
-            kernel.as_ref(),
-        ) {
-            // Too large for the GPU: the blur goes, but a masked element stays hidden.
+            &placed,
+            &mut plan.composites,
+        ) else {
+            // Too large for the GPU: the effects go, but a masked element stays hidden.
             if mask.is_none()
                 && let Some(draw) = Self::emit(item, &content, blend, frame, plan)
             {
                 plan.draws.push(draw);
             }
             return;
-        }
-        // Inside the layer the element draws normally; its blend mode applies to the whole layer.
-        let Some(draw) = Self::emit(item, &content, 0, Mapping::layer(rect), plan) else {
+        };
+        // Inside the layer the element draws normally and opaque; its opacity and blend mode
+        // apply to the whole layer at the end.
+        let mut opaque = item.clone();
+        opaque.opacity = 1.0;
+        let Some(draw) = Self::emit(&opaque, &content, 0, Mapping::layer(rect), plan) else {
             return;
         };
         plan.layers.push(LayerJob {
             element: &item.element.id,
             content: draw,
+            mask,
+            lut: lut.map(|(asset, _)| asset),
         });
         plan.draws.push(Draw::Layer {
             blend,
-            index: plan.composites.len(),
+            index: composite,
             element: &item.element.id,
-            mask: mask.map(|(asset, _)| asset),
+            mask,
         });
-        plan.composites.push(effects::composite_uniform(
-            rect,
-            logical,
-            mask.map(|(_, inverse)| (inverse, item.size)),
-        ));
+    }
+
+    /// The loaded table of a `lut` effect. Starts reading it when it is new, and says once per
+    /// element why there is none, unless it is only still loading.
+    fn table<'a>(&mut self, element: &ElementId, asset: Option<&'a Asset>) -> Option<(&'a Asset, LutTable)> {
+        let Some(asset) = asset else {
+            self.effects.warn_lut(element, "the project has no such asset");
+            return None;
+        };
+        let why = match self.textures.lut_status(asset) {
+            TextureStatus::Ready => return Some((asset, self.textures.lut(asset)?.table)),
+            TextureStatus::Loading => return None,
+            TextureStatus::Missing => "the file is not in the Bridge cache".to_owned(),
+            TextureStatus::Unsupported => "the asset is not a stored file".to_owned(),
+            TextureStatus::Failed(error) => format!("not a 3D LUT: {error}"),
+        };
+        self.effects.warn_lut(element, &why);
+        None
     }
 
     /// What `item` draws and the box-local rectangle it covers. `None` when it draws nothing yet.
@@ -1466,7 +1536,14 @@ impl Compositor {
         }
     }
 
-    fn encode(&mut self, list: &DrawList<'_>, plan: &Plan<'_>) -> wgpu::CommandEncoder {
+    /// Records the passes of `plan`, the frame's into `target`.
+    fn encode(
+        &mut self,
+        list: &DrawList<'_>,
+        plan: &Plan<'_>,
+        target: &wgpu::Texture,
+        view: &wgpu::TextureView,
+    ) -> wgpu::CommandEncoder {
         let mut encoder = self
             .gpu
             .device
@@ -1479,17 +1556,30 @@ impl Compositor {
                 let mut pass = effects::begin_pass(&mut encoder, &view, "layer");
                 self.encode_draw(&mut pass, &layer.content);
             }
-            self.effects.record_blur(&mut encoder, layer.element);
+            let mask = layer.mask.and_then(|asset| self.textures.get(asset));
+            let mask = mask.map(|texture| texture.bind_group.clone());
+            let lut = layer.lut.and_then(|asset| self.textures.lut(asset));
+            self.effects.record(
+                &mut encoder,
+                layer.element,
+                mask.as_ref(),
+                lut.map(|lut| &lut.bind_group),
+            );
         }
-        {
+        // One pass over the frame, unless a backdrop has to read what is there so far: it ends
+        // the pass, and the next one starts with the blurred copy.
+        let mut draws = plan.draws.iter();
+        let mut load = wgpu::LoadOp::Clear(clear_color(&list.background));
+        let mut blurred = None;
+        loop {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("program"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.target.view,
+                    view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color(&list.background)),
+                        load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -1498,15 +1588,31 @@ impl Compositor {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            for draw in &plan.draws {
-                self.encode_draw(&mut pass, draw);
+            if let Some(index) = blurred {
+                self.backdrops.draw(&mut pass, index);
             }
+            let next = draws.by_ref().find_map(|draw| match draw {
+                Draw::Backdrop { index } => Some(*index),
+                draw => {
+                    self.encode_draw(&mut pass, draw);
+                    None
+                }
+            });
+            drop(pass);
+            let Some(index) = next else {
+                break;
+            };
+            self.backdrops.record_blur(&mut encoder, index, target);
+            blurred = Some(index);
+            load = wgpu::LoadOp::Load;
         }
         encoder
     }
 
     fn encode_draw(&mut self, pass: &mut wgpu::RenderPass<'_>, draw: &Draw<'_>) {
         match draw {
+            // Not a draw of its own: `encode` splits the frame pass there.
+            Draw::Backdrop { .. } => return,
             Draw::Shape { blend, index } => {
                 pass.set_pipeline(&self.shape_pipelines[*blend]);
                 pass.set_bind_group(0, &self.shapes.bind_group, &[self.shapes.offset(*index)]);
@@ -1916,6 +2022,198 @@ struct PreviewPending {
     seq: u64,
     drawn_ns: u64,
     mapped: Arc<OnceLock<Result<(), wgpu::BufferAsyncError>>>,
+}
+
+impl ScenePreview {
+    fn new(device: &wgpu::Device, size: (u32, u32)) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("scene-preview-target"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self {
+            size,
+            texture,
+            view,
+            copy: None,
+        }
+    }
+}
+
+/// Makes `copy` a scaled copy of `source` in `size`, keeping the one that is there when it fits.
+fn ensure_copy(
+    copy: &mut Option<PreviewCopy>,
+    device: &wgpu::Device,
+    scale: &ScalePipeline,
+    source: &wgpu::Texture,
+    source_size: (u32, u32),
+    (width, height): (u32, u32),
+) {
+    let fits = copy
+        .as_ref()
+        .is_some_and(|copy| copy.source_size == source_size && (copy.width, copy.height) == (width, height));
+    if fits {
+        return;
+    }
+    if let Some(copy) = copy
+        && let Some(pending) = copy.pending.take()
+        && pending.mapped.get().is_some()
+    {
+        copy.buffer.unmap();
+    }
+    *copy = Some(PreviewCopy::new(device, scale, source, source_size, (width, height)));
+}
+
+impl PreviewCopy {
+    fn new(
+        device: &wgpu::Device,
+        scale: &ScalePipeline,
+        source_texture: &wgpu::Texture,
+        source_size: (u32, u32),
+        (width, height): (u32, u32),
+    ) -> Self {
+        let padded_row = (width * BYTES_PER_PIXEL).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("preview"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let source_view = source_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let source = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("preview-source"),
+            layout: &scale.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&scale.sampler),
+                },
+            ],
+        });
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("preview-readback"),
+            size: u64::from(padded_row) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        Self {
+            width,
+            height,
+            source_size,
+            texture,
+            view,
+            source,
+            buffer,
+            padded_row,
+            pending: None,
+        }
+    }
+
+    /// Scales the source into the small texture and copies that into the buffer.
+    fn record(&self, scale: &ScalePipeline, encoder: &mut wgpu::CommandEncoder) {
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("preview"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&scale.pipeline);
+            pass.set_bind_group(0, &self.source, &[]);
+            pass.draw(0..6, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.padded_row),
+                    rows_per_image: Some(self.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    /// Starts mapping the buffer, after the submission that wrote it.
+    fn map(&mut self, seq: u64, drawn_ns: u64) {
+        let mapped = Arc::new(OnceLock::new());
+        let done = Arc::clone(&mapped);
+        self.buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+            let _ = done.set(result);
+        });
+        self.pending = Some(PreviewPending { seq, drawn_ns, mapped });
+    }
+
+    /// The copy that has come back, if it was ready. Does not wait.
+    fn take(&mut self) -> Option<Frame> {
+        self.pending.as_ref()?.mapped.get()?;
+        let pending = self.pending.take()?;
+        if !matches!(pending.mapped.get(), Some(Ok(()))) {
+            return None;
+        }
+        let row = (self.width * BYTES_PER_PIXEL) as usize;
+        let mut data = Vec::with_capacity(row * self.height as usize);
+        {
+            let mapped = self.buffer.slice(..).get_mapped_range().ok()?;
+            for line in mapped.chunks(self.padded_row as usize) {
+                data.extend_from_slice(&line[..row]);
+            }
+        }
+        self.buffer.unmap();
+        Some(Frame {
+            seq: pending.seq,
+            width: self.width,
+            height: self.height,
+            drawn_ns: pending.drawn_ns,
+            data,
+        })
+    }
 }
 
 /// Preview pixel size: `width` across, the frame's aspect down, never larger than the frame.

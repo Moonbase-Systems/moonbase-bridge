@@ -319,7 +319,7 @@ async fn video_line(ffmpeg: &std::path::Path, url: &str, key: &str) -> String {
     panic!("no video stream from RTMP: {last}");
 }
 
-/// MoonBase green goes through the encoder and the RTMP server and arrives as the same color for a
+/// Moonbase green goes through the encoder and the RTMP server and arrives as the same color for a
 /// viewer who reads HD video as BT.709. Needs no GPU: the frames are drawn here.
 #[tokio::test]
 #[ignore = "needs ffmpeg and an RTMP server; run with `just e2e-rtmp`"]
@@ -519,6 +519,7 @@ fn tone_mixer_with(
     let pcm = PcmBus::new();
     let mixer = Mixer::spawn(MixerConfig {
         view,
+        live: tokio::sync::watch::channel(bridge_session::LiveMix::default()).1,
         sessions: Arc::new(sessions),
         pcm: pcm.clone(),
         record,
@@ -527,6 +528,8 @@ fn tone_mixer_with(
         monitor: None,
         loopback: bridge_platform::LoopbackState::default(),
         voices: None,
+        pages: bridge_platform::PageSound::default(),
+        attended: None,
     })
     .expect("mixer");
     for &(from, to) in mutes {

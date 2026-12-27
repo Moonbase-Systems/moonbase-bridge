@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, RegisterWindowMessageW, WM_COMMAND};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, RegisterWindowMessageW, WM_COMMAND};
 use windows::core::w;
 
 use super::tray::{Tray, TrayConfig, WM_TEST_PANIC, find_window, poke_running};
@@ -123,7 +123,7 @@ fn tray_menu_round_trip() {
         separator,
     };
     let entries = vec![
-        entry(None, "MoonBase Bridge 0.0.0", false, false, false, false),
+        entry(None, "Moonbase Bridge 0.0.0", false, false, false, false),
         // Windows reports every separator as disabled.
         entry(None, "", false, false, false, true),
         entry(Some(10), "Install update 1.2.3", true, false, true, false),
@@ -146,6 +146,19 @@ fn poke_finds_the_window_by_port() {
     wait_for("the poke", || tray.poke_count() == 1);
     drop(tray);
     assert!(!poke_running(9992), "gone after drop");
+}
+
+/// Bridge 0.3.0 wrote `MoonBase`. Windows compares class names and titles without letter case, so
+/// the old and the new version still find each other on one port.
+#[test]
+fn the_window_is_found_by_the_names_of_0_3_0() {
+    let (_tray, _commands) = start(9986);
+    // SAFETY: plain call with constant strings.
+    let found = unsafe { FindWindowW(w!("MoonBaseBridgeTray"), w!("MoonBase Bridge tray 9986")) };
+    assert_eq!(
+        found.expect("window by the old names"),
+        find_window(9986).expect("window")
+    );
 }
 
 #[test]

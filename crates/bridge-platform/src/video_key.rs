@@ -63,6 +63,7 @@ fn video(project: &Project, source: &VideoSource, settings: &VideoSettings) -> R
         restart_on_activate: settings.restart_on_scene_activate,
         autoplay: settings.autoplay,
         sound: false,
+        preview: false,
     })
 }
 
@@ -80,6 +81,7 @@ pub fn animation_key(source: &AnimationSource, sha256: &str, fps: Rate) -> Video
         restart_on_activate: false,
         autoplay: true,
         sound: false,
+        preview: false,
     }
 }
 
@@ -105,11 +107,12 @@ pub fn film_key(project: &Project, source: &Source) -> Option<VideoKey> {
     }
 }
 
-/// Whether a mixer channel can carry the source: a video, or an animation that is a video file.
+/// Whether a mixer channel can carry the sound of what the source shows: a video, an animation that is a
+/// video file, or a web page.
 /// A picture sequence (GIF, WebP, APNG) has no sound.
 pub fn is_visual_source(source: &Source) -> bool {
     match &source.kind {
-        SourceKind::Video(_) => true,
+        SourceKind::Video(_) | SourceKind::Browser(_) => true,
         SourceKind::Animation(animation) => animation.media_kind == MediaKind::Video,
         _ => false,
     }

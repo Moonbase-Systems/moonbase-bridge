@@ -12,13 +12,19 @@ use crate::command::{
     DevicesList, MediaControl, OverlayVoiceGain, OverlayVoiceStart, OverlayVoiceStop, ProgramSetScene, ProjectUpdate,
     SessionLoad,
 };
-use crate::director::{DirectorModulesInstall, DirectorModulesStatePayload, DirectorSetMode, DirectorStatePayload};
+use crate::director::{
+    DirectorModulesChoose, DirectorModulesInstall, DirectorModulesStatePayload, DirectorSetMode, DirectorStatePayload,
+};
 use crate::error::{ErrorCode, ErrorPayload};
 use crate::event::{
     AudioLevels, DevicesChanged, OverlayVoiceEnded, RuntimeStats, SourceError, SourceRecovered, WindowsListed,
 };
 use crate::hello::{BridgeHello, ClientHello};
+use crate::hotkeys::{HotkeysSet, HotkeysStatePayload};
 use crate::ids::RequestId;
+use crate::mixer::MixerSet;
+use crate::preview::PreviewSetScene;
+use crate::screen::{ScreenPick, ScreenPickedPayload};
 use crate::state::{
     BenchmarkStatePayload, MediaStatePayload, MonitorStatePayload, RecordingStatePayload, RtmpStatePayload,
     SessionStatePayload,
@@ -58,7 +64,13 @@ pub const CLIENT_COMMANDS: &[&str] = &[
     "benchmark.cancel",
     "media.control",
     "director.setMode",
+    "director.pause",
     "director.modules.install",
+    "director.modules.choose",
+    "hotkeys.set",
+    "preview.setScene",
+    "mixer.set",
+    "screen.pick",
 ];
 
 /// Payload of a command that takes no parameters.
@@ -153,12 +165,38 @@ pub enum ClientFrame {
     /// Switch the director between auto and manual. Added in 1.15.
     #[serde(rename = "director.setMode")]
     DirectorSetMode { id: RequestId, payload: DirectorSetMode },
+    /// Pause the director in `auto`: Program stays and the director does not switch
+    /// (`director.state.paused`). `director.setMode { auto }` resumes it. Added in 1.18.
+    #[serde(rename = "director.pause")]
+    DirectorPause { id: RequestId, payload: Empty },
     /// Download and install a director package. Sent with `director_modules` only. Added in 1.16.
     #[serde(rename = "director.modules.install")]
     DirectorModulesInstall {
         id: RequestId,
         payload: DirectorModulesInstall,
     },
+    /// Choose the version of a package, or automatic updates. For a package with `versions` only.
+    /// Added in 1.24.
+    #[serde(rename = "director.modules.choose")]
+    DirectorModulesChoose {
+        id: RequestId,
+        payload: DirectorModulesChoose,
+    },
+    /// Replace the global hotkeys and turn them on or off. Sent with `global_hotkeys` only.
+    /// Added in 1.19.
+    #[serde(rename = "hotkeys.set")]
+    HotkeysSet { id: RequestId, payload: HotkeysSet },
+    /// Choose the scene `GET /preview.mjpeg` shows. Sent with `scene_preview` only. Added in 1.20.
+    #[serde(rename = "preview.setScene")]
+    PreviewSetScene { id: RequestId, payload: PreviewSetScene },
+    /// Change a strip of the mix without a document revision. Sent with `mixer_control` only.
+    /// Added in 1.21.
+    #[serde(rename = "mixer.set")]
+    MixerSet { id: RequestId, payload: MixerSet },
+    /// Open the system's dialog that picks a screen or a window. `ack` means the dialog was asked
+    /// for; `screen.picked` carries the answer. Sent with `screen_pick` only. Added in 1.22.
+    #[serde(rename = "screen.pick")]
+    ScreenPick { id: RequestId, payload: ScreenPick },
 }
 
 /// A frame Bridge sends.
@@ -228,6 +266,13 @@ pub enum ServerFrame {
     /// Added in 1.16.
     #[serde(rename = "director.modules.state")]
     DirectorModulesState { payload: DirectorModulesStatePayload },
+    /// The global hotkeys Bridge holds. Sent with `global_hotkeys` only. Added in 1.19.
+    #[serde(rename = "hotkeys.state")]
+    HotkeysState { payload: HotkeysStatePayload },
+    /// How a `screen.pick` ended. Sent with `screen_pick` only, not in the snapshot.
+    /// Added in 1.22.
+    #[serde(rename = "screen.picked")]
+    ScreenPicked { payload: ScreenPickedPayload },
 }
 
 /// Failure of [`parse_client_frame`].

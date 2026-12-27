@@ -190,6 +190,17 @@ fn check_element(project: &Project, scene: &SceneId, element: &SceneElement, iss
             });
         }
     }
+    for effect in &element.effects {
+        if let EffectKind::Lut(lut) = &effect.kind
+            && let Some(asset_id) = &lut.asset_id
+            && project.asset(asset_id).is_none()
+        {
+            issues.push(ProjectIssue {
+                location: location(),
+                missing: MissingRef::Asset(asset_id.clone()),
+            });
+        }
+    }
     if let ElementKind::AudioVisual(audio) = &element.kind
         && project.channel(&audio.channel_id).is_none()
     {

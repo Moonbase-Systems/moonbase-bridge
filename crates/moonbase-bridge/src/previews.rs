@@ -131,22 +131,32 @@ impl SourcePreviews for Hub {
             self.open.fetch_sub(1, Ordering::AcqRel);
             return Err(SourcePreviewError::Busy);
         }
+        Ok(self.watch(source_id, key, 960, Some(Place(Arc::clone(&self.open)))))
+    }
+
+    fn still(&self, source_id: &str, width: u32) -> Option<Box<dyn SourceWatch>> {
+        Some(self.watch(source_id, self.key(source_id)?, width, None))
+    }
+}
+
+impl Hub {
+    fn watch(&self, source_id: &str, key: SessionKey, width: u32, place: Option<Place>) -> Box<dyn SourceWatch> {
         let subscription = self.manager.acquire(key);
-        let lease = subscription.source().lease_preview(960, 30);
-        Ok(Box::new(Watch {
+        let lease = subscription.source().lease_preview(width, 30);
+        Box::new(Watch {
             manager: Arc::clone(&self.manager),
             program: self.program.get().cloned(),
             source_id: source_id.to_owned(),
             subscription: Mutex::new(subscription),
             lease: Mutex::new(lease),
-            width: AtomicU32::new(960),
+            width: AtomicU32::new(width),
             fps: AtomicU32::new(30),
-            place: Place(Arc::clone(&self.open)),
-        }))
+            place,
+        })
     }
 }
 
-/// One of the places `--max-previews` allows.
+/// One of the places `--max-previews` allows. A still takes none.
 struct Place(Arc<AtomicUsize>);
 
 impl Drop for Place {
@@ -163,7 +173,7 @@ struct Watch {
     lease: Mutex<PreviewLease>,
     width: AtomicU32,
     fps: AtomicU32,
-    place: Place,
+    place: Option<Place>,
 }
 
 impl Watch {

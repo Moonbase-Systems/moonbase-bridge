@@ -62,8 +62,11 @@ impl AudioSessionFactory for WasapiSessions {
             // Files are decoded by `AudioFileSessions` in front of this factory; reaching it means
             // nothing handles files (no `ffmpeg`, or no asset store).
             AudioKey::File { .. } => Err(unsupported("Bridge cannot play audio files without ffmpeg")),
-            // `VideoSoundSessions` in front of this factory takes the sound of videos.
+            // `VisualSoundSessions` in front of this factory takes the sound of films and pages.
             AudioKey::Video(_) => Err(unsupported("Bridge cannot play the sound of videos without a renderer")),
+            AudioKey::Page(_) => Err(unsupported(
+                "Bridge cannot play the sound of web pages without a renderer",
+            )),
         }
     }
 }

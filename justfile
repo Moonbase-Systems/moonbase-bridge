@@ -24,6 +24,27 @@ test:
     cargo nextest run --workspace --locked
     cargo test --workspace --doc --locked
 
+browser_engine_dir := justfile_directory() + "/target/browser-engine"
+
+# Install the browser engine of Linux into target/browser-engine, as Bridge does it: 340 MB once, every file checked
+[linux]
+fetch-browser-engine:
+    MOONBASE_KEEP_DIR="{{ browser_engine_dir }}" cargo nextest run --locked -p bridge-modules --run-ignored only \
+        -E 'test(the_browser_engine_downloads)'
+
+# Run the tests of browser sources on Linux with the real engine: pictures, reloads, failures, and every rule for a page. Nothing opens a window
+[linux]
+test-browser *args: fetch-browser-engine
+    cargo build --locked -p moonbase-bridge-browser
+    MOONBASE_BROWSER_ENGINE="$(echo {{ browser_engine_dir }}/browser/*)" \
+        cargo nextest run --locked -p bridge-platform --run-ignored only -E 'test(/linux::browser_(rules_)?tests::/)' {{ args }}
+
+# Check web pages with a real Bridge on Linux from the outside: without the engine, the picture on Program, a killed helper, the processes and logs left behind, CPU and memory. `--install` downloads the engine into the running Bridge. Nothing opens a window
+[linux]
+check-browser-linux *args: fetch-browser-engine
+    cargo build --locked -p moonbase-bridge -p moonbase-bridge-browser
+    node tools/browser-linux.mjs {{ args }}
+
 # Check licenses, advisories, bans and sources
 deny:
     cargo deny --locked check
@@ -32,6 +53,14 @@ deny:
 notices:
     cargo fetch --locked
     node tools/notices.mjs
+
+# Look for, add or withdraw a browser engine of Linux: `newest`, `add [version]`, `withdraw <version>`.
+browser-engine *args:
+    node tools/browser-engine.mjs {{ args }}
+
+# Sign the merged list of browser engines and publish it. Needs the key of the project's owner.
+publish-browser-engines *args:
+    node tools/browser-engine.mjs publish {{ args }}
 
 # Write schema/*.json from the bridge-contract types
 schema:
@@ -49,6 +78,39 @@ project-fixtures:
 build:
     cargo build --release --locked -p moonbase-bridge
 
+# Build the Linux package of this computer's architecture (x64 or arm64) in target/package. Give Studio's origin; without it the package is -dev. It needs the newest glibc Ubuntu 24.04 has, or older (checked)
+[linux]
+package-linux origins="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -n "{{ origins }}" ]]; then
+        node tools/package-linux.mjs --check-origins "{{ origins }}"
+        export MOONBASE_BRIDGE_DEFAULT_ORIGINS="{{ origins }}"
+    else
+        unset MOONBASE_BRIDGE_DEFAULT_ORIGINS
+    fi
+    target="$(uname -m)-unknown-linux-gnu"
+    # The remaps keep the paths of this computer out of the program.
+    rustflags="CARGO_TARGET_$(echo "${target}" | tr 'a-z-' 'A-Z_')_RUSTFLAGS"
+    export "${rustflags}=--remap-path-prefix=${HOME}=/build --remap-path-prefix=${PWD}=/src"
+    cargo build --release --locked -p moonbase-bridge --target "${target}"
+    helper=()
+    if [[ "${target}" == x86_64-* ]]; then
+        # Shows web pages. Its engine is not part of the build or the package: Bridge downloads it.
+        cargo build --release --locked -p moonbase-bridge-browser --target "${target}"
+        helper=(--helper "target/${target}/release/moonbase-bridge-browser")
+    fi
+    node tools/package-linux.mjs --exe "target/${target}/release/moonbase-bridge" "${helper[@]}" --origins "{{ origins }}" --out target/package
+
+# Install the newest Linux package of this architecture into a temporary HOME, start Bridge, upgrade and remove it. Give the origins it was built with
+[linux]
+smoke-linux origins="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    arch="$(uname -m | sed 's/x86_64/x64/; s/aarch64/arm64/')"
+    tar="$(ls -t target/package/*-linux-"${arch}"*.tar.gz | head -1)"
+    node tools/smoke-linux.mjs "${tar}" --origins "{{ origins }}"
+
 # Run Bridge locally with debug logs
 run *args:
     cargo run -p moonbase-bridge -- --log-filter debug {{ args }}
@@ -56,6 +118,19 @@ run *args:
 # Run every git hook against all files
 hooks:
     prek run --all-files
+
+# --- Linux desktop ------------------------------------------------------------
+# These run on a real Linux machine: WSL has no camera and no screen cast portal.
+
+# Linux: open a camera, print its formats and the real frame rate, and save the last frame as camera.png
+[linux]
+camera-linux camera="0" seconds="15" width="1920" height="1080" fps="30":
+    cargo run -p bridge-platform --example camera -- {{ camera }} {{ seconds }} {{ width }} {{ height }} {{ fps }}
+
+# Pick a screen or a window in the system's dialog, capture it twice (the second time without a dialog), and save screen.png
+[linux]
+screen-linux target="display" seconds="10":
+    cargo run -p bridge-platform --example pick -- {{ target }} {{ seconds }}
 
 # --- Windows from WSL ---------------------------------------------------------
 # WSL cannot see cameras, screens or WASAPI devices. These recipes cross-compile
@@ -105,14 +180,14 @@ assemble-win exe origins="":
 installer-win origins="":
     node tools/installer-win.mjs --origins "{{ origins }}" --out target/package
 
-# Build the check variant of the installer, install it on Windows into a test folder and check it (files, shortcuts, upgrade, uninstall). Needs the zip from package-win and nsis and 7zip as for installer-win. Uses ports 9773 and 9873 and touches only %LOCALAPPDATA%/MoonBase/Bridge/installer-check
+# Build the check variant of the installer, install it on Windows into a test folder and check it (files, shortcuts, upgrade, uninstall). Needs the zip from package-win and nsis and 7zip as for installer-win. Uses ports 9773 and 9873 and touches only %LOCALAPPDATA%/Moonbase/Bridge/installer-check
 [linux]
 installer-check-win origins="":
     #!/usr/bin/env bash
     set -euo pipefail
     node tools/installer-win.mjs --origins "{{ origins }}" --out target/package --check-identity
     local_app_data="$(cd /mnt/c && cmd.exe /c 'echo %LOCALAPPDATA%' | tr -d '\r')"
-    dir="$(wslpath "${local_app_data}")/MoonBase/Bridge/installer-check/run"
+    dir="$(wslpath "${local_app_data}")/Moonbase/Bridge/installer-check/run"
     rm -rf "${dir}"
     mkdir -p "${dir}"
     setup="$(ls -t target/package/installer-check/*-setup.exe | head -1)"
@@ -126,7 +201,7 @@ smoke-win origins="":
     set -euo pipefail
     zip="$(ls -t target/package/*.zip | head -1)"
     local_app_data="$(cd /mnt/c && cmd.exe /c 'echo %LOCALAPPDATA%' | tr -d '\r')"
-    dir="$(wslpath "${local_app_data}")/MoonBase/Bridge/package-check"
+    dir="$(wslpath "${local_app_data}")/Moonbase/Bridge/package-check"
     rm -rf "${dir}"
     mkdir -p "${dir}"
     unzip -q "${zip}" -d "${dir}"
@@ -150,7 +225,7 @@ _win-dir:
     #!/usr/bin/env bash
     set -euo pipefail
     local_app_data="$(cd /mnt/c && cmd.exe /c 'echo %LOCALAPPDATA%' | tr -d '\r')"
-    dir="$(wslpath "$local_app_data")/MoonBase/Bridge/dev"
+    dir="$(wslpath "$local_app_data")/Moonbase/Bridge/dev"
     mkdir -p "$dir"
     echo "$dir"
 
@@ -318,7 +393,7 @@ win-ffmpeg-beside: fetch-ffmpeg-win
     cp -u {{ ffmpeg_win_dir }}/ffmpeg.exe target/{{ win_target }}/debug/
 
 # Check audio files, overlay sounds, and picture against sound on a live stream (J, K). Starts its own Bridge on port 9573 in
-# %LOCALAPPDATA%/MoonBase/Bridge/av-check and stops only that one. Needs MediaMTX (`just rtmp-up`)
+# %LOCALAPPDATA%/Moonbase/Bridge/av-check and stops only that one. Needs MediaMTX (`just rtmp-up`)
 # and the Windows Node. The RTMP address is the WSL one; pass `--rtmp rtmp://host:1935/live` to change it.
 # Arguments: case names (file, file-missing, overlay, overlay-policy, routing, ffmpeg-killed, sync,
 # sync-effects, sync-offset, fade run without names, in about 11 minutes; sync-long only by name; the
@@ -348,12 +423,33 @@ av-check-win *args: build-win win-ffmpeg-beside
     #!/usr/bin/env bash
     set -euo pipefail
     local_app_data="$(cd /mnt/c && cmd.exe /c 'echo %LOCALAPPDATA%' | tr -d '\r')"
-    dir="$(wslpath "$local_app_data")/MoonBase/Bridge/av-check"
+    dir="$(wslpath "$local_app_data")/Moonbase/Bridge/av-check"
     mkdir -p "$dir"
-    cp {{ win_exe }} target/{{ win_target }}/debug/ffmpeg.exe tools/av-check.mjs tools/video-sound.mjs tools/recording-checks.mjs tools/browser-check.mjs \
+    cp {{ win_exe }} target/{{ win_target }}/debug/ffmpeg.exe tools/av-check.mjs tools/linux-processes.mjs tools/video-sound.mjs tools/recording-checks.mjs tools/browser-check.mjs \
         crates/bridge-project/tests/fixtures/studio/elements-all.json "$dir/"
     wsl_ip="$(ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1)"
     cd "$dir" && node.exe av-check.mjs --rtmp "rtmp://${wsl_ip}:1935/live" {{ args }}
+
+# The same check on this Linux computer, with the ffmpeg of the system: `just av-check-linux record sync`. It needs an RTMP server (`just rtmp-up`) and a quiet computer, and it uses port 9573
+[linux]
+av-check-linux *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --release --locked -p moonbase-bridge
+    dir=target/av-check
+    mkdir -p "$dir"
+    cp target/release/moonbase-bridge tools/av-check.mjs tools/linux-processes.mjs tools/video-sound.mjs tools/recording-checks.mjs tools/browser-check.mjs \
+        crates/bridge-project/tests/fixtures/studio/elements-all.json "$dir/"
+    ln -sf "$(command -v ffmpeg)" "$dir/ffmpeg"
+    # The `browser` case needs the engine from `just fetch-browser-engine`. Without it the case fails.
+    if [ "$(uname -m)" = x86_64 ]; then
+        cargo build --release --locked -p moonbase-bridge-browser
+        cp target/release/moonbase-bridge-browser "$dir/"
+    fi
+    if [ -d {{ browser_engine_dir }}/browser ]; then
+        export MOONBASE_BRIDGE_MODULES_DIR="${MOONBASE_BRIDGE_MODULES_DIR:-$(realpath {{ browser_engine_dir }})}"
+    fi
+    cd "$dir" && node av-check.mjs --rtmp "${MOONBASE_BRIDGE_CHECK_RTMP:-rtmp://127.0.0.1:1935/live}" {{ args }}
 
 # Kill a Bridge process left running on Windows
 [linux]
@@ -363,7 +459,7 @@ stop-win:
 # Follow today's Windows log file
 [linux]
 logs-win:
-    powershell.exe -NoProfile -Command '$f = Get-ChildItem "$env:LOCALAPPDATA\MoonBase\Bridge\logs" | Sort-Object LastWriteTime | Select-Object -Last 1; Get-Content -Wait -Tail 50 $f.FullName'
+    powershell.exe -NoProfile -Command '$f = Get-ChildItem "$env:LOCALAPPDATA\Moonbase\Bridge\logs" | Sort-Object LastWriteTime | Select-Object -Last 1; Get-Content -Wait -Tail 50 $f.FullName'
 
 # --- Local RTMP (MediaMTX) ----------------------------------------------------
 # Ingest for Bridge / FFmpeg tests. See docs/rtmp-dev.md.
@@ -553,3 +649,14 @@ rtmp-play path=rtmp_path:
 # Play via HLS (lower latency tuning is server-side; good VLC fallback)
 rtmp-play-hls path=rtmp_path:
     ffplay -hide_banner "http://127.0.0.1:8888/{{ path }}/index.m3u8"
+
+# The ignored tests of screen and audio capture on a private PipeWire and WirePlumber (needs both
+# installed; no portal). Their names start with `pipewire_` (screen) or `pw_` (audio).
+[linux]
+pw-test:
+    tools/pw-test-env.sh cargo nextest run -p bridge-platform --locked --run-ignored ignored-only --test-threads 1 -E 'test(/::(pipewire|pw)_[a-z0-9_]*$/)'
+
+# The tests that bring their own portal or tray host, on a bus without the ones of this desktop
+[linux]
+dbus-test:
+    dbus-run-session --config-file=tools/test-bus.conf -- cargo nextest run -p bridge-platform -p bridge-tray --locked --run-ignored ignored-only --test-threads 1 -E 'test(/linux::hotkeys::tests/) | test(/linux::tray::tests/)'

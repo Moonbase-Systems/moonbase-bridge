@@ -39,6 +39,8 @@ pub struct Director {
     mode: DirectorMode,
     /// `auto` without switching: the operator put a scene on Program that is not the director's.
     paused: bool,
+    /// The pause came from director.pause: resuming keeps the shot lock and the time of the decision.
+    hold: bool,
     program: Option<SceneId>,
     seen_program: bool,
     last_change_ms: Option<u64>,
@@ -85,6 +87,7 @@ impl Director {
             stage: Stage::default(),
             mode: DirectorMode::Manual,
             paused: false,
+            hold: false,
             program: None,
             seen_program: false,
             last_change_ms: None,
@@ -101,6 +104,7 @@ impl Director {
         self.stage = stage;
         if new_project {
             self.paused = false;
+            self.hold = false;
             for analyzer in &mut self.analyzers {
                 analyzer.reset();
             }
@@ -142,6 +146,7 @@ impl Director {
         }
         self.mode = mode;
         self.paused = false;
+        self.hold = false;
         self.decision = match (mode, &self.program) {
             (DirectorMode::Manual, Some(scene_id)) => Some(operator_decision(scene_id, now_ms)),
             _ => None,
@@ -155,19 +160,48 @@ impl Director {
         self.seen_program = true;
         self.last_change_ms = Some(now_ms);
         self.paused = paused;
+        self.hold = false;
         self.decision = Some(operator_decision(&scene, now_ms));
         self.program = Some(scene);
     }
 
+    /// `director.pause`: stop switching and keep Program. Only in `auto` and when not paused yet.
+    /// Returns whether it paused. The decision keeps its scene and time and gets the reason `operator`.
+    pub fn pause(&mut self, now_ms: u64) -> bool {
+        if self.mode != DirectorMode::Auto || self.paused {
+            return false;
+        }
+        self.paused = true;
+        self.hold = true;
+        if let Some(decision) = &mut self.decision {
+            decision.reason = operator_reason();
+        } else if let Some(scene) = &self.program {
+            self.decision = Some(operator_decision(scene, now_ms));
+        }
+        true
+    }
+
     /// The operator asked for `auto` while the director is paused. Returns whether it was paused.
-    /// The next `evaluate` may switch at once: the `minShotMs` of the pick does not apply.
-    pub fn resume(&mut self) -> bool {
+    /// After [`Director::pause`] the shot goes on: the decision keeps its scene and time, gets its
+    /// usual reason again, and `minShotMs` still counts from the last Program change. After a pick
+    /// outside the director the next `evaluate` may switch at once.
+    pub fn resume(&mut self, now_ms: u64) -> bool {
         if !self.paused {
             return false;
         }
         self.paused = false;
-        self.last_change_ms = None;
-        self.decision = None;
+        if self.hold {
+            self.hold = false;
+            if let Some(scene) = self.decision.as_ref().map(|decision| decision.scene_id.clone()) {
+                let reason = self.reason_for(&scene, now_ms);
+                if let Some(decision) = &mut self.decision {
+                    decision.reason = reason;
+                }
+            }
+        } else {
+            self.last_change_ms = None;
+            self.decision = None;
+        }
         true
     }
 
@@ -434,11 +468,15 @@ fn operator_decision(scene_id: &SceneId, now_ms: u64) -> Decision {
     Decision {
         scene_id: scene_id.clone(),
         at_ms: now_ms,
-        reason: DecisionReason {
-            code: director_reason::OPERATOR.to_owned(),
-            person_id: None,
-            camera_id: None,
-        },
+        reason: operator_reason(),
+    }
+}
+
+fn operator_reason() -> DecisionReason {
+    DecisionReason {
+        code: director_reason::OPERATOR.to_owned(),
+        person_id: None,
+        camera_id: None,
     }
 }
 
@@ -571,10 +609,102 @@ mod tests {
         d.operator_pick(id("scene-marek"), true, 1000);
         feed(&mut d, 1500, LOUD, QUIET);
         assert_eq!(d.evaluate(1500), None);
-        assert!(d.resume());
-        assert!(!d.resume());
+        assert!(d.resume(1500));
+        assert!(!d.resume(1500));
         feed(&mut d, 1500, LOUD, QUIET);
         assert_eq!(d.evaluate(1500), Some(id("scene-anna")));
+    }
+
+    #[test]
+    fn a_pause_holds_the_shot_while_someone_else_speaks() {
+        let mut d = director(DirectorMode::Auto, "scene-wide");
+        feed(&mut d, 0, LOUD, QUIET);
+        assert_eq!(tick(&mut d, 0), Some(id("scene-anna")));
+        assert!(d.pause(5000));
+        assert!(!d.pause(5000));
+        for now in (5000..12_000).step_by(100) {
+            feed(&mut d, now, QUIET, LOUD);
+            assert_eq!(d.evaluate(now), None, "paused at {now}");
+        }
+        let state = d.payload(12_000, &at);
+        assert!(state.paused);
+        assert_eq!(state.mode, DirectorMode::Auto);
+        assert_eq!(state.scores.len(), 3);
+        let decision = state.decision.expect("decision");
+        assert_eq!(
+            (decision.scene_id, decision.reason.code.as_str(), decision.at.as_str()),
+            (id("scene-anna"), director_reason::OPERATOR, "t0")
+        );
+    }
+
+    #[test]
+    fn resume_after_a_pause_follows_the_rules() {
+        let mut d = director(DirectorMode::Auto, "scene-wide");
+        feed(&mut d, 0, LOUD, QUIET);
+        assert_eq!(tick(&mut d, 0), Some(id("scene-anna")));
+        assert!(d.pause(5000));
+        for now in (5000..12_000).step_by(100) {
+            feed(&mut d, now, QUIET, LOUD);
+            assert_eq!(d.evaluate(now), None, "paused at {now}");
+        }
+        assert!(d.resume(12_000));
+        let decision = d.payload(12_000, &at).decision.expect("decision");
+        assert_eq!(decision.at, "t0");
+        assert_ne!(decision.reason.code, director_reason::OPERATOR);
+        let switched = (12_000..15_000).step_by(100).find_map(|now| {
+            feed(&mut d, now, QUIET, LOUD);
+            tick(&mut d, now)
+        });
+        assert_eq!(switched, Some(id("scene-marek")));
+    }
+
+    #[test]
+    fn resume_after_a_short_pause_keeps_the_shot_lock() {
+        let mut d = director(DirectorMode::Auto, "scene-wide");
+        feed(&mut d, 0, LOUD, QUIET);
+        assert_eq!(tick(&mut d, 0), Some(id("scene-anna")));
+        assert!(d.pause(500));
+        assert!(d.resume(1000));
+        for now in (1000..3000).step_by(100) {
+            feed(&mut d, now, QUIET, LOUD);
+            assert_eq!(tick(&mut d, now), None, "shot lock at {now}");
+        }
+        feed(&mut d, 3000, QUIET, LOUD);
+        assert_eq!(tick(&mut d, 3000), Some(id("scene-marek")));
+    }
+
+    #[test]
+    fn pause_does_nothing_in_manual_and_when_paused_by_a_pick() {
+        let mut manual = director(DirectorMode::Manual, "scene-wide");
+        assert!(!manual.pause(0));
+        assert!(!manual.paused());
+        let mut d = director(DirectorMode::Auto, "scene-wide");
+        d.operator_pick(id("break"), true, 1000);
+        assert!(!d.pause(1200));
+        assert!(d.resume(1500));
+        feed(&mut d, 1500, LOUD, QUIET);
+        assert_eq!(d.evaluate(1500), Some(id("scene-anna")));
+    }
+
+    #[test]
+    fn a_pick_after_a_pause_follows_the_pick() {
+        let mut d = director(DirectorMode::Auto, "scene-wide");
+        assert!(d.pause(0));
+        d.operator_pick(id("scene-marek"), false, 1000);
+        assert!(!d.paused());
+        for now in (1000..4000).step_by(100) {
+            feed(&mut d, now, LOUD, QUIET);
+            assert_eq!(d.evaluate(now), None, "min shot at {now}");
+        }
+        feed(&mut d, 4000, LOUD, QUIET);
+        assert_eq!(d.evaluate(4000), Some(id("scene-anna")));
+
+        let mut d = director(DirectorMode::Auto, "scene-wide");
+        assert!(d.pause(0));
+        d.operator_pick(id("break"), true, 1000);
+        assert!(d.resume(1100));
+        feed(&mut d, 1100, LOUD, QUIET);
+        assert_eq!(d.evaluate(1100), Some(id("scene-anna")));
     }
 
     #[test]
@@ -587,6 +717,16 @@ mod tests {
         assert!(!d.paused());
         d.operator_pick(id("break"), true, 2000);
         d.set_mode(DirectorMode::Manual, 3000);
+        assert!(!d.paused());
+        // The same for the operator's pause.
+        d.set_mode(DirectorMode::Auto, 4000);
+        assert!(d.pause(4000));
+        d.set_stage(stage_two_people(), false);
+        assert!(d.paused());
+        d.set_stage(stage_two_people(), true);
+        assert!(!d.paused());
+        assert!(d.pause(5000));
+        d.set_mode(DirectorMode::Manual, 6000);
         assert!(!d.paused());
     }
 

@@ -81,8 +81,14 @@ pub const FEATURE_MEDIA_CONTROL: &str = "media_control";
 
 /// `capabilities.features` value: a `browser` source shows its page on Program. Bridge advertises it
 /// with a renderer and the `WebView2` runtime of Windows. Without it a browser source is reported as
-/// `unsupported`. The page has no sound yet (a later `browser_audio`). Added in 1.14.
+/// `unsupported`. Its sound is [`FEATURE_BROWSER_AUDIO`]. Added in 1.14.
 pub const FEATURE_BROWSER_SOURCE: &str = "browser_source";
+
+/// `capabilities.features` value: a mixer channel may list a `browser` source, and Bridge plays the sound
+/// of its page. It plays while a visible element of the Program scene shows the source, as with
+/// [`FEATURE_VISUAL_AUDIO`]. Sent only with `browser_source` and `audio_mix`, and only on Linux: the
+/// engine of Windows hands no sound over, and its pages are silent. Added in 1.25.
+pub const FEATURE_BROWSER_AUDIO: &str = "browser_audio";
 
 /// `capabilities.features` value: `director.setMode` works and `director.state` is sent. The
 /// director picks the Program scene from the microphone levels. Sent only with `audio_mix`.
@@ -92,6 +98,26 @@ pub const FEATURE_DIRECTOR: &str = "director";
 /// `capabilities.features` value: `director.modules.install` works and `director.modules.state`
 /// is sent. Bridge downloads analysis packages for the director. Added in 1.16.
 pub const FEATURE_DIRECTOR_MODULES: &str = "director_modules";
+
+/// `capabilities.features` value: `hotkeys.set` works and `hotkeys.state` is sent. Bridge switches
+/// Program on a key pressed in any program. Windows only. Added in 1.19.
+pub const FEATURE_GLOBAL_HOTKEYS: &str = "global_hotkeys";
+
+/// `capabilities.features` value: `preview.setScene` works and `GET /preview.mjpeg` shows the
+/// chosen scene. Added in 1.20.
+pub const FEATURE_SCENE_PREVIEW: &str = "scene_preview";
+
+/// `capabilities.features` value: `mixer.set` changes a strip of the mix without a document
+/// revision. Sent only with `audio_mix`. Added in 1.21.
+pub const FEATURE_MIXER_CONTROL: &str = "mixer_control";
+
+/// `capabilities.features` value: `GET /sources/{sourceId}.jpg` serves one square picture of a
+/// source. Sent with `source_preview`. Added in 1.21.
+pub const FEATURE_SOURCE_STILL: &str = "source_still";
+
+/// `capabilities.features` value: `screen.pick` opens the system's own dialog for a screen or a
+/// window, and Bridge captures what was picked. Linux with a screen cast portal. Added in 1.22.
+pub const FEATURE_SCREEN_PICK: &str = "screen_pick";
 
 /// A GPU adapter Bridge can render with. Added in 1.5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -148,6 +174,13 @@ pub struct Capabilities {
     /// `details.reason = "render_unavailable"`. Absent from a 1.3 Bridge, which reads as `null`.
     #[serde(default)]
     pub renderer: Option<RendererInfo>,
+    /// Types of `element.effects[]` that Program Output draws, for example `chroma-key`.
+    /// Added in 1.26.
+    ///
+    /// Empty when Bridge has no renderer. A Bridge before 1.26 omits it and draws `blur` and
+    /// `mask` (alpha, not inverted) only.
+    #[serde(default)]
+    pub effects: Vec<String>,
 }
 
 /// First frame Bridge sends after the socket opens. It has no request id.

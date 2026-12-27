@@ -16,6 +16,7 @@ use crate::camera::CameraRequest;
 use crate::film::{FilmAction, FilmHold, FilmState};
 use crate::frame::VideoFrame;
 use crate::live::{LiveError, LiveSink, LiveSource, LiveStatus};
+use crate::pick::PORTAL_ID_PREFIX;
 use crate::video::VideoKey;
 
 /// How long an unused session stays open.
@@ -74,10 +75,15 @@ pub enum SessionKey {
 
 impl SessionKey {
     /// Whether the session draws through the renderer's GPU share, and so must reopen when the
-    /// renderer is rebuilt on a new device. Displays, windows and web pages do; cameras and video
-    /// files go through memory.
+    /// renderer is rebuilt on a new device. Displays, windows and web pages do on Windows; cameras
+    /// and video files go through memory. So does everything on Linux: reopening a screen of the
+    /// portal would spend its restore token, and a page would load again for nothing.
     pub fn shares_with_renderer(&self) -> bool {
-        matches!(self, Self::Display { .. } | Self::Window { .. } | Self::Browser(_))
+        match self {
+            Self::Display { id, .. } | Self::Window { id, .. } => !id.starts_with(PORTAL_ID_PREFIX),
+            Self::Browser(_) => !cfg!(target_os = "linux"),
+            Self::Camera { .. } | Self::Video(_) => false,
+        }
     }
 }
 
@@ -127,6 +133,8 @@ struct Entry {
     restart_now: bool,
     /// When the limits of shown pages refused this page. It does not count against them.
     refused_at: Option<Instant>,
+    /// The failure the log has already. The same one again, at every retry, is only for debugging.
+    logged: Option<LiveError>,
 }
 
 impl Entry {
@@ -134,6 +142,21 @@ impl Entry {
     fn consumers_changed(&self) {
         if let Some(session) = &self.session {
             session.consumers_changed(self.refs);
+        }
+    }
+
+    /// Whether the log does not have this failure yet since the source last worked.
+    fn is_news(&mut self, error: &LiveError) -> bool {
+        self.logged.replace(error.clone()).as_ref() != Some(error)
+    }
+
+    /// The source gives a picture: the next failure is news again.
+    fn works(&mut self) {
+        self.logged = None;
+        if self.recovering {
+            // Back after a lost device: later failures wait the plain retry again.
+            self.recovering = false;
+            self.failures = 0;
         }
     }
 
@@ -242,7 +265,8 @@ fn sync_films(entries: &HashMap<SessionKey, Entry>, films: &mut HashMap<VideoKey
         let SessionKey::Video(video) = key else {
             continue;
         };
-        if entry.session.is_none() {
+        // The scene preview's copy says nothing about the film.
+        if video.preview || entry.session.is_none() {
             continue;
         }
         let state = open.entry(video.film()).or_default();
@@ -361,8 +385,10 @@ impl SourceManager {
             };
             let entry = entries.entry(key.clone()).or_insert_with(|| {
                 let (sink, source) = LiveSink::new();
+                // The preview's copy of a film takes the hold, the end and the start of the film of
+                // Program when it opens, so a film the operator stopped does not play in it.
                 if let SessionKey::Video(video) = &key
-                    && let Some(record) = self.inner.films_lock().get(&video.film())
+                    && let Some(record) = self.inner.films_lock().get(&video.program().film())
                 {
                     let film = sink.film();
                     film.set_hold(record.hold);
@@ -385,6 +411,7 @@ impl SourceManager {
                     generation: 0,
                     restart_now: false,
                     refused_at: None,
+                    logged: None,
                 }
             });
             entry.refs += 1;
@@ -718,7 +745,8 @@ fn close_unused(
             && entry
                 .idle_since
                 .is_some_and(|since| now.saturating_duration_since(since) >= inner.linger);
-        if idle_too_long && let Some(video) = video {
+        // The preview's copy keeps no picture: it would push out one a film of Program needs.
+        if idle_too_long && let Some(video) = video.filter(|video| !video.preview) {
             // What the film showed last comes back with its next session. A failed session has
             // cleared its picture, so nothing stale is kept.
             if let Some(frame) = entry.sink.frame() {
@@ -793,10 +821,8 @@ fn sweep(inner: &Inner, now: Instant) {
                 continue;
             }
             let status = entry.sink.status();
-            if entry.recovering && entry.session.is_some() && status == LiveStatus::Live {
-                // Back after a lost device: later failures wait the plain retry again.
-                entry.recovering = false;
-                entry.failures = 0;
+            if entry.session.is_some() && status == LiveStatus::Live {
+                entry.works();
             }
             // A session that reported a failure is closed and opened again after the delay.
             if entry.session.is_some() && matches!(status, LiveStatus::Failed(_)) {
@@ -867,7 +893,11 @@ fn sweep(inner: &Inner, now: Instant) {
                         entry.consumers_changed();
                     }
                     Err(error) => {
-                        tracing::warn!(?key, code = error.code, "{}", error.message);
+                        if entry.is_news(&error) {
+                            tracing::warn!(?key, code = error.code, "{}", error.message);
+                        } else {
+                            tracing::debug!(?key, code = error.code, "{}", error.message);
+                        }
                         sink.clear_frame();
                         sink.set_status(LiveStatus::Failed(error));
                         if sink.take_device_reset() {
@@ -1221,6 +1251,29 @@ mod tests {
     }
 
     #[test]
+    fn the_same_failure_is_news_once_until_the_source_works_again() {
+        let (manager, counts) = manager();
+        let is_news = |message: &str| {
+            let error = LiveError {
+                code: "device_lost",
+                message: message.to_owned(),
+            };
+            manager.inner.lock().get_mut(&display()).expect("entry").is_news(&error)
+        };
+        let _subscription = manager.acquire(display());
+        let start = Instant::now();
+        manager.sweep(start);
+        assert!(is_news("unplugged"));
+        assert!(!is_news("unplugged"));
+        manager.sweep(start + Duration::from_secs(1));
+        assert!(!is_news("unplugged"), "open, but no picture yet");
+        assert!(is_news("busy"), "another reason");
+        counts.sinks.lock().expect("sinks")[0].publish(VideoFrame::bgra(1, 0, 1, 1, 4, vec![0; 4]));
+        manager.sweep(start + Duration::from_secs(2));
+        assert!(is_news("busy"), "it worked in between");
+    }
+
+    #[test]
     fn a_session_that_reports_a_failure_is_closed_and_reopened() {
         let (manager, counts) = manager();
         let _subscription = manager.acquire(display());
@@ -1333,6 +1386,23 @@ mod tests {
     }
 
     #[test]
+    fn a_portal_screen_or_window_does_not_share_with_the_renderer() {
+        let display = |id: &str| SessionKey::Display {
+            id: id.to_owned(),
+            cursor: true,
+        };
+        let window = |id: &str| SessionKey::Window {
+            id: id.to_owned(),
+            title: None,
+            cursor: true,
+        };
+        assert!(!display("portal:0123").shares_with_renderer());
+        assert!(!window("portal:0123").shares_with_renderer());
+        assert!(display(r"\\?\DISPLAY#1").shares_with_renderer());
+        assert!(window("window:a.exe:b:0x1").shares_with_renderer());
+    }
+
+    #[test]
     fn restart_leaves_cameras_alone() {
         let (manager, counts) = manager();
         let _camera = manager.acquire(camera(1280));
@@ -1394,7 +1464,7 @@ mod tests {
     }
 
     #[test]
-    fn a_browser_shares_with_the_renderer() {
+    fn a_browser_shares_with_the_renderer_on_windows() {
         let address = crate::check_address("https://example.com/overlay", 9473).expect("address");
         let key = SessionKey::Browser(BrowserKey {
             url: address,
@@ -1404,10 +1474,8 @@ mod tests {
             interval_ms: None,
             bypass_cache: false,
         });
-        assert!(
-            key.shares_with_renderer(),
-            "a page is captured on the renderer's device"
-        );
+        // Windows captures a page on the renderer's device. On Linux it comes through memory.
+        assert_eq!(key.shares_with_renderer(), !cfg!(target_os = "linux"));
     }
 
     #[test]
@@ -1540,6 +1608,67 @@ mod tests {
         assert_eq!(opened(&counts), 2);
     }
 
+    /// The scene preview's copy of a film is another session, and it changes nothing about the
+    /// film: not its hold, its picture, its end or its sessions.
+    #[test]
+    fn the_preview_copy_of_a_film_is_its_own_session() {
+        let (manager, log) = films();
+        let copy = film_key(false).for_preview();
+        assert!(copy.preview && !copy.sound);
+        assert_eq!(film_key(true).for_preview(), copy);
+        assert!(copy.film().preview, "another film for the manager");
+        assert_eq!(copy.program(), film_key(false));
+
+        let program = manager.acquire(SessionKey::Video(film_key(false)));
+        manager.sweep(Instant::now());
+        calls(&log);
+        let preview = manager.acquire(SessionKey::Video(copy.clone()));
+        manager.sweep(Instant::now());
+        assert_eq!(manager.sessions().len(), 2);
+        assert_eq!(calls(&log), ["Play", "consumers 1"]);
+        manager.film(&film_key(false), FilmAction::Pause);
+        assert_eq!(calls(&log), ["Pause"], "the copy is not told");
+        assert_eq!(manager.film_states().len(), 1);
+        // An end of the copy is nobody's news.
+        log.sinks.lock().expect("sinks")[1].film().set_ended(true);
+        assert_eq!(
+            manager.film_states(),
+            [(film_key(false), FilmState::Held(FilmHold::Paused))]
+        );
+
+        // A new session of the film does not start with the picture of the copy.
+        log.sinks.lock().expect("sinks")[1].publish(picture(7));
+        drop(program);
+        manager.sweep(Instant::now() + Duration::from_secs(60));
+        assert_eq!(manager.sessions().len(), 1, "the copy does not stand in for the film");
+        let again = manager.acquire(SessionKey::Video(film_key(true)));
+        assert_eq!(shown(&again), None);
+
+        // A copy that opens takes the hold of the film.
+        drop(preview);
+        manager.sweep(Instant::now() + Duration::from_secs(120));
+        calls(&log);
+        let _preview = manager.acquire(SessionKey::Video(copy));
+        manager.sweep(Instant::now() + Duration::from_secs(121));
+        assert_eq!(calls(&log), ["Pause", "consumers 1"]);
+    }
+
+    /// The pictures kept for films of Program are not pushed out by copies of the preview.
+    #[test]
+    fn a_closed_preview_copy_keeps_no_picture() {
+        let (manager, log) = films();
+        show_and_close(&manager, &log, film_key(false), 7);
+        for number in 0..=u8::try_from(KEPT_FILMS).expect("small") {
+            let copy = VideoKey {
+                sha256: format!("{number:064}"),
+                ..film_key(false)
+            };
+            show_and_close(&manager, &log, copy.for_preview(), number);
+        }
+        let again = manager.acquire(SessionKey::Video(film_key(false)));
+        assert_eq!(shown(&again), Some(7));
+    }
+
     /// Sessions that write every call they get into one log.
     #[derive(Default)]
     struct FilmLog {
@@ -1579,6 +1708,7 @@ mod tests {
             restart_on_activate: false,
             autoplay: true,
             sound,
+            preview: false,
         }
     }
 

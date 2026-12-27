@@ -1,6 +1,6 @@
 [package]
 name = "bridge-audio"
-description = "Program mix of MoonBase Bridge: mix plan, DSP, and the mixer"
+description = "Program mix of Moonbase Bridge: mix plan, DSP, and the mixer"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

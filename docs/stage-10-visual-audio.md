@@ -1,6 +1,6 @@
 # Etap 10, część 3: dźwięk warstw wideo i animacji
 
-Cel: warstwa wideo albo animacja z plikiem wideo gra swój dźwięk w miksie Program, razem z obrazem, z tą samą pętlą, tą samą pauzą i tym samym przewijaniem. Plan: `plans-stage10/plan-visual-audio-opus.md`. Ten dokument opisuje to, co jest zrobione po stronie Bridge (kroki 0 do 4). Kontrakt 1.11 dodaje cechę `visual_audio`. Studio jest osobno.
+Cel: warstwa wideo albo animacja z plikiem wideo gra swój dźwięk w miksie Program, razem z obrazem, z tą samą pętlą, tą samą pauzą i tym samym przewijaniem. Ten dokument opisuje to, co jest zrobione po stronie Bridge (kroki 0 do 4). Kontrakt 1.11 dodaje cechę `visual_audio`. Studio jest osobno.
 
 ## Jak to działa
 
@@ -8,7 +8,7 @@ Cel: warstwa wideo albo animacja z plikiem wideo gra swój dźwięk w miksie Pro
 2. **Trzy wątki na przebieg.** `video-read` tnie rurę na obrazy (kolejka 4 klatek) i dźwięk (kolejka do 20 s, najstarsze odpada). Wątek obrazu to dawna pętla dekodera. Wątek `video-sound` oddaje dźwięk paczkami po 10 ms do pierścienia miksera.
 3. **Jeden zegar.** Czas paczki to `PlayClock::at(pozycja)`, ten sam zegar, który wyznacza czas klatki. Pierwsza próbka klatki n ma czas klatki n. Pauza, wznowienie i opóźnienie zegara przesuwają obraz i dźwięk razem, a pierścień dostaje `mark_discontinuity`.
 4. **Klucz sesji dźwięku to klucz obrazu.** `AudioKey::Video(VideoKey)` jest budowany tą samą funkcją co obraz (`scene_video_key`), więc miks gra dźwięk elementu, który widać na ekranie. Dwa elementy tego samego źródła to jedno wejście, grane jest pierwsze widoczne.
-5. **Gdzie dźwięk trafia.** `VideoSounds` to rejestr: sesja audio (`VideoSoundSessions`) zapisuje w nim swój `AudioSink`, a dekoder wideo z niego czyta. Gdy nikt się nie zapisał, obraz gra dalej, a dźwięk jest gubiony. Sink zapisany później dostaje własny pierścień.
+5. **Gdzie dźwięk trafia.** `VisualSounds` to rejestr: sesja audio (`VisualSoundSessions`) zapisuje w nim swój `AudioSink`, a dekoder wideo z niego czyta. Gdy nikt się nie zapisał, obraz gra dalej, a dźwięk jest gubiony. Sink zapisany później dostaje własny pierścień.
 6. **Kiedy kanał gra.** Kanał jest włączony, gdy jest `global`, gdy widoczny `audioVisual` należy do kanału, albo gdy widoczny element sceny Program pokazuje źródło wideo z listy kanału. Obraz, GIF i inne sekwencje obrazów nadal nie są dźwiękiem (`NotAudio`).
 
 ## Co zostaje po staremu
@@ -22,10 +22,10 @@ Cel: warstwa wideo albo animacja z plikiem wideo gra swój dźwięk w miksie Pro
 
 Gdy nikt nie ogląda Programu (brak strumienia, nagrania i podglądu), renderer śpi i nic nie subskrybuje filmu. Miks trzyma więc własny udział w tej samej sesji wideo (`SessionKey::Video` z tym samym `VideoKey`), dzięki czemu dekoder działa, a poziomy i monitor grają film.
 
-- Udział bierze sesja audio filmu (`Attachment` w `video_sound.rs`) w `consumers_changed`, które `AudioManager` woła przy `acquire`, po otwarciu sesji i przy zwolnieniu klucza. Źródłem prawdy jest `audio_key`: klucz `AudioKey::Video` istnieje tylko dla widocznego filmu z kanałem w scenie Program, więc bez takiego filmu nic się nie dekoduje.
+- Udział bierze sesja audio filmu (`Attachment` w `visual_sound.rs`) w `consumers_changed`, które `AudioManager` woła przy `acquire`, po otwarciu sesji i przy zwolnieniu klucza. Źródłem prawdy jest `audio_key`: klucz `AudioKey::Video` istnieje tylko dla widocznego filmu z kanałem w scenie Program, więc bez takiego filmu nic się nie dekoduje.
 - Udział kończy się od razu, gdy miks puści klucz, a nie po czasie `LINGER` sesji audio. Ukryty film nadal się wstrzymuje i milknie, a `restart_on_activate` działa jak dotąd, bo liczba odbiorców spada do 0.
 - To jedna sesja: renderer dołącza i odchodzi bez restartu, przerwy i drugiego `ffmpeg`. Dołączenie renderera po śnie to co najwyżej jedno ponowne wyrównanie fazy (poprzedni wskaźnik taktu jest stary, ale leży na swojej siatce).
-- `VideoSounds` trzyma słaby wskaźnik na `SourceManager` (sesje trzymają `VideoSounds`, więc silny zrobiłby cykl). `acquire` nie czeka: sesję otwiera wątek menedżera, a blokada audio i blokada menedżera obrazu nigdy nie są brane w odwrotnej kolejności.
+- `VisualSounds` trzyma słaby wskaźnik na `SourceManager` (sesje trzymają `VisualSounds`, więc silny zrobiłby cykl). `acquire` nie czeka: sesję otwiera wątek menedżera, a blokada audio i blokada menedżera obrazu nigdy nie są brane w odwrotnej kolejności.
 - Brak pliku assetu po stronie dekodera jest ponawiany jak dotąd (`a_missing_file_is_looked_for_again`). Odzyskanie po utracie GPU nie dotyka udziału miksu.
 - Błędy: gdy dekoder filmu zawiedzie (`asset_missing` przy braku pliku w cache, `decode_failed`), mówi to też na sinku dźwięku (`tell_the_mix`), a miks wysyła `source.error` raz na przyczynę i rewizję, także gdy renderer śpi, i `source.recovered` przy pierwszym pakiecie. Inne błędy dźwięku wideo dalej nie są błędami źródła. Gdy zgłoszą to i renderer, i miks, Studio dostaje jedno zgłoszenie: `OneReport` w `main.rs` odrzuca błąd, który drugi zgłaszający już wysłał (to samo źródło i kod, bez powrotu), i drugi powrót. Studio wysyła brakujący plik dopiero po takim zgłoszeniu.
 - Film z `playbackMode: once` gra teraz od `session.load`, choć nikt nie słucha, i zostaje „zakończony” (`REMEMBERED` w `decode/session.rs`) do końca życia Bridge, także po przeładowaniu Studio. Tego tu nie zmieniamy. Restart przez operatora to `media.control` (sekcja niżej). Udział miksu nie spala jednorazowego przebiegu przed czasem: istnieje dopiero z kluczem `AudioKey::Video` (widoczny film z kanałem i digestem), a brak pliku kończy się błędem, który nie zapamiętuje pozycji (test `a_film_without_its_file_tells_the_mix_and_is_not_started_before_the_file_comes`).
@@ -33,7 +33,7 @@ Gdy nikt nie ogląda Programu (brak strumienia, nagrania i podglądu), renderer 
 
 ## Sterowanie filmem (`media.control`, kontrakt 1.12)
 
-Operator pauzuje, zatrzymuje, wznawia i restartuje film. Plan: `plans-stage10/plan-media-control-opus.md`, poprawki: `review-film-fable.md` (sekcje B i C). Cecha `media_control` jest ogłaszana z rendererem, który ma menedżer źródeł, otwartym magazynem assetów i `ffmpeg`. Miks nie jest potrzebny, a z `--test-pattern` cecha nie jest ogłaszana.
+Operator pauzuje, zatrzymuje, wznawia i restartuje film. Cecha `media_control` jest ogłaszana z rendererem, który ma menedżer źródeł, otwartym magazynem assetów i `ffmpeg`. Miks nie jest potrzebny, a z `--test-pattern` cecha nie jest ogłaszana.
 
 - **Polecenie i zdarzenie.** `media.control {sourceId, action: play|pause|stop|restart}` dotyczy źródła animacji z `mediaKind: video` (plik w magazynie i `sha256`). Kody błędów: `not_supported` bez cechy, `invalid_state` bez dokumentu albo w stanie innym niż Ready, Running i Stopping, `invalid_payload` dla innego źródła. Polecenie niczego nie zmienia w dokumencie (rewizja stoi w miejscu). `media.state {films:[{sourceId, state}]}` wymienia tylko filmy, które NIE grają: `paused`, `stopped` albo `ended`. Film, którego nie ma na liście, gra. Zdarzenie idzie po migawce każdego uścisku dłoni, po każdym załadowanym dokumencie (po `session.state`) i przy każdej zmianie. Niezmieniony stan nie jest wysyłany drugi raz.
 - **Zatrzymanie trzyma film, nie źródło.** Blokada (`hold`: Paused albo Stopped) leży w `SourceManager` pod kluczem filmu (`VideoKey` z `sound=false`, `film_key`), osobno od liczby odbiorców i od sesji. Przeżywa linger, ponowienie po błędzie i zmianę `sound`. Odbiorcy dołączający i odchodzący (renderer, udział miksu) nie wznawiają wstrzymanego filmu: zegar dekodera chodzi tylko, gdy `!idle && hold.is_none()`. Udział miksu trzyma licznik odbiorców na 1, a blokada i tak trzyma film.
@@ -76,7 +76,7 @@ Błąd: gdy w warstwie wideo włączono albo wyłączono dźwięk (to inny klucz
 
 **Oba wyjaśnione przypadki są poprawione (zmiany w kodzie, nie w limitach):**
 
-- `video-sound-idle` po `video-sound-fps`: uśpiony renderer Program puszcza teraz źródła, których bieżąca scena już nie pokazuje (`LiveTextures::retain_wanted`, `Compositor::prune_live`). Woła to `Loop::wait_for_demand` przy zasypianiu i co 250 ms, gdy zmienił się dokument lub scena. Nigdy nic nie otwiera, a źródła nadal pokazane zostają. Odzyskiwanie po utracie urządzenia (`held`, `abandon`, `recovery`) bez zmian. Testy GPU w `bridge-render/tests/program.rs`: trzy nowe, uruchomione lokalnie.
+- `video-sound-idle` po `video-sound-fps`: uśpiony renderer Program puszcza teraz źródła, których bieżąca scena już nie pokazuje (`LiveTextures::retain_wanted`, `Compositor::prune_live`). Woła to `Loop::wait_for_demand` przy zasypianiu i co 250 ms, gdy zmienił się dokument lub scena. Nigdy nic nie otwiera, a źródła nadal pokazane zostają (od 26 grudnia 2026 tylko przez 2 s albo do końca nagrania lub transmisji). Odzyskiwanie po utracie urządzenia (`held`, `abandon`, `recovery`) bez zmian. Testy GPU w `bridge-render/tests/program.rs`: trzy nowe, uruchomione lokalnie.
 - `media-control`, „silent while held”: `judgeHeld` dostaje dźwięk (`{ sound }`) i dwa piknięcia w przerwie liczy za jedno przecięte pauzą, gdy spełnione są wszystkie cztery warunki: pierwsze jest o okres po początku przerwy, jest krótsze niż całe, razem dają całe z dokładnością nowego limitu `cutBeepMs` (20 ms), a drugie leży tam, gdzie postawi je wznowiony film. Bez dźwięku wynik jak dawniej.
 - `video-sound-scene`, cięcie w środku błysku: dokument `cut` ma szarą drugą scenę (`#c8c8c8`, luma około 188 wobec 235 błysku). `changeInRun` znajduje pierwszą próbkę poniżej 212 po początku pasa, najwyżej 0,2 s i dwie klatki dalej, a `judgeSilence` liczy okno od tego momentu (`changedAt`). Limity bez zmian. `video-sound-hidden` ma ten sam ukryty problem (tło `Video` jest białe), jeszcze nietknięty.
 
@@ -177,4 +177,4 @@ Wszystkie pary mieszczą się w 40 ms i nic nie rośnie od pierwszej pętli do o
 - Pamięć prywatna Bridge 576,9 do 577,2 MB, uchwyty 469 do 471. `filledMs`, `droppedMs` i pominięte klatki: 0. Transmisja bez błędu RTMP.
 - Rdzenie: Bridge 0,07, `ffmpeg` 0,04. Prędkość kodera od 0,871 do 1, dryf zegara od −2,7 do 0,4 ppm.
 
-Log: `plans-stage10/win-logs/long-video.log` poza repozytorium.
+Liczby są z logu tego przebiegu, którego repozytorium nie przechowuje.
