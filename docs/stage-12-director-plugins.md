@@ -72,6 +72,8 @@ Sprawdzone:
 - Folder wtyczek ze spacjami i polskimi literami w nazwach. `director.plugins.openFolder` otworzył Eksplorator na tym folderze.
 - Testy `bridge-director` (w tym gospodarz z prawdziwym procesem) i test `simulated_studio` jako programy Windows. Ten drugi przechodzi z dysku Windows, a z `\\wsl.localhost` nie (za wolny odczyt).
 
+Paczka 0.2.1 (ten sam dzień, po jednym przebiegu): na nagraniu z zakłóceniami (`ami-IS1009a-3min-zaklocenia`) `camera_occluded` po ok. 2 s od zasłonięcia dłonią i od czarnego obrazu, `face_missing` po 3–4 s od przycięcia bez twarzy i od ściany, kadr z samym regałem oznaczony bez twarzy i ominięty, stop-klatka bez reakcji. Program schodził na ujęcie ogólne. Na czystym nagraniu żadnego z tych powodów.
+
 Znalezione i poprawione: dane wtyczek trafiały do `%LOCALAPPDATA%` także przy `--modules-dir`; narzędzie próby nie działało na Windows i psuło polskie nazwy przy kopiowaniu.
 
 ## Kolejność wydań
