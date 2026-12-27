@@ -439,7 +439,7 @@ checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
 
 [[package]]
 name = "bridge-audio"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bridge-contract",
  "bridge-platform",
@@ -455,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-contract"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "jsonschema",
  "pretty_assertions",
@@ -467,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-director"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bridge-contract",
  "bridge-project",
@@ -486,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-encoder"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bridge-audio",
  "bridge-contract",
@@ -508,7 +508,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-modules"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bridge-contract",
  "bzip2",
@@ -532,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-pages"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bridge-project",
  "pretty_assertions",
@@ -544,7 +544,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-platform"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ashpd",
  "bridge-contract",
@@ -576,7 +576,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-project"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bridge-contract",
  "pretty_assertions",
@@ -588,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-render"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bridge-contract",
  "bridge-platform",
@@ -614,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-server"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "bridge-contract",
@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-session"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bridge-contract",
  "bridge-platform",
@@ -651,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-tray"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bridge-platform",
  "http",
@@ -2253,7 +2253,7 @@ dependencies = [
 
 [[package]]
 name = "moonbase-bridge"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bridge-audio",
@@ -2282,7 +2282,7 @@ dependencies = [
 
 [[package]]
 name = "moonbase-bridge-browser"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bridge-pages",
  "bridge-project",
