@@ -1,5 +1,5 @@
 {
-  "formatVersion": 5,
+  "formatVersion": 6,
   "project": {
     "id": "00000000-0000-4000-8000-000000000001",
     "name": "Studio room",
@@ -27,18 +27,13 @@
       "output": {},
       "preferences": {},
       "director": {
-        "minShotMs": 4000,
-        "switchMargin": 0.15,
-        "speakerHoldMs": 1000,
-        "speechThresholdDb": -40,
-        "analyses": {
-          "speaker": {
-            "enabled": true,
-            "weight": 1
-          },
-          "occlusion": {
-            "enabled": false,
-            "weight": 0.5
+        "plugin": "moonbase.podcast",
+        "values": {
+          "moonbase.podcast": {
+            "minShotMs": 4000,
+            "speaker.weight": 1,
+            "occlusion.enabled": false,
+            "occlusion.weight": 0.5
           }
         }
       }

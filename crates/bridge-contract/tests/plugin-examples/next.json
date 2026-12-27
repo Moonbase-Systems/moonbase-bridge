@@ -1,0 +1,2 @@
+{ "type": "next", "id": "n-17", "sceneId": "scene-marek", "inMs": 2500,
+  "reason": { "code": "speaker", "personId": "person-marek", "cameraId": "camera-2" } }

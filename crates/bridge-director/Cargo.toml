@@ -1,6 +1,6 @@
 [package]
 name = "bridge-director"
-description = "Automatic scene choice of Moonbase Bridge: analyses, signals, rules and the decision"
+description = "Host of the director plugins of Moonbase Bridge"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,11 +17,24 @@ bridge-contract.workspace = true
 bridge-project.workspace = true
 bridge-session.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tracing.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 bridge-server.workspace = true
 pretty_assertions.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

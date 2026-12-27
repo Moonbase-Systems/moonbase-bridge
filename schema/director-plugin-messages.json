@@ -1,0 +1,919 @@
+{
+  "$defs": {
+    "ChannelLevel": {
+      "description": "One channel in `audio.levels`. Added in 1.6.",
+      "properties": {
+        "channelId": {
+          "description": "Mixer channel the reading is about.",
+          "type": "string"
+        },
+        "live": {
+          "default": false,
+          "description": "The input of the channel delivered real packets in the last 200 ms. Added in 1.12.\n\nA paused, stopped, ended, hidden, missing, or failed film is not live. A film that plays a\nquiet passage is live, and so is one whose file has a track with samples that are zero.\nAbsent from a Bridge before 1.12, which reads as `false`.",
+          "type": "boolean"
+        },
+        "peakDb": {
+          "description": "Highest absolute sample since the previous `audio.levels`, in dB.",
+          "format": "double",
+          "type": "number"
+        },
+        "positionMs": {
+          "description": "Where in its film the sound is that the operator hears now, in milliseconds. Added in 1.12.\n\nFor the channel of one film that is live. The position already accounts for the delay from\nthe decoder to the monitor's output, so a muted copy of the film shown at this position is\nin lip sync with the monitor. Absent when the channel has no film, when the film is not\nlive, and when Bridge does not know the position.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "rmsDb": {
+          "description": "RMS of the last 2048 samples, in dB.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "channelId",
+        "peakDb",
+        "rmsDb"
+      ],
+      "type": "object"
+    },
+    "CutCode": {
+      "description": "Why a `cut` was refused, `cut.result.code`.",
+      "oneOf": [
+        {
+          "const": "manual",
+          "description": "The mode is `manual`.",
+          "type": "string"
+        },
+        {
+          "const": "paused",
+          "description": "The operator paused the automatic.",
+          "type": "string"
+        },
+        {
+          "const": "session",
+          "description": "The session is not `ready` or `running`.",
+          "type": "string"
+        },
+        {
+          "const": "not_available",
+          "description": "Not an available scene.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "The operator cancelled the `next` this cut names.",
+          "type": "string"
+        },
+        {
+          "const": "operator",
+          "description": "The operator picked a scene at the same moment.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The session refused; `message` says why.",
+          "type": "string"
+        }
+      ]
+    },
+    "DecisionReason": {
+      "description": "Why the director chose a scene.",
+      "properties": {
+        "cameraId": {
+          "description": "The camera that shows the speaker.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "code": {
+          "description": "The plugin's code, whose text its manifest names, or [`director_reason::OPERATOR`].",
+          "type": "string"
+        },
+        "personId": {
+          "description": "The speaker, when the scene shows exactly one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "code"
+      ],
+      "type": "object"
+    },
+    "DirectorMode": {
+      "description": "Who picks the Program scene.",
+      "oneOf": [
+        {
+          "const": "auto",
+          "description": "The director picks the scene.",
+          "type": "string"
+        },
+        {
+          "const": "manual",
+          "description": "The operator picks the scene.",
+          "type": "string"
+        }
+      ]
+    },
+    "HostBridge": {
+      "description": "`hello.bridge`.",
+      "properties": {
+        "version": {
+          "description": "Version of Bridge.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "version"
+      ],
+      "type": "object"
+    },
+    "HostMedia": {
+      "description": "`hello.media`.",
+      "properties": {
+        "baseUrl": {
+          "description": "Address of Bridge's HTTP server, without a trailing slash.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "baseUrl"
+      ],
+      "type": "object"
+    },
+    "HostMessage": {
+      "description": "One line from Bridge to the plugin.",
+      "oneOf": [
+        {
+          "description": "First message, once.",
+          "properties": {
+            "api": {
+              "description": "[`DIRECTOR_PLUGIN_API`].",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "bridge": {
+              "$ref": "#/$defs/HostBridge",
+              "description": "Who the plugin talks to."
+            },
+            "media": {
+              "$ref": "#/$defs/HostMedia",
+              "description": "Where camera pictures are."
+            },
+            "plugin": {
+              "$ref": "#/$defs/HostPlugin",
+              "description": "Who the plugin is."
+            },
+            "type": {
+              "const": "hello",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "api",
+            "bridge",
+            "plugin",
+            "media"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/PluginStage",
+          "description": "The studio.",
+          "properties": {
+            "type": {
+              "const": "stage",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The complete cleaned values.",
+          "properties": {
+            "type": {
+              "const": "settings",
+              "type": "string"
+            },
+            "values": {
+              "additionalProperties": true,
+              "description": "Key to value; a tool's field has the key `toolId.fieldId`.",
+              "type": "object"
+            }
+          },
+          "required": [
+            "type",
+            "values"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Mode and Program.",
+          "properties": {
+            "canCut": {
+              "description": "A `cut` would not be refused for mode, pause or session.",
+              "type": "boolean"
+            },
+            "cause": {
+              "$ref": "#/$defs/StateCause",
+              "description": "Why this state was sent."
+            },
+            "mode": {
+              "$ref": "#/$defs/DirectorMode",
+              "description": "`auto` or `manual`."
+            },
+            "paused": {
+              "description": "The operator paused the automatic.",
+              "type": "boolean"
+            },
+            "programSceneId": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SceneId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The scene on Program, also one that is not available."
+            },
+            "session": {
+              "$ref": "#/$defs/SessionState",
+              "description": "The session state of the contract with Studio."
+            },
+            "type": {
+              "const": "state",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "mode",
+            "paused",
+            "canCut",
+            "session",
+            "cause"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Readings of the mixer, lossy.",
+          "properties": {
+            "channels": {
+              "description": "The channel entries of `audio.levels`.",
+              "items": {
+                "$ref": "#/$defs/ChannelLevel"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "levels",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "channels"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The answer to a `cut`.",
+          "properties": {
+            "code": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CutCode"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Why not."
+            },
+            "message": {
+              "description": "Log text.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ok": {
+              "description": "Whether Program changed, or already showed the scene.",
+              "type": "boolean"
+            },
+            "sceneId": {
+              "$ref": "#/$defs/SceneId",
+              "description": "The scene of the cut."
+            },
+            "type": {
+              "const": "cut.result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "sceneId",
+            "ok"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The operator cancelled an announcement.",
+          "properties": {
+            "id": {
+              "description": "The `id` of the `next`.",
+              "type": "string"
+            },
+            "type": {
+              "const": "next.cancelled",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "HostPlugin": {
+      "description": "`hello.plugin`.",
+      "properties": {
+        "id": {
+          "description": "Id of the manifest.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "PluginContribution": {
+      "description": "Share of one tool in a score, as a plugin reports it.",
+      "properties": {
+        "tool": {
+          "description": "SHOULD be the id of a tool of the manifest.",
+          "type": "string"
+        },
+        "value": {
+          "description": "Weighted share.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "tool",
+        "value"
+      ],
+      "type": "object"
+    },
+    "PluginMessage": {
+      "description": "One line from the plugin to Bridge. A `type` Bridge does not know is ignored.",
+      "oneOf": [
+        {
+          "description": "Once, after `hello`.",
+          "properties": {
+            "api": {
+              "description": "[`DIRECTOR_PLUGIN_API`].",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "ready",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "api"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "What the board shows; replaces the one before.",
+          "properties": {
+            "scores": {
+              "description": "Scores of scenes.",
+              "items": {
+                "$ref": "#/$defs/PluginScore"
+              },
+              "type": "array"
+            },
+            "signals": {
+              "description": "Observations.",
+              "items": {
+                "$ref": "#/$defs/PluginSignal"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Announces the next scene, or withdraws the announcement with `id: null`.",
+          "properties": {
+            "id": {
+              "description": "New for each announcement, at most 64 characters.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "inMs": {
+              "description": "Time to the cut from now, 0 to 600000.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DecisionReason"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Required when `id` is not `null`."
+            },
+            "sceneId": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SceneId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Required when `id` is not `null`."
+            },
+            "type": {
+              "const": "next",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Put a scene on Program.",
+          "properties": {
+            "next": {
+              "description": "The announcement this cut carries out.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reason": {
+              "$ref": "#/$defs/DecisionReason",
+              "description": "Shown on the board and written to the log."
+            },
+            "sceneId": {
+              "$ref": "#/$defs/SceneId",
+              "description": "An available scene."
+            },
+            "type": {
+              "const": "cut",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "sceneId",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PluginScore": {
+      "description": "Score of one scene, as a plugin reports it.",
+      "properties": {
+        "contributions": {
+          "description": "Where the score comes from.",
+          "items": {
+            "$ref": "#/$defs/PluginContribution"
+          },
+          "type": "array"
+        },
+        "sceneId": {
+          "$ref": "#/$defs/SceneId",
+          "description": "The scene."
+        },
+        "score": {
+          "description": "0 to 1.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "sceneId",
+        "score"
+      ],
+      "type": "object"
+    },
+    "PluginSignal": {
+      "description": "One observation a plugin reports.",
+      "properties": {
+        "confidence": {
+          "description": "0 to 1, 1 when absent.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "The plugin's own string.",
+          "type": "string"
+        },
+        "subject": {
+          "$ref": "#/$defs/SignalSubject",
+          "description": "What it is about."
+        },
+        "value": {
+          "description": "0 to 1.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "kind",
+        "subject",
+        "value"
+      ],
+      "type": "object"
+    },
+    "PluginStage": {
+      "description": "The studio of the loaded document, `stage`.",
+      "properties": {
+        "cameras": {
+          "description": "Every camera of the studio.",
+          "items": {
+            "$ref": "#/$defs/StageCameraInfo"
+          },
+          "type": "array"
+        },
+        "microphones": {
+          "description": "Every microphone of the studio.",
+          "items": {
+            "$ref": "#/$defs/StageMicrophone"
+          },
+          "type": "array"
+        },
+        "people": {
+          "description": "Every person of the studio.",
+          "items": {
+            "$ref": "#/$defs/StagePerson"
+          },
+          "type": "array"
+        },
+        "project": {
+          "$ref": "#/$defs/StageProject",
+          "description": "The document."
+        },
+        "scenes": {
+          "description": "The available scenes.",
+          "items": {
+            "$ref": "#/$defs/StageSceneInfo"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "project",
+        "people",
+        "cameras",
+        "microphones",
+        "scenes"
+      ],
+      "type": "object"
+    },
+    "SceneId": {
+      "description": "Scene id from the project document.",
+      "type": "string"
+    },
+    "SessionState": {
+      "description": "Lifecycle of the loaded project inside Bridge.",
+      "oneOf": [
+        {
+          "const": "connected",
+          "description": "The socket is up and no project is loaded.",
+          "type": "string"
+        },
+        {
+          "const": "initializing",
+          "description": "`session.load` is in progress.",
+          "type": "string"
+        },
+        {
+          "const": "ready",
+          "description": "A project is loaded and the program is not running.",
+          "type": "string"
+        },
+        {
+          "const": "running",
+          "description": "The program is running. RTMP may still be paused.",
+          "type": "string"
+        },
+        {
+          "const": "stopping",
+          "description": "`stream.stop` is in progress.",
+          "type": "string"
+        },
+        {
+          "const": "error",
+          "description": "The session failed. RTMP is left as it was.",
+          "type": "string"
+        }
+      ]
+    },
+    "SignalSubject": {
+      "description": "The thing a signal describes.",
+      "properties": {
+        "id": {
+          "description": "Person or studio camera id from the document.",
+          "type": "string"
+        },
+        "type": {
+          "$ref": "#/$defs/SignalSubjectType",
+          "description": "Kind of subject."
+        }
+      },
+      "required": [
+        "type",
+        "id"
+      ],
+      "type": "object"
+    },
+    "SignalSubjectType": {
+      "description": "What a signal is about.",
+      "oneOf": [
+        {
+          "const": "person",
+          "description": "A person of the studio.",
+          "type": "string"
+        },
+        {
+          "const": "camera",
+          "description": "A camera of the studio.",
+          "type": "string"
+        }
+      ]
+    },
+    "StageCameraInfo": {
+      "description": "`stage.cameras[]`.",
+      "properties": {
+        "frameUrl": {
+          "description": "Where to read its pictures. `null` when the plugin did not ask for frames or the camera is\nnot watched.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "Studio camera id.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Name in Studio.",
+          "type": "string"
+        },
+        "personIds": {
+          "description": "People the camera shows.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "priority": {
+          "description": "1 to 5.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "shot": {
+          "$ref": "#/$defs/StageShot",
+          "description": "Kind of shot."
+        },
+        "sourceId": {
+          "description": "Source the camera draws from.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "sourceId",
+        "shot",
+        "priority",
+        "personIds"
+      ],
+      "type": "object"
+    },
+    "StageMicrophone": {
+      "description": "`stage.microphones[]`.",
+      "properties": {
+        "audioUrl": {
+          "description": "Where to read its sound. `null` when the plugin did not ask for audio, the microphone has\nno mixer channel, or it is past the eighth.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "channelId": {
+          "description": "Mixer channel of `levels`.",
+          "type": "string"
+        },
+        "id": {
+          "description": "Microphone id.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Name in Studio.",
+          "type": "string"
+        },
+        "personId": {
+          "description": "Who speaks into it, `null` without a person.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "channelId"
+      ],
+      "type": "object"
+    },
+    "StagePerson": {
+      "description": "`stage.people[]`.",
+      "properties": {
+        "id": {
+          "description": "Person id.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Name in Studio.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "StageProject": {
+      "description": "`stage.project`.",
+      "properties": {
+        "id": {
+          "description": "Project id.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Project name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "StageSceneInfo": {
+      "description": "`stage.scenes[]`: an available scene, the only kind a plugin may cut to.",
+      "properties": {
+        "cameraIds": {
+          "description": "Studio cameras the scene shows.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "$ref": "#/$defs/SceneId",
+          "description": "Scene id."
+        },
+        "name": {
+          "description": "Name in Studio.",
+          "type": "string"
+        },
+        "personIds": {
+          "description": "People those cameras show.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "cameraIds",
+        "personIds"
+      ],
+      "type": "object"
+    },
+    "StageShot": {
+      "description": "`stage.cameras[].shot`.",
+      "oneOf": [
+        {
+          "const": "close",
+          "description": "Close-up.",
+          "type": "string"
+        },
+        {
+          "const": "medium",
+          "description": "Medium shot.",
+          "type": "string"
+        },
+        {
+          "const": "wide",
+          "description": "Wide shot.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A value from a newer Studio.",
+          "type": "string"
+        }
+      ]
+    },
+    "StateCause": {
+      "description": "Why `state` was sent.",
+      "oneOf": [
+        {
+          "const": "start",
+          "description": "The first state after `ready`.",
+          "type": "string"
+        },
+        {
+          "const": "operator",
+          "description": "The operator changed the mode, paused, resumed or picked a scene.",
+          "type": "string"
+        },
+        {
+          "const": "director",
+          "description": "A cut of the plugin.",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "The document.",
+          "type": "string"
+        },
+        {
+          "const": "session",
+          "description": "The session state.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$id": "bridge-contract://director-plugin-messages/1.27",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/HostMessage",
+      "description": "Bridge to the plugin."
+    },
+    {
+      "$ref": "#/$defs/PluginMessage",
+      "description": "The plugin to Bridge."
+    }
+  ],
+  "description": "Lines between Bridge and a director plugin, API 1. Contract 1.27.",
+  "title": "PluginLine"
+}

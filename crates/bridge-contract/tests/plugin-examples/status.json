@@ -1,0 +1,4 @@
+{ "type": "status",
+  "scores": [ { "sceneId": "scene-anna", "score": 0.97,
+                "contributions": [ { "tool": "speaker", "value": 0.56 }, { "tool": "shot", "value": 0.41 } ] } ],
+  "signals": [ { "kind": "speaking", "subject": { "type": "person", "id": "person-anna" }, "value": 1.0, "confidence": 1.0 } ] }

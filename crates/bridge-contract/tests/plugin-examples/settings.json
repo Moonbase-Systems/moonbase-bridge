@@ -1,0 +1,1 @@
+{ "type": "settings", "values": { "minShotMs": 3000, "face.enabled": true, "face.weight": 3 } }

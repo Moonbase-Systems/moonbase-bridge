@@ -13,7 +13,8 @@ use crate::command::{
     SessionLoad,
 };
 use crate::director::{
-    DirectorModulesChoose, DirectorModulesInstall, DirectorModulesStatePayload, DirectorSetMode, DirectorStatePayload,
+    DirectorCancelNext, DirectorModulesChoose, DirectorModulesInstall, DirectorModulesStatePayload, DirectorSetMode,
+    DirectorStatePayload,
 };
 use crate::error::{ErrorCode, ErrorPayload};
 use crate::event::{
@@ -23,6 +24,7 @@ use crate::hello::{BridgeHello, ClientHello};
 use crate::hotkeys::{HotkeysSet, HotkeysStatePayload};
 use crate::ids::RequestId;
 use crate::mixer::MixerSet;
+use crate::plugin::DirectorPluginsStatePayload;
 use crate::preview::PreviewSetScene;
 use crate::screen::{ScreenPick, ScreenPickedPayload};
 use crate::state::{
@@ -67,6 +69,10 @@ pub const CLIENT_COMMANDS: &[&str] = &[
     "director.pause",
     "director.modules.install",
     "director.modules.choose",
+    "director.plugins.rescan",
+    "director.plugins.restart",
+    "director.plugins.openFolder",
+    "director.cancelNext",
     "hotkeys.set",
     "preview.setScene",
     "mixer.set",
@@ -182,6 +188,19 @@ pub enum ClientFrame {
         id: RequestId,
         payload: DirectorModulesChoose,
     },
+    /// Read the directors folder again. Sent with `director_plugins` only. Added in 1.27.
+    #[serde(rename = "director.plugins.rescan")]
+    DirectorPluginsRescan { id: RequestId, payload: Empty },
+    /// Start the plugin of the loaded document again. `invalid_state` when the document names none
+    /// or it is not installed. Added in 1.27.
+    #[serde(rename = "director.plugins.restart")]
+    DirectorPluginsRestart { id: RequestId, payload: Empty },
+    /// Open the directors folder in the file manager of the machine Bridge runs on. Added in 1.27.
+    #[serde(rename = "director.plugins.openFolder")]
+    DirectorPluginsOpenFolder { id: RequestId, payload: Empty },
+    /// Cancel the announced next scene. `ack` also when it is already gone. Added in 1.27.
+    #[serde(rename = "director.cancelNext")]
+    DirectorCancelNext { id: RequestId, payload: DirectorCancelNext },
     /// Replace the global hotkeys and turn them on or off. Sent with `global_hotkeys` only.
     /// Added in 1.19.
     #[serde(rename = "hotkeys.set")]
@@ -266,6 +285,9 @@ pub enum ServerFrame {
     /// Added in 1.16.
     #[serde(rename = "director.modules.state")]
     DirectorModulesState { payload: DirectorModulesStatePayload },
+    /// The director plugins of the machine. Sent with `director_plugins` only. Added in 1.27.
+    #[serde(rename = "director.plugins.state")]
+    DirectorPluginsState { payload: DirectorPluginsStatePayload },
     /// The global hotkeys Bridge holds. Sent with `global_hotkeys` only. Added in 1.19.
     #[serde(rename = "hotkeys.state")]
     HotkeysState { payload: HotkeysStatePayload },

@@ -95,6 +95,15 @@ pub const FEATURE_BROWSER_AUDIO: &str = "browser_audio";
 /// Added in 1.15.
 pub const FEATURE_DIRECTOR: &str = "director";
 
+/// `capabilities.features` value: director plugins run. `director.plugins.state` is sent,
+/// `director.plugins.rescan`, `.restart`, `.openFolder` and `director.cancelNext` work, and
+/// `director.state` carries `plugin` and `next`. Added in 1.27.
+pub const FEATURE_DIRECTOR_PLUGINS: &str = "director_plugins";
+
+/// `capabilities.features` value: Bridge runs with `--simulate-studio`, and `devices.changed`
+/// lists cameras and microphones that play files (their ids start with `sim:`). Added in 1.27.
+pub const FEATURE_SIMULATED_STUDIO: &str = "simulated_studio";
+
 /// `capabilities.features` value: `director.modules.install` works and `director.modules.state`
 /// is sent. Bridge downloads analysis packages for the director. Added in 1.16.
 pub const FEATURE_DIRECTOR_MODULES: &str = "director_modules";

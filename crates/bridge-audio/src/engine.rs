@@ -12,8 +12,9 @@ use bridge_platform::AudioWriter;
 
 use crate::block::{BLOCK_FRAMES, BLOCK_NS, CHANNELS, InputBlock, MAX_CATCH_UP, MAX_INPUTS};
 use crate::drift::DriftCompensator;
-use crate::graph::{Levels, MixGraph, Strip};
+use crate::graph::{Levels, MixGraph, Strip, Taps};
 use crate::pcm::{BASE_LATENCY_FRAMES, PcmProducer};
+use crate::sound::SoundBlock;
 use crate::voices::VoiceBank;
 
 /// Capacity of both queues.
@@ -31,6 +32,8 @@ pub(crate) enum Command {
     },
     /// New gains of one strip of the graph queued last. Nothing is built and nothing is freed.
     Levels { strip: Strip, levels: Levels },
+    /// Which channels of that graph are copied out.
+    Taps(Taps),
 }
 
 /// From the mixer back to the control thread, to be freed there.
@@ -78,6 +81,8 @@ pub(crate) struct MixerCore {
     pcm: PcmProducer,
     /// The recorder's bus. It gets the same blocks as `pcm`, and what it loses is counted apart.
     record: Option<PcmProducer>,
+    /// The queue of the heard channels. Full means a block is dropped, never waited for.
+    sound: Option<rtrb::Producer<SoundBlock>>,
     start_ns: Option<u64>,
     produced: u64,
     counters: Arc<MixCounters>,
@@ -127,6 +132,7 @@ impl MixerCore {
             monitor: vec![0.0; BLOCK_FRAMES * CHANNELS],
             pcm,
             record: None,
+            sound: None,
             start_ns: None,
             produced: 0,
             counters,
@@ -152,6 +158,12 @@ impl MixerCore {
     /// Gives the mixer a second bus for the recorder. It gets every block the first one gets.
     pub(crate) fn with_record(mut self, record: PcmProducer) -> Self {
         self.record = Some(record);
+        self
+    }
+
+    /// Gives the mixer the queue for the sound of single channels.
+    pub(crate) fn with_sound(mut self, sound: rtrb::Producer<SoundBlock>) -> Self {
+        self.sound = Some(sound);
         self
     }
 
@@ -215,6 +227,12 @@ impl MixerCore {
         };
         if let Some(graph) = self.graph.as_mut() {
             graph.process(&self.blocks, overlay, &mut self.program, &mut self.monitor);
+            if let Some(queue) = self.sound.as_mut() {
+                let number = self.produced;
+                graph.heard(|tap, samples| {
+                    let _ = queue.push(SoundBlock { tap, number, samples });
+                });
+            }
         } else {
             // Nothing is loaded: the monitor must not repeat its last block.
             self.program.fill(0.0);
@@ -326,6 +344,11 @@ impl MixerCore {
                 Command::Levels { strip, levels } => {
                     if let Some(graph) = self.graph.as_mut() {
                         graph.set_levels(strip, levels);
+                    }
+                }
+                Command::Taps(taps) => {
+                    if let Some(graph) = self.graph.as_mut() {
+                        graph.set_taps(&taps);
                     }
                 }
                 Command::Input { slot, input } => {

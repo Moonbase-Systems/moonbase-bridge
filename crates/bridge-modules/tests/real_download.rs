@@ -1,11 +1,9 @@
-//! Downloads the real packages and checks every pin. Needs the network, about 95 MB for each face
-//! package and 340 MB for the browser engine, so it is ignored by default:
+//! Downloads the real package and checks every pin. Needs the network, 340 MB for the browser
+//! engine, so it is ignored by default:
 //! `cargo nextest run -p bridge-modules --run-ignored only`.
 //!
-//! The Windows package is installed on any system: the installer never loads the library.
-//! With `MOONBASE_KEEP_DIR` set, the Linux packages are installed into that folder (the modules
-//! folder, so they land in `<dir>/face/1.0.0` and `<dir>/browser/<version>`) and kept, for the tests
-//! that run them. A package that is there already is not downloaded again.
+//! With `MOONBASE_KEEP_DIR` set, the package is installed into that folder (the modules folder, so
+//! it lands in `<dir>/browser/<version>`) and kept, for the tests that run it. A package that is there already is not downloaded again.
 
 #![cfg(target_arch = "x86_64")]
 
@@ -14,7 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use bridge_modules::{Fetcher, HttpsFetcher, Installer, Package, Platform, browser_package, face_package};
+use bridge_modules::{Fetcher, HttpsFetcher, Installer, Package, Platform, browser_package};
 
 #[allow(clippy::print_stderr)] // The time of the download is the point of running it by hand.
 fn download(package: Package, root: &Path) {
@@ -41,13 +39,6 @@ fn download(package: Package, root: &Path) {
     assert!(installer.check().is_some(), "the installed package checks again");
 }
 
-#[test]
-#[ignore = "network: downloads about 95 MB from GitHub"]
-fn the_windows_package_downloads_and_matches_its_pins() {
-    let dir = tempfile::tempdir().expect("dir");
-    download(face_package(Platform::WindowsX64), dir.path());
-}
-
 /// Into `MOONBASE_KEEP_DIR`, or into a folder that goes away.
 fn download_for_linux(package: Package) {
     if let Some(keep) = std::env::var_os("MOONBASE_KEEP_DIR") {
@@ -56,12 +47,6 @@ fn download_for_linux(package: Package) {
         let dir = tempfile::tempdir().expect("dir");
         download(package, dir.path());
     }
-}
-
-#[test]
-#[ignore = "network: downloads about 95 MB from GitHub"]
-fn the_linux_package_downloads_and_matches_its_pins() {
-    download_for_linux(face_package(Platform::LinuxX64));
 }
 
 #[test]

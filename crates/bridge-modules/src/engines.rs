@@ -17,7 +17,7 @@ use tracing::{error, info, warn};
 
 use bridge_contract::{ModuleNextVersion, ModuleNotice, ModuleVersion, ModuleVersions, director_module, module_notice};
 
-use crate::catalog::{ArchiveKind, Extracted, Keep, Package, Pinned, Platform, face_package, is_lower_hex_64};
+use crate::catalog::{ArchiveKind, Extracted, Keep, Package, Pinned, Platform, is_lower_hex_64};
 use crate::fetch::{Fetcher, allowed};
 use crate::install::{Installer, target};
 
@@ -701,7 +701,7 @@ pub fn open_packages(
         .and_then(Versions::current)
         .map(EngineVersion::package);
     let kept = versions.as_ref().map(Versions::kept).unwrap_or_default();
-    let packages = std::iter::once(face_package(platform)).chain(engine).collect();
+    let packages = engine.into_iter().collect();
     let installers = Installer::open_keeping(root, packages, &kept, fetcher)?;
     Ok((installers, versions))
 }

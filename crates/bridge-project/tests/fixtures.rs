@@ -205,7 +205,7 @@ fn the_video_sound_fixture_has_video_clips_and_a_channel_that_lists_one() {
 }
 
 /// Fields Bridge keeps as raw JSON, and maps keyed by id. Whatever is inside them stays, new fields included.
-const RAW: [&str; 4] = ["content", "typography", "animations", "analyses"];
+const RAW: [&str; 4] = ["content", "typography", "animations", "values"];
 
 /// Adds a field Bridge does not know to every object in `value`.
 fn add_future_fields(value: &mut Value) {
@@ -434,7 +434,7 @@ fn duplicate_ids_are_rejected_and_a_project_without_scenes_is_not() {
 
 #[test]
 fn only_supported_format_versions_are_read() {
-    for version in [json!(6), json!(3), json!("5"), json!(4.5)] {
+    for version in [json!(7), json!(3), json!("5"), json!(4.5)] {
         let mut doc = load("empty.json");
         doc["formatVersion"] = version.clone();
         assert_eq!(rejected(doc), ParseError::UnsupportedFormat { found: version });
@@ -446,7 +446,7 @@ fn only_supported_format_versions_are_read() {
     assert_eq!(payload.code, ErrorCode::InvalidProject);
     let details = payload.details.expect("details");
     assert_eq!(details["formatVersion"], Value::Null);
-    assert_eq!(details["supported"], json!([4, 5]));
+    assert_eq!(details["supported"], json!([4, 5, 6]));
 }
 
 #[test]
@@ -773,37 +773,6 @@ fn reads_the_virtual_studio() {
 }
 
 #[test]
-fn reads_the_director_settings() {
-    let mut doc = load("empty.json");
-    doc["formatVersion"] = json!(5);
-    doc["project"]["settings"]["director"] = json!({
-        "minShotMs": 4000, "switchMargin": 0.2, "speakerHoldMs": 500, "speechThresholdDb": -35,
-        "analyses": { "speaker": { "enabled": true, "weight": 1.5 } }
-    });
-    let settings = parse(&blob(doc)).expect("parses").project.settings.director;
-    assert!((settings.min_shot_ms - 4000.0).abs() < 1e-9);
-    assert!((settings.switch_margin - 0.2).abs() < 1e-9);
-    assert!((settings.speaker_hold_ms - 500.0).abs() < 1e-9);
-    assert!((settings.speech_threshold_db + 35.0).abs() < 1e-9);
-    assert!(settings.analyses["speaker"].enabled);
-    assert!((settings.analyses["speaker"].weight - 1.5).abs() < 1e-9);
-
-    let mut doc = load("empty.json");
-    doc["formatVersion"] = json!(5);
-    doc["project"]["settings"]["director"] = json!({ "minShotMs": 4000 });
-    let settings = parse(&blob(doc)).expect("parses").project.settings.director;
-    let defaults = DirectorSettings::default();
-    assert!((settings.min_shot_ms - 4000.0).abs() < 1e-9);
-    assert_eq!(
-        DirectorSettings {
-            min_shot_ms: defaults.min_shot_ms,
-            ..settings
-        },
-        defaults
-    );
-}
-
-#[test]
 fn an_unknown_shot_and_target_mode_are_kept() {
     let mut doc = with_studio();
     doc["project"]["studio"]["cameras"][0]["shot"] = json!("dolly");
@@ -941,9 +910,10 @@ fn scene_people_match_the_studio_fixture() {
     assert!(!enabled("Board"));
 
     let director = &project.settings.director;
-    assert!((director.min_shot_ms - 4000.0).abs() < 1e-9);
-    assert!(!director.analyses["occlusion"].enabled);
-    assert!(director.analyses["speaker"].enabled);
+    // Studio writes format 6: the plugin it chose and that plugin's values.
+    assert_eq!(director.plugin.as_deref(), Some("moonbase.podcast"));
+    assert_eq!(director.values["moonbase.podcast"]["minShotMs"], json!(4000));
+    assert_eq!(director.values["moonbase.podcast"]["occlusion.enabled"], json!(false));
 
     let studio = project.studio.as_ref().expect("studio");
     assert_eq!(studio.cameras.len(), 3);
@@ -957,4 +927,42 @@ fn scene_people_match_the_studio_fixture() {
     {
         assert!((0.0..=studio.room.width).contains(&point.x) && (0.0..=studio.room.depth).contains(&point.z));
     }
+}
+
+#[test]
+fn format_6_carries_the_director_plugin_and_its_values() {
+    let parsed = parse(&blob(load("studio-room-v6.json"))).expect("parses");
+    assert_eq!(parsed.issues, Vec::new());
+    let director = parsed.project.settings.director;
+    assert_eq!(director.plugin.as_deref(), Some("moonbase.podcast"));
+    assert_eq!(director.values["moonbase.podcast"]["minShotMs"], json!(4000));
+    assert_eq!(director.values["moonbase.podcast"]["face.enabled"], json!(true));
+    assert!(parsed.project.studio.is_some());
+    assert!(parsed.project.scenes[0].settings.director.enabled);
+}
+
+#[test]
+fn format_6_takes_null_for_no_plugin() {
+    let mut doc = load("studio-room-v6.json");
+    doc["project"]["settings"]["director"] = json!({ "plugin": null, "values": {} });
+    let director = parse(&blob(doc)).expect("parses").project.settings.director;
+    assert_eq!(director.plugin, None);
+}
+
+#[test]
+fn an_older_format_has_no_director_plugin() {
+    for version in [4, 5] {
+        let mut doc = load("studio-room-v6.json");
+        doc["formatVersion"] = json!(version);
+        let director = parse(&blob(doc)).expect("parses").project.settings.director;
+        assert_eq!(director.plugin, None, "format {version}");
+        assert!(director.values.is_empty(), "format {version}");
+    }
+}
+
+#[test]
+fn a_bad_director_of_format_6_is_rejected_with_its_path() {
+    let mut doc = load("studio-room-v6.json");
+    doc["project"]["settings"]["director"] = json!({ "plugin": 5 });
+    assert_eq!(structure_path(&rejected(doc)), "project.settings.director.plugin");
 }

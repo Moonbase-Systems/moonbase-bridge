@@ -1,0 +1,15 @@
+{ "type": "stage",
+  "project": { "id": "project-1", "name": "Podcast" },
+  "people": [ { "id": "person-anna", "name": "Anna" } ],
+  "cameras": [
+    { "id": "camera-1", "name": "Zbliżenie Anny", "sourceId": "source-1", "shot": "close", "priority": 3,
+      "personIds": ["person-anna"],
+      "frameUrl": "http://127.0.0.1:9473/director/cameras/camera-1.rgba" },
+    { "id": "camera-2", "name": "Plan", "sourceId": "source-2", "shot": "wide", "priority": 1, "personIds": [], "frameUrl": null }
+  ],
+  "microphones": [
+    { "id": "mic-1", "name": "Mikrofon Anny", "channelId": "channel-1", "personId": "person-anna",
+      "audioUrl": "http://127.0.0.1:9473/director/microphones/mic-1.pcm" },
+    { "id": "mic-2", "name": "Mikrofon sali", "channelId": "channel-2", "personId": null, "audioUrl": null }
+  ],
+  "scenes": [ { "id": "scene-anna", "name": "Anna", "cameraIds": ["camera-1"], "personIds": ["person-anna"] } ] }
