@@ -2364,7 +2364,11 @@ mod tests {
             versions.is_some(),
             cfg!(all(target_os = "linux", target_arch = "x86_64"))
         );
-        assert_eq!(!installers.is_empty(), bridge_modules::Platform::current().is_some());
+        // The only package left is the engine of web pages, and only Linux x86-64 has it.
+        assert_eq!(
+            !installers.is_empty(),
+            cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        );
 
         // A file where the folder should be: the packages are off.
         let file = dir.path().join("not-a-folder");
@@ -2403,6 +2407,6 @@ mod tests {
         assert_eq!(setup.dir, modules);
         let announced = features.iter().any(|f| f == FEATURE_DIRECTOR_MODULES);
         assert_eq!(announced, !setup.installers.is_empty());
-        assert_eq!(announced, bridge_modules::Platform::current().is_some());
+        assert_eq!(announced, cfg!(all(target_os = "linux", target_arch = "x86_64")));
     }
 }
