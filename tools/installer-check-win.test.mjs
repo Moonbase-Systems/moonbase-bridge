@@ -13,6 +13,7 @@ import {
   parseRegQuery,
   parseSha256Sums,
   parseUrlFile,
+  regValue,
   regValues,
   sameFolder,
   samePath,
@@ -155,4 +156,11 @@ test('setup name and .url helpers', () => {
   assert.equal(versionOfSetup('setup.exe'), undefined);
   assert.equal(parseUrlFile('[InternetShortcut]\r\nURL=https://app.moonbasestudio.pl\r\n'), 'https://app.moonbasestudio.pl');
   assert.equal(parseUrlFile(''), '');
+});
+
+test('a registry value is found whatever the case of its name', () => {
+  const set = { 'MoonBase Bridge installer check': { type: 'REG_SZ', data: 'x' } };
+  assert.equal(regValue(set, 'Moonbase Bridge installer check').data, 'x');
+  assert.equal(regValue(set, 'Moonbase Bridge'), undefined);
+  assert.equal(regValue(null, 'Moonbase Bridge'), undefined);
 });

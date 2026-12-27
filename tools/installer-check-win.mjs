@@ -112,6 +112,15 @@ export function parseRegQuery(text) {
   return keys;
 }
 
+// One value of a `regValues` set by its name. The registry compares value names without regard
+// to case, and it can hand a name back in the case an earlier program wrote it in.
+export function regValue(set, name) {
+  if (!set) return undefined;
+  const wanted = name.toLowerCase();
+  const key = Object.keys(set).find((k) => k.toLowerCase() === wanted);
+  return key === undefined ? undefined : set[key];
+}
+
 // The values of the first key in a `reg query` answer, or null when there is none.
 export function regValues(text) {
   const first = Object.values(parseRegQuery(text))[0];
@@ -395,7 +404,7 @@ function checkShortcuts(id, f, origin, { desktop, autostart }, label) {
       check(samePath(s.target, exe) && s.args === id.extraArgs.trim(), `${label}: desktop shortcut runs ${exe} ${id.extraArgs.trim()} (got ${s.target} ${s.args})`);
     }
   } else check(!fs.existsSync(desk), `${label}: no desktop shortcut`);
-  const run = regValueSet(RUN_KEY)?.[id.appName];
+  const run = regValue(regValueSet(RUN_KEY), id.appName);
   if (autostart) {
     if (check(run !== undefined, `${label}: Run value "${id.appName}" exists`)) {
       check(run.data === `"${exe}"${id.extraArgs}`, `${label}: Run value is ${`"${exe}"${id.extraArgs}`} (got ${run.data})`);
@@ -621,8 +630,8 @@ async function main(opts) {
     check(!bridgeProcesses().some((p) => sameFolder(p.path, id.installDir)), 'no process runs from the install folder');
     check(!fs.existsSync(win.join(f.programs, id.appName)), 'Start menu folder is gone');
     check(!fs.existsSync(win.join(f.desktop, `${id.appName}.lnk`)), 'desktop shortcut is gone');
-    check(regValueSet(RUN_KEY)?.[id.appName] === undefined, 'Run value is gone');
-    check(regValueSet(APPROVED_KEY)?.[id.appName] === undefined, 'StartupApproved value is gone');
+    check(regValue(regValueSet(RUN_KEY), id.appName) === undefined, 'Run value is gone');
+    check(regValue(regValueSet(APPROVED_KEY), id.appName) === undefined, 'StartupApproved value is gone');
     if (purge) check(!fs.existsSync(id.dataDir), `data folder ${id.dataDir} is gone (/PURGE)`);
     else check(fs.existsSync(win.join(logDir, 'marker.txt')), 'data folder is kept without /PURGE (marker still there)');
     check(decoy.exitCode === null && alive(decoy.pid) && (await answers(DECOY_PORT)), 'the decoy survived the uninstall');
