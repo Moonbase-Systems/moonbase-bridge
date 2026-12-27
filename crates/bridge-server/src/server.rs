@@ -28,6 +28,7 @@ use crate::app::Application;
 use crate::assets::{AssetStore, StoreError};
 use crate::cameras::{DirectorCameraSource, director_camera};
 use crate::linger::LingeringListener;
+use crate::microphones::{DirectorSoundSource, director_microphone};
 use crate::preview::{PreviewSource, SourcePreviewSource, program_mjpeg, scene_mjpeg, source_mjpeg};
 use crate::publisher::Publisher;
 use crate::socket;
@@ -80,6 +81,8 @@ pub struct Config {
     pub source_previews: Option<SourcePreviewSource>,
     /// Camera pictures for `GET /director/cameras/{file}`. `None` answers `404`.
     pub director_cameras: Option<DirectorCameraSource>,
+    /// Microphone sound for `GET /director/microphones/{file}`. `None` answers `404`.
+    pub director_sound: Option<DirectorSoundSource>,
 }
 
 /// Failure to start the listener.
@@ -181,6 +184,7 @@ impl Server {
             scene_preview: config.scene_preview,
             source_previews: config.source_previews,
             director_cameras: config.director_cameras,
+            director_sound: config.director_sound,
         };
         let router = router(state);
 
@@ -239,6 +243,7 @@ pub(crate) struct AppState<A> {
     pub(crate) scene_preview: Option<PreviewSource>,
     pub(crate) source_previews: Option<SourcePreviewSource>,
     pub(crate) director_cameras: Option<DirectorCameraSource>,
+    pub(crate) director_sound: Option<DirectorSoundSource>,
 }
 
 impl<A> Clone for AppState<A> {
@@ -257,6 +262,7 @@ impl<A> Clone for AppState<A> {
             scene_preview: self.scene_preview.clone(),
             source_previews: self.source_previews.clone(),
             director_cameras: self.director_cameras.clone(),
+            director_sound: self.director_sound.clone(),
         }
     }
 }
@@ -275,6 +281,7 @@ fn router<A: Application>(state: AppState<A>) -> Router {
         .route("/preview.mjpeg", get(scene_mjpeg::<A>))
         .route("/sources/{file}", get(source_mjpeg::<A>))
         .route("/director/cameras/{file}", get(director_camera::<A>))
+        .route("/director/microphones/{file}", get(director_microphone::<A>))
         .layer(cors)
         // Added after the CORS layer, so it runs first: also for preflights, before any body is read.
         .layer(middleware::from_fn(check_host))

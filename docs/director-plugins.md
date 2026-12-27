@@ -60,7 +60,7 @@ directors/
     "windows-x86_64": { "program": "moonbase-director-podcast.exe", "args": [] },
     "linux-x86_64": { "program": "moonbase-director-podcast", "args": [] }
   },
-  "inputs": { "levels": true, "frames": { "width": 320 } },
+  "inputs": { "levels": true, "frames": { "width": 320 }, "audio": { "sampleRate": 16000 } },
   "fields": [
     { "id": "minShotMs", "type": "slider", "name": { "pl": "Najkrótsze ujęcie", "en": "Shortest shot" },
       "min": 500, "max": 20000, "step": 100, "unit": "ms", "default": 3000 }
@@ -359,7 +359,7 @@ The feature `director_plugins` says all of this works. `director` stays: `direct
   "plugins": [
     { "id": "moonbase.podcast", "folder": "moonbase-podcast", "state": "running",
       "name": …, "description": …, "version": "1.0.0", "author": "MoonBase", "homepage": "https://…",
-      "inputs": { "levels": true, "frames": { "width": 320 } },
+      "inputs": { "levels": true, "frames": { "width": 320 }, "audio": { "sampleRate": 16000 } },
       "fields": [ … ], "tools": [ … ], "reasons": { … }, "signals": { … } },
     { "id": null, "folder": "broken", "state": "invalid",
       "error": { "code": "manifest_invalid", "message": "tools[0].fields[1].min: expected a number" } }

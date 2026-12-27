@@ -742,6 +742,13 @@
     "StageMicrophone": {
       "description": "`stage.microphones[]`.",
       "properties": {
+        "audioUrl": {
+          "description": "Where to read its sound. `null` when the plugin did not ask for audio, the microphone has\nno mixer channel, or it is past the eighth.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "channelId": {
           "description": "Mixer channel of `levels`.",
           "type": "string"

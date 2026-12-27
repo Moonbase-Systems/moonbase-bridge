@@ -10,7 +10,7 @@
     "windows-x86_64": { "program": "moonbase-director-podcast.exe", "args": [] },
     "linux-x86_64": { "program": "moonbase-director-podcast", "args": [] }
   },
-  "inputs": { "levels": true, "frames": { "width": 320 } },
+  "inputs": { "levels": true, "frames": { "width": 320 }, "audio": { "sampleRate": 16000 } },
   "fields": [
     { "id": "minShotMs", "type": "slider", "name": { "pl": "Najkrótsze ujęcie", "en": "Shortest shot" },
       "min": 500, "max": 20000, "step": 100, "unit": "ms", "default": 3000 }

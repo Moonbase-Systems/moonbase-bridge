@@ -9,6 +9,7 @@ mod app;
 pub mod assets;
 mod cameras;
 mod linger;
+mod microphones;
 mod preview;
 mod publisher;
 mod scene_choice;
@@ -18,6 +19,7 @@ mod socket;
 pub use app::{Application, ConnectionId, Snapshot};
 pub use assets::AssetStore;
 pub use cameras::{CameraAnswer, CameraPicture, DirectorCameraSource, DirectorCameras};
+pub use microphones::{DirectorSound, DirectorSoundSource, SoundAnswer};
 pub use preview::{
     PreviewMeter, PreviewPixels, PreviewSource, PreviewWatch, ProgramPreview, SourcePreviewError, SourcePreviewSource,
     SourcePreviews, SourceWatch,

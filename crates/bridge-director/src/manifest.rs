@@ -11,8 +11,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use bridge_contract::{
-    DIRECTOR_PLUGIN_API, PluginField, PluginFrames, PluginInputs, PluginManifest, PluginRun, PluginSelectOption,
-    PluginSignalText, PluginText, PluginTool, plugin_error,
+    DIRECTOR_PLUGIN_API, PluginAudio, PluginField, PluginFrames, PluginInputs, PluginManifest, PluginRun,
+    PluginSelectOption, PluginSignalText, PluginText, PluginTool, plugin_error,
 };
 use serde_json::{Map, Value};
 
@@ -35,6 +35,7 @@ const MAX_UNIT: usize = 8;
 const MIN_OPTIONS: usize = 2;
 const MAX_OPTIONS: usize = 32;
 const FRAME_WIDTHS: std::ops::RangeInclusive<u64> = 64..=640;
+const SAMPLE_RATES: [u32; 2] = [16_000, 48_000];
 
 /// Why a plugin folder is `invalid`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -308,7 +309,23 @@ fn inputs(value: &Value) -> Checked<PluginInputs> {
             ));
         }
     };
-    Ok(PluginInputs { levels, frames })
+    let audio = match map.get("audio") {
+        None | Some(Value::Bool(false)) => PluginAudio::Off(false),
+        Some(Value::Object(audio)) => {
+            let sample_rate = required(audio, "sampleRate", "inputs.audio.sampleRate")?
+                .as_u64()
+                .and_then(|rate| u32::try_from(rate).ok())
+                .filter(|rate| SAMPLE_RATES.contains(rate))
+                .ok_or_else(|| ManifestError::invalid("inputs.audio.sampleRate: expected 16000 or 48000"))?;
+            PluginAudio::Rate { sample_rate }
+        }
+        Some(_) => {
+            return Err(ManifestError::invalid(
+                "inputs.audio: expected false or { \"sampleRate\": n }",
+            ));
+        }
+    };
+    Ok(PluginInputs { levels, frames, audio })
 }
 
 fn tools(value: &Value) -> Checked<Vec<PluginTool>> {

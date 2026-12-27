@@ -7,10 +7,13 @@ use std::fmt::Write as _;
 use bridge_contract::{
     PluginStage, SceneId, StageCameraInfo, StageMicrophone, StagePerson, StageProject, StageSceneInfo, StageShot,
 };
-use bridge_project::{CameraShot, Project, Scene, VirtualStudio};
+use bridge_project::{CameraShot, ChannelId, Project, Scene, VirtualStudio};
 
 /// Most cameras Bridge keeps open for a plugin.
 pub const MAX_WATCHED_CAMERAS: usize = 6;
+
+/// Most microphones whose sound a plugin gets.
+pub const MAX_HEARD_MICROPHONES: usize = 8;
 
 /// A scene a plugin may cut to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +31,40 @@ pub struct WatchedCamera {
     pub camera_id: String,
     /// Source the camera draws from.
     pub source_id: String,
+}
+
+/// A microphone whose sound a plugin that asked for audio gets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeardMicrophone {
+    /// Studio microphone id.
+    pub microphone_id: String,
+    /// Mixer channel it speaks into.
+    pub channel_id: ChannelId,
+}
+
+/// The microphones of a document whose sound a plugin gets: the first
+/// [`MAX_HEARD_MICROPHONES`] that have a channel in the mixer, in the order of the studio.
+#[must_use]
+pub fn heard_microphones(project: &Project) -> Vec<HeardMicrophone> {
+    let Some(studio) = &project.studio else {
+        return Vec::new();
+    };
+    studio
+        .microphones
+        .iter()
+        .filter(|microphone| {
+            project
+                .audio_mixer
+                .channels
+                .iter()
+                .any(|channel| channel.id == microphone.channel_id)
+        })
+        .take(MAX_HEARD_MICROPHONES)
+        .map(|microphone| HeardMicrophone {
+            microphone_id: microphone.id.0.clone(),
+            channel_id: microphone.channel_id.clone(),
+        })
+        .collect()
 }
 
 /// The available scenes and their cameras.
@@ -97,11 +134,20 @@ impl Stage {
     }
 }
 
-/// The `stage` message of `project`. `media` is the base address of Bridge when the plugin asked
-/// for frames; without it no camera gets a `frameUrl`.
+/// The base address of Bridge for what the plugin asked for.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Media<'a> {
+    /// The plugin asked for frames; without it no camera gets a `frameUrl`.
+    pub frames: Option<&'a str>,
+    /// The plugin asked for audio; without it no microphone gets an `audioUrl`.
+    pub audio: Option<&'a str>,
+}
+
+/// The `stage` message of `project`.
 #[must_use]
-pub fn plugin_stage(project: &Project, media: Option<&str>) -> PluginStage {
+pub fn plugin_stage(project: &Project, media: Media<'_>) -> PluginStage {
     let stage = Stage::from_project(project);
+    let heard = heard_microphones(project);
     let mut message = PluginStage {
         project: StageProject {
             id: project.id.to_string(),
@@ -146,6 +192,7 @@ pub fn plugin_stage(project: &Project, media: Option<&str>) -> PluginStage {
                 .map(|person| person.0.clone())
                 .collect(),
             frame_url: media
+                .frames
                 .filter(|_| stage.watched.iter().any(|watched| watched.camera_id == camera.id.0))
                 .map(|base| format!("{base}/director/cameras/{}.rgba", url_segment(&camera.id.0))),
         })
@@ -162,6 +209,10 @@ pub fn plugin_stage(project: &Project, media: Option<&str>) -> PluginStage {
                 .as_ref()
                 .filter(|person| person_exists(&person.0))
                 .map(|person| person.0.clone()),
+            audio_url: media
+                .audio
+                .filter(|_| heard.iter().any(|heard| heard.microphone_id == microphone.id.0))
+                .map(|base| format!("{base}/director/microphones/{}.pcm", url_segment(&microphone.id.0))),
         })
         .collect();
     message.scenes = stage
@@ -274,7 +325,80 @@ mod tests {
     const GUEST: &str = "00000000-0000-4000-8000-000000000023";
 
     fn message(value: Value, media: Option<&str>) -> PluginStage {
-        plugin_stage(&project(value), media)
+        plugin_stage(
+            &project(value),
+            Media {
+                frames: media,
+                audio: None,
+            },
+        )
+    }
+
+    fn heard(value: Value) -> PluginStage {
+        plugin_stage(
+            &project(value),
+            Media {
+                frames: None,
+                audio: Some("http://127.0.0.1:9473"),
+            },
+        )
+    }
+
+    #[test]
+    fn microphones_get_an_address_only_when_the_plugin_asked_for_audio() {
+        let stage = message(fixture(), Some("http://127.0.0.1:9473"));
+        assert!(!stage.microphones.is_empty());
+        assert!(
+            stage
+                .microphones
+                .iter()
+                .all(|microphone| microphone.audio_url.is_none())
+        );
+        let stage = heard(fixture());
+        for microphone in &stage.microphones {
+            assert_eq!(
+                microphone.audio_url,
+                Some(format!(
+                    "http://127.0.0.1:9473/director/microphones/{}.pcm",
+                    microphone.id
+                ))
+            );
+        }
+        assert!(stage.cameras.iter().all(|camera| camera.frame_url.is_none()));
+    }
+
+    #[test]
+    fn a_microphone_without_a_mixer_channel_has_no_address() {
+        let mut value = fixture();
+        value["project"]["studio"]["microphones"][0]["channelId"] = json!("no-such-channel");
+        let stage = heard(value);
+        assert_eq!(stage.microphones[0].audio_url, None);
+        assert!(stage.microphones[1].audio_url.is_some());
+    }
+
+    #[test]
+    fn at_most_eight_microphones_in_studio_order_get_an_address() {
+        let mut value = fixture();
+        let first = value["project"]["studio"]["microphones"][0].clone();
+        let many: Vec<Value> = (0..11)
+            .map(|n| {
+                let mut microphone = first.clone();
+                microphone["id"] = json!(format!("mic-{n}"));
+                microphone
+            })
+            .collect();
+        value["project"]["studio"]["microphones"] = Value::Array(many);
+        // The first one has no channel and takes no place.
+        value["project"]["studio"]["microphones"][0]["channelId"] = json!("no-such-channel");
+        let given: Vec<bool> = heard(value)
+            .microphones
+            .iter()
+            .map(|microphone| microphone.audio_url.is_some())
+            .collect();
+        assert_eq!(
+            given,
+            [false, true, true, true, true, true, true, true, true, false, false]
+        );
     }
 
     #[test]

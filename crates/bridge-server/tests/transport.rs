@@ -13,7 +13,8 @@ use bridge_contract::{
     ServerFrame, SessionState, Version,
 };
 use bridge_server::{
-    Application, AssetStore, BindError, Config, ConnectionId, Connections, Publisher, SceneChoice, Server, Snapshot,
+    Application, AssetStore, BindError, Config, ConnectionId, Connections, DirectorSound, DirectorSoundSource,
+    Publisher, SceneChoice, Server, Snapshot, SoundAnswer,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -210,6 +211,7 @@ fn test_config(port: u16) -> Config {
         scene_preview: None,
         source_previews: None,
         director_cameras: None,
+        director_sound: None,
         late_features: bridge_server::LateFeatures::default(),
         capabilities: bridge_contract::Capabilities {
             device_platform: DevicePlatform::None,
@@ -574,6 +576,65 @@ async fn preflight_allows_private_network_only_for_a_listed_origin() {
             "{path}"
         );
     }
+}
+
+/// A microphone `mic` that has nothing new at index 7 and two samples before it.
+struct Microphone;
+
+impl DirectorSound for Microphone {
+    fn sound(&self, microphone_id: &str, from: Option<u64>) -> SoundAnswer {
+        match (microphone_id, from) {
+            ("mic", Some(7)) => SoundAnswer::NotYet { next: 7 },
+            ("mic", _) => SoundAnswer::Samples {
+                rate: 16_000,
+                first: 5,
+                next: 7,
+                pcm: vec![b'a', 0, b'b', 0],
+            },
+            _ => SoundAnswer::Unknown,
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_microphone_sound_has_the_statuses_and_the_origin_rules_of_the_camera_pictures() {
+    let running = start_with(Config {
+        director_sound: Some(DirectorSoundSource(Arc::new(Microphone))),
+        ..test_config(0)
+    })
+    .await;
+    let get = async |path: &str, headers: &[(&str, &str)]| http(running.addr, "GET", path, headers).await;
+
+    let sound = get("/director/microphones/mic.pcm", &[]).await;
+    assert_eq!(sound.status, 200);
+    assert_eq!(sound.bytes, [b'a', 0, b'b', 0]);
+    assert_eq!(sound.header("x-moonbase-sample-rate"), Some("16000"));
+    assert_eq!(sound.header("x-moonbase-first-sample"), Some("5"));
+    assert_eq!(sound.header("x-moonbase-next-sample"), Some("7"));
+    assert_eq!(sound.header("cache-control"), Some("no-store"));
+
+    let waiting = get("/director/microphones/mic.pcm?from=7", &[]).await;
+    assert_eq!(waiting.status, 204);
+    assert_eq!(waiting.header("x-moonbase-next-sample"), Some("7"));
+
+    for path in ["/director/microphones/other.pcm", "/director/microphones/mic.wav"] {
+        assert_eq!(get(path, &[]).await.status, 404, "{path}");
+    }
+    let foreign = get("/director/microphones/mic.pcm", &[("Origin", "http://evil.example")]).await;
+    assert_eq!(foreign.status, 403);
+    // Another `Host` is refused before anything.
+    let mut stream = TcpStream::connect(running.addr).await.expect("tcp");
+    stream
+        .write_all(b"GET /director/microphones/mic.pcm HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.expect("read");
+    assert!(raw.starts_with(b"HTTP/1.1 403"));
+
+    let without = start().await;
+    let response = http(without.addr, "GET", "/director/microphones/mic.pcm", &[]).await;
+    assert_eq!(response.status, 404);
 }
 
 #[tokio::test]

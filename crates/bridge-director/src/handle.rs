@@ -15,13 +15,14 @@ use bridge_contract::{
     AudioLevels, DirectorMode, DirectorNext, DirectorPluginsStatePayload, DirectorStatePayload, ErrorCode,
     ErrorPayload, SceneId,
 };
+use bridge_project::ChannelId;
 use bridge_session::ProgramView;
 use serde_json::{Map, Value};
 use tokio::sync::watch;
 
 use crate::process::FromPlugin;
 use crate::runner::{Delivery, PublishPlugins, PublishState};
-use crate::stage::Stage;
+use crate::stage::{Stage, heard_microphones};
 
 /// Cancelled announcements that are remembered.
 const CANCELLED: usize = 16;
@@ -55,6 +56,13 @@ pub(crate) struct AskedFrames {
     pub(crate) width: u32,
 }
 
+/// A running plugin that asked for the sound of the microphones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AskedAudio {
+    /// The sample rate of the manifest.
+    pub(crate) sample_rate: u32,
+}
+
 #[expect(clippy::struct_excessive_bools, reason = "independent flags under one lock")]
 pub(crate) struct Shared {
     pub(crate) mode: DirectorMode,
@@ -67,6 +75,7 @@ pub(crate) struct Shared {
     /// A plugin is running: it answered `hello`.
     pub(crate) running: bool,
     pub(crate) frames: Option<AskedFrames>,
+    pub(crate) audio: Option<AskedAudio>,
     /// Ids of the plugins in the folder.
     pub(crate) installed: BTreeSet<String>,
     pub(crate) operator: Vec<Operator>,
@@ -93,6 +102,7 @@ impl Shared {
             paused: false,
             running: false,
             frames: None,
+            audio: None,
             installed: BTreeSet::new(),
             operator: Vec::new(),
             pick_epoch: 0,
@@ -140,6 +150,20 @@ pub enum CameraFrames {
         source_id: String,
         /// The width of the manifest.
         width: u32,
+    },
+}
+
+/// What a request for the sound of a microphone finds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MicrophoneSound {
+    /// No such microphone or none of the ones a plugin hears, or no plugin that asked for audio.
+    Unknown,
+    /// The sound of this mixer channel.
+    Channel {
+        /// The channel of the microphone.
+        channel_id: ChannelId,
+        /// The sample rate of the manifest.
+        sample_rate: u32,
     },
 }
 
@@ -277,6 +301,44 @@ impl Handle {
             },
             _ => CameraFrames::NotNow,
         }
+    }
+
+    fn asked_audio(&self) -> Option<AskedAudio> {
+        let shared = lock(&self.shared);
+        shared.audio.filter(|_| shared.running)
+    }
+
+    /// The mixer channels whose sound is to be kept now: those of the heard microphones of the
+    /// loaded document while a plugin that asked for audio runs, in every mode.
+    pub fn heard_channels(&self) -> Vec<ChannelId> {
+        // The lock is released before the program is read, as for the camera pictures.
+        if self.asked_audio().is_none() {
+            return Vec::new();
+        }
+        let Some(loaded) = self.program.borrow().project.clone() else {
+            return Vec::new();
+        };
+        heard_microphones(&loaded.project)
+            .into_iter()
+            .map(|heard| heard.channel_id)
+            .collect()
+    }
+
+    /// What `GET /director/microphones/{microphone_id}` answers from.
+    pub fn microphone_sound(&self, microphone_id: &str) -> MicrophoneSound {
+        let Some(asked) = self.asked_audio() else {
+            return MicrophoneSound::Unknown;
+        };
+        let Some(loaded) = self.program.borrow().project.clone() else {
+            return MicrophoneSound::Unknown;
+        };
+        heard_microphones(&loaded.project)
+            .into_iter()
+            .find(|heard| heard.microphone_id == microphone_id)
+            .map_or(MicrophoneSound::Unknown, |heard| MicrophoneSound::Channel {
+                channel_id: heard.channel_id,
+                sample_rate: asked.sample_rate,
+            })
     }
 
     /// `director.setMode`.

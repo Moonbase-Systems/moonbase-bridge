@@ -182,6 +182,37 @@ impl Default for PluginFrames {
     }
 }
 
+/// `inputs.audio` of a manifest: `false`, or the sample rate of the microphone sound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum PluginAudio {
+    /// Only `false`: no sound.
+    Off(bool),
+    /// Bridge serves the sound of the microphones.
+    Rate {
+        /// 16000 or 48000.
+        #[serde(rename = "sampleRate")]
+        sample_rate: u32,
+    },
+}
+
+impl PluginAudio {
+    /// The sample rate, `None` without sound.
+    #[must_use]
+    pub const fn sample_rate(self) -> Option<u32> {
+        match self {
+            Self::Off(_) => None,
+            Self::Rate { sample_rate } => Some(sample_rate),
+        }
+    }
+}
+
+impl Default for PluginAudio {
+    fn default() -> Self {
+        Self::Off(false)
+    }
+}
+
 /// What Bridge gives the plugin beside the studio and the settings.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PluginInputs {
@@ -191,6 +222,9 @@ pub struct PluginInputs {
     /// Bridge serves camera pictures.
     #[serde(default)]
     pub frames: PluginFrames,
+    /// Bridge serves the sound of the microphones.
+    #[serde(default)]
+    pub audio: PluginAudio,
 }
 
 /// The program of one platform.
@@ -445,6 +479,9 @@ pub struct StageMicrophone {
     pub channel_id: String,
     /// Who speaks into it, `null` without a person.
     pub person_id: Option<String>,
+    /// Where to read its sound. `null` when the plugin did not ask for audio, the microphone has
+    /// no mixer channel, or it is past the eighth.
+    pub audio_url: Option<String>,
 }
 
 /// `stage.scenes[]`: an available scene, the only kind a plugin may cut to.

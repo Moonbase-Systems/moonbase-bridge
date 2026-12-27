@@ -25,11 +25,11 @@ use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 use crate::board;
-use crate::handle::{AskedFrames, Handle, Input, Operator, Parts, Shared, idle_state, lock};
+use crate::handle::{AskedAudio, AskedFrames, Handle, Input, Operator, Parts, Shared, idle_state, lock};
 use crate::manifest::{PluginFolder, platform};
 use crate::process::{FromPlugin, Process, Start};
 use crate::registry::Registry;
-use crate::stage::{Stage, plugin_stage};
+use crate::stage::{Media, Stage, plugin_stage};
 use crate::values::clean_values;
 
 /// How often a lossy `director.state` goes out while a document is loaded.
@@ -167,6 +167,7 @@ pub fn spawn(ports: Ports, config: HostConfig) -> std::io::Result<Handle> {
             guard.paused = false;
             guard.running = false;
             guard.frames = None;
+            guard.audio = None;
             guard.next = None;
             publish(&payload, Delivery::Reliable);
             guard.last = Some(payload);
@@ -292,6 +293,15 @@ impl Running {
             .frames
             .width()
             .map(|width| AskedFrames { width })
+    }
+
+    fn audio(&self) -> Option<AskedAudio> {
+        self.folder
+            .manifest
+            .inputs
+            .audio
+            .sample_rate()
+            .map(|sample_rate| AskedAudio { sample_rate })
     }
 }
 
@@ -549,6 +559,7 @@ impl Runner {
         let mut shared = lock(&self.shared);
         shared.running = false;
         shared.frames = None;
+        shared.audio = None;
         shared.next = None;
     }
 
@@ -703,6 +714,7 @@ impl Runner {
         let mut shared = lock(&self.shared);
         shared.running = true;
         shared.frames = running.frames();
+        shared.audio = running.audio();
     }
 
     fn next(
@@ -873,7 +885,11 @@ impl Runner {
             return;
         }
         let mut sent = true;
-        let media = media.filter(|_| running.frames().is_some()).map(String::as_str);
+        let media = media.map(String::as_str);
+        let media = Media {
+            frames: media.filter(|_| running.frames().is_some()),
+            audio: media.filter(|_| running.audio().is_some()),
+        };
         let stage = plugin_stage(&loaded.project, media);
         if running.told.stage.as_ref() != Some(&stage) {
             sent &= running.send(&HostMessage::Stage(stage.clone()), None);

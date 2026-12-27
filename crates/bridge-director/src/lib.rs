@@ -18,10 +18,13 @@ mod runner;
 mod stage;
 mod values;
 
-pub use handle::{CameraFrames, Handle};
+pub use handle::{CameraFrames, Handle, MicrophoneSound};
 pub use manifest::{
     MANIFEST_FILE, MAX_MANIFEST_BYTES, ManifestError, PluginFolder, load_folder, parse_manifest, platform,
 };
 pub use runner::{Delivery, HostConfig, Ports, PublishPlugins, PublishState, SwitchScene, Timeouts, spawn};
-pub use stage::{CandidateScene, MAX_WATCHED_CAMERAS, SceneKeys, Stage, WatchedCamera, plugin_stage};
+pub use stage::{
+    CandidateScene, HeardMicrophone, MAX_HEARD_MICROPHONES, MAX_WATCHED_CAMERAS, Media, SceneKeys, Stage,
+    WatchedCamera, heard_microphones, plugin_stage,
+};
 pub use values::clean_values;

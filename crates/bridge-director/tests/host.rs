@@ -13,8 +13,8 @@ use bridge_contract::{
     DirectorStatePayload, ErrorCode, ErrorPayload, LevelReading, PluginState, ProjectBlob, RequestId, SceneId,
     SessionLoad, SessionState,
 };
-use bridge_director::{CameraFrames, Delivery, Handle, HostConfig, Ports, Timeouts};
-use bridge_server::{Application, Config, Server};
+use bridge_director::{CameraFrames, Delivery, Handle, HostConfig, MicrophoneSound, Ports, Timeouts};
+use bridge_server::{Application, Config, DirectorSound, DirectorSoundSource, Server, SoundAnswer};
 use bridge_session::{Clock, SessionApp, SimulatedOutput};
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -52,6 +52,7 @@ fn config() -> Config {
         scene_preview: None,
         source_previews: None,
         director_cameras: None,
+        director_sound: None,
         late_features: bridge_server::LateFeatures::default(),
         capabilities: Capabilities {
             device_platform: DevicePlatform::None,
@@ -61,6 +62,36 @@ fn config() -> Config {
             renderer: None,
             effects: Vec::new(),
         },
+    }
+}
+
+/// Sound as the endpoint of Bridge answers it, with the director deciding what exists. Every
+/// request gets 160 samples after the asked index, and the value of a sample is the last digit of
+/// its channel.
+#[derive(Default)]
+struct Sound(Arc<OnceLock<Handle>>);
+
+impl DirectorSound for Sound {
+    fn sound(&self, microphone_id: &str, from: Option<u64>) -> SoundAnswer {
+        let Some(MicrophoneSound::Channel {
+            channel_id,
+            sample_rate,
+        }) = self.0.get().map(|director| director.microphone_sound(microphone_id))
+        else {
+            return SoundAnswer::Unknown;
+        };
+        let value = if channel_id.to_string() == HOST_CHANNEL {
+            8_i16
+        } else {
+            1
+        };
+        let first = from.unwrap_or(1_000);
+        SoundAnswer::Samples {
+            rate: sample_rate,
+            first,
+            next: first + 160,
+            pcm: std::iter::repeat_n(value.to_le_bytes(), 160).flatten().collect(),
+        }
     }
 }
 
@@ -85,7 +116,10 @@ fn install(directors: &Path, folder: &str, id: &str, args: &[&str]) -> PathBuf {
     let manifest = json!({
         "api": 1, "id": id, "name": "Fake", "version": "1.0.0",
         "run": { bridge_director::platform(): { "program": program, "args": args } },
-        "inputs": { "levels": true, "frames": { "width": 160 } },
+        "inputs": {
+            "levels": true, "frames": { "width": 160 },
+            "audio": if args.contains(&"listen") { json!({ "sampleRate": 16000 }) } else { json!(false) },
+        },
         "fields": [{ "id": "hold", "type": "slider", "name": "Hold", "min": 0, "max": 10, "step": 1, "default": 3 }]
     });
     fs::write(dir.join("manifest.json"), manifest.to_string()).expect("manifest");
@@ -106,15 +140,28 @@ struct Rig {
     revision: AtomicU64,
     _root: tempfile::TempDir,
     // The server keeps the publisher alive.
-    _server: Server,
+    _server: tokio::task::JoinHandle<std::io::Result<()>>,
+    /// The address the server listens on.
+    address: String,
 }
 
 impl Rig {
     /// A host with the fake plugin installed with `args`, without a document.
     async fn new(args: &[&str]) -> Self {
+        Self::with_media(args, false).await
+    }
+
+    /// A host whose plugin is told the address the server really listens on.
+    async fn with_media(args: &[&str], real_address: bool) -> Self {
+        let sound = Sound::default();
+        let sound_director = Arc::clone(&sound.0);
+        let config = Config {
+            director_sound: Some(DirectorSoundSource(Arc::new(sound))),
+            ..config()
+        };
         let slot = Arc::new(Mutex::new(None));
         let in_build = Arc::clone(&slot);
-        let (server, _publisher) = Server::bind(config(), move |publisher| {
+        let (server, _publisher) = Server::bind(config, move |publisher| {
             let app = SessionApp::new(publisher, test_clock(), |reporter| {
                 SimulatedOutput::new(reporter, Duration::from_millis(30))
             });
@@ -161,7 +208,13 @@ impl Rig {
             }),
         };
         let media_url = Arc::new(OnceLock::new());
-        media_url.set("http://127.0.0.1:1".to_owned()).expect("url");
+        let address = format!("http://{}", server.local_addr());
+        let told = if real_address {
+            address.clone()
+        } else {
+            "http://127.0.0.1:1".to_owned()
+        };
+        media_url.set(told).expect("url");
         let director = bridge_director::spawn(
             ports,
             HostConfig {
@@ -179,6 +232,7 @@ impl Rig {
             },
         )
         .expect("spawn");
+        assert!(sound_director.set(director.clone()).is_ok());
         Self {
             app,
             director,
@@ -190,7 +244,8 @@ impl Rig {
             directors,
             revision: AtomicU64::new(0),
             _root: root,
-            _server: server,
+            _server: tokio::spawn(server.serve(std::future::pending())),
+            address,
         }
     }
 
@@ -743,4 +798,63 @@ async fn camera_pictures_are_there_only_in_auto() {
         CameraFrames::Source { width: 160, .. }
     ));
     assert_eq!(rig.director.camera_frames("nobody"), CameraFrames::Unknown);
+}
+
+/// What the fake plugin reported of the sound.
+fn heard(rig: &Rig) -> Vec<Value> {
+    fs::read_to_string(rig.dir.join("heard.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_that_asked_for_audio_reads_every_microphone_in_manual_too() {
+    let rig = Rig::with_media(&["listen"], true).await;
+    rig.load(&document(Some(PLUGIN))).await;
+    rig.until("both microphones are heard twice", |rig| heard(rig).len() >= 4)
+        .await;
+    let stage = rig.last_of("stage").expect("stage");
+    let microphones = stage["microphones"].as_array().expect("microphones");
+    assert_eq!(microphones.len(), 2);
+    let first_id = microphones[0]["id"].as_str().expect("id");
+    assert_eq!(
+        microphones[0]["audioUrl"],
+        format!("{}/director/microphones/{first_id}.pcm", rig.address)
+    );
+    let reports = heard(&rig);
+    let of_first: Vec<_> = reports
+        .iter()
+        .filter(|report| report["microphone"] == first_id)
+        .collect();
+    assert_eq!(of_first[0]["status"], 200);
+    assert_eq!(
+        (&of_first[0]["from"], &of_first[0]["rate"]),
+        (&Value::Null, &json!(16000))
+    );
+    assert_eq!((&of_first[0]["bytes"], &of_first[0]["peak"]), (&json!(320), &json!(8)));
+    // The next request goes on where the answer ended.
+    assert_eq!(of_first[1]["from"], of_first[0]["next"]);
+    assert_eq!(rig.director.heard_channels().len(), 2);
+    assert_eq!(rig.state().mode, DirectorMode::Manual);
+    assert_eq!(rig.director.microphone_sound("nobody"), MicrophoneSound::Unknown);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_asking_for_audio_or_without_a_plugin_there_is_none() {
+    let rig = Rig::running(&[]).await;
+    let stage = rig.last_of("stage").expect("stage");
+    assert_eq!(stage["microphones"][0]["audioUrl"], Value::Null);
+    let id = stage["microphones"][0]["id"].as_str().expect("id");
+    assert_eq!(rig.director.microphone_sound(id), MicrophoneSound::Unknown);
+    assert!(rig.director.heard_channels().is_empty());
+
+    let rig = Rig::with_media(&["listen"], true).await;
+    rig.load(&document(Some(PLUGIN))).await;
+    rig.until("heard", |rig| !heard(rig).is_empty()).await;
+    rig.load(&document(None)).await;
+    rig.until("nothing is heard", |rig| rig.director.heard_channels().is_empty())
+        .await;
+    assert_eq!(rig.director.microphone_sound(id), MicrophoneSound::Unknown);
 }

@@ -72,4 +72,5 @@ fn the_manifest_of_the_standard_is_accepted() {
     let manifest: PluginManifest = serde_json::from_value(value).expect("parses");
     assert_eq!(manifest.id, "moonbase.podcast");
     assert_eq!(manifest.inputs.frames.width(), Some(320));
+    assert_eq!(manifest.inputs.audio.sample_rate(), Some(16_000));
 }

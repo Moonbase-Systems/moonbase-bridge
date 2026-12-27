@@ -12,6 +12,7 @@ mod browser_engine;
 mod cli;
 mod desktop;
 mod director_frames;
+mod director_sound;
 mod films;
 mod hotkeys;
 mod levels;
@@ -58,8 +59,8 @@ use bridge_render::{
     RendererSetup, Size, SoftwareAdapter, SourceEvent,
 };
 use bridge_server::{
-    Application as _, AssetStore, Config, ConnectionId, DirectorCameraSource, LateFeatures, PreviewMeter,
-    PreviewPixels, PreviewSource, PreviewWatch, ProgramPreview, Publisher, SceneChoice, Server,
+    Application as _, AssetStore, Config, ConnectionId, DirectorCameraSource, DirectorSoundSource, LateFeatures,
+    PreviewMeter, PreviewPixels, PreviewSource, PreviewWatch, ProgramPreview, Publisher, SceneChoice, Server,
 };
 use bridge_session::{Clock, LiveMix, Output, ProgramView, SessionApp, SimulatedOutput};
 use bridge_tray::api::Exit;
@@ -810,10 +811,13 @@ impl App {
             attended.clone(),
         );
         let pictures = Arc::clone(&plugins.pictures);
+        let heard = Arc::clone(&plugins.heard);
         let plugins = director_on.then_some(plugins);
         let director = start_levels(announce, plugins, mixer.as_ref(), &session, &program, &publisher);
         let sources = render.as_ref().and_then(|r| r.sources.clone());
         director_frames::start(&pictures, director.as_ref(), sources, &program, &attended);
+        let sound = mixer.as_ref().map(|mixer| mixer.stats().sound());
+        director_sound::start(&heard, director.as_ref(), sound);
         set_overlay(&session, mixer.is_some(), desk);
         set_films(&session, render.as_ref());
         let hotkeys = hotkeys.map(|setup| start_hotkeys(setup, &publisher, &session, director.as_ref(), &program));
@@ -1014,6 +1018,7 @@ struct DirectorSetup {
     /// `http://127.0.0.1:{port}`, set once the server listens.
     media_url: Arc<OnceLock<String>>,
     pictures: Arc<director_frames::Pictures>,
+    heard: Arc<director_sound::Heard>,
 }
 
 impl DirectorSetup {
@@ -1031,6 +1036,7 @@ impl DirectorSetup {
             data_dir: logging::director_data_dir(&modules_dir),
             media_url: Arc::default(),
             pictures: Arc::default(),
+            heard: Arc::default(),
         })
     }
 }
@@ -1686,6 +1692,7 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
     let directors_dir = plugins.plugins_dir.clone();
     let media_url = Arc::clone(&plugins.media_url);
     let pictures = Arc::clone(&plugins.pictures);
+    let heard = Arc::clone(&plugins.heard);
     let session_slot = Arc::clone(slot);
     let (server, _publisher) = Server::bind(
         Config {
@@ -1697,6 +1704,7 @@ async fn run(cli: Cli, log_dir: &Path, desktop: Option<&desktop::Desktop>, slot:
             scene_preview,
             source_previews,
             director_cameras: Some(DirectorCameraSource(Arc::clone(&pictures) as _)),
+            director_sound: Some(DirectorSoundSource(Arc::clone(&heard) as _)),
             capabilities: Capabilities {
                 device_platform: bridge_platform::device_platform(),
                 encoders: encoders.clone(),

@@ -49,7 +49,26 @@ fn the_example_of_the_standard_is_valid() {
     assert_eq!(manifest.id, "moonbase.podcast");
     assert_eq!(manifest.inputs.frames, PluginFrames::Width { width: 320 });
     assert!(manifest.inputs.levels);
+    assert_eq!(manifest.inputs.audio.sample_rate(), Some(16_000));
     assert_eq!(manifest.tools[0].fields.len(), 2);
+}
+
+#[test]
+fn audio_is_off_without_the_key_or_with_false_and_takes_two_rates() {
+    for (audio, rate) in [
+        (None, None),
+        (Some(json!(false)), None),
+        (Some(json!({ "sampleRate": 16000 })), Some(16_000)),
+        (Some(json!({ "sampleRate": 48000, "future": 1 })), Some(48_000)),
+    ] {
+        let mut value = example();
+        let inputs = value["inputs"].as_object_mut().expect("inputs");
+        inputs.remove("audio");
+        if let Some(audio) = audio {
+            inputs.insert("audio".to_owned(), audio);
+        }
+        assert_eq!(parse(&value).expect("valid").inputs.audio.sample_rate(), rate);
+    }
 }
 
 #[test]
@@ -90,7 +109,7 @@ fn ids_follow_their_patterns() {
 
 #[test]
 fn faults_name_their_path() {
-    let cases: [Case; 16] = [
+    let cases: [Case; 19] = [
         (
             &|v| v["tools"][0]["fields"][1]["min"] = json!("0"),
             "tools[0].fields[1].min: expected a number",
@@ -136,6 +155,15 @@ fn faults_name_their_path() {
         (
             &|v| v["inputs"]["frames"] = json!({ "width": 63 }),
             "inputs.frames.width:",
+        ),
+        (&|v| v["inputs"]["audio"] = json!(true), "inputs.audio: expected false"),
+        (
+            &|v| v["inputs"]["audio"] = json!({}),
+            "inputs.audio.sampleRate: missing",
+        ),
+        (
+            &|v| v["inputs"]["audio"] = json!({ "sampleRate": 44100 }),
+            "inputs.audio.sampleRate: expected 16000 or 48000",
         ),
         (
             &|v| v["signals"]["face_visible"] = json!({}),

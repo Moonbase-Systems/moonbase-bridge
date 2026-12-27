@@ -64,7 +64,7 @@ pub use ids::{DeviceId, RequestId, SceneId, SourceId};
 pub use mixer::{MixerSet, MixerTarget};
 pub use plugin::{
     CutCode, DIRECTOR_PLUGIN_API, DirectorPlugin, DirectorPluginsStatePayload, HostBridge, HostMedia, HostMessage,
-    HostPlugin, PluginContribution, PluginError, PluginField, PluginFrames, PluginInputs, PluginManifest,
+    HostPlugin, PluginAudio, PluginContribution, PluginError, PluginField, PluginFrames, PluginInputs, PluginManifest,
     PluginMessage, PluginRun, PluginScore, PluginSelectOption, PluginSignal, PluginSignalText, PluginStage,
     PluginState, PluginText, PluginTool, SelectedPlugin, StageCameraInfo, StageMicrophone, StagePerson, StageProject,
     StageSceneInfo, StageShot, StateCause, plugin_error,
