@@ -189,6 +189,11 @@ impl Process {
             while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
                 thread::sleep(Duration::from_millis(20));
             }
+            // Only a program that was given time is worth a word: one that is killed at once
+            // may still be on its way out.
+            if matches!(child.try_wait(), Ok(None)) {
+                warn!("the director plugin did not exit; it is killed");
+            }
             end(child, &tree);
         });
         spawned
@@ -199,9 +204,6 @@ impl Process {
 
 /// Kills what is left of the program and takes its exit status.
 fn end(mut child: Child, tree: &ProcessTree) {
-    if matches!(child.try_wait(), Ok(None)) {
-        warn!("the director plugin did not exit; it is killed");
-    }
     // The whole tree also after an exit: a launcher script may have left a program behind.
     tree.kill(&child);
     let _ = child.kill();
